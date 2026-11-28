@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-11-28
+
+Deterministic zero-layout `--compact --diff` browser protocol for small/local AI models (`-85.4%` cumulative input tokens, `-88.6%` peak RAM on Moli), universal `--cdp-url` Chrome attach, active modal scoping, persistent `RefRegistry`, Action Receipts + `WARNING: NO_OP` dead-click guard, and 160-agent parallel scale benchmarks.
+
+### Added
+- **Zero-Layout `--compact --diff` Protocol (`rust/sessfork-mcp/src/ax.rs`, `src/mcp.rs`)**:
+  - Iterative explicit-stack DFS over CDP `Accessibility.getFullAXTree` (zero recursion, tested to 3,000 nested wrappers; never touches `getBoundingClientRect()` so zero-layout engines like Moli keep full speed).
+  - Automatic active modal scoping (`alertdialog` / `aria-modal="true"`, including WAI-ARIA `tabindex="-1"` dialog wrappers without suppressing inner text).
+  - Persistent per-document `RefRegistry` (`backendDOMNodeId -> eN`, live-set pruned above 4,096 entries, reset on full page reload).
+  - Action Receipts (`ACTION_OK` / `+/-` diffs) and `WARNING: NO_OP` guard (`288 B` instead of `24 KB`) on disabled, readonly, or inert clicks to break small-model retry loops.
+- **Universal `--cdp-url` Attach (`rust/sessfork-mcp/src/cdp.rs`, `src/ws_cdp.rs`)**: Attach `sessfork-mcp` directly to any local Chromium / `chrome-headless-shell` / CEF instance with a fail-closed loopback SSRF allowlist and `Drop`-guaranteed `BrowserContext` disposal (never kills the host browser).
+- **Reproducible 4-Way Token & Concurrency Benchmarks (`scripts/bench_tokens.py`, `scripts/bench_scale.py`, `docs/benchmarks.md`, `docs/assets/benchmark-tokens-{en,zh}.png`)**:
+  - 8-step authenticated SaaS admin SPA: `174,114 -> 25,474` cumulative input tokens (`-85.4%`, `6.83×` less; bit-for-bit parity across Chrome `--cdp-url` and Moli), `585.3 -> 66.6 MB` peak RSS (`-88.6%`) on Moli, `4.07 s -> 2.33 s` (`1.74×` faster).
+  - 24 GB Apple Silicon multi-agent ceiling (`+0.0 MB` swap, `0` leaks): `56` parallel agents on pooled Chrome + Rust `--cdp-url` and `160` parallel agents on Moli + Rust pipe.
+- **Runnable 14/14 Adversarial Security Verification (`scripts/security_verify.py`, `docs/security-report.md`)**: Verifies zero raw cookie/localStorage export tools in MCP `tools/list`, fail-closed `--cdp-url` loopback SSRF allowlist, isolated CDP world hydration, and explicit "Not tested ≠ clean" threat boundaries.
+- **Expanded AI Client Auto-Setup & Crawl4AI Authenticated Ingest**: Added native MCP config auto-wiring for **OpenCode**, **WorkBuddy**, **Gemini CLI**, **Windsurf**, and **Codex CLI** (`codex mcp add`), plus a Crawl4AI authenticated crawl example and `fit_markdown` JSONL ingest support.
+
+### Fixed
+- **SPA `tool_type(submit=true)` & Edge-Case Hardening (`rust/sessfork-mcp`)**: Properly preserves SPA `e.preventDefault()` handlers, handles `<fieldset disabled>` / `aria-readonly` / `contenteditable`, propagates JS `exceptionDetails`, clears stale `ref_map` on `tool_navigate(snapshot=false)`, prevents 2.5 s stalls on plain-text pages in `--compact` mode, and removes spurious Chrome `[focused]` state from `SnapshotEntry` for exact cross-engine `NO_OP` parity.
+
 ## [0.2.1] - 2026-11-25
 
 Real-machine Windows 10 QA bugfixes, zero-friction 1-command Windows installer (`install.ps1`), deterministic fixed Extension ID, and redesigned bilingual Companion Extension UI.
@@ -102,6 +122,7 @@ First public release.
 - Bilingual documentation (English / 简体中文), SVG diagrams and an interactive guide on GitHub Pages.
 - `SECURITY.md` with threat model and private reporting channel.
 
+[0.3.0]: https://github.com/wasabihu/sessfork/releases/tag/v0.3.0
 [0.2.1]: https://github.com/wasabihu/sessfork/releases/tag/v0.2.1
 [0.2.0]: https://github.com/wasabihu/sessfork/releases/tag/v0.2.0
 [0.1.6]: https://github.com/wasabihu/sessfork/releases/tag/v0.1.6
