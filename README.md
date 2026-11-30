@@ -6,8 +6,9 @@
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-22c55e.svg)](pyproject.toml)
 [![wasabihu/sessfork MCP server](https://glama.ai/mcp/servers/wasabihu/sessfork/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/sessfork)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/wasabihu/sessfork)
+[![Install in VS Code](https://img.shields.io/badge/VS%20Code-Install%20MCP-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sessfork&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22sessfork%22%2C%22--mcp-bridge%22%2C%22moli%22%5D%7D)
 
-**English** · [简体中文](README.zh-CN.md) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Stress Benchmarks](docs/benchmarks.md) · [Security Audit Report](docs/security-report.md)
+**English** · [简体中文](README.zh-CN.md) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Stress Benchmarks](docs/benchmarks.md) · [Security Audit Report](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
 
 **Fork live Chrome auth sessions (Cookies + LocalStorage) into headless AI agent browsers — zero window focus theft, zero runtime dependencies.**
 

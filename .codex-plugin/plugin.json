@@ -1,0 +1,23 @@
+{
+  "name": "sessfork",
+  "version": "0.3.1",
+  "description": "Fork live Chrome auth sessions into isolated headless AI agent browsers with zero focus theft, powered by a 913 KiB zero-Tokio Rust CDP MCP server (-85.4% tokens, 17/17 adversarial security probes).",
+  "author": {
+    "name": "Wasabi",
+    "url": "https://github.com/wasabihu"
+  },
+  "homepage": "https://wasabihu.github.io/sessfork/",
+  "repository": "https://github.com/wasabihu/sessfork",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "browser",
+    "rust",
+    "cdp",
+    "playwright",
+    "chrome",
+    "security"
+  ],
+  "skills": "./skills",
+  "mcpServers": "./.mcp.json"
+}
