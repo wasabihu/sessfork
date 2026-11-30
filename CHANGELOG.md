@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-11-30
+
+Origin-guarded cross-origin `iframe` inspection, fail-fast zero-echo action batching (`browser_batch`), optional `trusted: true` rotated box-model native CDP mouse clicks, expanded `17/17` adversarial security verification, and a zero-dependency GenericAgent integration SOP bundle (`examples/genericagent-sop/`).
+
+### Added
+- **Origin-Guarded Cross-Origin `iframe` Inspection (`rust/sessfork-mcp/src/{browser.rs, mcp.rs}`)**: Added `browser_frames` (sanitized frame tree with query/fragment/data redaction) and `frameId` / `expectedOrigin` / `isolated` parameters on `browser_evaluate` (same-origin allowed by default in an isolated CDP world, cross-origin denied by default unless explicitly origin-bound, with secondary blocks against `data:` frames and Moli `sandbox="allow-scripts"` opaque origins — zero global CSP header stripping).
+- **Fail-Fast Whitelist Action Batching (`browser_batch`)**: Execute up to 12 whitelisted steps (`click`, `type`, `press_key`, `wait_for`) in a single MCP round-trip with only one final distilled snapshot/diff, zero plaintext password echo, and immediate `STOPPED_NAVIGATED` abort on page reload so subsequent refs never click the wrong page.
+- **Native CDP Trusted Mouse Click (`browser_click(trusted=true)`)**: Opt-in real `mouseMoved` -> `mousePressed` -> `mouseReleased` sequence using 4-point quad-averaged `DOM.getBoxModel` coordinates (handles CSS `transform: rotate/skew` and `isTrusted`-checked controls) while keeping default zero-layout Moli speed intact.
+- **17/17 Adversarial Security Verification (`scripts/security_verify.py`)**: Added end-to-end `D9_frames_batch_and_trusted_click` black-box suite covering iframe URL redaction, TOCTOU origin mismatch rejection, isolated world `JSON.stringify` hijack resistance, batch password zero-echo & navigation fail-fast, and rotated `isTrusted` button verification (`18` tools, `45/45` Rust unit tests).
+- **GenericAgent Silent Browser SOP Bundle (`examples/genericagent-sop/`)**: Added drop-in `sessfork_silent_browser_sop.md` and zero-dependency Python 3.9+ stdio JSON-RPC helper `sessfork_mcp_client.py` (with unit tests in `tests/test_genericagent_sop.py`) so `lsdefine/GenericAgent` users can run background zero-focus-theft / no-CSP-stripping browsing via `code_run` or MCP.
+
 ## [0.3.0] - 2026-11-28
 
 Deterministic zero-layout `--compact --diff` browser protocol for small/local AI models (`-85.4%` cumulative input tokens, `-88.6%` peak RAM on Moli), universal `--cdp-url` Chrome attach, active modal scoping, persistent `RefRegistry`, Action Receipts + `WARNING: NO_OP` dead-click guard, and 160-agent parallel scale benchmarks.
@@ -122,6 +133,7 @@ First public release.
 - Bilingual documentation (English / 简体中文), SVG diagrams and an interactive guide on GitHub Pages.
 - `SECURITY.md` with threat model and private reporting channel.
 
+[0.3.1]: https://github.com/wasabihu/sessfork/releases/tag/v0.3.1
 [0.3.0]: https://github.com/wasabihu/sessfork/releases/tag/v0.3.0
 [0.2.1]: https://github.com/wasabihu/sessfork/releases/tag/v0.2.1
 [0.2.0]: https://github.com/wasabihu/sessfork/releases/tag/v0.2.0

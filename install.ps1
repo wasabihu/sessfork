@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
 #
 # Optional environment variables:
-#   $env:SESSFORK_VERSION        = "v0.3.0"
+#   $env:SESSFORK_VERSION        = "v0.3.1"
 #   $env:SESSFORK_INSTALL_DIR    = "$env:USERPROFILE\.local\bin"
 #   $env:SESSFORK_SKIP_MOLI      = "1"   # Skip auto-installing lexmount/moli if missing
 #   $env:SESSFORK_SKIP_MCP_SETUP = "1"   # Skip auto-wiring detected AI client MCP configs
@@ -30,7 +30,7 @@ if (-not $Version) {
     $Version = $Release.tag_name
 }
 if (-not $Version -or $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
-    throw "Invalid release tag '$Version' (expected semantic version tag like v0.3.0)."
+    throw "Invalid release tag '$Version' (expected semantic version tag like v0.3.1)."
 }
 
 $Asset = "sessfork-mcp-windows-x64.zip"

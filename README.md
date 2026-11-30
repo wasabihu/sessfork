@@ -18,10 +18,10 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.3.0` · `sessfork-mcp` (848 KiB zero-Tokio Rust MCP) + `--compact --diff`:**
-> Cuts 8-step authenticated SaaS input tokens by **`-85.4%` (`174,114 -> 25,474 tk`, `6.83×` less)** with zero-layout AXTree distillation, active modal scoping, and `WARNING: NO_OP` dead-click guards — works on **both** `lexmount/moli` (**`66.6 MB` RAM, `-88.6%`, `160` parallel agents on 24 GB**) and any local Chrome via `--cdp-url` (**`56` parallel agents on 24 GB**, bit-for-bit identical token savings).
+> **New in `v0.3.1` · `sessfork-mcp` (~913 KiB zero-Tokio Rust MCP, 18 tools) + `--compact --diff`:**
+> Cuts 8-step authenticated SaaS input tokens by **`-85.4%` (`174,114 -> 25,474 tk`, `6.83×` less)** with zero-layout AXTree distillation, active modal scoping, `WARNING: NO_OP` dead-click guards, fail-fast zero-echo **`browser_batch`**, origin-guarded **`browser_frames`**, and opt-in **`browser_click(trusted=true)`** (`17/17` adversarial security checks passing, zero global CSP stripping) — works on **both** `lexmount/moli` (**`66.6 MB` RAM, `-88.6%`, `160` parallel agents on 24 GB**) and any local Chrome via `--cdp-url` (**`56` parallel agents on 24 GB**).
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md)).
+> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
 > ![sessfork v0.3.0 Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
 
@@ -38,13 +38,13 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash
 ```
 
 Want to fork your first domains in the very same command? Pass them right after `--`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
@@ -192,7 +192,7 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 
 ```bash
 # Optional: install the 605 KB prebuilt native Rust CDP MCP binary (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.75; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp

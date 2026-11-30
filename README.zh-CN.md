@@ -18,10 +18,10 @@
 `sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
 
 > [!TIP]
-> **`v0.3.0` 新特性 · `sessfork-mcp`（848 KiB 零 Tokio 纯 Rust MCP）+ `--compact --diff`：**
-> 在 8 步已登录 SaaS 后台任务中将累计输入 Token 砍掉 **`-85.4%`（`174,114 -> 25,474 tk`，省 `6.83×`）**，内置零布局 AXTree 蒸馏、弹窗焦点隔离与 `WARNING: NO_OP` 死循环拦截——同时支持 **`lexmount/moli`（峰值内存 `66.6 MB`，降 `-88.6%`，24 GB 并发 `160` 路）** 与 **本机 Chrome `--cdp-url` 直连（24 GB 并发 `56` 路，Token 压缩与 Moli 逐比特一致）**。
+> **`v0.3.1` 新特性 · `sessfork-mcp`（~913 KiB 零 Tokio 纯 Rust MCP，18 工具）+ `--compact --diff`：**
+> 在 8 步已登录 SaaS 后台任务中将累计输入 Token 砍掉 **`-85.4%`（`174,114 -> 25,474 tk`，省 `6.83×`）**，内置零布局 AXTree 蒸馏、弹窗焦点隔离、`WARNING: NO_OP` 死循环拦截、白名单零回显 **`browser_batch`**、同源/跨域双绑定 **`browser_frames`** 及可选 **`browser_click(trusted=true)`** 真实鼠标点击（`17/17` 安全对抗全绿，不删全局 CSP）——同时支持 **`lexmount/moli`（峰值内存 `66.6 MB`，降 `-88.6%`，24 GB 并发 `160` 路）** 与 **本机 Chrome `--cdp-url` 直连（24 GB 并发 `56` 路）**。
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
-> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)）。
+> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
 > ![sessfork v0.3.0 Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
 
@@ -36,13 +36,13 @@
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，自动注册 `sessfork-browser` 无头 MCP 服务并安装全局 Agent `SKILL.md`：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash
 ```
 
 如果你想顺手把常用网站登录态也一起同步好，直接把域名接在后面即可：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *(提示：每次提取 Cookie 时，macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可。如果目标网站只用 LocalStorage JWT 登录，加 `--no-cookies` 可做到全程零弹窗。想免弹窗可参考 FAQ 里的 `--cache-key`（需自行权衡）。)*
@@ -188,7 +188,7 @@ asyncio.run(main())
 
 ```bash
 # 可选：一键下载 605 KB 预编译纯 Rust 原生 CDP MCP（带 SHA-256 校验、免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.75；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
