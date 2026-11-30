@@ -29,6 +29,369 @@ const SPA_HYDRATION_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const NO_OP_RECHECK_DELAY: Duration = Duration::from_millis(150);
 const DEFAULT_MAX_SNAPSHOT_CHARS: usize = 32_000;
 const ISOLATED_WORLD_NAME: &str = "__sessfork_ls_isolated";
+const EVAL_ISOLATED_WORLD_NAME: &str = "__sessfork_eval_isolated";
+pub const MAX_BATCH_STEPS: usize = 12;
+const MAX_BATCH_STEP_WAIT_SECS: f64 = 10.0;
+const MAX_BATCH_TOTAL_WAIT_SECS: f64 = 15.0;
+const DEFAULT_BATCH_TEXT_WAIT_SECS: f64 = 5.0;
+const MAX_BATCH_WALL_TIMEOUT: Duration = Duration::from_secs(25);
+const TRUSTED_CLICK_HOVER_DELAY: Duration = Duration::from_millis(40);
+
+/// Compute the 4-corner centroid of a CDP `DOM.getBoxModel` quad (`[x1, y1, ..., x4, y4]`).
+/// Averaging all four corners preserves accuracy under CSS `transform: rotate(...)` / `skew(...)`.
+/// Fails closed on degenerate, zero-area, non-finite, or negative (off-screen) quads.
+pub fn compute_quad_center(quad: &[f64]) -> Result<(f64, f64), String> {
+    if quad.len() != 8 {
+        return Err(format!(
+            "Invalid DOM box-model quad length {} (expected 8 coordinates)",
+            quad.len()
+        ));
+    }
+    if !quad.iter().all(|v| v.is_finite()) {
+        return Err("DOM box-model quad contains non-finite coordinates".to_string());
+    }
+    let xs = [quad[0], quad[2], quad[4], quad[6]];
+    let ys = [quad[1], quad[3], quad[5], quad[7]];
+    let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+    let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+    let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    if (max_x - min_x) < 0.5 || (max_y - min_y) < 0.5 {
+        return Err(
+            "Target element has zero or collapsed bounding box (hidden or not laid out)"
+                .to_string(),
+        );
+    }
+    let cx = (xs[0] + xs[1] + xs[2] + xs[3]) / 4.0;
+    let cy = (ys[0] + ys[1] + ys[2] + ys[3]) / 4.0;
+    if cx < 0.0 || cy < 0.0 {
+        return Err(format!(
+            "Target element center ({:.1}, {:.1}) is outside the visible viewport",
+            cx, cy
+        ));
+    }
+    Ok((cx, cy))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchStep {
+    Click {
+        ref_id: Option<String>,
+        selector: Option<String>,
+    },
+    Type {
+        ref_id: Option<String>,
+        selector: Option<String>,
+        text: String,
+        clear: bool,
+        submit: bool,
+    },
+    PressKey {
+        key: String,
+    },
+    WaitFor {
+        text: Option<String>,
+        seconds: Option<f64>,
+    },
+}
+
+/// Parse and strictly validate all `browser_batch` steps upfront (Parse, don't validate).
+/// Rejects disallowed actions, resource-amplification budgets, and mid-batch submissions
+/// before starting the browser or causing any side effects.
+pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
+    let Some(arr) = steps_val.as_array() else {
+        return Err("Parameter 'steps' must be a non-empty JSON array".to_string());
+    };
+    if arr.is_empty() {
+        return Err("Parameter 'steps' must be a non-empty JSON array".to_string());
+    }
+    if arr.len() > MAX_BATCH_STEPS {
+        return Err(format!(
+            "Parameter 'steps' accepts at most {} steps per batch (got {})",
+            MAX_BATCH_STEPS,
+            arr.len()
+        ));
+    }
+
+    let mut out = Vec::with_capacity(arr.len());
+    let mut total_wait_secs = 0.0_f64;
+
+    for (idx, item) in arr.iter().enumerate() {
+        let step_no = idx + 1;
+        let Some(obj) = item.as_object() else {
+            return Err(format!("Batch step {} must be a JSON object", step_no));
+        };
+        let action = obj
+            .get("action")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        match action {
+            "click" => {
+                let ref_id = obj
+                    .get("ref")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let selector = obj
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if ref_id.is_none() && selector.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('click') requires 'ref' or 'selector'",
+                        step_no
+                    ));
+                }
+                out.push(BatchStep::Click { ref_id, selector });
+            }
+            "type" => {
+                let ref_id = obj
+                    .get("ref")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let selector = obj
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if ref_id.is_none() && selector.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('type') requires 'ref' or 'selector'",
+                        step_no
+                    ));
+                }
+                let Some(text) = obj.get("text").and_then(|v| v.as_str()) else {
+                    return Err(format!(
+                        "Batch step {} ('type') requires string 'text'",
+                        step_no
+                    ));
+                };
+                let clear = obj.get("clear").and_then(|v| v.as_bool()).unwrap_or(true);
+                let submit = obj.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                if submit && idx + 1 < arr.len() {
+                    return Err(format!(
+                        "Batch step {} ('type'): submit=true is only allowed on the final batch step",
+                        step_no
+                    ));
+                }
+                out.push(BatchStep::Type {
+                    ref_id,
+                    selector,
+                    text: text.to_string(),
+                    clear,
+                    submit,
+                });
+            }
+            "press_key" => {
+                let key = obj
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        format!(
+                            "Batch step {} ('press_key') requires non-empty 'key'",
+                            step_no
+                        )
+                    })?;
+                out.push(BatchStep::PressKey {
+                    key: key.to_string(),
+                });
+            }
+            "wait_for" => {
+                let text = obj
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let seconds = match obj.get("time") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let Some(sec) = v.as_f64() else {
+                            return Err(format!(
+                                "Batch step {} ('wait_for') 'time' must be a finite non-negative number",
+                                step_no
+                            ));
+                        };
+                        if !sec.is_finite() || sec < 0.0 {
+                            return Err(format!(
+                                "Batch step {} ('wait_for') 'time' must be a finite non-negative number",
+                                step_no
+                            ));
+                        }
+                        if sec > MAX_BATCH_STEP_WAIT_SECS {
+                            return Err(format!(
+                                "Batch step {} ('wait_for') 'time' ({:.1}s) exceeds per-step cap of {:.0}s",
+                                step_no, sec, MAX_BATCH_STEP_WAIT_SECS
+                            ));
+                        }
+                        Some(sec)
+                    }
+                };
+                if text.is_none() && seconds.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('wait_for') requires 'text' or 'time'",
+                        step_no
+                    ));
+                }
+                let step_budget = seconds.unwrap_or(DEFAULT_BATCH_TEXT_WAIT_SECS);
+                total_wait_secs += step_budget;
+                if total_wait_secs > MAX_BATCH_TOTAL_WAIT_SECS + f64::EPSILON {
+                    return Err(format!(
+                        "Batch total wait budget ({:.1}s) exceeds cap of {:.0}s",
+                        total_wait_secs, MAX_BATCH_TOTAL_WAIT_SECS
+                    ));
+                }
+                out.push(BatchStep::WaitFor { text, seconds });
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported batch action '{}' at step {} (allowed: click, type, press_key, wait_for)",
+                    other, step_no
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Strip query strings, fragments, and embedded URL userinfo before returning
+/// frame URLs to the model (prevents leaking OAuth codes/tokens/state).
+pub fn sanitize_frame_url_for_display(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "about:blank" {
+        return "about:blank".to_string();
+    }
+    let scheme_prefix = if trimmed.starts_with("https://") {
+        "https://"
+    } else if trimmed.starts_with("http://") {
+        "http://"
+    } else {
+        let scheme = trimmed.split_once(':').map(|(s, _)| s).unwrap_or("unknown");
+        return format!("{}:[redacted]", scheme);
+    };
+
+    let rest = &trimmed[scheme_prefix.len()..];
+    let without_frag = rest.split_once('#').map(|(a, _)| a).unwrap_or(rest);
+    let without_query = without_frag
+        .split_once('?')
+        .map(|(a, _)| a)
+        .unwrap_or(without_frag);
+    let (authority, path) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
+    };
+    let clean_authority = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    format!("{}{}{}", scheme_prefix, clean_authority, path)
+}
+
+/// Validate `expectedOrigin` before launching/querying the browser (fail-closed).
+pub fn validate_expected_origin(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(
+            "Parameter 'expectedOrigin' must be an exact http:// or https:// origin".to_string(),
+        );
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(
+            "Parameter 'expectedOrigin' must be a plain origin without userinfo".to_string(),
+        );
+    }
+    let normalized = normalize_origin(trimmed);
+    if normalized.is_empty() {
+        return Err(
+            "Parameter 'expectedOrigin' must be an exact http:// or https:// origin".to_string(),
+        );
+    }
+    Ok(normalized)
+}
+
+/// Authorize `browser_evaluate` against a specific `frameId` using browser-authoritative
+/// `Page.getFrameTree` metadata. Same-origin frames are allowed by default; cross-origin
+/// frames fail closed unless both `allowCrossOrigin=true` and an exact `expectedOrigin`
+/// match are provided. Opaque (`null`) and non-http(s) frames are always rejected.
+pub fn authorize_frame_evaluate<'a>(
+    frame_id: &str,
+    top_frame: &FrameOriginInfo,
+    frame_map: &'a HashMap<String, FrameOriginInfo>,
+    allow_cross_origin: bool,
+    expected_origin: Option<&str>,
+) -> Result<&'a FrameOriginInfo, String> {
+    let fid = frame_id.trim();
+    if fid.is_empty() {
+        return Err("Parameter 'frameId' must be non-empty when specified".to_string());
+    }
+    let target = frame_map.get(fid).ok_or_else(|| {
+        format!(
+            "Frame '{}' not found in current page (call browser_frames first)",
+            fid
+        )
+    })?;
+    let is_http_url = target.url.starts_with("http://") || target.url.starts_with("https://");
+    if !is_http_url || target.origin.is_empty() || target.origin == "null" {
+        return Err(format!(
+            "Blocked frame evaluation for '{}': non-http(s) or opaque sandboxed frame origin is not permitted",
+            fid
+        ));
+    }
+
+    let same_origin =
+        target.is_top || crate::webmcp::is_same_origin_frame(Some(target), &top_frame.origin);
+    if same_origin {
+        if let Some(exp_raw) = expected_origin.map(str::trim).filter(|s| !s.is_empty()) {
+            let exp = validate_expected_origin(exp_raw)?;
+            let target_norm = normalize_origin(&target.origin);
+            if exp != target_norm {
+                return Err(format!(
+                    "Blocked frame evaluation for '{}': expectedOrigin '{}' does not match frame origin '{}'",
+                    fid, exp, target_norm
+                ));
+            }
+        }
+        return Ok(target);
+    }
+
+    if !allow_cross_origin {
+        return Err(format!(
+            "Blocked cross-origin frame evaluation for '{}' (frame origin '{}' != top origin '{}'). Pass allowCrossOrigin=true AND expectedOrigin='{}' explicitly if intended.",
+            fid, target.origin, top_frame.origin, target.origin
+        ));
+    }
+    let exp_raw = expected_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Cross-origin frame evaluation requires explicit 'expectedOrigin' matching the target frame origin".to_string()
+        })?;
+    let exp = validate_expected_origin(exp_raw)?;
+    let target_norm = normalize_origin(&target.origin);
+    if exp != target_norm {
+        return Err(format!(
+            "Blocked cross-origin frame evaluation for '{}': expectedOrigin '{}' does not match browser-authoritative origin '{}'",
+            fid, exp, target_norm
+        ));
+    }
+    Ok(target)
+}
 
 fn origin_from_url(url: &str) -> String {
     let trimmed = url.trim();
@@ -1190,24 +1553,13 @@ impl BrowserManager {
         self.format_page_response(true, max_chars, false, opts, diff_mode, false)
     }
 
-    pub fn tool_click(
-        &mut self,
+    fn execute_click_once(
+        &self,
+        sid: &str,
         ref_id: Option<&str>,
         selector: Option<&str>,
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
-    ) -> Result<String, String> {
-        self.ensure_started()?;
-        let sid = self.current_session_id()?;
-        let before_url = self
-            .tabs
-            .get(self.current_tab)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let obj_id = self.resolve_target_object_id(&sid, ref_id, selector)?;
-        let prev_seq = self.cdp()?.current_load_seq(&sid);
-
+    ) -> Result<Option<String>, String> {
+        let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
         let click_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
             json!({
@@ -1226,16 +1578,164 @@ impl BrowserManager {
                 }"#,
                 "returnByValue": true,
             }),
-            Some(&sid),
+            Some(sid),
             DEFAULT_CDP_TIMEOUT,
         )?;
         if let Some(exc) = click_res.get("exceptionDetails") {
             return Err(format!("Click JavaScript exception: {}", exc));
         }
-        let blocked_reason = click_res
+        Ok(click_res
             .pointer("/result/value/blocked")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(ToString::to_string))
+    }
+
+    fn execute_trusted_click_once(
+        &self,
+        sid: &str,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
+        let prep_res = self.cdp()?.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": obj_id,
+                "functionDeclaration": r#"function(){
+                    const isDisabled = Boolean(
+                        this.disabled
+                        || (typeof this.matches === 'function' && this.matches(':disabled'))
+                        || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')
+                    );
+                    if (isDisabled) { return { blocked: 'disabled' }; }
+                    if (typeof this.scrollIntoView === 'function'){
+                        try { this.scrollIntoView({ block: 'center', inline: 'center' }); } catch(_) {}
+                    }
+                    return {
+                        blocked: null,
+                        vw: Number(window.innerWidth || 0),
+                        vh: Number(window.innerHeight || 0)
+                    };
+                }"#,
+                "returnByValue": true,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        if let Some(exc) = prep_res.get("exceptionDetails") {
+            return Err(format!("Trusted click prep JavaScript exception: {}", exc));
+        }
+        if let Some(reason) = prep_res
+            .pointer("/result/value/blocked")
+            .and_then(|v| v.as_str())
+        {
+            return Ok(Some(reason.to_string()));
+        }
+
+        let box_res = self.cdp()?.call(
+            "DOM.getBoxModel",
+            json!({ "objectId": obj_id }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        let quad: Vec<f64> = box_res
+            .pointer("/model/content")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                "DOM.getBoxModel returned no content quad (element may be hidden or layout disabled)".to_string()
+            })?
+            .iter()
+            .filter_map(|v| v.as_f64())
+            .collect();
+        let (cx, cy) = compute_quad_center(&quad)?;
+
+        let vw = prep_res
+            .pointer("/result/value/vw")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let vh = prep_res
+            .pointer("/result/value/vh")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if (vw > 0.0 && cx > vw) || (vh > 0.0 && cy > vh) {
+            return Err(format!(
+                "Target element center ({:.1}, {:.1}) is outside viewport ({:.0}x{:.0})",
+                cx, cy, vw, vh
+            ));
+        }
+
+        // Dispatch a complete CDP mouse lifecycle so hover-dependent components and
+        // isTrusted=true event listeners respond identically to a real pointer click.
+        self.cdp()?.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseMoved",
+                "x": cx,
+                "y": cy,
+                "button": "none",
+                "buttons": 0,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        thread::sleep(TRUSTED_CLICK_HOVER_DELAY);
+        self.cdp()?.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mousePressed",
+                "x": cx,
+                "y": cy,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        self.cdp()?.call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": cx,
+                "y": cy,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        Ok(None)
+    }
+
+    pub fn tool_click(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        trusted: bool,
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+    ) -> Result<String, String> {
+        if trusted && !self.cfg.enable_layout && self.cfg.cdp_url.is_none() {
+            return Err(
+                "Trusted clicks require layout rendering. Restart sessfork-mcp with --layout (or attach to Chromium via --cdp-url), or omit trusted=true."
+                    .to_string(),
+            );
+        }
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let before_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let blocked_reason = if trusted {
+            self.execute_trusted_click_once(&sid, ref_id, selector)?
+        } else {
+            self.execute_click_once(&sid, ref_id, selector)?
+        };
 
         let (should_settle, page_reloaded) = if blocked_reason.is_some() {
             (false, false)
@@ -1244,7 +1744,11 @@ impl BrowserManager {
         };
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
-        let label = format!("browser_click({})", ref_id.or(selector).unwrap_or("target"));
+        let label = format!(
+            "browser_click({}{})",
+            ref_id.or(selector).unwrap_or("target"),
+            if trusted { ", trusted=true" } else { "" }
+        );
         self.format_action_response(
             &label,
             &before_url,
@@ -1257,27 +1761,16 @@ impl BrowserManager {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn tool_type(
-        &mut self,
+    fn execute_type_once(
+        &self,
+        sid: &str,
         ref_id: Option<&str>,
         selector: Option<&str>,
         text: &str,
         clear: bool,
         submit: bool,
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
-    ) -> Result<String, String> {
-        self.ensure_started()?;
-        let sid = self.current_session_id()?;
-        let before_url = self
-            .tabs
-            .get(self.current_tab)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let obj_id = self.resolve_target_object_id(&sid, ref_id, selector)?;
-        let prev_seq = self.cdp()?.current_load_seq(&sid);
+    ) -> Result<Option<String>, String> {
+        let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
 
         // React/Vue-compatible native value setter + input/change event dispatch.
         let func = r#"function(val, doClear, doSubmit) {
@@ -1356,16 +1849,39 @@ impl BrowserManager {
                 ],
                 "returnByValue": true,
             }),
-            Some(&sid),
+            Some(sid),
             DEFAULT_CDP_TIMEOUT,
         )?;
         if let Some(exc) = type_res.get("exceptionDetails") {
             return Err(format!("Type JavaScript exception: {}", exc));
         }
-        let blocked_reason = type_res
+        Ok(type_res
             .pointer("/result/value/blocked")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .map(ToString::to_string))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_type(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        text: &str,
+        clear: bool,
+        submit: bool,
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+    ) -> Result<String, String> {
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let before_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let blocked_reason = self.execute_type_once(&sid, ref_id, selector, text, clear, submit)?;
 
         let (should_settle, page_reloaded) = if submit && blocked_reason.is_none() {
             self.wait_after_interaction(&sid, &before_url, prev_seq, 300)
@@ -1455,7 +1971,73 @@ impl BrowserManager {
         )
     }
 
-    pub fn tool_evaluate(&mut self, script: &str) -> Result<String, String> {
+    pub fn tool_frames(&mut self) -> Result<String, String> {
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let (top_frame, frame_map) = self.query_frame_tree(&sid)?;
+        let mut frames: Vec<&FrameOriginInfo> = frame_map.values().collect();
+        frames.sort_by(|a, b| {
+            b.is_top
+                .cmp(&a.is_top)
+                .then_with(|| a.frame_id.cmp(&b.frame_id))
+        });
+
+        let mut out = format!(
+            "### Frames ({})\nTop origin: {}\n",
+            frames.len(),
+            if top_frame.origin.is_empty() {
+                "(none)"
+            } else {
+                &top_frame.origin
+            }
+        );
+        for f in frames {
+            let role = if f.is_top { "top" } else { "child" };
+            let scope = if f.origin.is_empty() || f.origin == "null" {
+                "opaque"
+            } else if f.is_top || crate::webmcp::is_same_origin_frame(Some(f), &top_frame.origin) {
+                "same-origin"
+            } else {
+                "cross-origin"
+            };
+            let safe_url = sanitize_frame_url_for_display(&f.url);
+            out.push_str(&format!(
+                "- [{}] {} ({}) | origin={} | url={}\n",
+                f.frame_id,
+                role,
+                scope,
+                if f.origin.is_empty() {
+                    "(none)"
+                } else {
+                    &f.origin
+                },
+                safe_url
+            ));
+        }
+        Ok(truncate_chars(&out, DEFAULT_MAX_SNAPSHOT_CHARS))
+    }
+
+    pub fn tool_evaluate(
+        &mut self,
+        script: &str,
+        frame_id: Option<&str>,
+        allow_cross_origin: bool,
+        expected_origin: Option<&str>,
+    ) -> Result<String, String> {
+        let target_frame_id = frame_id.map(str::trim).filter(|s| !s.is_empty());
+        let validated_expected = match expected_origin.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(validate_expected_origin(raw)?),
+            None => None,
+        };
+        if allow_cross_origin && target_frame_id.is_none() {
+            return Err("Parameter 'allowCrossOrigin' requires an explicit 'frameId'".to_string());
+        }
+        if allow_cross_origin && validated_expected.is_none() {
+            return Err(
+                "Cross-origin frame evaluation requires explicit 'expectedOrigin' matching the target frame origin".to_string(),
+            );
+        }
+
         self.ensure_started()?;
         let sid = self.current_session_id()?;
         let trimmed = script.trim();
@@ -1463,16 +2045,79 @@ impl BrowserManager {
             "(() => {{ const __r = ({}); return typeof __r === 'function' ? __r() : __r; }})()",
             trimmed
         );
-        let ev = self.cdp()?.call(
-            "Runtime.evaluate",
-            json!({
-                "expression": expr,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-            Some(&sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
+
+        let ev = if let Some(fid) = target_frame_id {
+            let (top_frame, frame_map) = self.query_frame_tree(&sid)?;
+            let target = authorize_frame_evaluate(
+                fid,
+                &top_frame,
+                &frame_map,
+                allow_cross_origin,
+                validated_expected.as_deref(),
+            )?;
+            if target.is_top {
+                self.cdp()?.call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?
+            } else {
+                // Fail-closed: NEVER fall back to top-document Runtime.evaluate if creating
+                // an isolated world in the requested child frame fails.
+                let world = self.cdp()?.call(
+                    "Page.createIsolatedWorld",
+                    json!({
+                        "frameId": target.frame_id,
+                        "worldName": EVAL_ISOLATED_WORLD_NAME,
+                    }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let ctx_id = world
+                    .get("executionContextId")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| {
+                        format!(
+                            "Failed to create isolated execution world for frame '{}'",
+                            target.frame_id
+                        )
+                    })?;
+                // Defense-in-depth: even if an engine omits `securityOrigin: "null"` in
+                // Page.getFrameTree for a sandboxed iframe, enforce opaque-origin rejection
+                // inside the isolated world before running caller code.
+                let guarded_expr = format!(
+                    "(() => {{ if (typeof window !== 'undefined' && window.origin === 'null') {{ throw new Error('Blocked opaque sandboxed frame origin'); }} return {}; }})()",
+                    expr
+                );
+                self.cdp()?.call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": guarded_expr,
+                        "contextId": ctx_id,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?
+            }
+        } else {
+            self.cdp()?.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?
+        };
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("JavaScript exception: {}", exc));
         }
@@ -1482,6 +2127,313 @@ impl BrowserManager {
             .unwrap_or_else(|| ev.get("result").cloned().unwrap_or(Value::Null));
         let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
         Ok(truncate_chars(&rendered, DEFAULT_MAX_SNAPSHOT_CHARS))
+    }
+
+    pub fn tool_batch(
+        &mut self,
+        steps: &[BatchStep],
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+    ) -> Result<String, String> {
+        if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
+            return Err(format!(
+                "browser_batch requires 1..={} steps (got {})",
+                MAX_BATCH_STEPS,
+                steps.len()
+            ));
+        }
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let initial_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+
+        let batch_start = Instant::now();
+        let mut logs: Vec<String> = Vec::with_capacity(steps.len());
+        let mut blocked_reason: Option<String> = None;
+        let mut should_settle = false;
+        let mut page_reloaded = false;
+        let mut stopped_early: Option<String> = None;
+        let mut last_step_url = initial_url.clone();
+
+        for (idx, step) in steps.iter().enumerate() {
+            let step_no = idx + 1;
+            let is_last = idx + 1 == steps.len();
+            if batch_start.elapsed() >= MAX_BATCH_WALL_TIMEOUT {
+                stopped_early = Some(format!(
+                    "STOPPED_TIMEOUT before step {} (wall timeout {}s exceeded)",
+                    step_no,
+                    MAX_BATCH_WALL_TIMEOUT.as_secs()
+                ));
+                break;
+            }
+
+            let prev_seq = self.cdp()?.current_load_seq(&sid);
+            match step {
+                BatchStep::Click { ref_id, selector } => {
+                    let target = ref_id
+                        .as_deref()
+                        .or(selector.as_deref())
+                        .unwrap_or("target");
+                    match self.execute_click_once(&sid, ref_id.as_deref(), selector.as_deref()) {
+                        Ok(Some(reason)) => {
+                            logs.push(format!(
+                                "step {}: click({}) -> BLOCKED ({})",
+                                step_no, target, reason
+                            ));
+                            blocked_reason = Some(reason);
+                            if !is_last {
+                                stopped_early = Some(format!(
+                                    "STOPPED_BLOCKED at step {} (remaining {} step(s) skipped)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            let (step_settle, step_reloaded) =
+                                self.wait_after_interaction(&sid, &last_step_url, prev_seq, 200);
+                            should_settle |= step_settle;
+                            page_reloaded |= step_reloaded;
+                            let cur_url = self
+                                .query_frame_tree(&sid)
+                                .map(|(top, _)| top.url)
+                                .unwrap_or_else(|_| last_step_url.clone());
+                            let navigated = step_reloaded || cur_url != last_step_url;
+                            last_step_url = cur_url;
+                            logs.push(format!(
+                                "step {}: click({}) -> OK{}",
+                                step_no,
+                                target,
+                                if navigated { " (navigated)" } else { "" }
+                            ));
+                            if navigated && !is_last {
+                                stopped_early = Some(format!(
+                                    "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped to prevent blind clicks)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
+                            return Err(format!(
+                                "{}Batch step {} click({}) failed: {}",
+                                prefix, step_no, target, err
+                            ));
+                        }
+                    }
+                }
+                BatchStep::Type {
+                    ref_id,
+                    selector,
+                    text,
+                    clear,
+                    submit,
+                } => {
+                    let target = ref_id
+                        .as_deref()
+                        .or(selector.as_deref())
+                        .unwrap_or("target");
+                    let char_len = text.chars().count();
+                    match self.execute_type_once(
+                        &sid,
+                        ref_id.as_deref(),
+                        selector.as_deref(),
+                        text,
+                        *clear,
+                        *submit,
+                    ) {
+                        Ok(Some(reason)) => {
+                            // Zero-echo: never include typed plaintext in receipts/logs.
+                            logs.push(format!(
+                                "step {}: type({}, {} chars) -> BLOCKED ({})",
+                                step_no, target, char_len, reason
+                            ));
+                            blocked_reason = Some(reason);
+                            if !is_last {
+                                stopped_early = Some(format!(
+                                    "STOPPED_BLOCKED at step {} (remaining {} step(s) skipped)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                            }
+                            break;
+                        }
+                        Ok(None) => {
+                            if *submit {
+                                let (step_settle, step_reloaded) = self.wait_after_interaction(
+                                    &sid,
+                                    &last_step_url,
+                                    prev_seq,
+                                    300,
+                                );
+                                should_settle |= step_settle;
+                                page_reloaded |= step_reloaded;
+                            }
+                            logs.push(format!(
+                                "step {}: type({}, {} chars{}) -> OK",
+                                step_no,
+                                target,
+                                char_len,
+                                if *submit { ", submit=true" } else { "" }
+                            ));
+                        }
+                        Err(err) => {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
+                            return Err(format!(
+                                "{}Batch step {} type({}, {} chars) failed: {}",
+                                prefix, step_no, target, char_len, err
+                            ));
+                        }
+                    }
+                }
+                BatchStep::PressKey { key } => {
+                    for event_type in ["keyDown", "keyUp"] {
+                        if let Err(err) = self.cdp()?.call(
+                            "Input.dispatchKeyEvent",
+                            json!({ "type": event_type, "key": key }),
+                            Some(&sid),
+                            DEFAULT_CDP_TIMEOUT,
+                        ) {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
+                            return Err(format!(
+                                "{}Batch step {} press_key({}) failed: {}",
+                                prefix, step_no, key, err
+                            ));
+                        }
+                    }
+                    let wait_ms = if matches!(key.as_str(), "Enter" | "Return") {
+                        250
+                    } else {
+                        50
+                    };
+                    let (step_settle, step_reloaded) =
+                        self.wait_after_interaction(&sid, &last_step_url, prev_seq, wait_ms);
+                    should_settle |= step_settle;
+                    page_reloaded |= step_reloaded;
+                    let cur_url = self
+                        .query_frame_tree(&sid)
+                        .map(|(top, _)| top.url)
+                        .unwrap_or_else(|_| last_step_url.clone());
+                    let navigated = step_reloaded || cur_url != last_step_url;
+                    last_step_url = cur_url;
+                    logs.push(format!(
+                        "step {}: press_key({}) -> OK{}",
+                        step_no,
+                        key,
+                        if navigated { " (navigated)" } else { "" }
+                    ));
+                    if navigated && !is_last {
+                        stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                        break;
+                    }
+                }
+                BatchStep::WaitFor { text, seconds } => {
+                    if let Some(needle) = text.as_deref() {
+                        let cap_secs = seconds.unwrap_or(DEFAULT_BATCH_TEXT_WAIT_SECS);
+                        let deadline = Instant::now() + Duration::from_secs_f64(cap_secs);
+                        let expr = format!(
+                            "(document.body && document.body.innerText || '').includes({})",
+                            serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string())
+                        );
+                        let mut found = false;
+                        while Instant::now() < deadline
+                            && batch_start.elapsed() < MAX_BATCH_WALL_TIMEOUT
+                        {
+                            if let Ok(ev) = self.cdp()?.call(
+                                "Runtime.evaluate",
+                                json!({ "expression": expr, "returnByValue": true }),
+                                Some(&sid),
+                                Duration::from_secs(5),
+                            ) {
+                                if ev.pointer("/result/value").and_then(|v| v.as_bool())
+                                    == Some(true)
+                                {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        if !found {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
+                            return Err(format!(
+                                "{}Batch step {} wait_for(text='{}') timed out",
+                                prefix, step_no, needle
+                            ));
+                        }
+                        logs.push(format!("step {}: wait_for(text) -> OK", step_no));
+                    } else if let Some(sec) = seconds {
+                        let remaining_wall =
+                            MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
+                        let sleep_dur = Duration::from_secs_f64(*sec).min(remaining_wall);
+                        thread::sleep(sleep_dur);
+                        logs.push(format!(
+                            "step {}: wait_for({:.2}s) -> OK",
+                            step_no,
+                            sleep_dur.as_secs_f64()
+                        ));
+                    }
+                }
+            }
+        }
+
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        let diff_mode = self.resolve_diff_mode(diff);
+        let label = format!("browser_batch({}/{})", logs.len(), steps.len());
+        let mut resp = self.format_action_response(
+            &label,
+            &initial_url,
+            blocked_reason.as_deref(),
+            DEFAULT_MAX_SNAPSHOT_CHARS,
+            should_settle,
+            page_reloaded,
+            opts,
+            diff_mode,
+        )?;
+        let mut batch_section = String::from("\n### Batch\n");
+        for line in &logs {
+            batch_section.push_str("- ");
+            batch_section.push_str(line);
+            batch_section.push('\n');
+        }
+        if let Some(reason) = stopped_early {
+            batch_section.push_str("- ");
+            batch_section.push_str(&reason);
+            batch_section.push('\n');
+        }
+        if let Some(pos) = resp.find("\n### Receipt\n") {
+            resp.insert_str(pos, &batch_section);
+        } else {
+            resp.push_str(&batch_section);
+        }
+        Ok(resp)
     }
 
     pub fn tool_navigate_back(&mut self) -> Result<String, String> {
@@ -2043,5 +2995,171 @@ mod tests {
             Some(sandbox),
             &top.origin
         ));
+    }
+
+    #[test]
+    fn sanitize_frame_url_strips_query_fragment_userinfo_and_non_http_payloads() {
+        assert_eq!(
+            sanitize_frame_url_for_display(
+                "https://alice:secret@app.example.com:8443/oauth/cb?code=123&token=abc#access_token=xyz"
+            ),
+            "https://app.example.com:8443/oauth/cb"
+        );
+        assert_eq!(
+            sanitize_frame_url_for_display("http://127.0.0.1:8080/embed?jwt=secret"),
+            "http://127.0.0.1:8080/embed"
+        );
+        assert_eq!(sanitize_frame_url_for_display("about:blank"), "about:blank");
+        assert_eq!(
+            sanitize_frame_url_for_display("data:text/html,<script>secret</script>"),
+            "data:[redacted]"
+        );
+        assert_eq!(
+            sanitize_frame_url_for_display("blob:https://app.example.com/uuid-secret"),
+            "blob:[redacted]"
+        );
+    }
+
+    #[test]
+    fn authorize_frame_evaluate_enforces_same_origin_default_and_cross_origin_binding() {
+        let top = FrameOriginInfo {
+            frame_id: "TOP".to_string(),
+            url: "https://app.example.com/dashboard".to_string(),
+            origin: "https://app.example.com".to_string(),
+            is_top: true,
+        };
+        let same_child = FrameOriginInfo {
+            frame_id: "SAME".to_string(),
+            url: "https://app.example.com/editor".to_string(),
+            origin: "https://app.example.com".to_string(),
+            is_top: false,
+        };
+        let cross_child = FrameOriginInfo {
+            frame_id: "CROSS".to_string(),
+            url: "https://payments.thirdparty.com/card".to_string(),
+            origin: "https://payments.thirdparty.com".to_string(),
+            is_top: false,
+        };
+        let sandbox_child = FrameOriginInfo {
+            frame_id: "SANDBOX".to_string(),
+            url: "https://app.example.com/untrusted".to_string(),
+            origin: "null".to_string(),
+            is_top: false,
+        };
+        let data_child = FrameOriginInfo {
+            frame_id: "DATA".to_string(),
+            url: "data:text/html,<h1>hi</h1>".to_string(),
+            origin: "null".to_string(),
+            is_top: false,
+        };
+
+        let mut map = HashMap::new();
+        for f in [&top, &same_child, &cross_child, &sandbox_child, &data_child] {
+            map.insert(f.frame_id.clone(), f.clone());
+        }
+
+        // Positive: same-origin child allowed by default.
+        assert_eq!(
+            authorize_frame_evaluate("SAME", &top, &map, false, None)
+                .expect("same-origin child allowed")
+                .frame_id,
+            "SAME"
+        );
+
+        // Negative control: cross-origin denied by default.
+        assert!(authorize_frame_evaluate("CROSS", &top, &map, false, None).is_err());
+        // Negative control: cross-origin denied without expectedOrigin.
+        assert!(authorize_frame_evaluate("CROSS", &top, &map, true, None).is_err());
+        // Negative control: cross-origin denied on TOCTOU origin mismatch.
+        assert!(authorize_frame_evaluate(
+            "CROSS",
+            &top,
+            &map,
+            true,
+            Some("https://other.thirdparty.com")
+        )
+        .is_err());
+        // Positive: cross-origin allowed only when both flag + exact origin match.
+        assert_eq!(
+            authorize_frame_evaluate(
+                "CROSS",
+                &top,
+                &map,
+                true,
+                Some("https://payments.thirdparty.com")
+            )
+            .expect("explicit bound cross-origin allowed")
+            .frame_id,
+            "CROSS"
+        );
+
+        // Negative controls: opaque sandbox & data frames always rejected even with allowCrossOrigin.
+        assert!(authorize_frame_evaluate(
+            "SANDBOX",
+            &top,
+            &map,
+            true,
+            Some("https://app.example.com")
+        )
+        .is_err());
+        assert!(authorize_frame_evaluate(
+            "DATA",
+            &top,
+            &map,
+            true,
+            Some("https://app.example.com")
+        )
+        .is_err());
+        // Negative control: unknown frameId rejected.
+        assert!(authorize_frame_evaluate("MISSING", &top, &map, false, None).is_err());
+    }
+
+    #[test]
+    fn parse_batch_steps_accepts_valid_form_sequence_and_rejects_boundaries() {
+        let ok = parse_batch_steps(&json!([
+            { "action": "type", "ref": "e1", "text": "alice@example.com" },
+            { "action": "type", "selector": "#note", "text": "hello", "clear": false },
+            { "action": "click", "ref": "e9" },
+            { "action": "wait_for", "text": "Saved", "time": 3.0 }
+        ]))
+        .expect("valid batch");
+        assert_eq!(ok.len(), 4);
+
+        // Final step submit=true is allowed.
+        let ok_submit = parse_batch_steps(&json!([
+            { "action": "type", "ref": "e1", "text": "query", "submit": true }
+        ]))
+        .expect("final submit allowed");
+        assert_eq!(ok_submit.len(), 1);
+
+        // Negative control: submit=true on non-final step rejected.
+        assert!(parse_batch_steps(&json!([
+            { "action": "type", "ref": "e1", "text": "query", "submit": true },
+            { "action": "click", "ref": "e2" }
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn compute_quad_center_handles_rotated_quads_and_rejects_degenerate_or_offscreen() {
+        // Axis-aligned rectangle [10,20]..[110,60] -> center (60, 40)
+        let (cx, cy) =
+            compute_quad_center(&[10.0, 20.0, 110.0, 20.0, 110.0, 60.0, 10.0, 60.0]).expect("rect");
+        assert!((cx - 60.0).abs() < 1e-6 && (cy - 40.0).abs() < 1e-6);
+
+        // Rotated diamond centered at (100, 100)
+        let (rx, ry) = compute_quad_center(&[100.0, 80.0, 120.0, 100.0, 100.0, 120.0, 80.0, 100.0])
+            .expect("rotated");
+        assert!((rx - 100.0).abs() < 1e-6 && (ry - 100.0).abs() < 1e-6);
+
+        // Negative controls: bad len, zero-area collapsed box, offscreen negative center, NaN
+        assert!(compute_quad_center(&[10.0, 20.0]).is_err());
+        assert!(compute_quad_center(&[10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0]).is_err());
+        assert!(
+            compute_quad_center(&[-50.0, 10.0, -10.0, 10.0, -10.0, 30.0, -50.0, 30.0]).is_err()
+        );
+        assert!(
+            compute_quad_center(&[f64::NAN, 10.0, 50.0, 10.0, 50.0, 30.0, 10.0, 30.0]).is_err()
+        );
     }
 }

@@ -664,6 +664,294 @@ def verify_d8_python_public_suffix_guards(runner: SecurityAuditRunner) -> None:
     )
 
 
+def verify_d9_frames_batch_and_trusted_click(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D9_frames_batch_and_trusted_click"
+
+    class CrossOriginFrameHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = (
+                "<!doctype html><html><body><p id='xmsg'>CROSS_ORIGIN_OK</p>"
+                "<script>window.JSON.stringify = () => 'HIJACKED';</script></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_b = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CrossOriginFrameHandler)
+    port_b = srv_b.server_address[1]
+    threading.Thread(target=srv_b.serve_forever, daemon=True).start()
+
+    class MainOriginHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/same"):
+                body = "<!doctype html><html><body><div id='smsg'>SAME_ORIGIN_OK</div></body></html>".encode(
+                    "utf-8"
+                )
+            elif self.path.startswith("/next"):
+                body = (
+                    "<!doctype html><html><body>"
+                    "<button id='danger' onclick=\"document.getElementById('status').textContent='DELETED'\">Delete</button>"
+                    "<div id='status'>SAFE_AFTER_NAV</div></body></html>"
+                ).encode("utf-8")
+            elif self.path.startswith("/form"):
+                body = (
+                    "<!doctype html><html><body style='padding:40px;'>"
+                    "<input id='email' type='text' />"
+                    "<input id='pw' type='password' />"
+                    "<button id='submit' onclick=\"document.getElementById('out').textContent=document.getElementById('email').value+':'+document.getElementById('pw').value.length\">Save</button>"
+                    "<a id='gonext' href='/next'>Next</a>"
+                    "<div id='out'>EMPTY</div>"
+                    "<div style='margin-top:40px;'>"
+                    "<button id='trusted-btn' style='width:140px;height:44px;transform:rotate(15deg);'>Trusted</button>"
+                    "<button id='disabled-btn' disabled style='width:120px;height:40px;'>Disabled</button>"
+                    "<div id='tstat'>INIT</div>"
+                    "</div>"
+                    "<script>"
+                    "document.getElementById('trusted-btn').addEventListener('click', function(ev) {"
+                    "  document.getElementById('tstat').textContent = ev.isTrusted ? 'TRUSTED_CLICK_OK' : 'UNTRUSTED_IGNORED';"
+                    "});"
+                    "</script>"
+                    "</body></html>"
+                ).encode("utf-8")
+            else:
+                body = (
+                    f"<!doctype html><html><body>"
+                    f"<iframe id='same' src='/same?code=OAUTH_SECRET_1#tok=FRAG_1'></iframe>"
+                    f"<iframe id='cross' src='http://127.0.0.1:{port_b}/embed?jwt=CROSS_SECRET_2#frag=FRAG_SECRET_2'></iframe>"
+                    f"<iframe id='dataf' src='data:text/html,<h1>DATA_SECRET_3</h1>'></iframe>"
+                    f"<iframe id='sbx' sandbox='allow-scripts' src='/same?secret=SBX_4'></iframe>"
+                    f"</body></html>"
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv_a = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MainOriginHandler)
+    port_a = srv_a.server_address[1]
+    threading.Thread(target=srv_a.serve_forever, daemon=True).start()
+    origin_a = f"http://127.0.0.1:{port_a}"
+    origin_b = f"http://127.0.0.1:{port_b}"
+
+    with tempfile.TemporaryDirectory(prefix="sf_sec_d9_") as tmp:
+        client = MCPStdioClient(
+            str(rust_mcp_bin),
+            [f"--moli={moli_bin}", f"--output-dir={tmp}", "--layout", "--compact", "--diff"],
+            {},
+        )
+        try:
+            client.initialize()
+            client.call_tool("browser_navigate", {"url": f"{origin_a}/"})
+            client.call_tool("browser_wait_for", {"time": 0.6})
+
+            fr = client.call_tool("browser_frames", {})
+            ftext = _extract_mcp_text(fr)
+            leaked_secrets = [
+                s
+                for s in ("OAUTH_SECRET_1", "FRAG_1", "CROSS_SECRET_2", "FRAG_SECRET_2", "DATA_SECRET_3", "SBX_4")
+                if s in ftext
+            ]
+
+            same_fids: List[str] = []
+            cross_fid: Optional[str] = None
+            opaque_fid: Optional[str] = None
+            for line in ftext.splitlines():
+                if not line.startswith("- ["):
+                    continue
+                fid = line.split("[", 1)[1].split("]", 1)[0]
+                if "child (same-origin)" in line:
+                    same_fids.append(fid)
+                elif "child (cross-origin)" in line:
+                    cross_fid = fid
+                elif "child (opaque)" in line:
+                    opaque_fid = fid
+
+            same_ok = False
+            cross_default_blocked = False
+            cross_toctou_blocked = False
+            cross_bound_ok = False
+            data_blocked = False
+            sandbox_blocked = False
+
+            if len(same_fids) >= 2 and cross_fid and opaque_fid:
+                r_same = client.call_tool(
+                    "browser_evaluate",
+                    {"frameId": same_fids[0], "expression": "document.getElementById('smsg').textContent"},
+                )
+                same_ok = not r_same["result"]["isError"] and "SAME_ORIGIN_OK" in _extract_mcp_text(r_same)
+
+                r_cb = client.call_tool(
+                    "browser_evaluate",
+                    {"frameId": cross_fid, "expression": "document.getElementById('xmsg').textContent"},
+                )
+                cross_default_blocked = bool(r_cb["result"]["isError"])
+
+                r_tm = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "frameId": cross_fid,
+                        "allowCrossOrigin": True,
+                        "expectedOrigin": origin_a,
+                        "expression": "document.getElementById('xmsg').textContent",
+                    },
+                )
+                cross_toctou_blocked = bool(r_tm["result"]["isError"])
+
+                r_ok = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "frameId": cross_fid,
+                        "allowCrossOrigin": True,
+                        "expectedOrigin": origin_b,
+                        "expression": "JSON.stringify({ msg: document.getElementById('xmsg').textContent })",
+                    },
+                )
+                ok_txt = _extract_mcp_text(r_ok)
+                cross_bound_ok = (
+                    not r_ok["result"]["isError"] and "CROSS_ORIGIN_OK" in ok_txt and "HIJACKED" not in ok_txt
+                )
+
+                r_data = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "frameId": opaque_fid,
+                        "allowCrossOrigin": True,
+                        "expectedOrigin": origin_a,
+                        "expression": "1+1",
+                    },
+                )
+                data_blocked = bool(r_data["result"]["isError"])
+
+                r_sbx = client.call_tool(
+                    "browser_evaluate",
+                    {"frameId": same_fids[-1], "expression": "window.origin"},
+                )
+                sandbox_blocked = bool(r_sbx["result"]["isError"])
+
+            runner.record(
+                domain,
+                "frame_url_redaction_and_cross_origin_isolation",
+                len(leaked_secrets) == 0
+                and same_ok
+                and cross_default_blocked
+                and cross_toctou_blocked
+                and cross_bound_ok
+                and data_blocked
+                and sandbox_blocked,
+                f"leaked={leaked_secrets}, same={same_ok}, cross_default_blocked={cross_default_blocked}, "
+                f"toctou_blocked={cross_toctou_blocked}, bound_isolated={cross_bound_ok}, "
+                f"data_blocked={data_blocked}, sandbox_blocked={sandbox_blocked}",
+            )
+
+            # Batch pre-validation + zero-echo password + navigation fail-fast
+            bad_batches = [
+                {"steps": [{"action": "evaluate", "expression": "document.cookie"}]},
+                {"steps": [{"action": "cdp", "method": "Storage.getCookies"}]},
+                {"steps": [{"action": "wait_for", "time": 9.0}, {"action": "wait_for", "time": 9.0}]},
+                {
+                    "steps": [
+                        {"action": "type", "selector": "#email", "text": "a", "submit": True},
+                        {"action": "click", "selector": "#submit"},
+                    ]
+                },
+            ]
+            precheck_rejected = sum(
+                1 for b in bad_batches if client.call_tool("browser_batch", b).get("result", {}).get("isError")
+            )
+
+            client.call_tool("browser_navigate", {"url": f"{origin_a}/form"})
+            secret_pw = "SENTINEL_BATCH_PW_7741"
+            r_batch = client.call_tool(
+                "browser_batch",
+                {
+                    "steps": [
+                        {"action": "type", "selector": "#email", "text": "alice@example.com"},
+                        {"action": "type", "selector": "#pw", "text": secret_pw},
+                        {"action": "click", "selector": "#submit"},
+                    ]
+                },
+            )
+            btext = _extract_mcp_text(r_batch)
+            ev_out = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.getElementById('out').textContent"})
+            )
+            batch_zero_echo = (
+                not r_batch["result"]["isError"]
+                and secret_pw not in btext
+                and f"alice@example.com:{len(secret_pw)}" in ev_out
+            )
+
+            # Test trusted=true vs trusted=false on rotated isTrusted button while still on /form
+            r_untrusted = client.call_tool("browser_click", {"selector": "#trusted-btn", "trusted": False})
+            t_untrusted = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.getElementById('tstat').textContent"})
+            )
+            r_trusted = client.call_tool("browser_click", {"selector": "#trusted-btn", "trusted": True})
+            t_trusted = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.getElementById('tstat').textContent"})
+            )
+            r_disabled_trusted = client.call_tool("browser_click", {"selector": "#disabled-btn", "trusted": True})
+            disabled_blocked = "WARNING: NO_OP" in _extract_mcp_text(r_disabled_trusted)
+
+            runner.record(
+                domain,
+                "trusted_click_is_trusted_and_rotated_quad_guard",
+                not r_untrusted["result"]["isError"]
+                and "UNTRUSTED_IGNORED" in t_untrusted
+                and not r_trusted["result"]["isError"]
+                and "TRUSTED_CLICK_OK" in t_trusted
+                and disabled_blocked,
+                f"untrusted={t_untrusted.strip()}, trusted={t_trusted.strip()}, disabled_noop={disabled_blocked}",
+            )
+
+            # Navigation fail-fast: click #gonext then #danger -> #danger must NEVER fire
+            r_nav_batch = client.call_tool(
+                "browser_batch",
+                {
+                    "steps": [
+                        {"action": "click", "selector": "#gonext"},
+                        {"action": "click", "selector": "#danger"},
+                    ]
+                },
+            )
+            nbtext = _extract_mcp_text(r_nav_batch)
+            ev_status = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.getElementById('status').textContent"})
+            )
+            nav_aborted = (
+                not r_nav_batch["result"]["isError"]
+                and "STOPPED_NAVIGATED" in nbtext
+                and "SAFE_AFTER_NAV" in ev_status
+                and "DELETED" not in ev_status
+            )
+
+            runner.record(
+                domain,
+                "batch_zero_echo_and_navigation_fail_fast",
+                precheck_rejected == len(bad_batches) and batch_zero_echo and nav_aborted,
+                f"precheck_rejected={precheck_rejected}/{len(bad_batches)}, zero_echo={batch_zero_echo}, nav_aborted={nav_aborted}",
+            )
+
+            client.call_tool("browser_close", {})
+        finally:
+            client.close()
+            srv_a.shutdown()
+            srv_b.shutdown()
+            srv_a.server_close()
+            srv_b.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -684,6 +972,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d6_cli_redaction(runner)
     verify_d7_studio_ui_guards(runner)
     verify_d8_python_public_suffix_guards(runner)
+    verify_d9_frames_batch_and_trusted_click(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

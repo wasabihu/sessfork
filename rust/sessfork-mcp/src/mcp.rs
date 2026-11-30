@@ -1,4 +1,4 @@
-use crate::browser::BrowserManager;
+use crate::browser::{parse_batch_steps, BrowserManager};
 use serde_json::{json, Value};
 
 const SERVER_NAME: &str = "sessfork-mcp";
@@ -68,6 +68,7 @@ pub fn tools_manifest() -> Value {
                     "ref": { "type": "string", "description": "Snapshot element ref (e.g. 'e1')" },
                     "selector": { "type": "string", "description": "Fallback CSS selector" },
                     "element": { "type": "string", "description": "Human-readable element label (optional)" },
+                    "trusted": { "type": "boolean", "description": "Dispatch real CDP mouseMoved/mousePressed/mouseReleased events at the box-model quad center (requires --layout or --cdp-url; satisfies isTrusted=true listeners)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
                     "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
@@ -107,13 +108,42 @@ pub fn tools_manifest() -> Value {
             }
         },
         {
+            "name": "browser_frames",
+            "description": "List the top frame and child iframes of the current tab with browser-authoritative origins and sanitized URLs (query/fragment/userinfo stripped).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "browser_batch",
+            "description": "Execute up to 12 whitelisted UI steps (click, type, press_key, wait_for) in one call with hard fail-fast on errors, disabled targets, or navigation, returning a single Action Receipt + Diff (typed text is never echoed).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of 1..12 steps. Allowed actions: click (ref|selector), type (ref|selector, text, clear?, submit? on final step only), press_key (key), wait_for (text?, time? <= 10s, total <= 15s).",
+                        "items": { "type": "object" }
+                    },
+                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
+                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
+                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                },
+                "required": ["steps"]
+            }
+        },
+        {
             "name": "browser_evaluate",
-            "description": "Evaluate a JavaScript expression or arrow function in the current page.",
+            "description": "Evaluate a JavaScript expression or arrow function in the current page or an authorized child iframe (same-origin by default; cross-origin requires both allowCrossOrigin=true and exact expectedOrigin).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "function": { "type": "string", "description": "JavaScript arrow function or expression" },
-                    "expression": { "type": "string", "description": "Alias for function" }
+                    "expression": { "type": "string", "description": "Alias for function" },
+                    "frameId": { "type": "string", "description": "Optional child frameId from browser_frames (executes inside an isolated world; never falls back to top frame)" },
+                    "allowCrossOrigin": { "type": "boolean", "description": "Must be true to evaluate inside a cross-origin child iframe (default: false)" },
+                    "expectedOrigin": { "type": "string", "description": "Exact http(s):// origin required when allowCrossOrigin=true (prevents cross-origin TOCTOU)" }
                 }
             }
         },
@@ -325,10 +355,14 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         "browser_click" => {
             let ref_id = args.get("ref").and_then(|v| v.as_str());
             let selector = args.get("selector").and_then(|v| v.as_str());
+            let trusted = args
+                .get("trusted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
-            browser.tool_click(ref_id, selector, compact, diff, scope_modal)
+            browser.tool_click(ref_id, selector, trusted, compact, diff, scope_modal)
         }
         "browser_type" => {
             let ref_id = args.get("ref").and_then(|v| v.as_str());
@@ -366,6 +400,17 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             browser.tool_press_key(key, compact, diff, scope_modal)
         }
+        "browser_frames" => browser.tool_frames(),
+        "browser_batch" => {
+            let steps_val = args
+                .get("steps")
+                .ok_or_else(|| "Missing required parameter 'steps'".to_string())?;
+            let steps = parse_batch_steps(steps_val)?;
+            let compact = args.get("compact").and_then(|v| v.as_bool());
+            let diff = args.get("diff").and_then(|v| v.as_bool());
+            let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
+            browser.tool_batch(&steps, compact, diff, scope_modal)
+        }
         "browser_evaluate" => {
             let script = args
                 .get("function")
@@ -374,7 +419,13 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .ok_or_else(|| {
                     "Missing required parameter 'function' or 'expression'".to_string()
                 })?;
-            browser.tool_evaluate(script)
+            let frame_id = args.get("frameId").and_then(|v| v.as_str());
+            let allow_cross_origin = args
+                .get("allowCrossOrigin")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let expected_origin = args.get("expectedOrigin").and_then(|v| v.as_str());
+            browser.tool_evaluate(script, frame_id, allow_cross_origin, expected_origin)
         }
         "browser_navigate_back" => browser.tool_navigate_back(),
         "browser_wait_for" => {
@@ -476,11 +527,24 @@ mod tests {
         assert!(names.contains(&"browser_extract_markdown"));
         assert!(names.contains(&"browser_webmcp_list"));
         assert!(names.contains(&"browser_webmcp_call"));
-        assert_eq!(names.len(), 16);
+        assert!(names.contains(&"browser_frames"));
+        assert!(names.contains(&"browser_batch"));
+        assert_eq!(names.len(), 18);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
         assert!(!names.contains(&"browser_localstorage_get"));
+        // Verify browser_click exposes opt-in trusted mouse click flag.
+        let click_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
+            .expect("browser_click tool");
+        assert!(
+            click_tool
+                .pointer("/inputSchema/properties/trusted")
+                .is_some(),
+            "browser_click must expose optional 'trusted' parameter"
+        );
 
         // Input validation fail-closed checks (must reject before spawning Moli).
         for (req_id, arguments, expected_substr) in [
@@ -516,5 +580,220 @@ mod tests {
                 .unwrap_or("")
                 .contains(expected_substr));
         }
+    }
+
+    #[test]
+    fn browser_batch_fails_closed_on_unsafe_actions_and_resource_limits() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+        });
+
+        let too_many_steps: Vec<Value> = (0..13)
+            .map(|_| json!({ "action": "press_key", "key": "Tab" }))
+            .collect();
+
+        let bad_cases = vec![
+            (10, json!({}), "steps"),
+            (11, json!({ "steps": [] }), "non-empty"),
+            (12, json!({ "steps": too_many_steps }), "at most 12"),
+            // Disallowed high-risk / navigation / raw-CDP actions must be rejected pre-execution.
+            (
+                13,
+                json!({ "steps": [{ "action": "evaluate", "expression": "document.cookie" }] }),
+                "Unsupported batch action",
+            ),
+            (
+                14,
+                json!({ "steps": [{ "action": "navigate", "url": "https://evil.example" }] }),
+                "Unsupported batch action",
+            ),
+            (
+                15,
+                json!({ "steps": [{ "action": "cdp", "method": "Storage.getCookies" }] }),
+                "Unsupported batch action",
+            ),
+            // Non-final step with submit=true must be rejected to prevent blind post-navigation clicks.
+            (
+                16,
+                json!({
+                    "steps": [
+                        { "action": "type", "ref": "e1", "text": "hello", "submit": true },
+                        { "action": "click", "ref": "e2" }
+                    ]
+                }),
+                "only allowed on the final batch step",
+            ),
+            // Cumulative wait budget DoS protection (> 15s total).
+            (
+                17,
+                json!({
+                    "steps": [
+                        { "action": "wait_for", "time": 9.0 },
+                        { "action": "wait_for", "time": 9.0 }
+                    ]
+                }),
+                "total wait budget",
+            ),
+            // Single-step wait over cap (> 10s) or negative wait.
+            (
+                18,
+                json!({ "steps": [{ "action": "wait_for", "time": 11.0 }] }),
+                "exceeds per-step cap",
+            ),
+            (
+                19,
+                json!({ "steps": [{ "action": "wait_for", "time": -1.0 }] }),
+                "finite non-negative",
+            ),
+            // Missing required selector/ref or text.
+            (
+                20,
+                json!({ "steps": [{ "action": "click" }] }),
+                "requires 'ref' or 'selector'",
+            ),
+            (
+                21,
+                json!({ "steps": [{ "action": "type", "ref": "e1" }] }),
+                "requires string 'text'",
+            ),
+            // Later invalid step must reject the entire batch before running step 1 (atomic parse).
+            (
+                22,
+                json!({
+                    "steps": [
+                        { "action": "click", "ref": "e1" },
+                        { "action": "press_key", "key": "   " }
+                    ]
+                }),
+                "non-empty 'key'",
+            ),
+        ];
+
+        for (req_id, arguments, expected_substr) in bad_cases {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_batch",
+                        "arguments": arguments
+                    }
+                }),
+                &mut mgr,
+            )
+            .expect("batch validation response");
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "req_id={} expected error, got: {}",
+                req_id, resp
+            );
+            let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains(expected_substr),
+                "req_id={} expected '{}' in '{}'",
+                req_id,
+                expected_substr,
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn browser_evaluate_rejects_cross_origin_flags_without_frame_or_expected_origin() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+        });
+
+        for (req_id, arguments, expected_substr) in [
+            (
+                30,
+                json!({
+                    "expression": "1+1",
+                    "frameId": "CHILD1",
+                    "allowCrossOrigin": true
+                }),
+                "expectedOrigin",
+            ),
+            (
+                31,
+                json!({
+                    "expression": "1+1",
+                    "frameId": "CHILD1",
+                    "allowCrossOrigin": true,
+                    "expectedOrigin": "https://user:pass@evil.example"
+                }),
+                "expectedOrigin",
+            ),
+            (
+                32,
+                json!({
+                    "expression": "1+1",
+                    "frameId": "CHILD1",
+                    "allowCrossOrigin": true,
+                    "expectedOrigin": "file:///etc/passwd"
+                }),
+                "expectedOrigin",
+            ),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_evaluate",
+                        "arguments": arguments
+                    }
+                }),
+                &mut mgr,
+            )
+            .expect("evaluate validation response");
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "req_id={} expected error, got: {}",
+                req_id, resp
+            );
+            let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains(expected_substr),
+                "req_id={} expected '{}' in '{}'",
+                req_id,
+                expected_substr,
+                msg
+            );
+        }
+
+        // Negative control: trusted=true must fail closed in zero-layout Moli mode before spawning.
+        let trusted_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_click",
+                    "arguments": { "selector": "#btn", "trusted": true }
+                }
+            }),
+            &mut mgr,
+        )
+        .expect("trusted click validation response");
+        assert_eq!(trusted_resp["result"]["isError"], true);
+        assert!(trusted_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--layout"));
     }
 }
