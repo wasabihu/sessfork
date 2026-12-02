@@ -117,6 +117,8 @@ fn print_help() {
                                    e.g. http://127.0.0.1:9222 or ws://127.0.0.1:9222/devtools/...)\n\
            --storage-state <PATH>  Initial Playwright storageState JSON file\n\
            --output-dir <PATH>     Allowed root directory for storageState hot-reload & screenshots\n\
+           --upload-root <PATH>    Allowed root directory for browser_file_upload (repeatable; disabled by default)\n\
+           --max-upload-mb <MB>    Max single-file size in MiB for browser_file_upload (default: 100, range: 1..10240)\n\
            --layout                Enable Moli layout engine (required for screenshots)\n\
            --compact               Default to zero-layout distilled snapshots & modal scoping\n\
            --diff                  Default to Action Receipt + delta diff on click/type/press_key\n\
@@ -131,6 +133,8 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
+    let mut upload_roots: Vec<PathBuf> = Vec::new();
+    let mut max_upload_bytes: u64 = storage::DEFAULT_MAX_UPLOAD_BYTES;
     let mut enable_layout = false;
     let mut default_compact = false;
     let mut default_diff = false;
@@ -170,6 +174,38 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
         } else if a == "--output-dir" && i + 1 < args.len() {
             i += 1;
             output_dir = Some(PathBuf::from(&args[i]));
+        } else if let Some(val) = a.strip_prefix("--upload-root=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp: --upload-root requires a non-empty path");
+                return Err(2);
+            }
+            upload_roots.push(PathBuf::from(trimmed));
+        } else if a == "--upload-root" && i + 1 < args.len() {
+            i += 1;
+            let trimmed = args[i].trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp: --upload-root requires a non-empty path");
+                return Err(2);
+            }
+            upload_roots.push(PathBuf::from(trimmed));
+        } else if let Some(val) = a.strip_prefix("--max-upload-mb=") {
+            match storage::parse_max_upload_mb(val) {
+                Ok((_, bytes)) => max_upload_bytes = bytes,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            }
+        } else if a == "--max-upload-mb" && i + 1 < args.len() {
+            i += 1;
+            match storage::parse_max_upload_mb(&args[i]) {
+                Ok((_, bytes)) => max_upload_bytes = bytes,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            }
         } else {
             eprintln!("sessfork-mcp: unknown argument '{}'", a);
             return Err(2);
@@ -217,6 +253,8 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
         cdp_url: cdp_url_arg,
         initial_storage_state: state_arg,
         output_dir: out_dir,
+        upload_roots,
+        max_upload_bytes,
         enable_layout,
         default_compact,
         default_diff,
@@ -320,5 +358,34 @@ mod tests {
         let base_cfg = parse_args(&base_args).expect("base args");
         assert!(!base_cfg.default_compact);
         assert!(!base_cfg.default_diff);
+        assert!(base_cfg.upload_roots.is_empty());
+        assert_eq!(base_cfg.max_upload_bytes, storage::DEFAULT_MAX_UPLOAD_BYTES);
+
+        // Repeatable --upload-root & --max-upload-mb parsing + invalid rejections.
+        let upload_args: Vec<String> = vec![
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            "--upload-root=/tmp/drafts".to_string(),
+            "--upload-root".to_string(),
+            "/tmp/evidence".to_string(),
+            "--max-upload-mb=500".to_string(),
+        ];
+        let upload_cfg = parse_args(&upload_args).expect("upload roots parsed");
+        assert_eq!(
+            upload_cfg.upload_roots,
+            vec![PathBuf::from("/tmp/drafts"), PathBuf::from("/tmp/evidence")]
+        );
+        assert_eq!(upload_cfg.max_upload_bytes, 500 * 1024 * 1024);
+        assert!(parse_args(&[
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            "--upload-root=".to_string(),
+        ])
+        .is_err());
+        for bad_mb in ["0", "99999", "abc"] {
+            assert!(parse_args(&[
+                "--cdp-url=http://127.0.0.1:9222".to_string(),
+                format!("--max-upload-mb={}", bad_mb),
+            ])
+            .is_err());
+        }
     }
 }

@@ -2150,6 +2150,48 @@ class SessforkTestSuite(unittest.TestCase):
                     self.assertEqual(info_moli["engine_modes"].get(str(codex_cfg)), "moli")
                     self.assertNotIn("[mcp_servers.sessfork-moli]", codex_cfg.read_text(encoding="utf-8"))
 
+    def test_build_managed_moli_mcp_entry_upload_roots_and_limits(self):
+        from sessfork.mcp_setup import build_managed_moli_mcp_entry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_moli = tmp_dir / "moli"
+            fake_rust = tmp_dir / "sessfork-mcp"
+            upload_dir = tmp_dir / "staging"
+            upload_dir.mkdir()
+            fake_moli.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_rust.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            fake_rust.chmod(0o755)
+
+            entry = build_managed_moli_mcp_entry(
+                state_path=tmp_dir / "state.json",
+                moli_bin=fake_moli,
+                rust_mcp_bin=fake_rust,
+                upload_roots=[upload_dir],
+                max_upload_mb=250,
+            )
+            self.assertIn(f"--upload-root={upload_dir.resolve()}", entry["args"])
+            self.assertIn("--max-upload-mb=250", entry["args"])
+
+            # Negative controls: single string (not sequence), empty path, invalid max_upload_mb
+            for bad_roots in ("/tmp/docs", ["   "], ["/tmp/a\x00b"]):
+                with self.assertRaises(ValueError):
+                    build_managed_moli_mcp_entry(
+                        state_path=tmp_dir / "state.json",
+                        moli_bin=fake_moli,
+                        rust_mcp_bin=fake_rust,
+                        upload_roots=bad_roots,  # type: ignore[arg-type]
+                    )
+            for bad_mb in (0, -1, 10241, True):
+                with self.assertRaises(ValueError):
+                    build_managed_moli_mcp_entry(
+                        state_path=tmp_dir / "state.json",
+                        moli_bin=fake_moli,
+                        rust_mcp_bin=fake_rust,
+                        max_upload_mb=bad_mb,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

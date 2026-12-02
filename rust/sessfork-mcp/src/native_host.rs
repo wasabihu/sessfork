@@ -1223,13 +1223,15 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     let mut output_dir = default_home_dir()
         .join(".sessfork")
         .join("playwright-output");
+    let mut upload_roots: Vec<PathBuf> = Vec::new();
+    let mut max_upload_mb: Option<u64> = None;
 
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "-h" || a == "--help" {
             println!(
-                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>]"
+                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>]"
             );
             return 0;
         } else if let Some(val) = a.strip_prefix("--mcp-file=") {
@@ -1262,6 +1264,38 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         } else if a == "--output-dir" && i + 1 < args.len() {
             i += 1;
             output_dir = PathBuf::from(&args[i]);
+        } else if let Some(val) = a.strip_prefix("--upload-root=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp setup: --upload-root requires a non-empty path");
+                return 2;
+            }
+            upload_roots.push(PathBuf::from(trimmed));
+        } else if a == "--upload-root" && i + 1 < args.len() {
+            i += 1;
+            let trimmed = args[i].trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp setup: --upload-root requires a non-empty path");
+                return 2;
+            }
+            upload_roots.push(PathBuf::from(trimmed));
+        } else if let Some(val) = a.strip_prefix("--max-upload-mb=") {
+            match crate::storage::parse_max_upload_mb(val) {
+                Ok((mb, _)) => max_upload_mb = Some(mb),
+                Err(e) => {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+            }
+        } else if a == "--max-upload-mb" && i + 1 < args.len() {
+            i += 1;
+            match crate::storage::parse_max_upload_mb(&args[i]) {
+                Ok((mb, _)) => max_upload_mb = Some(mb),
+                Err(e) => {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+            }
         } else {
             eprintln!("sessfork-mcp setup: unknown argument '{a}'");
             return 2;
@@ -1289,6 +1323,15 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         format!("--storage-state={}", state_path.display()),
         format!("--output-dir={}", output_dir.display()),
     ];
+    for root in upload_roots {
+        srv_args.push(format!(
+            "--upload-root={}",
+            canonicalize_clean(&root).display()
+        ));
+    }
+    if let Some(mb) = max_upload_mb {
+        srv_args.push(format!("--max-upload-mb={mb}"));
+    }
     if let Some(moli) = moli_arg {
         srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
     }
@@ -1545,6 +1588,8 @@ mod tests {
 
         // 1. Standard mcpServers JSON preserves existing servers
         let std_cfg = dir.join("mcp.json");
+        let upload_dir = dir.join("uploads");
+        fs::create_dir_all(&upload_dir).ok();
         fs::write(
             &std_cfg,
             r#"{"mcpServers":{"other":{"command":"echo","args":["hi"]}}}"#,
@@ -1557,12 +1602,24 @@ mod tests {
             state_path.display().to_string(),
             "--output-dir".into(),
             output_dir.display().to_string(),
+            "--upload-root".into(),
+            upload_dir.display().to_string(),
+            "--max-upload-mb".into(),
+            "250".into(),
         ]);
         assert_eq!(rc_std, 0);
         let std_doc: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
         assert!(std_doc["mcpServers"]["other"].is_object());
         assert!(std_doc["mcpServers"]["sessfork-moli"]["command"].is_string());
-        assert!(std_doc["mcpServers"]["sessfork-moli"]["args"].is_array());
+        let std_args = std_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("args array");
+        assert!(std_args
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").starts_with("--upload-root=")));
+        assert!(std_args
+            .iter()
+            .any(|v| v.as_str() == Some("--max-upload-mb=250")));
         assert!(std_doc.get("mcp").is_none());
 
         // 2. Auto-detected OpenCode config (`opencode.json`) writes `mcp` + `type: "local"` + `command` array

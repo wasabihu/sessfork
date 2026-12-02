@@ -146,6 +146,8 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 | `--cdp-url <URL>` | none | Attach directly to any running loopback CDP browser (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or `ws://127.0.0.1:<port>/<path>`) — no Moli binary required; strict fail-closed loopback SSRF allowlist; disposes only created contexts on close/EOF without killing the host browser |
 | `--storage-state <PATH>` | none | Optional initial Playwright `storageState` JSON to hydrate on startup |
 | `--output-dir <PATH>` | `~/.sessfork/playwright-output` | Confined sandbox root for `browser_set_storage_state` hot-reload & screenshots |
+| `--upload-root <PATH>` | disabled (empty) | Repeatable allowlisted root directory for `browser_file_upload` (fail-closed by default; `.sessfork`, `--output-dir`, and `--storage-state` are always blocked) |
+| `--max-upload-mb <MB>` | `100` (`1..10240`) | Max single-file size in MiB permitted by `browser_file_upload` |
 | `--layout` | off (DOM-first) | Enable Moli's on-demand layout engine (required for screenshots) |
 | `--compact` | off | Default snapshots to zero-layout distilled interactive+semantic view & active-modal scoping |
 | `--diff` | off | Default `click`/`type`/`press_key` to Action Receipts (`OK` / `WARNING: NO_OP`) + shift-invariant `+/-` diffs (cuts 8-step cumulative input tokens by **85.4%**) |
@@ -155,7 +157,7 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 
 ## Small-Model Ergonomic Mode (`--compact --diff`, Zero Layout)
 
-Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 16 tools and zero-layout Moli speed while slashing LLM context overhead:
+Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 19 tools and zero-layout Moli speed while slashing LLM context overhead:
 
 - **Zero-layout observation distillation (`--compact`)**: Strips non-interactive boilerplate and deep YAML indentation straight from CDP `Accessibility.getFullAXTree` (never invokes `getBoundingClientRect` / layout), surfacing `[disabled]`/`[checked]`/`[selected]`/`[invalid]` states plus `heading`/`alert`/`status` callouts.
 - **Active modal scoping (`scopeModal`)**: When an active `alertdialog` or `aria-modal="true"` `dialog` opens, scopes the snapshot strictly to the modal subtree and suppresses obscured background controls.
@@ -178,7 +180,7 @@ Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, 
 
 ## Exposed Tools & Security Guarantees
 
-- **16 core tools**: `browser_navigate`, `browser_snapshot`, `browser_extract_markdown` (structure-first DOM-to-Markdown), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` sandboxes), `browser_set_storage_state`, `browser_click`, `browser_type` (React/Vue compatible), `browser_press_key`, `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for`, `browser_console_messages`, `browser_take_screenshot` (with `--layout`), and `browser_close`.
+- **19 core tools**: `browser_navigate`, `browser_snapshot`, `browser_extract_markdown` (structure-first DOM-to-Markdown), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` sandboxes), `browser_set_storage_state`, `browser_click` (with optional `trusted=true`), `browser_type` (React/Vue compatible), `browser_press_key`, `browser_file_upload` (opt-in via `--upload-root`), `browser_frames`, `browser_batch`, `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for`, `browser_console_messages`, `browser_take_screenshot` (with `--layout`), and `browser_close`.
 - **Zero raw secret export tools**: Deliberately omits `browser_cookie_list`, `browser_cookie_get`, `browser_storage_state`, and `browser_localstorage_get` so raw session tokens are never echoed into LLM context.
-- **Strict `--output-dir` confinement**: Canonicalizes paths and rejects `..` traversal and symlinks escaping `--output-dir`.
+- **Strict `--output-dir` & `--upload-root` confinement**: Canonicalizes paths, rejects `..` traversal and escaping symlinks, disables `browser_file_upload` unless `--upload-root` is explicitly configured (with configurable `--max-upload-mb`, default `100` MiB), and unconditionally blocks uploading `--output-dir`, `--storage-state`, or any `.sessfork` directory.
 - **Zero orphan `moli` processes**: Uses OS pipe FD 3/4 (`--remote-debugging-pipe`); even if `sessfork-mcp` receives `SIGKILL`, the kernel closes FD 3 and `moli` terminates cleanly.

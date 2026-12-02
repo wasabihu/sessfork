@@ -9,7 +9,7 @@ use crate::markdown::{
 use crate::storage::{
     build_local_storage_init_script, build_single_origin_local_storage_sync_script,
     cookies_to_cdp_params, load_storage_state_file, normalize_origin, validate_allowed_path,
-    StorageState,
+    validate_upload_path, StorageState,
 };
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
@@ -36,6 +36,36 @@ const MAX_BATCH_TOTAL_WAIT_SECS: f64 = 15.0;
 const DEFAULT_BATCH_TEXT_WAIT_SECS: f64 = 5.0;
 const MAX_BATCH_WALL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRUSTED_CLICK_HOVER_DELAY: Duration = Duration::from_millis(40);
+pub const MAX_UPLOAD_FILES: usize = 20;
+
+/// Parse and validate `browser_file_upload` path list upfront (Parse, don't validate).
+pub fn parse_upload_paths(paths_val: &Value) -> Result<Vec<PathBuf>, String> {
+    let Some(arr) = paths_val.as_array() else {
+        return Err("Parameter 'paths' must be a JSON array of file paths".to_string());
+    };
+    if arr.len() > MAX_UPLOAD_FILES {
+        return Err(format!(
+            "Parameter 'paths' accepts at most {} files per upload (got {})",
+            MAX_UPLOAD_FILES,
+            arr.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("Upload path at index {} must be a string", idx));
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(format!(
+                "Upload path at index {} must be a non-empty path without NUL bytes",
+                idx
+            ));
+        }
+        out.push(PathBuf::from(trimmed));
+    }
+    Ok(out)
+}
 
 /// Compute the 4-corner centroid of a CDP `DOM.getBoxModel` quad (`[x1, y1, ..., x4, y4]`).
 /// Averaging all four corners preserves accuracy under CSS `transform: rotate(...)` / `skew(...)`.
@@ -574,6 +604,8 @@ pub struct BrowserConfig {
     pub cdp_url: Option<String>,
     pub initial_storage_state: Option<PathBuf>,
     pub output_dir: PathBuf,
+    pub upload_roots: Vec<PathBuf>,
+    pub max_upload_bytes: u64,
     pub enable_layout: bool,
     pub default_compact: bool,
     pub default_diff: bool,
@@ -1907,6 +1939,113 @@ impl BrowserManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_file_upload(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        paths: &[PathBuf],
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+    ) -> Result<String, String> {
+        if self.cfg.upload_roots.is_empty() {
+            return Err(
+                "File upload is disabled: pass one or more --upload-root <DIR> flags to allow uploading files from specific directories"
+                    .to_string(),
+            );
+        }
+        let trimmed_ref = ref_id.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_ref.is_none() && trimmed_sel.is_none() {
+            return Err("Either 'ref' or 'selector' is required".to_string());
+        }
+        if paths.len() > MAX_UPLOAD_FILES {
+            return Err(format!(
+                "Parameter 'paths' accepts at most {} files per upload (got {})",
+                MAX_UPLOAD_FILES,
+                paths.len()
+            ));
+        }
+
+        let forbidden_dirs = std::slice::from_ref(&self.cfg.output_dir);
+        let forbidden_files = self.cfg.initial_storage_state.as_slice();
+        let mut canonical_strings = Vec::with_capacity(paths.len());
+        let mut basenames = Vec::with_capacity(paths.len());
+        for p in paths {
+            let canon = validate_upload_path(
+                p,
+                &self.cfg.upload_roots,
+                forbidden_dirs,
+                forbidden_files,
+                self.cfg.max_upload_bytes,
+            )?;
+            let cdp_path = crate::native_host::strip_windows_verbatim_prefix(&canon);
+            let s = cdp_path
+                .to_str()
+                .ok_or_else(|| "Upload file path is not valid UTF-8".to_string())?
+                .to_string();
+            let name = canon
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file")
+                .to_string();
+            canonical_strings.push(s);
+            basenames.push(name);
+        }
+
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let before_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let obj_id = self.resolve_target_object_id(&sid, trimmed_ref, trimmed_sel)?;
+
+        if let Err(err) = self.cdp()?.call(
+            "DOM.setFileInputFiles",
+            json!({ "objectId": obj_id, "files": canonical_strings }),
+            Some(&sid),
+            DEFAULT_CDP_TIMEOUT,
+        ) {
+            if err.contains("UnableToSetFileInput") {
+                return Err(format!(
+                    "{} (target must be an <input type=\"file\">; uploading multiple files requires the 'multiple' attribute)",
+                    err
+                ));
+            }
+            return Err(err);
+        }
+
+        let (should_settle, page_reloaded) =
+            self.wait_after_interaction(&sid, &before_url, prev_seq, 150);
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        let diff_mode = self.resolve_diff_mode(diff);
+        let target_label = trimmed_ref.or(trimmed_sel).unwrap_or("target");
+        let label = if basenames.is_empty() {
+            format!("browser_file_upload({}, cleared)", target_label)
+        } else {
+            format!(
+                "browser_file_upload({}, {} file(s): {})",
+                target_label,
+                basenames.len(),
+                basenames.join(", ")
+            )
+        };
+        self.format_action_response(
+            &label,
+            &before_url,
+            None,
+            DEFAULT_MAX_SNAPSHOT_CHARS,
+            should_settle,
+            page_reloaded,
+            opts,
+            diff_mode,
+        )
+    }
+
     pub fn tool_press_key(
         &mut self,
         key: &str,
@@ -3161,5 +3300,27 @@ mod tests {
         assert!(
             compute_quad_center(&[f64::NAN, 10.0, 50.0, 10.0, 50.0, 30.0, 10.0, 30.0]).is_err()
         );
+    }
+
+    #[test]
+    fn parse_upload_paths_validates_array_limits_and_entries() {
+        let ok = parse_upload_paths(&json!([" /tmp/a.png ", "/tmp/b.zip"])).expect("valid");
+        assert_eq!(
+            ok,
+            vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.zip")]
+        );
+
+        // Empty array allowed (clears file input).
+        assert!(parse_upload_paths(&json!([])).expect("empty ok").is_empty());
+
+        // Negative controls: non-array, >20 files, non-string, empty, NUL byte.
+        assert!(parse_upload_paths(&json!("a.png")).is_err());
+        let too_many: Vec<Value> = (0..=MAX_UPLOAD_FILES)
+            .map(|i| json!(format!("/tmp/f{}.png", i)))
+            .collect();
+        assert!(parse_upload_paths(&Value::Array(too_many)).is_err());
+        assert!(parse_upload_paths(&json!([123])).is_err());
+        assert!(parse_upload_paths(&json!(["   "])).is_err());
+        assert!(parse_upload_paths(&json!(["/tmp/a\0.png"])).is_err());
     }
 }

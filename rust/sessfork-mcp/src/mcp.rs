@@ -1,4 +1,4 @@
-use crate::browser::{parse_batch_steps, BrowserManager};
+use crate::browser::{parse_batch_steps, parse_upload_paths, BrowserManager};
 use serde_json::{json, Value};
 
 const SERVER_NAME: &str = "sessfork-mcp";
@@ -105,6 +105,26 @@ pub fn tools_manifest() -> Value {
                     "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
                 },
                 "required": ["key"]
+            }
+        },
+        {
+            "name": "browser_file_upload",
+            "description": "Upload one or more local files inside configured --upload-root directories to an <input type=\"file\"> element (pass paths=[] to clear). Disabled by default unless --upload-root is configured.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string", "description": "Snapshot element ref (e.g. 'e4')" },
+                    "selector": { "type": "string", "description": "Fallback CSS selector for the <input type=\"file\"> element" },
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Absolute local file paths inside --upload-root (or [] to clear)"
+                    },
+                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
+                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
+                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                },
+                "required": ["paths"]
             }
         },
         {
@@ -400,6 +420,18 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             browser.tool_press_key(key, compact, diff, scope_modal)
         }
+        "browser_file_upload" => {
+            let ref_id = args.get("ref").and_then(|v| v.as_str());
+            let selector = args.get("selector").and_then(|v| v.as_str());
+            let paths_val = args
+                .get("paths")
+                .ok_or_else(|| "Missing required parameter 'paths'".to_string())?;
+            let paths = parse_upload_paths(paths_val)?;
+            let compact = args.get("compact").and_then(|v| v.as_bool());
+            let diff = args.get("diff").and_then(|v| v.as_bool());
+            let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
+            browser.tool_file_upload(ref_id, selector, &paths, compact, diff, scope_modal)
+        }
         "browser_frames" => browser.tool_frames(),
         "browser_batch" => {
             let steps_val = args
@@ -492,6 +524,8 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
             default_compact: false,
             default_diff: false,
@@ -529,7 +563,8 @@ mod tests {
         assert!(names.contains(&"browser_webmcp_call"));
         assert!(names.contains(&"browser_frames"));
         assert!(names.contains(&"browser_batch"));
-        assert_eq!(names.len(), 18);
+        assert!(names.contains(&"browser_file_upload"));
+        assert_eq!(names.len(), 19);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
@@ -589,6 +624,8 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
             default_compact: false,
             default_diff: false,
@@ -712,6 +749,8 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
             default_compact: false,
             default_diff: false,
@@ -795,5 +834,105 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("--layout"));
+    }
+
+    #[test]
+    fn browser_file_upload_fails_closed_when_disabled_or_outside_roots() {
+        let mut mgr_disabled = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+        });
+
+        let disabled_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_file_upload",
+                    "arguments": { "selector": "#fi", "paths": ["/tmp/any.png"] }
+                }
+            }),
+            &mut mgr_disabled,
+        )
+        .expect("disabled upload response");
+        assert_eq!(disabled_resp["result"]["isError"], true);
+        assert!(disabled_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("disabled"));
+
+        let root_dir = std::env::temp_dir().join("sessfork_mcp_upload_root_test");
+        let out_dir = std::env::temp_dir().join("sessfork_mcp_upload_out_test");
+        let nested_out_file = root_dir.join("nested_out").join("state.json");
+        let outside_dir = std::env::temp_dir().join("sessfork_mcp_upload_outside_test");
+        let _ = std::fs::create_dir_all(&root_dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = std::fs::create_dir_all(nested_out_file.parent().expect("parent"));
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let outside_file = outside_dir.join("secret.txt");
+        let _ = std::fs::write(&outside_file, "secret");
+        let _ = std::fs::write(&nested_out_file, "secret");
+
+        let mut mgr_scoped = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: Some(nested_out_file.clone()),
+            output_dir: out_dir.clone(),
+            upload_roots: vec![root_dir.clone()],
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+        });
+
+        for (req_id, args, substr) in [
+            (
+                41,
+                json!({ "selector": "#fi", "paths": [outside_file.display().to_string()] }),
+                "outside allowed --upload-root",
+            ),
+            (
+                42,
+                json!({ "selector": "#fi", "paths": [nested_out_file.display().to_string()] }),
+                "outside allowed --upload-root",
+            ),
+            (43, json!({ "selector": "#fi" }), "paths"),
+            (
+                44,
+                json!({ "ref": "   ", "paths": [] }),
+                "Either 'ref' or 'selector'",
+            ),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_file_upload",
+                        "arguments": args
+                    }
+                }),
+                &mut mgr_scoped,
+            )
+            .expect("upload validation response");
+            assert_eq!(resp["result"]["isError"], true);
+            assert!(resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains(substr));
+        }
+
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

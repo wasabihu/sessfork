@@ -49,7 +49,99 @@ pub struct LocalStorageItem {
 }
 
 const MAX_STORAGE_STATE_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_UPLOAD_MB: u64 = 100;
+pub const MAX_CONFIGURABLE_UPLOAD_MB: u64 = 10_240;
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024;
 const ACCESS_DENIED_MSG: &str = "Access denied: path is outside allowed roots (--output-dir)";
+
+/// Parse `--max-upload-mb` value (`1..=10240` MiB) into validated `(mb, bytes)`.
+pub fn parse_max_upload_mb(raw: &str) -> Result<(u64, u64), String> {
+    let trimmed = raw.trim();
+    let mb = trimmed.parse::<u64>().map_err(|_| {
+        format!(
+            "Invalid --max-upload-mb '{}': expected integer between 1 and {}",
+            raw, MAX_CONFIGURABLE_UPLOAD_MB
+        )
+    })?;
+    if !(1..=MAX_CONFIGURABLE_UPLOAD_MB).contains(&mb) {
+        return Err(format!(
+            "Invalid --max-upload-mb {}: must be between 1 and {} MiB",
+            mb, MAX_CONFIGURABLE_UPLOAD_MB
+        ));
+    }
+    Ok((mb, mb * 1024 * 1024))
+}
+const UPLOAD_DISABLED_MSG: &str = "File upload is disabled: pass one or more --upload-root <DIR> flags to allow uploading files from specific directories";
+const UPLOAD_ACCESS_DENIED_MSG: &str =
+    "Access denied: upload path is outside allowed --upload-root directories";
+
+fn is_sessfork_component(comp: std::path::Component<'_>) -> bool {
+    match comp {
+        std::path::Component::Normal(s) => {
+            if cfg!(any(windows, target_os = "macos")) {
+                s.to_string_lossy().eq_ignore_ascii_case(".sessfork")
+            } else {
+                s == ".sessfork"
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Strictly verify `requested` resolves inside an explicit `upload_roots` directory,
+/// failing closed when `upload_roots` is empty and unconditionally blocking `--output-dir`,
+/// `--storage-state`, or any `.sessfork` directory even if nested under an allowed root.
+pub fn validate_upload_path(
+    requested: &Path,
+    upload_roots: &[PathBuf],
+    forbidden_dirs: &[PathBuf],
+    forbidden_files: &[PathBuf],
+    max_upload_bytes: u64,
+) -> Result<PathBuf, String> {
+    if upload_roots.is_empty() {
+        return Err(UPLOAD_DISABLED_MSG.to_string());
+    }
+    let canonical =
+        fs::canonicalize(requested).map_err(|_| UPLOAD_ACCESS_DENIED_MSG.to_string())?;
+    let meta = fs::metadata(&canonical).map_err(|_| UPLOAD_ACCESS_DENIED_MSG.to_string())?;
+    if !meta.is_file() {
+        return Err(UPLOAD_ACCESS_DENIED_MSG.to_string());
+    }
+
+    if canonical.components().any(is_sessfork_component) {
+        return Err(UPLOAD_ACCESS_DENIED_MSG.to_string());
+    }
+    for dir in forbidden_dirs {
+        if let Ok(canon_dir) = fs::canonicalize(dir) {
+            if canonical.starts_with(&canon_dir) {
+                return Err(UPLOAD_ACCESS_DENIED_MSG.to_string());
+            }
+        }
+    }
+    for file in forbidden_files {
+        if let Ok(canon_file) = fs::canonicalize(file) {
+            if canonical == canon_file {
+                return Err(UPLOAD_ACCESS_DENIED_MSG.to_string());
+            }
+        }
+    }
+
+    for root in upload_roots {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if canon_root.is_dir() && canonical.starts_with(&canon_root) {
+                if meta.len() > max_upload_bytes {
+                    return Err(format!(
+                        "Upload file exceeds {} MiB limit (override with --max-upload-mb <MB>)",
+                        max_upload_bytes / (1024 * 1024)
+                    ));
+                }
+                return Ok(canonical);
+            }
+        }
+    }
+
+    Err(UPLOAD_ACCESS_DENIED_MSG.to_string())
+}
 
 /// Strictly verify `requested` resolves inside one of `allowed_dirs` or matches an `allowed_file`.
 /// Rejects path traversal (`..`) and symlinks escaping allowed boundaries without leaking
@@ -305,6 +397,190 @@ mod tests {
         assert!(parse_err.contains("Invalid storage state JSON"));
 
         let _ = fs::remove_dir_all(&allowed);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn validate_upload_path_enforces_fail_closed_roots_and_blocks_session_secrets() {
+        let root = unique_tmp_dir("upload_root");
+        let outside = unique_tmp_dir("upload_outside");
+        let nested_out_dir = root.join("playwright-output");
+        let nested_sessfork = root.join(".sessfork");
+        let nested_sub = root.join("evidence");
+        fs::create_dir_all(&nested_out_dir).ok();
+        fs::create_dir_all(&nested_sessfork).ok();
+        fs::create_dir_all(&nested_sub).ok();
+
+        let valid_file = nested_sub.join("poc.zip");
+        let outside_file = outside.join("secret.txt");
+        let forbidden_dir_file = nested_out_dir.join(".sessfork-state.json");
+        let forbidden_sessfork_file = nested_sessfork.join("state.json");
+        let forbidden_explicit_file = root.join("custom-state.json");
+        for f in [
+            &valid_file,
+            &outside_file,
+            &forbidden_dir_file,
+            &forbidden_sessfork_file,
+            &forbidden_explicit_file,
+        ] {
+            fs::write(f, "data").ok();
+        }
+
+        // Empty upload_roots fails closed with explicit disabled message.
+        let disabled = validate_upload_path(&valid_file, &[], &[], &[], DEFAULT_MAX_UPLOAD_BYTES)
+            .expect_err("empty upload_roots must disable uploads");
+        assert!(disabled.contains("disabled"));
+
+        let roots = vec![root.clone()];
+        let fdirs = vec![nested_out_dir.clone()];
+        let ffiles = vec![forbidden_explicit_file.clone()];
+
+        // Positive: regular file inside upload_root allowed.
+        let ok = validate_upload_path(
+            &valid_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES,
+        )
+        .expect("valid upload file allowed");
+        assert_eq!(ok, fs::canonicalize(&valid_file).expect("canon"));
+
+        // Negative controls: outside file, directory, forbidden output_dir, .sessfork, forbidden explicit file.
+        let err_outside = validate_upload_path(
+            &outside_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES,
+        )
+        .expect_err("outside");
+        let err_missing = validate_upload_path(
+            &outside.join("missing.txt"),
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES,
+        )
+        .expect_err("missing");
+        assert_eq!(err_outside, err_missing);
+        assert!(validate_upload_path(
+            &nested_sub,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_err());
+        assert!(validate_upload_path(
+            &forbidden_dir_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_err());
+        assert!(validate_upload_path(
+            &forbidden_sessfork_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_err());
+        assert!(validate_upload_path(
+            &forbidden_explicit_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            let link_escape = nested_sub.join("escape.txt");
+            if std::os::unix::fs::symlink(&outside_file, &link_escape).is_ok() {
+                assert!(
+                    validate_upload_path(
+                        &link_escape,
+                        &roots,
+                        &fdirs,
+                        &ffiles,
+                        DEFAULT_MAX_UPLOAD_BYTES
+                    )
+                    .is_err(),
+                    "symlink escaping upload root must be rejected"
+                );
+            }
+            let link_sessfork = nested_sub.join("link_state.json");
+            if std::os::unix::fs::symlink(&forbidden_sessfork_file, &link_sessfork).is_ok() {
+                assert!(
+                    validate_upload_path(
+                        &link_sessfork,
+                        &roots,
+                        &fdirs,
+                        &ffiles,
+                        DEFAULT_MAX_UPLOAD_BYTES
+                    )
+                    .is_err(),
+                    "symlink pointing into .sessfork must be rejected"
+                );
+            }
+        }
+
+        // `..` traversal escaping upload_root must be rejected.
+        let traversal = nested_sub
+            .join("..")
+            .join("..")
+            .join(outside.file_name().expect("outside name"))
+            .join("secret.txt");
+        assert!(validate_upload_path(
+            &traversal,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_err());
+
+        // Oversized file (> default 100 MiB) rejected; custom smaller limit (2 MiB) enforced on 3 MiB file.
+        let big_file = nested_sub.join("oversized.bin");
+        let f_big = fs::File::create(&big_file).expect("create oversized.bin");
+        f_big
+            .set_len(DEFAULT_MAX_UPLOAD_BYTES + 1)
+            .expect("set_len >100 MiB");
+        let big_err =
+            validate_upload_path(&big_file, &roots, &fdirs, &ffiles, DEFAULT_MAX_UPLOAD_BYTES)
+                .expect_err("oversized");
+        assert!(big_err.contains("100 MiB limit"));
+
+        let medium_file = nested_sub.join("medium.bin");
+        let f_med = fs::File::create(&medium_file).expect("create medium.bin");
+        f_med.set_len(3 * 1024 * 1024).expect("set_len 3 MiB");
+        assert!(validate_upload_path(
+            &medium_file,
+            &roots,
+            &fdirs,
+            &ffiles,
+            DEFAULT_MAX_UPLOAD_BYTES
+        )
+        .is_ok());
+        let custom_err =
+            validate_upload_path(&medium_file, &roots, &fdirs, &ffiles, 2 * 1024 * 1024)
+                .expect_err("custom 2 MiB limit");
+        assert!(custom_err.contains("2 MiB limit"));
+        assert!(validate_upload_path(&valid_file, &roots, &fdirs, &ffiles, 0).is_err());
+
+        assert_eq!(
+            parse_max_upload_mb("500").expect("valid"),
+            (500, 500 * 1024 * 1024)
+        );
+        assert!(parse_max_upload_mb("0").is_err());
+        assert!(parse_max_upload_mb("99999").is_err());
+        assert!(parse_max_upload_mb("abc").is_err());
+
+        let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
     }
 }

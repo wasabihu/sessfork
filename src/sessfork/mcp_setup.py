@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 try:
@@ -248,6 +248,8 @@ def build_managed_moli_mcp_entry(
     rust_mcp_bin: Optional[Path] = None,
     home: Optional[Path] = None,
     platform: Optional[str] = None,
+    upload_roots: Optional[Sequence[Path]] = None,
+    max_upload_mb: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build a zero-daemon managed Moli MCP entry.
 
@@ -274,6 +276,18 @@ def build_managed_moli_mcp_entry(
             f"--storage-state={resolved_state}",
             f"--output-dir={output_dir}",
         ]
+        if upload_roots is not None:
+            if isinstance(upload_roots, (str, bytes, os.PathLike)):
+                raise ValueError("upload_roots must be a sequence of directory paths, not a single string/path")
+            for root in upload_roots:
+                raw_root = str(root).strip()
+                if not raw_root or "\x00" in raw_root:
+                    raise ValueError("upload_roots entries must be non-empty paths without NUL bytes")
+                args.append(f"--upload-root={Path(raw_root).expanduser().resolve()}")
+        if max_upload_mb is not None:
+            if isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240):
+                raise ValueError("max_upload_mb must be an integer between 1 and 10240")
+            args.append(f"--max-upload-mb={max_upload_mb}")
         env_map = _build_mcp_env(str(resolved_rust_mcp), platform=plat, extra_bins=(str(resolved_moli),))
         env_map["SESSFORK_MOLI_PATH"] = str(resolved_moli)
         return {

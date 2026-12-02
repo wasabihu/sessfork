@@ -19,8 +19,8 @@
 `sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
 
 > [!TIP]
-> **`v0.3.1` 新特性 · `sessfork-mcp`（~913 KiB 零 Tokio 纯 Rust MCP，18 工具）+ `--compact --diff`：**
-> 在 8 步已登录 SaaS 后台任务中将累计输入 Token 砍掉 **`-85.4%`（`174,114 -> 25,474 tk`，省 `6.83×`）**，内置零布局 AXTree 蒸馏、弹窗焦点隔离、`WARNING: NO_OP` 死循环拦截、白名单零回显 **`browser_batch`**、同源/跨域双绑定 **`browser_frames`** 及可选 **`browser_click(trusted=true)`** 真实鼠标点击（`17/17` 安全对抗全绿，不删全局 CSP）——同时支持 **`lexmount/moli`（峰值内存 `66.6 MB`，降 `-88.6%`，24 GB 并发 `160` 路）** 与 **本机 Chrome `--cdp-url` 直连（24 GB 并发 `56` 路）**。
+> **`v0.3.1` 新特性 · `sessfork-mcp`（~913 KiB 零 Tokio 纯 Rust MCP，19 工具）+ `--compact --diff`：**
+> 在 8 步已登录 SaaS 后台任务中将累计输入 Token 砍掉 **`-85.4%`（`174,114 -> 25,474 tk`，省 `6.83×`）**，内置零布局 AXTree 蒸馏、弹窗焦点隔离、`WARNING: NO_OP` 死循环拦截、白名单零回显 **`browser_batch`**、同源/跨域双绑定 **`browser_frames`**、可选 **`browser_click(trusted=true)`** 真实鼠标点击以及默认关闭的白名单文件上传 **`browser_file_upload`**（`--upload-root` + `--max-upload-mb`，`17/17` 安全对抗全绿，不删全局 CSP）——同时支持 **`lexmount/moli`（峰值内存 `66.6 MB`，降 `-88.6%`，24 GB 并发 `160` 路）** 与 **本机 Chrome `--cdp-url` 直连（24 GB 并发 `56` 路）**。
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
 > - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.1/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
