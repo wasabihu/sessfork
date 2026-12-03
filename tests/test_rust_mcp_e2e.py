@@ -13,12 +13,14 @@ import os
 import re
 import select
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse
@@ -1055,6 +1057,159 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertIn("Slow Destination Content", sub_res)
             finally:
                 client.close()
+
+    def test_11_dead_pipe_auto_recovery_and_idle_reaper(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_e2e_reap_") as tmp:
+            tmp_dir = Path(tmp)
+            out_dir = tmp_dir / "out"
+            out_dir.mkdir(mode=0o700)
+            exp = time.time() + 7200
+            hot_state = out_dir / ".sessfork-state.json"
+            hot_state.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            {"name": "sid", "value": "reap_ck_1", "domain": "127.0.0.1", "path": "/", "expires": exp}
+                        ],
+                        "origins": [
+                            {
+                                "origin": self.origin,
+                                "localStorage": [{"name": "tok", "value": "reap_ls_1"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            client = _MCPClient(
+                RUST_MCP_BIN,
+                [
+                    f"--moli={MOLI_BIN}",
+                    f"--output-dir={out_dir}",
+                    "--idle-timeout-secs=2",
+                ],
+            )
+            try:
+                client.initialize()
+                # 1. Hot-reload storageState and navigate to /whoami
+                is_err, set_res = client.call_tool("browser_set_storage_state", {"filename": str(hot_state)})
+                self.assertFalse(is_err, set_res)
+                is_err, nav1 = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, nav1)
+                self.assertIn("reap_ck_1", _page_title(nav1))
+                self.assertIn("reap_ls_1", _page_title(nav1))
+
+                kids1 = _child_pids(client.proc.pid)
+                self.assertEqual(len(kids1), 1)
+                moli_pid1 = kids1[0]
+
+                # 2. Simulate unexpected Moli death (SIGKILL) -> next call auto-recovers with hot state!
+                os.kill(moli_pid1, signal.SIGKILL)
+                deadline = time.time() + 2.0
+                while time.time() < deadline and _pid_alive(moli_pid1):
+                    time.sleep(0.05)
+                time.sleep(0.15)
+
+                is_err, nav2 = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, f"Dead CDP pipe failed to auto-recover:\n{nav2}")
+                self.assertIn("reap_ck_1", _page_title(nav2))
+                self.assertIn("reap_ls_1", _page_title(nav2))
+
+                kids2 = _child_pids(client.proc.pid)
+                self.assertEqual(len(kids2), 1)
+                moli_pid2 = kids2[0]
+                self.assertNotEqual(moli_pid2, moli_pid1)
+
+                # 3. Idle reaper: keep sending tools/list every 0.45s across the 2s window;
+                #    tools/list MUST NOT reset the idle timer, so Moli must still be reaped by 2.6s.
+                reap_start = time.monotonic()
+                reap_deadline = reap_start + 2.6
+                while time.monotonic() < reap_deadline:
+                    if not _child_pids(client.proc.pid):
+                        break
+                    list_resp = client.request("tools/list")
+                    self.assertIn("tools", list_resp.get("result", {}))
+                    time.sleep(0.45)
+                self.assertEqual(
+                    _child_pids(client.proc.pid),
+                    [],
+                    "Managed Moli was not reaped within 2.6s (tools/list must not reset idle timer)",
+                )
+                self.assertFalse(_pid_alive(moli_pid2))
+
+                # 4. Transparent wake-up after idle reap still preserves hot-reloaded default state,
+                #    whereas explicit browser_close resets hot-reloaded default state back to initial!
+                is_err, nav3 = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, nav3)
+                self.assertIn("reap_ck_1", _page_title(nav3))
+                self.assertIn("reap_ls_1", _page_title(nav3))
+                kids3 = _child_pids(client.proc.pid)
+                self.assertEqual(len(kids3), 1)
+                self.assertNotEqual(kids3[0], moli_pid2)
+
+                is_err, close_res = client.call_tool("browser_close")
+                self.assertFalse(is_err, close_res)
+                is_err, nav4 = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, nav4)
+                self.assertNotIn("reap_ck_1", _page_title(nav4))
+                self.assertNotIn("reap_ls_1", _page_title(nav4))
+            finally:
+                client.close()
+
+            # 5. Negative control: external --cdp-url browser MUST NOT be killed by idle reaper
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.bind(("127.0.0.1", 0))
+                ext_port = int(sock.getsockname()[1])
+
+            ext_moli = subprocess.Popen(
+                [str(MOLI_BIN), "serve", "--host", "127.0.0.1", "--port", str(ext_port)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ext_client: Optional[_MCPClient] = None
+            try:
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                ready = False
+                for _ in range(80):
+                    try:
+                        with opener.open(f"http://127.0.0.1:{ext_port}/json/version", timeout=0.5) as resp:
+                            if resp.status == 200:
+                                ready = True
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+                self.assertTrue(ready, "External moli serve did not become ready")
+
+                ext_client = _MCPClient(
+                    RUST_MCP_BIN,
+                    [
+                        f"--cdp-url=http://127.0.0.1:{ext_port}",
+                        f"--output-dir={out_dir}",
+                        "--idle-timeout-secs=1",
+                    ],
+                )
+                ext_client.initialize()
+                is_err, nav_ext = ext_client.call_tool("browser_navigate", {"url": f"{self.origin}/"})
+                self.assertFalse(is_err, nav_ext)
+
+                time.sleep(1.6)
+                self.assertIsNone(
+                    ext_moli.poll(),
+                    "External --cdp-url moli process was unexpectedly terminated on idle",
+                )
+            finally:
+                if ext_client is not None:
+                    ext_client.close()
+                if ext_moli.poll() is None:
+                    ext_moli.terminate()
+                    try:
+                        ext_moli.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        ext_moli.kill()
+                        ext_moli.wait(timeout=2)
 
 
 if __name__ == "__main__":

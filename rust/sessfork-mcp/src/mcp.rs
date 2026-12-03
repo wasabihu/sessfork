@@ -333,6 +333,9 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 .unwrap_or_else(|| json!({}));
 
             let outcome = dispatch_tool(tool_name, &args, browser);
+            if outcome.is_ok() && tool_name != "browser_close" {
+                browser.touch_activity();
+            }
             let (text, is_error) = match outcome {
                 Ok(t) => (t, false),
                 Err(e) => (e, true),
@@ -564,6 +567,7 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            idle_timeout: None,
         });
 
         let init = handle_jsonrpc_message(
@@ -664,6 +668,7 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            idle_timeout: None,
         });
 
         let too_many_steps: Vec<Value> = (0..13)
@@ -789,6 +794,7 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            idle_timeout: None,
         });
 
         for (req_id, arguments, expected_substr) in [
@@ -883,6 +889,7 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            idle_timeout: None,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -926,6 +933,7 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            idle_timeout: None,
         });
 
         for (req_id, args, substr) in [
@@ -1071,5 +1079,78 @@ mod tests {
                 panic!("uncategorized tool '{}'", name);
             }
         }
+    }
+
+    #[test]
+    fn browser_set_storage_state_rejects_outside_roots_before_spawning_moli() {
+        let allowed_dir = std::env::temp_dir().join("sessfork_mcp_storage_allowed_test");
+        let outside_dir = std::env::temp_dir().join("sessfork_mcp_storage_outside_test");
+        let _ = std::fs::create_dir_all(&allowed_dir);
+        let _ = std::fs::create_dir_all(&outside_dir);
+        let outside_file = outside_dir.join("evil-state.json");
+        let _ = std::fs::write(&outside_file, r#"{"cookies":[],"origins":[]}"#);
+
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("/nonexistent/path/to/moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: allowed_dir.clone(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: Some(std::time::Duration::from_secs(300)),
+        });
+
+        let resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_set_storage_state",
+                    "arguments": { "filename": outside_file.display().to_string() }
+                }
+            }),
+            &mut mgr,
+        )
+        .expect("validation response");
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("outside allowed roots"),
+            "expected path rejection before spawning moli, got: {}",
+            msg
+        );
+
+        let _ = std::fs::remove_dir_all(&allowed_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn initialize_and_tools_list_leave_idle_deadline_unset() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: Some(std::time::Duration::from_secs(300)),
+        });
+
+        let _ = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            &mut mgr,
+        );
+        let _ = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &mut mgr,
+        );
+        assert!(mgr.next_idle_deadline().is_none());
     }
 }

@@ -37,6 +37,33 @@ const DEFAULT_BATCH_TEXT_WAIT_SECS: f64 = 5.0;
 const MAX_BATCH_WALL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRUSTED_CLICK_HOVER_DELAY: Duration = Duration::from_millis(40);
 pub const MAX_UPLOAD_FILES: usize = 20;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
+/// Parse `--idle-timeout-secs` / `SESSFORK_MOLI_IDLE_TIMEOUT_SECS` (`0` disables idle reaping;
+/// `1..=86400` sets the inactivity window). Fails closed on empty, negative, or oversized values.
+pub fn parse_idle_timeout_secs(raw: &str) -> Result<Option<Duration>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("idle timeout must not be empty (use 0 to disable, or 1..=86400)".to_string());
+    }
+    let secs: u64 = trimmed.parse().map_err(|_| {
+        format!(
+            "invalid idle timeout '{}': expected an integer in 0..={}",
+            trimmed, MAX_IDLE_TIMEOUT_SECS
+        )
+    })?;
+    if secs == 0 {
+        return Ok(None);
+    }
+    if secs > MAX_IDLE_TIMEOUT_SECS {
+        return Err(format!(
+            "idle timeout {} exceeds maximum {} seconds (24h)",
+            secs, MAX_IDLE_TIMEOUT_SECS
+        ));
+    }
+    Ok(Some(Duration::from_secs(secs)))
+}
 
 /// Parse and validate `browser_file_upload` path list upfront (Parse, don't validate).
 pub fn parse_upload_paths(paths_val: &Value) -> Result<Vec<PathBuf>, String> {
@@ -609,6 +636,7 @@ pub struct BrowserConfig {
     pub enable_layout: bool,
     pub default_compact: bool,
     pub default_diff: bool,
+    pub idle_timeout: Option<Duration>,
 }
 
 pub struct BrowserManager {
@@ -617,22 +645,79 @@ pub struct BrowserManager {
     contexts: HashMap<String, ContextState>,
     tabs: Vec<TabState>,
     current_tab: usize,
+    active_default_storage_state: Option<PathBuf>,
+    last_activity: Option<Instant>,
 }
 
 impl BrowserManager {
     pub fn new(cfg: BrowserConfig) -> Self {
+        let active_default_storage_state = cfg.initial_storage_state.clone();
         Self {
             cfg,
             cdp: None,
             contexts: HashMap::new(),
             tabs: Vec::new(),
             current_tab: 0,
+            active_default_storage_state,
+            last_activity: None,
         }
     }
 
+    pub fn touch_activity(&mut self) {
+        if self.cdp.as_ref().is_some_and(|c| !c.is_closed()) {
+            self.last_activity = Some(Instant::now());
+        }
+    }
+
+    pub fn next_idle_deadline(&self) -> Option<Instant> {
+        if self.cfg.cdp_url.is_some() {
+            return None;
+        }
+        let timeout = self.cfg.idle_timeout?;
+        let cdp = self.cdp.as_ref()?;
+        if cdp.is_closed() {
+            return None;
+        }
+        self.last_activity.map(|last| last + timeout)
+    }
+
+    pub fn reap_if_idle(&mut self, now: Instant) -> bool {
+        let Some(deadline) = self.next_idle_deadline() else {
+            return false;
+        };
+        if now < deadline {
+            return false;
+        }
+        // Close managed Moli cleanly while preserving `active_default_storage_state`
+        // so the next tool call transparently respawns with the active auth state.
+        self.cdp.take();
+        self.contexts.clear();
+        self.tabs.clear();
+        self.current_tab = 0;
+        self.last_activity = None;
+        true
+    }
+
     fn ensure_started(&mut self) -> Result<(), String> {
-        if self.cdp.is_some() {
-            return Ok(());
+        self.ensure_started_with_state_hydration(true)
+    }
+
+    fn ensure_started_with_state_hydration(
+        &mut self,
+        hydrate_default_state: bool,
+    ) -> Result<(), String> {
+        if let Some(ref cdp) = self.cdp {
+            if !cdp.is_closed() {
+                self.last_activity = Some(Instant::now());
+                return Ok(());
+            }
+            // Managed child exited/crashed or external CDP closed: clear stale handles
+            // before respawning while preserving `active_default_storage_state`.
+            self.cdp.take();
+            self.contexts.clear();
+            self.tabs.clear();
+            self.current_tab = 0;
+            self.last_activity = None;
         }
         let client = if let Some(ref cdp_url) = self.cfg.cdp_url {
             CdpPipeClient::connect_external_cdp(cdp_url)?
@@ -646,16 +731,34 @@ impl BrowserManager {
         };
         self.cdp = Some(client);
 
-        // Create default isolated context + initial blank tab (index 0).
-        let _ = self.open_tab_in_context("default")?;
+        let init_res: Result<(), String> = (|| {
+            // Create default isolated context + initial blank tab (index 0).
+            let _ = self.open_tab_in_context("default")?;
 
-        // Auto-load initial --storage-state if present and readable.
-        if let Some(ref state_path) = self.cfg.initial_storage_state.clone() {
-            if state_path.is_file() {
-                let st = load_storage_state_file(state_path)?;
-                self.apply_storage_state_to_context("default", &st)?;
+            // Auto-load initial --storage-state or most recent hot-reloaded default state.
+            if hydrate_default_state {
+                if let Some(ref state_path) = self.active_default_storage_state.clone() {
+                    if state_path.is_file() {
+                        let st = load_storage_state_file(state_path)?;
+                        self.apply_storage_state_to_context("default", &st)?;
+                    }
+                }
             }
+            Ok(())
+        })();
+
+        if let Err(err) = init_res {
+            // Roll back partial initialization so `self.cdp` never remains wedged without a tab
+            // or missing auth state on the next tool call.
+            self.cdp.take();
+            self.contexts.clear();
+            self.tabs.clear();
+            self.current_tab = 0;
+            self.last_activity = None;
+            return Err(err);
         }
+
+        self.last_activity = Some(Instant::now());
         Ok(())
     }
 
@@ -1508,17 +1611,22 @@ impl BrowserManager {
     }
 
     pub fn tool_set_storage_state(&mut self, filename: &str) -> Result<String, String> {
-        self.ensure_started()?;
-        let allowed_dirs = vec![self.cfg.output_dir.clone()];
-        let allowed_files: Vec<PathBuf> = self.cfg.initial_storage_state.iter().cloned().collect();
-        let validated = validate_allowed_path(Path::new(filename), &allowed_dirs, &allowed_files)?;
+        let validated = validate_allowed_path(
+            Path::new(filename),
+            std::slice::from_ref(&self.cfg.output_dir),
+            self.cfg.initial_storage_state.as_slice(),
+        )?;
         let st = load_storage_state_file(&validated)?;
+        self.ensure_started_with_state_hydration(false)?;
         let ctx_name = self
             .tabs
             .get(self.current_tab)
             .map(|t| t.context_name.clone())
             .unwrap_or_else(|| "default".to_string());
         let (n_cookies, n_origins) = self.apply_storage_state_to_context(&ctx_name, &st)?;
+        if ctx_name == "default" {
+            self.active_default_storage_state = Some(validated);
+        }
         Ok(format!(
             "Loaded storage state into context '{}': {} cookie(s), {} origin(s).",
             ctx_name, n_cookies, n_origins
@@ -3006,6 +3114,8 @@ impl BrowserManager {
         self.contexts.clear();
         self.tabs.clear();
         self.current_tab = 0;
+        self.last_activity = None;
+        self.active_default_storage_state = self.cfg.initial_storage_state.clone();
         if self.cfg.cdp_url.is_some() {
             Ok(
                 "Detached from external CDP browser cleanly (created contexts disposed)."
@@ -3322,5 +3432,26 @@ mod tests {
         assert!(parse_upload_paths(&json!([123])).is_err());
         assert!(parse_upload_paths(&json!(["   "])).is_err());
         assert!(parse_upload_paths(&json!(["/tmp/a\0.png"])).is_err());
+    }
+
+    #[test]
+    fn parse_idle_timeout_secs_validates_bounds_and_zero_disable() {
+        assert_eq!(parse_idle_timeout_secs("0").expect("0 disables"), None);
+        assert_eq!(
+            parse_idle_timeout_secs(" 120 ").expect("valid seconds"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_idle_timeout_secs("86400").expect("max bound"),
+            Some(Duration::from_secs(86_400))
+        );
+
+        for bad in ["", "   ", "-1", "86401", "abc"] {
+            assert!(
+                parse_idle_timeout_secs(bad).is_err(),
+                "expected error for '{}'",
+                bad
+            );
+        }
     }
 }

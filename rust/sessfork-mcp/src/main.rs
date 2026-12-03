@@ -15,6 +15,9 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(any(windows, test))]
 fn local_app_data_moli_candidates(local_app_data: &Path) -> Vec<PathBuf> {
@@ -119,6 +122,7 @@ fn print_help() {
            --output-dir <PATH>     Allowed root directory for storageState hot-reload & screenshots\n\
            --upload-root <PATH>    Allowed root directory for browser_file_upload (repeatable; disabled by default)\n\
            --max-upload-mb <MB>    Max single-file size in MiB for browser_file_upload (default: 100, range: 1..10240)\n\
+           --idle-timeout-secs <N> Auto-close managed Moli after N idle seconds (default: 300, 0 disables; env: SESSFORK_MOLI_IDLE_TIMEOUT_SECS)\n\
            --layout                Enable Moli layout engine (required for screenshots)\n\
            --compact               Default to zero-layout distilled snapshots & modal scoping\n\
            --diff                  Default to Action Receipt + delta diff on click/type/press_key\n\
@@ -129,12 +133,20 @@ fn print_help() {
 }
 
 fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
+    let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
+    parse_args_with_env(args, env_idle.as_deref())
+}
+
+fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<BrowserConfig, i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_bytes: u64 = storage::DEFAULT_MAX_UPLOAD_BYTES;
+    let mut idle_timeout: Option<Duration> =
+        Some(Duration::from_secs(browser::DEFAULT_IDLE_TIMEOUT_SECS));
+    let mut idle_timeout_cli_set = false;
     let mut enable_layout = false;
     let mut default_compact = false;
     let mut default_diff = false;
@@ -206,11 +218,49 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
                     return Err(2);
                 }
             }
+        } else if let Some(val) = a.strip_prefix("--idle-timeout-secs=") {
+            idle_timeout = match browser::parse_idle_timeout_secs(val) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            };
+            idle_timeout_cli_set = true;
+        } else if a == "--idle-timeout-secs" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --idle-timeout-secs requires a value");
+                return Err(2);
+            }
+            i += 1;
+            idle_timeout = match browser::parse_idle_timeout_secs(&args[i]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            };
+            idle_timeout_cli_set = true;
         } else {
             eprintln!("sessfork-mcp: unknown argument '{}'", a);
             return Err(2);
         }
         i += 1;
+    }
+
+    if !idle_timeout_cli_set {
+        if let Some(raw_env) = env_idle {
+            idle_timeout = match browser::parse_idle_timeout_secs(raw_env) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "sessfork-mcp: invalid SESSFORK_MOLI_IDLE_TIMEOUT_SECS: {}",
+                        e
+                    );
+                    return Err(2);
+                }
+            };
+        }
     }
 
     if let Some(ref raw_url) = cdp_url_arg {
@@ -258,7 +308,13 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
         enable_layout,
         default_compact,
         default_diff,
+        idle_timeout,
     })
+}
+
+enum StdinEvent {
+    Line(String),
+    Eof,
 }
 
 fn main() {
@@ -289,13 +345,51 @@ fn main() {
     };
 
     let mut manager = BrowserManager::new(cfg);
-    let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    let (tx, rx) = mpsc::sync_channel::<StdinEvent>(16);
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line_res in stdin.lock().lines() {
+            match line_res {
+                Ok(line) => {
+                    if tx.send(StdinEvent::Line(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = tx.send(StdinEvent::Eof);
+    });
+
+    loop {
+        let event = match manager.next_idle_deadline() {
+            Some(deadline) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    manager.reap_if_idle(Instant::now());
+                    continue;
+                }
+                match rx.recv_timeout(wait) {
+                    Ok(ev) => ev,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        manager.reap_if_idle(Instant::now());
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => StdinEvent::Eof,
+                }
+            }
+            None => match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => StdinEvent::Eof,
+            },
+        };
+
+        let line = match event {
+            StdinEvent::Line(l) => l,
+            StdinEvent::Eof => break,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -387,5 +481,67 @@ mod tests {
             ])
             .is_err());
         }
+    }
+
+    #[test]
+    fn parse_args_with_env_supports_idle_timeout_and_rejects_invalid_values() {
+        let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
+        let default_cfg = parse_args_with_env(&base, None).expect("default idle timeout");
+        assert_eq!(
+            default_cfg.idle_timeout,
+            Some(std::time::Duration::from_secs(
+                browser::DEFAULT_IDLE_TIMEOUT_SECS
+            ))
+        );
+
+        let env_cfg = parse_args_with_env(&base, Some("45")).expect("env idle timeout");
+        assert_eq!(
+            env_cfg.idle_timeout,
+            Some(std::time::Duration::from_secs(45))
+        );
+
+        let mut cli_args = base.clone();
+        cli_args.push("--idle-timeout-secs=120".to_string());
+        let cli_cfg = parse_args_with_env(&cli_args, Some("45")).expect("cli overrides env");
+        assert_eq!(
+            cli_cfg.idle_timeout,
+            Some(std::time::Duration::from_secs(120))
+        );
+
+        let zero_args = vec![
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            "--idle-timeout-secs".to_string(),
+            "0".to_string(),
+        ];
+        let zero_cfg = parse_args_with_env(&zero_args, None).expect("0 disables idle reaper");
+        assert_eq!(zero_cfg.idle_timeout, None);
+
+        for bad in ["", "-1", "86401", "abc"] {
+            assert!(parse_args_with_env(&base, Some(bad)).is_err());
+            assert!(parse_args_with_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    format!("--idle-timeout-secs={}", bad),
+                ],
+                None
+            )
+            .is_err());
+        }
+
+        // CLI override succeeds even when env var is invalid, and --help succeeds too.
+        assert_eq!(
+            parse_args_with_env(&cli_args, Some("invalid-env"))
+                .expect("cli overrides invalid env")
+                .idle_timeout,
+            Some(std::time::Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_args_with_env(&["--help".to_string()], Some("invalid-env")).err(),
+            Some(0)
+        );
+        assert_eq!(
+            parse_args_with_env(&["--idle-timeout-secs".to_string()], None).err(),
+            Some(2)
+        );
     }
 }
