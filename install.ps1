@@ -305,9 +305,11 @@ try {
 
     Write-Host ""
     Write-Host "All set! Only 1 quick browser step left:"
-    Write-Host "  1. Open chrome://extensions (or edge://extensions), enable Developer mode,"
-    Write-Host "     click 'Load unpacked' and select: $ExtDir$ClipboardNote"
-    Write-Host "  2. Click the sessfork icon on any logged-in site (already Connected!) -> Fork This Site."
+    Write-Host "  - Microsoft Edge (1-click Store, no Developer Mode needed):"
+    Write-Host "      https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo"
+    Write-Host "  - Chrome / Brave (Load unpacked):"
+    Write-Host "      Open chrome://extensions, enable Developer mode, click 'Load unpacked' and select: $ExtDir$ClipboardNote"
+    Write-Host "  Then click the sessfork icon on any logged-in site -> Fork This Site."
 } finally {
     if (Test-Path $TmpDir) { Remove-Item -Recurse -Force $TmpDir }
 }

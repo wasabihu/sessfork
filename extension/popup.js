@@ -2,6 +2,8 @@
 
 const HOST_NAME = "com.wasabihu.sessfork";
 const DEFAULT_EXT_ID = "eipgnmlpcpmadpbignmifidnbjfmlphm";
+const EDGE_STORE_EXT_ID = "gfjpmefbcbenccjlmakaalgnmkpbageo";
+const OFFICIAL_EXT_IDS = new Set([DEFAULT_EXT_ID, EDGE_STORE_EXT_ID]);
 
 // Aligned with src/sessfork/chrome.py & rust/sessfork-mcp/src/native_host.rs so root-domain
 // calculation never widens to an entire ccTLD or shared hosting suffix.
@@ -264,7 +266,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const manifestVer = chrome.runtime.getManifest?.().version || "0.3.2";
   el.verTag.textContent = `v${manifestVer}`;
 
-  const regCommand = chrome.runtime.id === DEFAULT_EXT_ID
+  const regCommand = OFFICIAL_EXT_IDS.has(chrome.runtime.id)
     ? "sessfork-mcp register-host"
     : `sessfork-mcp register-host --extension-id ${chrome.runtime.id}`;
   el.registerCmd.textContent = regCommand;

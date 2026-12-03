@@ -5,7 +5,12 @@ edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 description = "Ultra-lightweight native Rust CDP MCP server for sessfork + lexmount/moli (zero Node.js, zero TCP ports via --remote-debugging-pipe)"
+homepage = "https://wasabihu.github.io/sessfork/"
 repository = "https://github.com/wasabihu/sessfork"
+documentation = "https://github.com/wasabihu/sessfork/blob/main/rust/sessfork-mcp/README.md"
+readme = "README.md"
+keywords = ["mcp", "cdp", "browser", "ai-agent", "automation"]
+categories = ["command-line-utilities", "web-programming"]
 
 [[bin]]
 name = "sessfork-mcp"

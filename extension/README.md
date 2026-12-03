@@ -11,17 +11,24 @@ An auditable, zero-dependency, bilingual (English / 简体中文) Chrome / Edge 
 
 ## 30-Second Setup
 
-1. **Run the 1-command installer** (installs `sessfork-mcp`, auto-installs `moli.exe`, adds PATH, pre-registers the fixed Native Messaging host, wires Antigravity / Cursor / Claude Code, and copies the extension folder path to your clipboard):
+1. **Run the 1-command installer** (installs `sessfork-mcp`, auto-installs `moli.exe`, adds PATH, pre-registers both official Native Messaging extension IDs, wires Antigravity / Cursor / Claude Code, and copies the extension folder path to your clipboard):
    - **Windows (PowerShell)**:
      ```powershell
      powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
      ```
-   - **macOS / Linux**: install via `./install.sh --with-rust-mcp`, then run `sessfork-mcp register-host`.
+   - **macOS / Linux (Homebrew or install script)**:
+     ```bash
+     brew install wasabihu/tap/sessfork-mcp
+     sessfork-mcp register-host
+     ```
 
-2. **Load the unpacked extension in Chrome / Edge / Brave**:
-   - Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
-   - Enable **Developer mode** (top right).
-   - Click **Load unpacked**, press **`Ctrl+V`** + **`Enter`** (Windows `install.ps1` already copied `%USERPROFILE%\.sessfork\extension` to your clipboard!).
+2. **Install the Companion Extension**:
+   - **Microsoft Edge (1-click official store — no Developer Mode needed):**
+     Install directly from **[Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)** (Store ID `0RDCKDW6WFH7`, CRX ID `gfjpmefbcbenccjlmakaalgnmkpbageo`).
+   - **Chrome / Brave / Unpacked**:
+     - Open `chrome://extensions` (or `brave://extensions`).
+     - Enable **Developer mode** (top right).
+     - Click **Load unpacked**, press **`Ctrl+V`** + **`Enter`** (Windows `install.ps1` already copied `%USERPROFILE%\.sessfork\extension` to your clipboard!).
 
 3. **Fork any logged-in site (already Connected!)**:
    - Open any site you're already logged into (e.g., `https://github.com`), click the **sessfork** icon — the badge is already green (**Connected**).

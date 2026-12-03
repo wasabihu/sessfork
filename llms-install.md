@@ -26,11 +26,16 @@ codex mcp add sessfork -- uvx sessfork --mcp-bridge moli
 
 ## Option 2 · Standalone Pure-Rust `sessfork-mcp` (~929 KiB, zero Python / Node.js)
 
-Install the prebuilt binary (macOS / Linux):
+Install the prebuilt binary via Homebrew (macOS / Linux) or verified release script:
 
 ```bash
+brew install wasabihu/tap/sessfork-mcp
+
+# Or via SHA-256 verified release script:
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --rust-mcp-only
 ```
+
+For Windows Chrome/Edge `v20` App-Bound Encryption, install the 1-click official Companion Extension from **[Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)** (Store ID `0RDCKDW6WFH7`) and run `sessfork-mcp register-host`.
 
 Connect to any local Chromium/Chrome over `--cdp-url` (or `lexmount/moli` over Unix FD 3/4 pipe) with `--compact --diff`:
 

@@ -27,6 +27,8 @@ use std::os::unix::io::AsRawFd;
 pub(crate) const NATIVE_HOST_NAME: &str = "com.wasabihu.sessfork";
 /// Deterministic Chrome/Edge extension ID derived from the public RSA key in `extension/manifest.json`.
 pub(crate) const DEFAULT_EXTENSION_ID: &str = "eipgnmlpcpmadpbignmifidnbjfmlphm";
+/// Permanent CRX ID assigned by the Microsoft Edge Add-ons Store (`0RDCKDW6WFH7`).
+pub(crate) const EDGE_STORE_EXTENSION_ID: &str = "gfjpmefbcbenccjlmakaalgnmkpbageo";
 const MAX_INBOUND_MSG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OUTBOUND_MSG_BYTES: usize = 512 * 1024;
 const MAX_COOKIES_PER_SYNC: usize = 2_000;
@@ -952,16 +954,23 @@ pub(crate) fn validate_chrome_extension_id(raw: &str) -> Result<String, String> 
     Ok(id)
 }
 
-pub(crate) fn build_native_host_manifest(host_bin: &Path, extension_id: &str) -> Value {
+pub(crate) fn build_native_host_manifest_for_ids(host_bin: &Path, extension_ids: &[&str]) -> Value {
+    let origins: Vec<String> = extension_ids
+        .iter()
+        .map(|id| format!("chrome-extension://{id}/"))
+        .collect();
     json!({
         "name": NATIVE_HOST_NAME,
         "description": "sessfork native session bridge (user-consented Cookie + LocalStorage sync for headless AI agents)",
         "path": host_bin.display().to_string(),
         "type": "stdio",
-        "allowed_origins": [
-            format!("chrome-extension://{extension_id}/")
-        ]
+        "allowed_origins": origins
     })
+}
+
+#[cfg(test)]
+pub(crate) fn build_native_host_manifest(host_bin: &Path, extension_id: &str) -> Value {
+    build_native_host_manifest_for_ids(host_bin, &[extension_id])
 }
 
 pub(crate) fn run_register_host(args: &[String]) -> i32 {
@@ -975,7 +984,9 @@ pub(crate) fn run_register_host(args: &[String]) -> i32 {
         if a == "-h" || a == "--help" {
             println!(
                 "USAGE:\n  sessfork-mcp register-host [--extension-id <32-CHAR-ID>] [--browser chrome|edge|brave|chromium|all] [--host-bin <PATH>]\n\n\
-                 Defaults --extension-id to the official sessfork companion extension ID ({DEFAULT_EXTENSION_ID})."
+                 Defaults to pre-authorizing both official sessfork companion extension IDs:\n\
+                 - Unpacked GitHub build: {DEFAULT_EXTENSION_ID}\n\
+                 - Microsoft Edge Add-ons Store: {EDGE_STORE_EXTENSION_ID}"
             );
             return 0;
         } else if let Some(val) = a.strip_prefix("--extension-id=") {
@@ -1000,13 +1011,18 @@ pub(crate) fn run_register_host(args: &[String]) -> i32 {
         i += 1;
     }
 
-    let raw_id = ext_id.unwrap_or_else(|| DEFAULT_EXTENSION_ID.to_string());
-    let clean_id = match validate_chrome_extension_id(&raw_id) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("sessfork-mcp register-host error: {e}");
-            return 2;
-        }
+    let validated_ids: Vec<String> = match ext_id {
+        Some(raw_id) => match validate_chrome_extension_id(&raw_id) {
+            Ok(id) => vec![id],
+            Err(e) => {
+                eprintln!("sessfork-mcp register-host error: {e}");
+                return 2;
+            }
+        },
+        None => vec![
+            DEFAULT_EXTENSION_ID.to_string(),
+            EDGE_STORE_EXTENSION_ID.to_string(),
+        ],
     };
 
     let host_bin = match host_bin_arg.or_else(|| env::current_exe().ok()) {
@@ -1016,7 +1032,8 @@ pub(crate) fn run_register_host(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let manifest = build_native_host_manifest(&host_bin, &clean_id);
+    let id_refs: Vec<&str> = validated_ids.iter().map(String::as_str).collect();
+    let manifest = build_native_host_manifest_for_ids(&host_bin, &id_refs);
     let rendered = match serde_json::to_string_pretty(&manifest) {
         Ok(s) => format!("{s}\n"),
         Err(e) => {
@@ -1476,10 +1493,40 @@ mod tests {
     #[test]
     fn validates_chrome_extension_ids_strictly() {
         assert!(validate_chrome_extension_id(DEFAULT_EXTENSION_ID).is_ok());
+        assert!(validate_chrome_extension_id(EDGE_STORE_EXTENSION_ID).is_ok());
         assert!(validate_chrome_extension_id("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_ok());
         assert!(validate_chrome_extension_id("abcdefghijklmnopabcdefghijklmnop").is_ok());
         assert!(validate_chrome_extension_id("short").is_err());
         assert!(validate_chrome_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+
+        let dual_manifest = build_native_host_manifest_for_ids(
+            Path::new("/usr/local/bin/sessfork-mcp"),
+            &[DEFAULT_EXTENSION_ID, EDGE_STORE_EXTENSION_ID],
+        );
+        let origins = dual_manifest["allowed_origins"]
+            .as_array()
+            .expect("allowed_origins array");
+        assert_eq!(origins.len(), 2);
+        assert_eq!(
+            origins[0],
+            format!("chrome-extension://{DEFAULT_EXTENSION_ID}/")
+        );
+        assert_eq!(
+            origins[1],
+            format!("chrome-extension://{EDGE_STORE_EXTENSION_ID}/")
+        );
+
+        let single_manifest = build_native_host_manifest(
+            Path::new("/usr/local/bin/sessfork-mcp"),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert_eq!(
+            single_manifest["allowed_origins"]
+                .as_array()
+                .expect("single origin")
+                .len(),
+            1
+        );
     }
 
     #[test]
