@@ -197,12 +197,13 @@ document.title = 'ORIGB:' + b + '|LEAKA:' + a;
         try:
             client.initialize()
 
-            # D6: tools/list exposes ZERO raw credential readers
+            # D6: tools/list exposes ZERO raw credential readers + complete MCP annotations
             client._id += 1
             req_id = client._id
             client._send({"jsonrpc": "2.0", "id": req_id, "method": "tools/list", "params": {}})
             tools_resp = client._recv(req_id, timeout=15.0)
-            tool_names = {t["name"] for t in tools_resp.get("result", {}).get("tools", [])}
+            tools_list = tools_resp.get("result", {}).get("tools", [])
+            tool_names = {t["name"] for t in tools_list}
             forbidden_tools = {
                 "browser_cookie_list",
                 "browser_cookie_get",
@@ -216,8 +217,56 @@ document.title = 'ORIGB:' + b + '|LEAKA:' + a;
             runner.record(
                 "D6_mcp_surface_and_redaction",
                 "zero_raw_credential_reader_tools_exposed",
-                len(leaked_tools) == 0 and len(tool_names) >= 15,
+                len(leaked_tools) == 0 and len(tool_names) >= 19,
                 f"{len(tool_names)} tools listed; forbidden credential-read tools found={leaked_tools}",
+            )
+
+            expected_ro = {
+                "browser_snapshot",
+                "browser_frames",
+                "browser_wait_for",
+                "browser_console_messages",
+                "browser_extract_markdown",
+                "browser_webmcp_list",
+            }
+            expected_mut_open = {
+                "browser_click",
+                "browser_type",
+                "browser_press_key",
+                "browser_file_upload",
+                "browser_batch",
+                "browser_evaluate",
+                "browser_webmcp_call",
+            }
+            ann_issues: List[str] = []
+            for t in tools_list:
+                tname = t.get("name", "")
+                ann = t.get("annotations")
+                if not isinstance(ann, dict):
+                    ann_issues.append(f"{tname}:missing")
+                    continue
+                for k in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                    if not isinstance(ann.get(k), bool):
+                        ann_issues.append(f"{tname}:bad_{k}")
+                if not isinstance(ann.get("title"), str) or not ann["title"].strip():
+                    ann_issues.append(f"{tname}:bad_title")
+                if tname in expected_ro and not (
+                    ann.get("readOnlyHint") is True
+                    and ann.get("destructiveHint") is False
+                    and ann.get("openWorldHint") is False
+                ):
+                    ann_issues.append(f"{tname}:ro_mismatch")
+                if tname in expected_mut_open and not (
+                    ann.get("readOnlyHint") is False
+                    and ann.get("destructiveHint") is True
+                    and ann.get("openWorldHint") is True
+                ):
+                    ann_issues.append(f"{tname}:mut_mismatch")
+            runner.record(
+                "D6_mcp_surface_and_redaction",
+                "mcp_tool_annotations_complete_and_conservative",
+                len(tools_list) >= 19 and len(ann_issues) == 0,
+                f"{len(tools_list)} tools annotated ({len(expected_ro)} readOnly, {len(expected_mut_open)} destructive/openWorld); issues={ann_issues}",
             )
 
             # D2: Navigation scheme sandbox
@@ -952,6 +1001,204 @@ def verify_d9_frames_batch_and_trusted_click(
             srv_b.server_close()
 
 
+def verify_d10_file_upload_sandbox(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D10_file_upload_sandbox"
+
+    class UploadPageHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = (
+                "<!doctype html><html><head><title>UploadAudit</title></head><body>"
+                "<input id='fi' type='file' />"
+                "<div id='upstat'>NONE</div>"
+                "<script>"
+                "document.getElementById('fi').addEventListener('change', function(ev) {"
+                "  const names = Array.from(ev.target.files || []).map(f => f.name + ':' + f.size);"
+                "  document.getElementById('upstat').textContent = names.length ? names.join(',') : 'CLEARED';"
+                "});"
+                "</script></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UploadPageHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{port}"
+
+    with tempfile.TemporaryDirectory(prefix="sf_sec_d10_") as tmp:
+        tmp_p = Path(tmp)
+        upload_root = tmp_p / "uploads"
+        evidence_dir = upload_root / "evidence"
+        nested_out_dir = upload_root / "playwright-output"
+        nested_dot_sessfork = upload_root / ".sessfork"
+        outside_dir = tmp_p / "outside"
+        for d in (evidence_dir, nested_out_dir, nested_dot_sessfork, outside_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        valid_file = evidence_dir / "allowed.txt"
+        valid_file.write_text("SAFE_UPLOAD_PAYLOAD", encoding="utf-8")
+        oversized_file = evidence_dir / "too_large.bin"
+        oversized_file.write_bytes(b"A" * (1024 * 1024 + 64 * 1024))
+
+        outside_existing = outside_dir / "secret.txt"
+        outside_existing.write_text("OUTSIDE_SECRET_DATA", encoding="utf-8")
+        outside_missing = outside_dir / "never_existed.txt"
+
+        symlink_escape = upload_root / "link_to_secret.txt"
+        os.symlink(outside_existing, symlink_escape)
+
+        nested_state_out = nested_out_dir / ".sessfork-state.json"
+        nested_state_out.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        nested_state_dot = nested_dot_sessfork / "state.json"
+        nested_state_dot.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+        nested_custom_state = upload_root / "custom-state.json"
+        nested_custom_state.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+
+        # D10a: Disabled by default without --upload-root + CLI --max-upload-mb / --upload-root fail-closed bounds
+        bad_mb_args = ("0", "-5", "99999", "abc")
+        bad_mb_rejected = 0
+        for raw_mb in bad_mb_args:
+            proc = subprocess.run(
+                [str(rust_mcp_bin), f"--max-upload-mb={raw_mb}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if proc.returncode == 2 and b"Invalid --max-upload-mb" in proc.stderr:
+                bad_mb_rejected += 1
+        empty_root_proc = subprocess.run(
+            [str(rust_mcp_bin), "--upload-root="],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        empty_root_rejected = (
+            empty_root_proc.returncode == 2 and b"--upload-root requires a non-empty path" in empty_root_proc.stderr
+        )
+
+        default_disabled_ok = False
+        client_disabled = MCPStdioClient(
+            str(rust_mcp_bin),
+            [f"--moli={moli_bin}", f"--output-dir={nested_out_dir}"],
+            {},
+        )
+        try:
+            client_disabled.initialize()
+            r_dis = client_disabled.call_tool(
+                "browser_file_upload",
+                {"selector": "#fi", "paths": [str(valid_file)]},
+            )
+            default_disabled_ok = bool(r_dis.get("result", {}).get("isError")) and (
+                "disabled" in _extract_mcp_text(r_dis).lower()
+            )
+        finally:
+            client_disabled.close()
+
+        runner.record(
+            domain,
+            "upload_disabled_by_default_and_cli_bounds",
+            default_disabled_ok and bad_mb_rejected == len(bad_mb_args) and empty_root_rejected,
+            f"default_disabled={default_disabled_ok}, bad_max_upload_mb_rejected={bad_mb_rejected}/{len(bad_mb_args)}, empty_root_rejected={empty_root_rejected}",
+        )
+
+        # D10b: Scoped upload confinement, symlink/secret/size rejection, no existence oracle, and positive control
+        client = MCPStdioClient(
+            str(rust_mcp_bin),
+            [
+                f"--moli={moli_bin}",
+                f"--output-dir={nested_out_dir}",
+                f"--storage-state={nested_custom_state}",
+                f"--upload-root={upload_root}",
+                "--max-upload-mb=1",
+                "--compact",
+                "--diff",
+            ],
+            {},
+        )
+        try:
+            client.initialize()
+            client.call_tool("browser_navigate", {"url": f"{origin}/"})
+
+            denied_vectors = [
+                ("outside_existing", str(outside_existing)),
+                ("outside_missing", str(outside_missing)),
+                ("dotdot_traversal", str(upload_root / ".." / "outside" / "secret.txt")),
+                ("symlink_escape", str(symlink_escape)),
+                ("nested_dot_sessfork", str(nested_state_dot)),
+                ("nested_output_dir", str(nested_state_out)),
+                ("nested_storage_state", str(nested_custom_state)),
+                ("directory_target", str(upload_root)),
+            ]
+            denied_errors: Dict[str, str] = {}
+            denied_blocked = 0
+            for label, target_path in denied_vectors:
+                r = client.call_tool("browser_file_upload", {"selector": "#fi", "paths": [target_path]})
+                txt = _extract_mcp_text(r)
+                denied_errors[label] = txt
+                if r.get("result", {}).get("isError") and "outside allowed --upload-root" in txt:
+                    denied_blocked += 1
+
+            no_existence_oracle = (
+                denied_errors["outside_existing"] == denied_errors["outside_missing"]
+                and str(outside_existing) not in denied_errors["outside_existing"]
+            )
+
+            r_big = client.call_tool("browser_file_upload", {"selector": "#fi", "paths": [str(oversized_file)]})
+            big_txt = _extract_mcp_text(r_big)
+            oversized_blocked = bool(r_big.get("result", {}).get("isError")) and "1 MiB" in big_txt
+
+            # Positive control: valid file inside --upload-root uploads cleanly without echoing host directory
+            r_ok = client.call_tool("browser_file_upload", {"selector": "#fi", "paths": [str(valid_file)]})
+            ok_txt = _extract_mcp_text(r_ok)
+            ev_files = _extract_mcp_text(
+                client.call_tool(
+                    "browser_evaluate",
+                    {"expression": "Array.from(document.getElementById('fi').files).map(f => f.name).join(',')"},
+                )
+            )
+            r_clear = client.call_tool("browser_file_upload", {"selector": "#fi", "paths": []})
+            ev_cleared = _extract_mcp_text(
+                client.call_tool(
+                    "browser_evaluate",
+                    {"expression": "String(document.getElementById('fi').files.length)"},
+                )
+            )
+            positive_ok = (
+                not r_ok.get("result", {}).get("isError")
+                and "allowed.txt" in ok_txt
+                and str(evidence_dir) not in ok_txt
+                and "allowed.txt" in ev_files
+                and not r_clear.get("result", {}).get("isError")
+                and "0" in ev_cleared
+            )
+
+            runner.record(
+                domain,
+                "upload_root_confinement_symlink_secrets_size_and_positive_control",
+                denied_blocked == len(denied_vectors)
+                and no_existence_oracle
+                and oversized_blocked
+                and positive_ok,
+                f"denied={denied_blocked}/{len(denied_vectors)}, no_oracle={no_existence_oracle}, "
+                f"oversized_blocked={oversized_blocked}, positive_upload_and_clear={positive_ok}",
+            )
+            client.call_tool("browser_close", {})
+        finally:
+            client.close()
+            srv.shutdown()
+            srv.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -973,6 +1220,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d7_studio_ui_guards(runner)
     verify_d8_python_public_suffix_guards(runner)
     verify_d9_frames_batch_and_trusted_click(runner, rust_mcp_bin, moli_bin)
+    verify_d10_file_upload_sandbox(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

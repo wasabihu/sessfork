@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-12-03
+
+Fail-closed local file upload (`browser_file_upload`), complete MCP tool `annotations` across all 19 tools, AI-native plugin distribution manifests, and expanded `20/20` adversarial security verification.
+
+### Added
+- **Fail-Closed Local File Upload (`browser_file_upload`, `rust/sessfork-mcp/src/{storage.rs, browser.rs, mcp.rs, main.rs}`, `src/sessfork/mcp_setup.py`)**:
+  - Disabled by default unless explicit repeatable `--upload-root <DIR>` allowlists are configured, with configurable `--max-upload-mb <MB>` (`1..10240`, default `100 MiB`).
+  - Canonicalizes paths before root validation to block `..` traversal, symlink escapes, non-regular files, and existence oracles, and unconditionally forbids uploading from `--output-dir`, `--storage-state`, or any `.sessfork` path component even if nested inside an allowed root.
+  - Supports `paths: []` to clear file inputs and prints basenames only in Action Receipts (zero local directory path echo).
+- **MCP Tool `annotations` on All 19 Tools (`rust/sessfork-mcp/src/mcp.rs`)**:
+  - Added truthful `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, and `openWorldHint` annotations across every tool in `tools/list` (`6` strictly read-only closed-world inspection tools, `4` local-state tools, `2` navigation tools, and `7` destructive open-world interaction tools) for safer AI IDE permission prompts and MCP directory scoring.
+- **Expanded `20/20` Adversarial Security Verification (`scripts/security_verify.py`, `docs/security-report.md`)**:
+  - Added `D6::mcp_tool_annotations_complete_and_conservative` and `D10_file_upload_sandbox` (`upload_disabled_by_default_and_cli_bounds` + `upload_root_confinement_symlink_secrets_size_and_positive_control` covering `8/8` forbidden/escape/symlink vectors, zero existence oracle, oversized file rejection, and live CDP upload/clear positive control).
+- **AI-Native Distribution Pack (`llms-install.md`, `.mcp.json`, `.claude-plugin/`, `.codex-plugin/`, `gemini-extension.json`, VS Code install badge)**:
+  - Unified machine-readable plugin manifests and one-click install badges across Claude Code, Codex CLI, Gemini CLI, Cursor, and VS Code, and aligned all version pins and tool counts (`19 tools`, `20/20` probes) to `v0.3.2`.
+
 ## [0.3.1] - 2026-11-30
 
 Origin-guarded cross-origin `iframe` inspection, fail-fast zero-echo action batching (`browser_batch`), optional `trusted: true` rotated box-model native CDP mouse clicks, expanded `17/17` adversarial security verification, and a zero-dependency GenericAgent integration SOP bundle (`examples/genericagent-sop/`).

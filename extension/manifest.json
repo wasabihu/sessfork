@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "sessfork — Local Session Bridge",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "One-click local sync of logged-in Cookies & LocalStorage to sessfork-mcp so headless AI agents browse without focus theft.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAti6jmtaENyzYBbdhMh0R26odpwUw7TwC1hysJ8JACujoyd+r9T/+heWAvRAdWDi66Ntcdx/5vBcxhhv6Sj7Cdh+fzCJ/imQUjcft6UQLBTywgtttPWW6mIhLYnKsLrBG7SOVMW9KkON748BYBmOTMd58/i6CqVkzXlfozJT4km1/OjDmpi/FS/T8//SxBhF7sqH/KWWkOH/YAbbG8CEmNXgUWyXeWeNRw77rQANZgBxjO999MBpjepf8e9OIcx88GUJcN0bT1geDGwvDag46JgfBhzjOapkxGo+Nc5CWqsltCS0wFbaNTjXfjCD+QC3wyXv7o9rqASXHQb546oACcQIDAQAB",
   "icons": {

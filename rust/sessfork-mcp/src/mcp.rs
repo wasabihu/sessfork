@@ -5,11 +5,28 @@ const SERVER_NAME: &str = "sessfork-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_SNAPSHOT_CHARS: usize = 32_000;
 
+fn tool_annotations(
+    title: &str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Value {
+    json!({
+        "title": title,
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world
+    })
+}
+
 pub fn tools_manifest() -> Value {
     json!([
         {
             "name": "browser_navigate",
             "description": "Navigate the current tab to a URL and return the page title, URL, and compact accessibility snapshot.",
+            "annotations": tool_annotations("Navigate to URL", false, false, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -25,6 +42,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_snapshot",
             "description": "Capture the accessibility tree of the current page with clickable [ref=eN] handles.",
+            "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -38,6 +56,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_tabs",
             "description": "List, create (optionally in a named isolatedContext sandbox), select, or close tabs.",
+            "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,6 +70,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_set_storage_state",
             "description": "Hot-reload Cookies and LocalStorage from a sessfork Playwright storageState JSON file inside --output-dir into the current context (credentials are never echoed).",
+            "annotations": tool_annotations("Hot-Reload Session Storage State", false, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -62,6 +82,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_click",
             "description": "Click an element by snapshot ref (e.g. 'e3') or CSS selector and return an Action Receipt plus snapshot or diff.",
+            "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -78,6 +99,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_type",
             "description": "Type text into an input/textarea by snapshot ref or CSS selector (React/Vue compatible) with Action Receipt.",
+            "annotations": tool_annotations("Type Text", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -96,6 +118,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_press_key",
             "description": "Dispatch a keyboard key press (e.g. 'Enter', 'Escape', 'Tab') and return an Action Receipt.",
+            "annotations": tool_annotations("Press Keyboard Key", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -110,6 +133,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_file_upload",
             "description": "Upload one or more local files inside configured --upload-root directories to an <input type=\"file\"> element (pass paths=[] to clear). Disabled by default unless --upload-root is configured.",
+            "annotations": tool_annotations("Upload Local Files", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,6 +154,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_frames",
             "description": "List the top frame and child iframes of the current tab with browser-authoritative origins and sanitized URLs (query/fragment/userinfo stripped).",
+            "annotations": tool_annotations("List Page Frames", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -138,6 +163,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_batch",
             "description": "Execute up to 12 whitelisted UI steps (click, type, press_key, wait_for) in one call with hard fail-fast on errors, disabled targets, or navigation, returning a single Action Receipt + Diff (typed text is never echoed).",
+            "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -156,6 +182,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_evaluate",
             "description": "Evaluate a JavaScript expression or arrow function in the current page or an authorized child iframe (same-origin by default; cross-origin requires both allowCrossOrigin=true and exact expectedOrigin).",
+            "annotations": tool_annotations("Evaluate JavaScript", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -170,11 +197,13 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_navigate_back",
             "description": "Go back to the previous page in tab history.",
+            "annotations": tool_annotations("Navigate Back", false, false, false, true),
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "browser_wait_for",
             "description": "Wait for specific text to appear on the page or sleep for a bounded duration.",
+            "annotations": tool_annotations("Wait for Page State", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -186,11 +215,13 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_console_messages",
             "description": "Return recent browser console log messages for the current tab.",
+            "annotations": tool_annotations("Read Console Messages", true, false, true, false),
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "browser_take_screenshot",
             "description": "Capture a PNG screenshot into --output-dir (requires --layout).",
+            "annotations": tool_annotations("Capture PNG Screenshot", false, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -201,6 +232,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_extract_markdown",
             "description": "Extract clean, structure-first Markdown from the current page DOM without triggering layout or paint (optionally scoped to a CSS selector).",
+            "annotations": tool_annotations("Extract Clean Markdown", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -212,6 +244,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_webmcp_list",
             "description": "List native WebMCP tools registered by the current page (and its child frames) via Moli's WebMCP CDP domain.",
+            "annotations": tool_annotations("List Page WebMCP Tools", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -223,6 +256,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_webmcp_call",
             "description": "Invoke a native WebMCP tool registered by the current page with JSON arguments (zero clicks, inherits current tab auth session).",
+            "annotations": tool_annotations("Invoke Page WebMCP Tool", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -238,6 +272,7 @@ pub fn tools_manifest() -> Value {
         {
             "name": "browser_close",
             "description": "Close the underlying Moli browser instance cleanly.",
+            "annotations": tool_annotations("Close Browser Session", false, false, true, false),
             "inputSchema": { "type": "object", "properties": {} }
         }
     ])
@@ -934,5 +969,107 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&out_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
+        let manifest = tools_manifest();
+        let tools = manifest.as_array().expect("tools manifest array");
+        assert_eq!(tools.len(), 19);
+
+        let expected_read_only = [
+            "browser_snapshot",
+            "browser_frames",
+            "browser_wait_for",
+            "browser_console_messages",
+            "browser_extract_markdown",
+            "browser_webmcp_list",
+        ];
+        let expected_local_state = [
+            "browser_tabs",
+            "browser_set_storage_state",
+            "browser_take_screenshot",
+            "browser_close",
+        ];
+        let expected_navigation = ["browser_navigate", "browser_navigate_back"];
+        let expected_destructive_open = [
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_file_upload",
+            "browser_batch",
+            "browser_evaluate",
+            "browser_webmcp_call",
+        ];
+
+        assert_eq!(
+            expected_read_only.len()
+                + expected_local_state.len()
+                + expected_navigation.len()
+                + expected_destructive_open.len(),
+            tools.len(),
+            "every tool must be categorized in exactly one annotation bucket"
+        );
+
+        for tool in tools {
+            let name = tool
+                .get("name")
+                .and_then(|v| v.as_str())
+                .expect("tool name");
+            let ann = tool
+                .get("annotations")
+                .and_then(|v| v.as_object())
+                .unwrap_or_else(|| panic!("tool '{}' missing annotations object", name));
+            let title = ann
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| panic!("tool '{}' missing annotations.title", name));
+            assert!(
+                !title.trim().is_empty(),
+                "tool '{}' annotations.title must be non-empty",
+                name
+            );
+            let read_only = ann
+                .get("readOnlyHint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| panic!("tool '{}' missing readOnlyHint", name));
+            let destructive = ann
+                .get("destructiveHint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| panic!("tool '{}' missing destructiveHint", name));
+            let idempotent = ann
+                .get("idempotentHint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| panic!("tool '{}' missing idempotentHint", name));
+            let open_world = ann
+                .get("openWorldHint")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| panic!("tool '{}' missing openWorldHint", name));
+
+            if expected_read_only.contains(&name) {
+                assert!(read_only, "{} must be readOnlyHint=true", name);
+                assert!(!destructive, "{} must be destructiveHint=false", name);
+                assert!(idempotent, "{} must be idempotentHint=true", name);
+                assert!(!open_world, "{} must be openWorldHint=false", name);
+            } else if expected_local_state.contains(&name) {
+                assert!(!read_only, "{} must be readOnlyHint=false", name);
+                assert!(!destructive, "{} must be destructiveHint=false", name);
+                assert!(!open_world, "{} must be openWorldHint=false", name);
+                let want_idem = name != "browser_tabs";
+                assert_eq!(idempotent, want_idem, "{} idempotentHint mismatch", name);
+            } else if expected_navigation.contains(&name) {
+                assert!(!read_only, "{} must be readOnlyHint=false", name);
+                assert!(!destructive, "{} must be destructiveHint=false", name);
+                assert!(!idempotent, "{} must be idempotentHint=false", name);
+                assert!(open_world, "{} must be openWorldHint=true", name);
+            } else if expected_destructive_open.contains(&name) {
+                assert!(!read_only, "{} must be readOnlyHint=false", name);
+                assert!(destructive, "{} must be destructiveHint=true", name);
+                assert!(!idempotent, "{} must be idempotentHint=false", name);
+                assert!(open_world, "{} must be openWorldHint=true", name);
+            } else {
+                panic!("uncategorized tool '{}'", name);
+            }
+        }
     }
 }

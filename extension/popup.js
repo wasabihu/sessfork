@@ -261,7 +261,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     footerTotals: document.getElementById("footerTotals"),
   };
 
-  const manifestVer = chrome.runtime.getManifest?.().version || "0.3.1";
+  const manifestVer = chrome.runtime.getManifest?.().version || "0.3.2";
   el.verTag.textContent = `v${manifestVer}`;
 
   const regCommand = chrome.runtime.id === DEFAULT_EXT_ID

@@ -1,18 +1,18 @@
 # Security Audit & Adversarial Verification Report
 
-> **Scope:** `sessfork` (Python CLI, Studio UI, SQLite/LevelDB extractor, state store) and `sessfork-mcp` (native Rust CDP MCP server & Chrome/Edge Native Messaging host, `v0.2.1+`).
+> **Scope:** `sessfork` (Python CLI, Studio UI, SQLite/LevelDB extractor, state store) and `sessfork-mcp` (native Rust CDP MCP server & Chrome/Edge Native Messaging host, `v0.3.2`).
 > **Verification Philosophy:** Every security claim below is backed by a **reproducible, zero-dependency adversarial verification script** ([`scripts/security_verify.py`](../scripts/security_verify.py)) plus unit test suites (`cargo test` + `unittest`) that anyone can rerun locally in seconds with zero external network calls and zero real user credentials.
 
 ## Quick Reproduction
 
 ```bash
-# 1. Run live black-box & white-box adversarial verification (14 checks / 48+ vectors, ~3s)
+# 1. Run live black-box & white-box adversarial verification (20 checks / 75+ vectors, ~8s)
 python3 scripts/security_verify.py
 
-# 2. Run Rust security & protocol unit tests (31 tests)
+# 2. Run Rust security & protocol unit tests (49 tests)
 cd rust/sessfork-mcp && cargo test --locked --all-targets
 
-# 3. Run Python security & state unit tests (42 tests)
+# 3. Run Python security & state unit tests (52 tests)
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
@@ -20,13 +20,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 ## Executive Summary
 
-Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **Python 3.14.7**, **`sessfork-mcp 0.2.1`** (`816.3 KiB` stripped binary), **`moli 1.1.27`**:
+Measured on **macOS (Apple Silicon `arm64`)**, **`sessfork-mcp 0.3.2`** (`~929 KiB` stripped binary, `19` tools with full MCP `annotations`), **`moli 1.1.27`**:
 
 | Suite | Result | Scope |
 | :--- | :---: | :--- |
-| Live Adversarial Verification (`scripts/security_verify.py`) | **14 / 14 PASS (0 FAIL)** | 8 trust boundaries, 48+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
-| Rust Unit & Security Tests (`cargo test --locked`) | **31 / 31 PASS** | SSRF `--cdp-url` allowlist, CDP pipe/WS framing, Native Messaging domain/cookie sanitization, screenshot/path confinement, isolated-world JS builder |
-| Python Unit & Security Tests (`unittest`) | **42 / 42 PASS** | Domain allowlist, symlink rejection, SQLite/LevelDB parsing, `0600`/`0700` file permissions, Studio UI CSRF/Host/Origin/CSP, CLI redaction |
+| Live Adversarial Verification (`scripts/security_verify.py`) | **20 / 20 PASS (0 FAIL)** | 10 trust boundaries (`D1..D10`), 75+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
+| Rust Unit & Security Tests (`cargo test --locked`) | **49 / 49 PASS** | SSRF `--cdp-url` allowlist, CDP pipe/WS framing, Native Messaging domain/cookie sanitization, screenshot/upload path confinement, isolated-world JS builder, MCP `annotations`, batch/iframe fail-closed validation |
+| Python Unit & Security Tests (`unittest`) | **52 / 52 PASS** | Domain allowlist, symlink rejection, SQLite/LevelDB parsing, `0600`/`0700` file permissions, Studio UI CSRF/Host/Origin/CSP, CLI redaction, GenericAgent SOP, XERJ ingest, live Rust MCP E2E |
 | Hard-Kill & Lifecycle Proofs (`scripts/bench_extended.py`) | **2 / 2 PASS** | `SIGKILL` leaves `0` orphan `moli` processes (`13.9 ms` pipe EOF exit); external `--cdp-url` Chrome stays alive with `0` leaked targets on both `browser_close` and stdin EOF |
 
 ---
@@ -64,7 +64,7 @@ Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **Python 3.14.7**, **`sess
 
 ## Live Adversarial Verification Matrix (`scripts/security_verify.py`)
 
-Every row below was executed directly against the compiled `sessfork-mcp 0.2.1` binary and Python `sessfork` modules:
+Every row below was executed directly against the compiled `sessfork-mcp 0.3.2` binary and Python `sessfork` modules:
 
 | Domain | Check | Vectors Tested | Status | Verified Result |
 | :--- | :--- | :---: | :---: | :--- |
@@ -78,10 +78,16 @@ Every row below was executed directly against the compiled `sessfork-mcp 0.2.1` 
 | **D5 · Native Host Filtering & Zero-Echo** | `drop_foreign_domain_cookies_and_origins_plus_zero_secret_echo` | Mixed `.example.com` + `.evil.com` + `evil.com/.example.com` cookies + foreign origin | **PASS** | Foreign/slash-injected cookies & origins dropped, `0o600` saved, `0` secret bytes in reply |
 | **D5 · Fail-Closed State Integrity** | `corrupt_state_json_fails_closed_without_wipe` | Truncated/corrupt `state.json` before `sync` | **PASS** | Rejected (`ok: false`), original file preserved intact |
 | **D5 · Native Host Symlink Guard** | `native_host_refuses_symlink_state_file` | Symlinked `~/.sessfork/state.json` | **PASS** | Rejected (`ok: false`), symlink target intact |
-| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `16` tools exposed, `0` credential-read tools |
+| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `19` tools exposed, `0` credential-read tools |
+| **D6 · MCP Tool Annotations** | `mcp_tool_annotations_complete_and_conservative` | All `19` tools checked for `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` | **PASS** | `19/19` annotated (`6` read-only, `7` destructive/open-world, `0` issues) |
 | **D6 · CLI Redaction** | `cli_status_json_strictly_redacts_all_secret_values` | Sentinel cookie + JWT in `state.json` via `--status --json` | **PASS** | Valid summary JSON, `0` sentinel bytes in stdout/stderr |
 | **D7 · Studio UI (`--ui`)** | `enforce_session_auth_csrf_dns_rebinding_origin_and_csp` | 6 attacks (unauth GET `/`, unauth `/api/status`, `Host: evil.com`, `Sec-Fetch-Site: cross-site`, missing CSRF token, forged `Origin`) + authed header check | **PASS** | All `6` attacks returned HTTP `403`; authed `200` enforces `DENY`, `nosniff`, `no-store`, `no-referrer`, `frame-ancestors 'none'` |
 | **D8 · Python Domain Allowlist** | `reject_blank_tlds_cctlds_and_shared_cloud_public_suffixes` | 9 (`""`, whitespace, `com`, `co.uk`, `github.io`, `appspot.com`, `vercel.app`, `amazonaws.com`, `https://github.com@evil.com`) | **PASS** | `9/9` rejected with `BrowserProfileError` |
+| **D9 · Cross-Origin Iframes** | `frame_url_redaction_and_cross_origin_isolation` | Query/fragment redaction, same-origin isolated eval, cross-origin default deny, TOCTOU mismatch, bound cross-origin eval, `data:` & sandbox opaque frame blocks | **PASS** | `0` leaked query secrets, `same=True`, default/TOCTOU/`data:`/sandbox all blocked |
+| **D9 · Native Trusted Click** | `trusted_click_is_trusted_and_rotated_quad_guard` | Rotated `15deg` `isTrusted`-checked button (`trusted=false` vs `trusted=true`) + disabled `NO_OP` guard | **PASS** | Untrusted ignored, `trusted=true` fires `TRUSTED_CLICK_OK`, disabled returns `WARNING: NO_OP` |
+| **D9 · Batch Zero-Echo & Fail-Fast** | `batch_zero_echo_and_navigation_fail_fast` | 4 unsafe precheck vectors + password input zero-echo + post-navigation abort (`STOPPED_NAVIGATED`) | **PASS** | `4/4` precheck rejected, `0` password echo, post-nav danger step aborted |
+| **D10 · Upload Default Deny & CLI Bounds** | `upload_disabled_by_default_and_cli_bounds` | Upload without `--upload-root` + 4 invalid `--max-upload-mb` (`0`, `-5`, `99999`, `abc`) + empty `--upload-root=` | **PASS** | Default disabled, `4/4` bad limits + empty root exited with code `2` |
+| **D10 · Upload Root Confinement** | `upload_root_confinement_symlink_secrets_size_and_positive_control` | 8 escape/secret vectors (outside existing/missing, `..`, symlink escape, nested `.sessfork`, `--output-dir`, `--storage-state`, directory) + >1 MiB file + valid upload/clear positive control | **PASS** | `8/8` denied with zero existence oracle, oversized blocked, valid file uploaded & cleared cleanly |
 
 ---
 
