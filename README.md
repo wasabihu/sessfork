@@ -26,6 +26,8 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
 > - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
+> ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
+>
 > ![sessfork v0.3.0 Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
 
 ---

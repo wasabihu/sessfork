@@ -26,6 +26,8 @@
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
 > - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
+> ![sessfork v0.3.2 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
+>
 > ![sessfork v0.3.0 Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
 
 ---
