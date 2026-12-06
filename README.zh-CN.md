@@ -434,6 +434,10 @@ python3 scripts/stress_test.py
 
 实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：100 域名全量提取 `26.6 ms`、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D13` `29/29` 对抗验证全绿）。
 
+## 上线前安全审计与商业支持
+
+如果你的 SaaS、多租户鉴权 / RLS 边界或 AI / MCP Agent 工具链需要上线前独立安全复核，我提供固定范围的 **48 小时纯文字异步安全审计**（免开会、脱敏 PoC 报告与可选可合入修复补丁）：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
+
 ## 开源协议
 
 [MIT](LICENSE)

@@ -438,6 +438,10 @@ python3 scripts/stress_test.py
 
 See [docs/benchmarks.md](docs/benchmarks.md) and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (100-domain extraction in `26.6 ms`, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `29/29 PASS` across `D1..D13`).
 
+## Security Audits & Commercial Support
+
+Need an independent pre-launch security review for your SaaS, multi-tenant auth/RLS boundaries, or AI/MCP agent stack? I offer fixed-scope **48-hour async written security audits** (zero calls, redacted PoCs, and optional merge-ready patches): [wasabihu.github.io/blog/audit](https://wasabihu.github.io/blog/audit/) · [All open-source & commercial work](https://wasabihu.github.io/blog/work/).
+
 ## License
 
 [MIT](LICENSE)
