@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-06
+
+Named isolated Profile Vaults with per-context proxy/emulation & preflight leak guards (`P0-1`), pure-Rust loopback CDP lifecycle REST API (`serve-api` + zero-dependency Python client, `P0-2`), 2-phase non-blocking human takeover (`browser_handoff`, `P0-3`), real desktop macOS Chrome headed takeover verification, and expanded `29/29` (`D1..D13`) adversarial security suite — with zero new Rust crates or Python dependencies (`~1.18 MiB` stripped Release binary).
+
+### Added
+- **Named Profile Vaults, Per-Context Proxy & Emulation Leak Guard (`rust/sessfork-mcp/src/{profile.rs, proxy.rs, browser.rs}`, `src/sessfork/{profiles.py, cli.py}`)**:
+  - Added `~/.sessfork/profiles/<name>/` (`0700`/`0600`, strict slug + pre-canonicalize symlink checks) supporting per-profile `domains`, `proxy` (`http`/`https`/`socks4`/`socks4a`/`socks5`/`socks5h`), `proxyBypassList`, `requireProxy`, optional `preflightUrl`/`expectedCountry` outlet guard (zero default telemetry), `timezone`, `locale`, `acceptLanguage`, `geolocation`, `engine`, and memory-only `ephemeral: true` mode.
+  - Added Python `sessfork profile {create,list,show,fork,refresh,clear,delete}` subcommands and top-level `--vault <name>` flag (preserving `-p`/`--profile` for source Chrome directories), plus Rust `--profile <NAME>`, `--profiles-dir`, and `--block-private-networks` flags.
+  - Blocked direct `proxyServer` / `proxy` / `proxyBypassList` parameters in `browser_tabs` to prevent prompt-injection proxy exfiltration; only local pre-registered `profile` names are accepted.
+- **Pure-Rust Loopback CDP Lifecycle REST API (`rust/sessfork-mcp/src/api_server.rs`, `src/sessfork/api_client.py`)**:
+  - Added `sessfork-mcp serve-api` (`127.0.0.1` only, `0600` 256-bit OS CSPRNG Bearer token with constant-time auth, strict `Host` + `Origin` + `Sec-Fetch-Site` guards, `16 KiB` header / `64 KiB` body caps, `409` single-owner profile lease lock, process-isolated Moli or `chrome-headless-shell` children, `/v1/sessions/{id}/touch` heartbeat, zero credential-read routes, and Unix `killpg` / Win32 Job Object orphan reaping).
+  - Added zero-dependency Python client `SessforkApiClient` and `open_profile_session()` context manager for Playwright / Puppeteer / Crawl4AI pipelines.
+- **2-Phase Non-Blocking Human Takeover (`browser_handoff`, `rust/sessfork-mcp/src/handoff.rs`, `browser.rs`, `mcp.rs`, `main.rs`)**:
+  - Registered MCP tool #20 `browser_handoff` (`destructiveHint: true`, `openWorldHint: true`; actions `start`, `status`, `complete`, `cancel`) plus `--headed-browser`, `--no-handoff`, and `--handoff-timeout-secs` (`60..=3600`, default `600s`).
+  - Launches an isolated `0700` `--user-data-dir` desktop Chromium window on `http(s)://` URLs with `2s` start cooldown and `MAX_ACTIVE_HANDOFFS=1`, pulls back only cookies & isolated-world `localStorage` matching `{start_host, end_host} ∪ allowDomains` (with optional domain-scoped `persist=true` atomic save and zero credential echo), and verified live on real macOS desktop Chrome (`--new-window`) as well as automated headless `D13.1..D13.3` tests.
+- **Expanded `29/29` Adversarial Security Suite (`scripts/security_verify.py`, `docs/security-report.md`)**:
+  - Added `D11` (proxy/leak guard & emulation), `D12` (profile vault & `serve-api` auth/isolation/zero-orphan), and `D13` (`browser_handoff` scheme guard, concurrency/cooldown, foreign-cookie drop, zero secret echo, cancel/EOF teardown) — `29/29 PASS`, `72/72` Rust tests, `64/64` Python tests.
+
 ## [0.3.2] - 2026-12-03
 
 Fail-closed local file upload (`browser_file_upload`), complete MCP tool `annotations` across all 19 tools, AI-native plugin distribution manifests, and expanded `20/20` adversarial security verification.

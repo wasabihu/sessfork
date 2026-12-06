@@ -1,6 +1,6 @@
 # sessfork-mcp — Native Rust CDP MCP Server (Moli & External Chromium/CEF)
 
-A **~929 KiB**, **zero-Node.js / zero-Tokio** native Rust CDP MCP server (plus built-in Chrome/Edge Native Messaging host) for [`lexmount/moli`](https://github.com/lexmount/moli) **and any local Chromium / `chrome-headless-shell` / CEF CDP browser via `--cdp-url`** — works **completely standalone on macOS, Linux, and Windows** (no Python, no Chrome required) or paired with [`sessfork`](../../README.md) / the [Companion Extension](../../extension/README.md) to fork live Chrome Cookies & LocalStorage into your background agent browser.
+A **~1.18 MiB**, **zero-Node.js / zero-Tokio** native Rust CDP MCP server (plus `serve-api` loopback CDP lifecycle REST server and built-in Chrome/Edge Native Messaging host) for [`lexmount/moli`](https://github.com/lexmount/moli) **and any local Chromium / `chrome-headless-shell` / CEF CDP browser via `--cdp-url`** — works **completely standalone on macOS, Linux, and Windows** (no Python, no Chrome required) or paired with [`sessfork`](../../README.md) / the [Companion Extension](../../extension/README.md) to fork live Chrome Cookies & LocalStorage into your background agent browser.
 
 On **macOS & Linux**, it talks directly to `moli serve --remote-debugging-pipe` over OS file descriptors 3 & 4 (NUL-framed JSON, zero TCP ports). On **Windows**, it launches `moli.exe serve --host 127.0.0.1 --port 0` (kernel-assigned port, zero TOCTOU) over a pure-std RFC 6455 loopback WebSocket (`34.2 ms` spawn, `0.086 ms/call` vs `23.2 ms` / `0.042 ms/call` on Unix pipe) guarded by a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and `CREATE_NO_WINDOW`. With **`--cdp-url http://127.0.0.1:<port>`**, it also attaches directly to any running loopback Chromium / CEF / stealth-browser CDP endpoint (disposing only its own created isolated contexts on close/EOF without shutting down the host browser) — replacing the `~298 MB` Node.js `@playwright/mcp` wrapper everywhere.
 
@@ -49,11 +49,11 @@ sessfork-mcp --cdp-url http://127.0.0.1:9222
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
 
-# Install prebuilt ~929 KiB sessfork-mcp via Homebrew (macOS & Linux)
+# Install prebuilt ~1.18 MiB sessfork-mcp via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --rust-mcp-only
 ```
 
 **Windows (PowerShell — 1 command, zero Python / zero Node.js; auto-installs `moli.exe`, registers fixed extension ID, wires AI clients):**
@@ -134,7 +134,7 @@ Want your Moli MCP agent to browse **authenticated** sites (GitHub, Linear, Noti
 
 ```bash
 # Install full sessfork + sessfork-mcp together, then enable Dual mode (Rust Moli primary + lazy 0 MB Chrome fallback)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --with-rust-mcp
 sessfork --engine dual
 sessfork github.com linear.app
 ```
@@ -148,19 +148,27 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 | `--moli <PATH>` | auto-detected | Explicit path to the `moli` / `moli.exe` binary (`SESSFORK_MOLI_PATH` also supported) |
 | `--cdp-url <URL>` | none | Attach directly to any running loopback CDP browser (`http://127.0.0.1:<port>`, `http://localhost:<port>`, or `ws://127.0.0.1:<port>/<path>`) — no Moli binary required; strict fail-closed loopback SSRF allowlist; disposes only created contexts on close/EOF without killing the host browser |
 | `--storage-state <PATH>` | none | Optional initial Playwright `storageState` JSON to hydrate on startup |
+| `--profile <NAME>` | `default` | Launch the default MCP context using a named Profile Vault (`~/.sessfork/profiles/<name>/`) with per-context proxy & emulation |
+| `--profiles-dir <PATH>` | `~/.sessfork/profiles` | Root directory for named Profile Vaults |
+| `--block-private-networks` | off | Forward `--block-private-networks --block-host-file-access` to managed Moli instances |
 | `--output-dir <PATH>` | `~/.sessfork/playwright-output` | Confined sandbox root for `browser_set_storage_state` hot-reload & screenshots |
 | `--upload-root <PATH>` | disabled (empty) | Repeatable allowlisted root directory for `browser_file_upload` (fail-closed by default; `.sessfork`, `--output-dir`, and `--storage-state` are always blocked) |
 | `--max-upload-mb <MB>` | `100` (`1..10240`) | Max single-file size in MiB permitted by `browser_file_upload` |
+| `--idle-timeout-secs <N>` | `300` (`0` disables) | Auto-close managed Moli after `N` idle seconds (`SESSFORK_MOLI_IDLE_TIMEOUT_SECS` also supported) |
+| `--headed-browser <PATH>` | auto-detected | Desktop Chrome/Chromium/Edge/Brave binary for `browser_handoff` |
+| `--no-handoff` | off (enabled) | Disable `browser_handoff` fail-closed in headless-only CI/server environments |
+| `--handoff-timeout-secs <N>` | `600` (`60..=3600`) | Handoff temporary window TTL in seconds |
 | `--layout` | off (DOM-first) | Enable Moli's on-demand layout engine (required for screenshots) |
 | `--compact` | off | Default snapshots to zero-layout distilled interactive+semantic view & active-modal scoping |
 | `--diff` | off | Default `click`/`type`/`press_key` to Action Receipts (`OK` / `WARNING: NO_OP`) + shift-invariant `+/-` diffs (cuts 8-step cumulative input tokens by **85.4%**) |
+| `serve-api [OPTIONS]` | — | Run loopback (`127.0.0.1`) HTTP/1.1 CDP lifecycle REST API (`--port`, `--engine moli\|chrome`, `--max-sessions`, `--idle-timeout-secs`, `--token-file`) |
 | `native-host` | auto-detected on Chrome launch | Run Chrome/Edge Native Messaging host (`com.wasabihu.sessfork`) for the [Companion Extension](../../extension/README.md) |
 | `register-host [--extension-id <ID>]` | fixed ID + `--browser all` | Register Native Messaging manifest in Chrome / Edge / Brave / Chromium (HKCU Registry on Windows, JSON manifest on macOS/Linux; defaults to official fixed extension ID `eipgnmlpcpmadpbignmifidnbjfmlphm`) |
 | `setup --mcp-file <PATH>` | `--name sessfork-moli` · `--format auto` | Atomically wire `sessfork-mcp` into an MCP JSON config (`mcpServers` or auto-detected OpenCode `opencode.json` `mcp` format, zero Python needed) |
 
 ## Small-Model Ergonomic Mode (`--compact --diff`, Zero Layout)
 
-Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 19 tools and zero-layout Moli speed while slashing LLM context overhead:
+Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 20 tools and zero-layout Moli speed while slashing LLM context overhead:
 
 - **Zero-layout observation distillation (`--compact`)**: Strips non-interactive boilerplate and deep YAML indentation straight from CDP `Accessibility.getFullAXTree` (never invokes `getBoundingClientRect` / layout), surfacing `[disabled]`/`[checked]`/`[selected]`/`[invalid]` states plus `heading`/`alert`/`status` callouts.
 - **Active modal scoping (`scopeModal`)**: When an active `alertdialog` or `aria-modal="true"` `dialog` opens, scopes the snapshot strictly to the modal subtree and suppresses obscured background controls.
@@ -183,7 +191,7 @@ Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, 
 
 ## Exposed Tools & Security Guarantees
 
-- **19 core tools**: `browser_navigate`, `browser_snapshot`, `browser_extract_markdown` (structure-first DOM-to-Markdown), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` sandboxes), `browser_set_storage_state`, `browser_click` (with optional `trusted=true`), `browser_type` (React/Vue compatible), `browser_press_key`, `browser_file_upload` (opt-in via `--upload-root`), `browser_frames`, `browser_batch`, `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for`, `browser_console_messages`, `browser_take_screenshot` (with `--layout`), and `browser_close`.
-- **Zero raw secret export tools**: Deliberately omits `browser_cookie_list`, `browser_cookie_get`, `browser_storage_state`, and `browser_localstorage_get` so raw session tokens are never echoed into LLM context.
+- **20 core tools** (`6` read-only closed-world, `6` navigation/local-state/lifecycle, `8` destructive/open-world — all carrying truthful MCP `annotations`): `browser_navigate`, `browser_snapshot`, `browser_extract_markdown` (structure-first DOM-to-Markdown), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` and `profile` vaults), `browser_set_storage_state`, `browser_click` (with optional `trusted=true`), `browser_type` (React/Vue compatible), `browser_press_key`, `browser_file_upload` (opt-in via `--upload-root`), `browser_frames`, `browser_batch`, `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for`, `browser_console_messages`, `browser_take_screenshot` (with `--layout`), `browser_handoff` (2-phase non-blocking human takeover via temporary `0700` desktop window with domain-scoped return), and `browser_close`.
+- **Zero raw secret export tools**: Deliberately omits `browser_cookie_list`, `browser_cookie_get`, `browser_storage_state`, and `browser_localstorage_get` (and `serve-api` exposes zero `/cookies` or `/state` routes) so raw session tokens are never echoed into LLM context or HTTP bodies.
 - **Strict `--output-dir` & `--upload-root` confinement**: Canonicalizes paths, rejects `..` traversal and escaping symlinks, disables `browser_file_upload` unless `--upload-root` is explicitly configured (with configurable `--max-upload-mb`, default `100` MiB), and unconditionally blocks uploading `--output-dir`, `--storage-state`, or any `.sessfork` directory.
-- **Zero orphan `moli` processes**: Uses OS pipe FD 3/4 (`--remote-debugging-pipe`); even if `sessfork-mcp` receives `SIGKILL`, the kernel closes FD 3 and `moli` terminates cleanly.
+- **Zero orphan child processes**: Uses OS pipe FD 3/4 (`--remote-debugging-pipe`), Unix `killpg` on process groups, and Win32 Job Objects on `serve-api` / `browser_handoff` children so parent exit (`browser_close` or `SIGKILL`/EOF) leaves `0` surviving processes.

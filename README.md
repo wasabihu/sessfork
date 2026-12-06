@@ -21,10 +21,12 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.3.2` · `sessfork-mcp` (~929 KiB zero-Tokio Rust MCP, 19 tools with MCP `annotations`) + `--compact --diff`:**
-> Cuts 8-step authenticated SaaS input tokens by **`-85.4%` (`174,114 -> 25,474 tk`, `6.83×` less)** with zero-layout AXTree distillation, active modal scoping, `WARNING: NO_OP` dead-click guards, fail-fast zero-echo **`browser_batch`**, origin-guarded **`browser_frames`**, opt-in **`browser_click(trusted=true)`**, fail-closed **`browser_file_upload`** (`--upload-root` + `--max-upload-mb`), and truthful MCP tool `annotations` (`6` read-only, `7` destructive/open-world; `20/20` adversarial security checks passing, zero global CSP stripping) — works on **both** `lexmount/moli` (**`66.6 MB` RAM, `-88.6%`, `160` parallel agents on 24 GB**) and any local Chrome via `--cdp-url` (**`56` parallel agents on 24 GB**).
+> **New in `v0.4.0` · Isolated Profile Vaults + Local `serve-api` + 2-Phase Human `browser_handoff` (`~1.18 MiB` pure Rust MCP, `20` tools, `29/29` security checks):**
+> - **Named Profile Vaults + Per-Context Proxy & Emulation (`P0-1`):** `sessfork profile create <name> --proxy ... --timezone ... --locale ...` + `sessfork <domain> --vault <name>` + `browser_tabs(action="new", profile="<name>")` with fail-closed TCP/optional-outlet leak guard, `--block-private-networks`, and memory-only `--ephemeral` vaults.
+> - **Pure-Rust Local CDP Lifecycle REST API (`P0-2`):** `sessfork-mcp serve-api` (`127.0.0.1`, `0600` 256-bit Bearer token, anti-DNS-rebinding, single-owner `409` lock, `0` secret-read endpoints) + zero-dep Python `open_profile_session()` (`3.1 MiB` server + `42.2 MiB` avg per isolated Moli process across 8 sessions, `0` orphans).
+> - **2-Phase Non-Blocking Human Takeover (`P0-3`):** `browser_handoff(action="start" -> manual login/2FA -> "complete")` pops an isolated `0700` `--user-data-dir` desktop browser window (leaving your main Chrome untouched) and merges only domain-scoped cookies & isolated-world `localStorage` back into headless Moli with zero credential echo (`--compact --diff` still saves **`-85.4%`** input tokens).
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
+> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
 > ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
 >
@@ -43,13 +45,13 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash
 ```
 
 Want to fork your first domains in the very same command? Pass them right after `--`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
@@ -196,11 +198,11 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 > **Why `--engine dual` is the sweet spot:** Pure Rust `sessfork-moli` delivers **`9.72×`–`10.78×` smaller RAM**, **`1.94×`–`14.8×` faster execution**, and **`1.7 MB` idle** with zero Node.js, while Chrome stays completely unloaded (`0 MB`) until a WebGL or strict anti-bot portal triggers fallback.
 
 ```bash
-# Install prebuilt ~929 KiB native Rust CDP MCP via Homebrew (macOS & Linux)
+# Install prebuilt ~1.18 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.88; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -213,12 +215,61 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
+## Isolated Profile Vaults, `serve-api` & Human Handoff (`v0.4.0`)
+
+Beyond zero-focus single-profile forking, `v0.4.0` lets teams run isolated regional/persona vaults, programmatic CDP pools, and temporary desktop verification windows:
+
+### 1. Named Profile Vaults + Per-Context Proxy & Preflight Leak Guard
+
+```bash
+# Create an isolated vault with proxy, timezone, locale & fail-closed preflight
+sessfork profile create us-qa \
+  --domains example.com,app.example.com \
+  --proxy socks5h://127.0.0.1:1080 \
+  --timezone America/New_York --locale en-US
+
+# Create a scratch memory-only vault (never writes state.json to disk)
+sessfork profile create scratch-jp --timezone Asia/Tokyo --locale ja-JP --ephemeral
+
+# Fork Chrome login state directly into a named vault (keeping -p for source Chrome profile)
+sessfork github.com linear.app --vault work -p "Profile 4"
+sessfork profile list
+```
+
+Inside MCP, switch tabs cleanly across isolated contexts via `browser_tabs(action="new", profile="us-qa")` (MCP parameters never accept raw proxy URLs directly, preventing prompt-injection proxy exfiltration), or pin a vault at launch with `sessfork-mcp --profile us-qa --block-private-networks`.
+
+### 2. Local CDP Lifecycle REST API (`serve-api` + Zero-Dep Python Client)
+
+Launch isolated Moli or headless Chromium processes on demand from Playwright, Puppeteer, or Crawl4AI (`127.0.0.1`, `0600` 256-bit Bearer token, strict `Host`/`Origin` anti-DNS-rebinding guards, single-owner `409` lease lock, and zero credential-export routes):
+
+```bash
+sessfork-mcp serve-api --max-sessions 16 --idle-timeout-secs 300
+```
+
+```python
+from sessfork.api_client import open_profile_session
+
+with open_profile_session("us-qa") as sess:
+    browser = playwright.chromium.connect_over_cdp(sess.cdp_ws_url)
+    # Exits cleanly via POST /v1/sessions/{id}/stop (optional save_state=True)
+```
+
+### 3. 2-Phase Non-Blocking Human Takeover (`browser_handoff`)
+
+When a headless tab hits 2FA, SSO approval, or a human check:
+1. Call `browser_handoff(action="start", reason="Complete 2FA")` — returns `< 2s` after opening an isolated `0700` `--user-data-dir` desktop window on the exact page URL (your main Chrome profile is never touched).
+2. Let the user complete verification, then call `browser_handoff(action="complete", handoffId="ho_...", persist=true)` — merges **only** cookies & `localStorage` belonging to `{start_host, end_host} ∪ allowDomains` back into headless Moli with zero secret echo, closes the temporary window, and wipes the temp directory. Pass `--no-handoff` on headless CI servers to disable cleanly.
+
+---
+
 ## Cheat Sheet
 
 | Goal | Command |
 | :--- | :--- |
 | One-time setup (MCP + Skill for all detected agents) | `sessfork --setup` |
 | Fork Cookies + LocalStorage for domains | `sessfork github.com linear.app` |
+| Create/list/fork into a named isolated Profile Vault | `sessfork profile create us-qa --timezone America/New_York` / `sessfork github.com --vault us-qa` |
+| Start local loopback CDP REST server (`serve-api`) | `sessfork-mcp serve-api --max-sessions 16` |
 | Fork LocalStorage JWT only (zero Keychain prompt) | `sessfork app.spa.io --no-cookies` |
 | Fork SQLite Cookies only | `sessfork github.com --no-local-storage` |
 | Choose source browser (`chrome`, `arc`, `brave`, `edge`, `canary`) | `sessfork x.com --browser arc` |
@@ -380,11 +431,12 @@ Need to silently capture authenticated Notion, Feishu, Confluence, or internal r
 # Unit & multi-process concurrency tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Reproducible 5-scenario local stress benchmark (SQLite WAL, 16-proc flock, live MCP hot-reload & 6x isolatedContext)
+# Reproducible 29/29 adversarial security verification (`D1..D13`) & 5-scenario stress test
+python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-See [docs/benchmarks.md](docs/benchmarks.md) for measured macOS ARM64 results (100-domain extraction in `26.6 ms`, `0%` lost updates under 16-process concurrency, `20/20` 50-origin MCP hot reloads, and `0` cross-context leaks across 6 isolated contexts).
+See [docs/benchmarks.md](docs/benchmarks.md) and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (100-domain extraction in `26.6 ms`, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `29/29 PASS` across `D1..D13`).
 
 ## License
 

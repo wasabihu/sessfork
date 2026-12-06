@@ -1,7 +1,7 @@
 # sessfork 后台静默浏览器接入 SOP — 零抢焦点、不删全局 CSP、省 85.4% Token
 
 > **定位**：`lsdefine/GenericAgent` 的互补后台浏览器技能（MIT 开源，不改动 GA 任何源码，通过 GA 的 `code_run` 直接调用，或配合 `GenericAgent-Harness` 挂载为 MCP 服务）。
-> **项目仓库**：https://github.com/wasabihu/sessfork（`v0.3.2`）
+> **项目仓库**：https://github.com/wasabihu/sessfork（`v0.4.0`）
 
 ---
 
@@ -14,18 +14,18 @@
 | 前台需要人工介入登录、复杂桌面交互、单次可视化操作 | **GA 自带 `TMWebdriver`** | 直连真实前台浏览器窗口，人工随时可接管 |
 | **后台定时巡检网页 / 你正在写代码不想被抢前台窗口焦点** | **`sessfork`（本 SOP）** | 仅按域名无锁分叉登录态进后台无头上下文，前台零打扰 |
 | **安全敏感环境（不想在主力 Chrome 安装全局剥离 CSP 的扩展）** | **`sessfork`（本 SOP）** | 不修改目标站点 CSP 响应头；MCP 工具面零原始 Cookie 导出接口 |
-| **多步 SaaS 表单 / 省 Token / 高并发后台采集（10–160 路）** | **`sessfork`（本 SOP）** | ~929 KiB 纯 Rust `sessfork-mcp` 零布局 `--compact --diff`（Token `-85.4%`）+ `browser_batch` 批处理 + Moli 仅 `66.6 MB` 峰值内存 |
+| **多步 SaaS 表单 / 省 Token / 高并发后台采集（10–160 路）** | **`sessfork`（本 SOP）** | ~1.18 MiB 纯 Rust `sessfork-mcp` 零布局 `--compact --diff`（Token `-85.4%`）+ `browser_batch` 批处理 + Moli 仅 `66.6 MB` 峰值内存 |
 
 ---
 
 ## 2. 一键安装（macOS / Linux / Windows）
 
 ```bash
-# macOS / Linux：安装 sessfork + ~929 KiB 预编译纯 Rust sessfork-mcp（SHA-256 校验，无需 Rust 工具链）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --with-rust-mcp
+# macOS / Linux：安装 sessfork + ~1.18 MiB 预编译纯 Rust sessfork-mcp（SHA-256 校验，无需 Rust 工具链）
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --with-rust-mcp
 
 # 仅需纯 Rust 无头浏览器 MCP（无登录态需求 / 免装 Python）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.3.2/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --rust-mcp-only
 
 # Windows PowerShell（自动装 Moli + 注册 MV3 伴侣扩展解决 Chrome v20 ABE）
 powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
@@ -99,11 +99,12 @@ python3 sessfork_mcp_client.py --cdp-url http://127.0.0.1:9222 --url https://exa
 }
 ```
 
-可用核心能力（`v0.3.2` 共 19 个工具，全部自带标准 MCP `annotations`，已通过 `20/20` 对抗安全测试 `scripts/security_verify.py`）：
+可用核心能力（`v0.4.0` 共 20 个工具，全部自带标准 MCP `annotations`，已通过 `29/29` 对抗安全测试 `scripts/security_verify.py`）：
 - **零布局蒸馏 & 差分**：`browser_navigate`、`browser_snapshot`、`browser_click`（支持 `trusted: true` 四点均值真鼠标点击）、`browser_type`（支持 `submit: true` 保留 SPA `preventDefault`）、`browser_press_key`、`browser_wait_for`、`browser_extract_markdown`；
 - **多步白名单批处理**：`browser_batch`（单轮最多 12 步，零密码明文回显，页面跳转立即 `STOPPED_NAVIGATED` 中止防误点）；
 - **安全跨域 `iframe`**：`browser_frames` + `browser_evaluate(frameId, expectedOrigin)`（同源默认隔离世界、跨域需显式双绑定校验、自动阻断 `data:` 与 sandboxed opaque origin）；
 - **默认关闭的白名单文件上传**：`browser_file_upload`（仅当显式传入 `--upload-root <DIR>` 时开启，支持 `--max-upload-mb` 限流并硬拦截 symlink 逃逸与 `.sessfork` / `--output-dir`）；
+- **命名 Profile Vault & 两阶段人工接管**：`browser_tabs(action="new", profile="<name>")`（支持 per-context 代理、时区/语言对齐、启动前防漏与 `ephemeral` 阅后即焚）+ `browser_handoff`（`start` -> 用户在独立 `0700` 临时窗口完成登录/2FA/验证 -> `complete` 域白名单回流，纯无头环境可通过 `--no-handoff` 禁用）；
 - **免重启热重载**：`browser_set_storage_state`（直接从磁盘加载，永不回显凭证原值）。
 
 ---

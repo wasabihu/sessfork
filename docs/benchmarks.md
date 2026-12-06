@@ -213,6 +213,19 @@ A background writer continuously hammers a WAL-mode Chromium `Cookies` database 
 | **6× `isolatedContext` Total Time** | `3,413.1 ms` | `778.6 ms` | **`230.4 ms`** | **`14.8×` faster** |
 | **6× `isolatedContext` Total RSS** | `1,218.9 MB` | `382.5 MB` | **`84.8 MB`** (`82.2` Moli + `2.6` Rust) | **`14.4×` smaller (`-93.0%`)** |
 
+### 5. `v0.4.0` Process-Isolated `serve-api` 8-Session Profile Pool & Binary Footprint
+
+Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **`sessfork-mcp 0.4.0`** (`1,233,328` bytes = `1.18 MiB` stripped release binary, `0` new external Rust crates), **`moli 1.1.29`**, 8 isolated named profiles with distinct `timezone`/`locale` emulation and seeded cookies connecting externally over returned `cdpWsUrl`:
+
+| Metric (`serve-api --max-sessions 16`, 8 Isolated `moli` Processes) | Measured Value | Notes |
+| :--- | :---: | :--- |
+| **Cold `serve-api` Ready Time** | **`8.7 ms`** | From spawn to structured `{"ready":true}` stderr signal (256-bit `0600` token generated) |
+| **Per-Session Start Latency (p50 / mean / max)** | **`43.8 ms` / `76.0 ms` / `222.1 ms`** | Spawns dedicated `moli` process, hydrates cookies, applies `Emulation.*` overrides |
+| **API Server Daemon RSS** | **`3.1 MiB`** | Pure `std::net` HTTP/1.1 + CSPRNG auth server |
+| **Total Stack RSS (Daemon + 8 Isolated `moli` Children)** | **`340.9 MiB`** (**`42.2 MiB` / session avg**) | Full OS-process isolation so Profile A external CDP cannot inspect Profile B |
+| **Cross-Session CDP & Timezone Verification** | **`8 / 8 PASS`** (`0` leaks) | Every session matched its exact cookie & JS `timeZone` |
+| **Orphan Processes After `SIGTERM`** | **`0`** | Guaranteed Unix `killpg` / Win32 Job Object teardown |
+
 ## Caveats & Scope
 
 - Local benchmarks measure against a loopback `127.0.0.1` server; real-world external sites add network RTT and site-specific JS execution time.

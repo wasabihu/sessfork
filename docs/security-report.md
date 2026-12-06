@@ -1,18 +1,18 @@
 # Security Audit & Adversarial Verification Report
 
-> **Scope:** `sessfork` (Python CLI, Studio UI, SQLite/LevelDB extractor, state store) and `sessfork-mcp` (native Rust CDP MCP server & Chrome/Edge Native Messaging host, `v0.3.2`).
+> **Scope:** `sessfork` (Python CLI, Studio UI, Profile Vault manager, loopback API client, SQLite/LevelDB extractor, state store) and `sessfork-mcp` (native Rust CDP MCP server, `serve-api` REST daemon, `browser_handoff` takeover engine, & Chrome/Edge Native Messaging host, `v0.4.0`).
 > **Verification Philosophy:** Every security claim below is backed by a **reproducible, zero-dependency adversarial verification script** ([`scripts/security_verify.py`](../scripts/security_verify.py)) plus unit test suites (`cargo test` + `unittest`) that anyone can rerun locally in seconds with zero external network calls and zero real user credentials.
 
 ## Quick Reproduction
 
 ```bash
-# 1. Run live black-box & white-box adversarial verification (20 checks / 75+ vectors, ~8s)
+# 1. Run live black-box & white-box adversarial verification (29 checks / 100+ vectors)
 python3 scripts/security_verify.py
 
-# 2. Run Rust security & protocol unit tests (49 tests)
+# 2. Run Rust security & protocol unit tests (72 tests)
 cd rust/sessfork-mcp && cargo test --locked --all-targets
 
-# 3. Run Python security & state unit tests (52 tests)
+# 3. Run Python security, profile & API client unit tests (64 tests)
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
@@ -20,14 +20,15 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 ## Executive Summary
 
-Measured on **macOS (Apple Silicon `arm64`)**, **`sessfork-mcp 0.3.2`** (`~929 KiB` stripped binary, `19` tools with full MCP `annotations`), **`moli 1.1.27`**:
+Measured on **macOS (Apple Silicon `arm64`)**, **`sessfork-mcp 0.4.0`** (`~1.18 MiB` stripped binary, `20` tools with full MCP `annotations`), **`moli 1.1.29`**:
 
 | Suite | Result | Scope |
 | :--- | :---: | :--- |
-| Live Adversarial Verification (`scripts/security_verify.py`) | **20 / 20 PASS (0 FAIL)** | 10 trust boundaries (`D1..D10`), 75+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
-| Rust Unit & Security Tests (`cargo test --locked`) | **49 / 49 PASS** | SSRF `--cdp-url` allowlist, CDP pipe/WS framing, Native Messaging domain/cookie sanitization, screenshot/upload path confinement, isolated-world JS builder, MCP `annotations`, batch/iframe fail-closed validation |
-| Python Unit & Security Tests (`unittest`) | **52 / 52 PASS** | Domain allowlist, symlink rejection, SQLite/LevelDB parsing, `0600`/`0700` file permissions, Studio UI CSRF/Host/Origin/CSP, CLI redaction, GenericAgent SOP, XERJ ingest, live Rust MCP E2E |
-| Hard-Kill & Lifecycle Proofs (`scripts/bench_extended.py`) | **2 / 2 PASS** | `SIGKILL` leaves `0` orphan `moli` processes (`13.9 ms` pipe EOF exit); external `--cdp-url` Chrome stays alive with `0` leaked targets on both `browser_close` and stdin EOF |
+| Live Adversarial Verification (`scripts/security_verify.py`) | **29 / 29 PASS (0 FAIL)** | 13 trust boundaries (`D1..D13`), 100+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
+| Rust Unit & Security Tests (`cargo test --locked --all-targets`) | **72 / 72 PASS** | SSRF `--cdp-url` allowlist, proxy/profile slug & symlink guards, `serve-api` auth/bounds, `handoff` scheme/timeout/public-suffix guards, CDP pipe/WS framing, MCP `annotations`, batch/iframe validation |
+| Python Unit & Security Tests (`unittest`) | **64 / 64 PASS** | Domain allowlist, profile vault & symlink rejection, loopback API client bounds, SQLite/LevelDB parsing, `0600`/`0700` file permissions, Studio UI CSRF/Host/Origin/CSP, CLI redaction, GenericAgent SOP, live Rust MCP E2E |
+| Real Desktop Chrome Handoff E2E (macOS `--new-window`) | **PASS** | Real `/Applications/Google Chrome.app` (`1.37 s` launch), `HttpOnly` cookie + `localStorage` return to headless Moli, `0` secret echo, `0o600` persistence, `0` orphans |
+| Hard-Kill & Lifecycle Proofs (`scripts/bench_extended.py`) | **2 / 2 PASS** | `SIGKILL` leaves `0` orphan `moli` processes; external `--cdp-url` Chrome stays alive with `0` leaked targets on both `browser_close` and stdin EOF |
 
 ---
 
@@ -64,7 +65,7 @@ Measured on **macOS (Apple Silicon `arm64`)**, **`sessfork-mcp 0.3.2`** (`~929 K
 
 ## Live Adversarial Verification Matrix (`scripts/security_verify.py`)
 
-Every row below was executed directly against the compiled `sessfork-mcp 0.3.2` binary and Python `sessfork` modules:
+Every row below was executed directly against the compiled `sessfork-mcp 0.4.0` binary and Python `sessfork` modules (`29/29 PASS`):
 
 | Domain | Check | Vectors Tested | Status | Verified Result |
 | :--- | :--- | :---: | :---: | :--- |
@@ -78,8 +79,8 @@ Every row below was executed directly against the compiled `sessfork-mcp 0.3.2` 
 | **D5 · Native Host Filtering & Zero-Echo** | `drop_foreign_domain_cookies_and_origins_plus_zero_secret_echo` | Mixed `.example.com` + `.evil.com` + `evil.com/.example.com` cookies + foreign origin | **PASS** | Foreign/slash-injected cookies & origins dropped, `0o600` saved, `0` secret bytes in reply |
 | **D5 · Fail-Closed State Integrity** | `corrupt_state_json_fails_closed_without_wipe` | Truncated/corrupt `state.json` before `sync` | **PASS** | Rejected (`ok: false`), original file preserved intact |
 | **D5 · Native Host Symlink Guard** | `native_host_refuses_symlink_state_file` | Symlinked `~/.sessfork/state.json` | **PASS** | Rejected (`ok: false`), symlink target intact |
-| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `19` tools exposed, `0` credential-read tools |
-| **D6 · MCP Tool Annotations** | `mcp_tool_annotations_complete_and_conservative` | All `19` tools checked for `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` | **PASS** | `19/19` annotated (`6` read-only, `7` destructive/open-world, `0` issues) |
+| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `20` tools exposed, `0` credential-read tools |
+| **D6 · MCP Tool Annotations** | `mcp_tool_annotations_complete_and_conservative` | All `20` tools checked for `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` | **PASS** | `20/20` annotated (`6` read-only, `8` destructive/open-world, `0` issues) |
 | **D6 · CLI Redaction** | `cli_status_json_strictly_redacts_all_secret_values` | Sentinel cookie + JWT in `state.json` via `--status --json` | **PASS** | Valid summary JSON, `0` sentinel bytes in stdout/stderr |
 | **D7 · Studio UI (`--ui`)** | `enforce_session_auth_csrf_dns_rebinding_origin_and_csp` | 6 attacks (unauth GET `/`, unauth `/api/status`, `Host: evil.com`, `Sec-Fetch-Site: cross-site`, missing CSRF token, forged `Origin`) + authed header check | **PASS** | All `6` attacks returned HTTP `403`; authed `200` enforces `DENY`, `nosniff`, `no-store`, `no-referrer`, `frame-ancestors 'none'` |
 | **D8 · Python Domain Allowlist** | `reject_blank_tlds_cctlds_and_shared_cloud_public_suffixes` | 9 (`""`, whitespace, `com`, `co.uk`, `github.io`, `appspot.com`, `vercel.app`, `amazonaws.com`, `https://github.com@evil.com`) | **PASS** | `9/9` rejected with `BrowserProfileError` |
@@ -88,6 +89,15 @@ Every row below was executed directly against the compiled `sessfork-mcp 0.3.2` 
 | **D9 · Batch Zero-Echo & Fail-Fast** | `batch_zero_echo_and_navigation_fail_fast` | 4 unsafe precheck vectors + password input zero-echo + post-navigation abort (`STOPPED_NAVIGATED`) | **PASS** | `4/4` precheck rejected, `0` password echo, post-nav danger step aborted |
 | **D10 · Upload Default Deny & CLI Bounds** | `upload_disabled_by_default_and_cli_bounds` | Upload without `--upload-root` + 4 invalid `--max-upload-mb` (`0`, `-5`, `99999`, `abc`) + empty `--upload-root=` | **PASS** | Default disabled, `4/4` bad limits + empty root exited with code `2` |
 | **D10 · Upload Root Confinement** | `upload_root_confinement_symlink_secrets_size_and_positive_control` | 8 escape/secret vectors (outside existing/missing, `..`, symlink escape, nested `.sessfork`, `--output-dir`, `--storage-state`, directory) + >1 MiB file + valid upload/clear positive control | **PASS** | `8/8` denied with zero existence oracle, oversized blocked, valid file uploaded & cleared cleanly |
+| **D11 · Proxy & Leak Guard** | `reject_invalid_proxy_schemes_and_mcp_proxy_exfiltration` | `ftp://`/bad schemes (`5` Py + Rust) & MCP `browser_tabs` direct `proxyServer`/`proxy`/`proxyBypassList` probes | **PASS** | `5/5` bad schemes rejected, `3/3` MCP direct-proxy exfiltration attempts blocked |
+| **D11 · Dead-Proxy & Redaction** | `dead_proxy_fail_closed_and_zero_credential_echo` | `user:pass` CLI `--status`, dead proxy TCP/preflight fail-closed, `expectedCountry` mismatch | **PASS** | `0` credential bytes in CLI/error replies, dead & mismatch blocked cleanly |
+| **D11 · Proxy Positive & Emulation** | `mock_proxy_positive_routing_and_emulation_alignment` | Direct `default` vs. proxied `us-qa` Moli contexts + JS `timeZone` / `navigator.language` | **PASS** | `PROXY_HIT` scoped to `us-qa`, `emul="America/New_York\|en-US"` |
+| **D12 · Profile Vault Foundation** | `profile_slug_traversal_symlink_and_ephemeral_isolation` | `5` invalid slugs (`../pwn`, `default`, `.hidden`, upper, space), symlinked `profile.json`/`state.json`, `0700`/`0600` perms, `ephemeral` zero-disk state | **PASS** | Traversal & symlinks rejected across Python & Rust, `ephemeral` wrote `0` files |
+| **D12 · `serve-api` HTTP Guards** | `serve_api_auth_rebinding_cors_limits_and_zero_secret_routes` | `0600` token check, `401` unauth/bad bearer, `403` bad `Host` / `Origin` / `Sec-Fetch-Site`, `413` >64 KiB body, `404` `/cookies` & `/state`, `0` secrets in `/v1/profiles` | **PASS** | Token mode `0o600`, `[401, 401, 403, 403, 403, 413, 404, 404]`, `0` leaked secrets |
+| **D12 · `serve-api` Lifecycle & Isolation** | `serve_api_lease_lock_process_isolation_proxy_and_zero_orphan` | Duplicate start (`409`), process-level WS isolation, proxy + `timeZone` + `locale` + `localStorage`, `ephemeral` `saveState=true` refusal, server SIGTERM orphan reap | **PASS** | `dup_409=True`, `iso=True` (`VAULT_A_LS_OK`), `ephemeral` refused (`400`), `3` children -> `0` orphans |
+| **D13 · Handoff Scheme, Lock & Cooldown** | `handoff_scheme_allowlist_concurrency_lock_and_cooldown` | Bad `--handoff-timeout-secs` (`0`/`59`/`3601`), `--no-handoff`, `about:blank`, duplicate concurrent `start`, `co.uk` `allowDomains`, `2s` cooldown | **PASS** | All invalid bounds, concurrent popups, public suffixes & cooldown bursts blocked cleanly |
+| **D13 · Handoff Domain Return & Zero-Echo** | `handoff_domain_scoped_return_and_zero_secret_echo` | Target cookie + foreign `.evil-foreign.example` cookie + `localStorage` under `complete(persist=True)` (plus query secret stripping) | **PASS** | `0` secret bytes in MCP replies, `droppedForeignCookies=1`, `HANDOFF_VERIFIED_OK`, `0o600` state saved, `0` orphans |
+| **D13 · Handoff Cancel & EOF Drop Cleanup** | `handoff_cancel_and_drop_zero_temp_dir_and_orphan_leak` | Active `cancel` + MCP stdin EOF `Drop` teardown | **PASS** | `0` leftover `ho_*` directories, `0` surviving Chromium processes |
 
 ---
 
@@ -115,6 +125,7 @@ In accordance with rigorous security reporting, **`Not tested ≠ clean`**. The 
 - **Same-origin `browser_evaluate` access (By Browser Design):** Calling `browser_evaluate` on an authenticated tab executes JavaScript inside that tab's origin. Browser-enforced `HttpOnly` cookies remain unreadable from JS, while `localStorage` and non-`HttpOnly` cookies are accessible to same-origin JS by web-platform design.
 - **Opt-in `--cache-key` (Off by Default):** Enabling `--cache-key` persists the derived cookie AES key in `~/.sessfork/keys.json` (`0600`), allowing any same-user process to decrypt Chrome cookies without triggering an OS Keychain prompt. Clear with `sessfork --purge-keys`.
 - **Legacy Node/TCP fallback (`--mcp-bridge moli` without Rust `sessfork-mcp`):** Binds an unauthenticated loopback TCP CDP port on `127.0.0.1`. On shared multi-user hosts, use native Rust `sessfork-mcp` with Unix anonymous pipe FD 3/4 (`--remote-debugging-pipe`).
+- **Authenticated proxies during `browser_handoff`:** To prevent proxy credentials (`user:pass`) from ever entering desktop Chromium OS argv or falling back silently to a direct connection, `browser_handoff` fails closed when the active profile configures an authenticated proxy URL.
 - **Single-use OAuth/OIDC refresh-token rotation:** Websites that invalidate a session immediately when two clients refresh the same refresh token concurrently can log out either foreground Chrome or the forked background session.
 - **Upstream browser engine vulnerabilities:** `sessfork` does not sandbox or patch Chromium, Moli, V8, or OS Keychain/DPAPI/ABE internals; engine security depends on keeping your installed Chromium/Moli binaries up to date.
 - **What has NOT been run:** No third-party commercial penetration test, no formal memory-safety fuzzing campaign (`cargo-fuzz`) against the pure-std RFC 6455 WebSocket parser, and no Linux multi-user SELinux/AppArmor confinement audit have been performed yet.
