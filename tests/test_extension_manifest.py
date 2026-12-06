@@ -33,6 +33,7 @@ class ExtensionManifestAndPackagingTests(unittest.TestCase):
         self.assertIn("activeTab", perms)
         self.assertIn("cookies", perms)
         self.assertIn("scripting", perms)
+        self.assertIn("storage", perms)
         self.assertIn("nativeMessaging", perms)
         self.assertNotIn("tabs", perms)
         self.assertNotIn("background", manifest)
@@ -93,6 +94,15 @@ assert.deepStrictEqual(
 assert.strictEqual(ctx.computeRegistrableDomain("sub.demo.co.uk"), "demo.co.uk");
 assert.strictEqual(ctx.hostMatchesDomain("app.github.com", "github.com"), true);
 assert.strictEqual(ctx.hostMatchesDomain("badgithub.com", "github.com"), false);
+
+// Cookie TTL clamping: never lengthens short cookies, clamps long & session cookies.
+const sessCookie = { name: "sid", value: "x", domain: "a.com", httpOnly: true, secure: true };
+assert.strictEqual(ctx.mapChromeCookie(sessCookie, 2000).expires, 2000);
+assert.strictEqual(ctx.mapChromeCookie(sessCookie, 0).expires, undefined);
+const longCookie = { ...sessCookie, expirationDate: 9000 };
+assert.strictEqual(ctx.mapChromeCookie(longCookie, 2000).expires, 2000);
+const shortCookie = { ...sessCookie, expirationDate: 500 };
+assert.strictEqual(ctx.mapChromeCookie(shortCookie, 2000).expires, 500);
 """
         subprocess.run([node, "-e", harness, str(popup_js)], check=True)
 
@@ -107,6 +117,7 @@ assert.strictEqual(ctx.hostMatchesDomain("badgithub.com", "github.com"), false);
                 names = zf.namelist()
                 self.assertEqual(names, sorted(names))
                 self.assertIn("manifest.json", names)
+                self.assertIn("idor_engine.js", names)
                 self.assertIn("popup.html", names)
                 self.assertIn("popup.js", names)
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
@@ -116,6 +127,7 @@ assert.strictEqual(ctx.hostMatchesDomain("badgithub.com", "github.com"), false);
                     manifest.get("optional_host_permissions"),
                     ["http://*/*", "https://*/*"],
                 )
+                self.assertIn("storage", manifest.get("permissions", []))
                 self.assertNotIn("tabs", manifest.get("permissions", []))
                 self.assertNotIn("background", manifest)
 

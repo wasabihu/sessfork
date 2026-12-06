@@ -168,9 +168,10 @@
       <div class="card">
         <h2>3. How Data Is Stored &amp; Transferred</h2>
         <ul>
-          <li>Selected session data is sent <strong>solely over local Chrome/Edge Native Messaging</strong> (<code>com.wasabihu.sessfork</code>) to the local <code>sessfork-mcp</code> binary installed by you on the same machine.</li>
+          <li><strong>Session Bridge Tab:</strong> Selected session data is sent <strong>solely over local Chrome/Edge Native Messaging</strong> (<code>com.wasabihu.sessfork</code>) to the local <code>sessfork-mcp</code> binary installed by you on the same machine, and optionally clamped to your chosen TTL (<code>15m / 1h / 4h</code>) for automatic local expiry.</li>
           <li>The local binary validates domain scope and writes a Playwright-compatible <code>storageState</code> snapshot to <code>~/.sessfork/state.json</code> (strict user-only permissions, <code>0600</code> on Unix) so your local headless AI agent can browse without stealing browser window focus.</li>
-          <li><strong>No remote transmission:</strong> Neither the extension nor <code>sessfork-mcp</code> uploads, logs, sells, or shares cookies, tokens, browsing history, or personal data with any remote server.</li>
+          <li><strong>Pure-Browser IDOR Check Tab (Optional, Zero CLI):</strong> When you explicitly click capture or replay, read-only <code>GET</code> requests run strictly against the active tab's <strong>same origin</strong> (zero cross-origin replays, zero third-party or author servers). Only salted SHA-256 record fingerprints and response metadata are held temporarily in RAM via <code>chrome.storage.session</code> (15-minute TTL, cleared automatically on expiry, Wipe click, or browser exit) — raw cookies, JWTs, emails, and response bodies are immediately discarded.</li>
+          <li><strong>No remote transmission:</strong> Neither the extension nor <code>sessfork-mcp</code> uploads, logs, sells, or shares cookies, tokens, browsing history, or personal data with any remote author or third-party server.</li>
         </ul>
       </div>
 
@@ -183,9 +184,10 @@
         <h2>5. Permissions Justification (Chrome Web Store, Edge Add-ons &amp; Local Unpacked)</h2>
         <ul>
           <li><code>cookies</code>: Read cookies (including <code>HttpOnly</code> session cookies) strictly for the domain explicitly triggered by the user.</li>
-          <li><code>activeTab</code> &amp; <code>scripting</code>: Read <code>window.localStorage</code> from the user-selected tab(s) when the user clicks sync (inline local function only, zero remote code).</li>
+          <li><code>activeTab</code> &amp; <code>scripting</code>: Read <code>window.localStorage</code> or run same-origin read-only <code>GET</code> comparisons inside the user-selected tab solely when the user clicks sync or IDOR Check (inline local function only, zero remote code).</li>
+          <li><code>storage</code>: Store ephemeral 15-minute salted SHA-256 baseline metadata strictly in memory (<code>chrome.storage.session</code>) for dual-identity IDOR comparisons, plus non-sensitive UI preferences/TTL timestamps in popup <code>localStorage</code>.</li>
           <li><code>nativeMessaging</code>: Send the user-selected snapshot directly to the user's local <code>com.wasabihu.sessfork</code> Rust Native Messaging host on the same computer.</li>
-          <li><code>optional_host_permissions</code> (<code>http://*/*</code> &amp; <code>https://*/*</code>): Zero upfront all-sites permission is requested on installation. The browser prompts for permission strictly per explicitly selected origin when the user clicks "Fork This Site" or "Fork Selected", allowing developers to work with arbitrary self-hosted portals, SaaS dashboards, and <code>http://localhost</code> dev servers under least privilege.</li>
+          <li><code>optional_host_permissions</code> (<code>http://*/*</code> &amp; <code>https://*/*</code>): Zero upfront all-sites permission is requested on installation. The browser prompts for permission strictly per explicitly selected origin when the user clicks "Fork This Site", "Fork Selected", or "Capture Identity A".</li>
         </ul>
       </div>
 
@@ -221,9 +223,10 @@
       <div class="card">
         <h2>3. 数据流向与本地存储</h2>
         <ul>
-          <li>您选中的登录态快照<strong>仅通过浏览器原生本机通信（Native Messaging，<code>com.wasabihu.sessfork</code>）</strong>发送给您本机安装的 <code>sessfork-mcp</code> 程序。</li>
+          <li><strong>会话桥接标签页：</strong>您选中的登录态快照<strong>仅通过浏览器原生本机通信（Native Messaging，<code>com.wasabihu.sessfork</code>）</strong>发送给您本机安装的 <code>sessfork-mcp</code> 程序，并支持按您设置的 TTL（15 分钟 / 1 小时 / 4 小时）自动到期清理。</li>
           <li>本机程序在严格校验域名白名单后，将数据原子写入本机 <code>~/.sessfork/state.json</code>（仅限当前用户可读），供您本机后台无头 AI Agent 浏览器使用。</li>
-          <li><strong>零外网传输</strong>：任何 Cookie、令牌或浏览记录均不会离开您的设备。</li>
+          <li><strong>纯浏览器只读越权快检（可选 · 免终端）：</strong>仅在您显式点击抓取或重放时，向当前标签页<strong>严格同源</strong>发起只读 <code>GET</code> 请求，绝不跨源重放、绝不访问开发者或任何第三方服务器；<code>chrome.storage.session</code> 仅在内存中暂存 15 分钟加盐 SHA-256 指纹与脱敏元信息，原始 Cookie、JWT、邮箱与响应体文本当场丢弃。</li>
+          <li><strong>零外网传输：</strong>任何 Cookie、令牌、响应报文或浏览记录均不会发送给作者或任何第三方服务器。</li>
         </ul>
       </div>
 
@@ -236,9 +239,10 @@
         <h2>5. 权限最小化说明（适用 Chrome 商店、Edge 商店及本地加载版）</h2>
         <ul>
           <li><code>cookies</code>：仅在您显式点击同步时读取您选中站点的 Cookie（含 <code>HttpOnly</code> 会话凭证）。</li>
-          <li><code>activeTab</code> 与 <code>scripting</code>：仅在您手动点击同步后于当前选中标签页内执行纯本地内联函数读取 <code>window.localStorage</code>，绝不加载或执行远程代码。</li>
+          <li><code>activeTab</code> 与 <code>scripting</code>：仅在您手动点击同步或越权快检后，于当前选中标签页内执行纯本地内联函数读取 <code>window.localStorage</code> 或执行同源只读 <code>GET</code> 对比，绝不加载或执行远程代码。</li>
+          <li><code>storage</code>：仅用于借助 <code>chrome.storage.session</code> 在内存中暂存 15 分钟有效期的脱敏指纹基线（关闭浏览器即销毁），以及在弹窗 <code>localStorage</code> 保存语言与 TTL 到期时间戳，不保存任何原始凭证。</li>
           <li><code>nativeMessaging</code>：仅用于将选中域名的数据通过本机原生通信发给同一台电脑上的 Rust <code>com.wasabihu.sessfork</code> 进程。</li>
-          <li><code>optional_host_permissions</code>（<code>http://*/*</code>、<code>https://*/*</code>）：<strong>安装时不索取全局网站访问权限</strong>，仅在您首次点击同步某站点时由浏览器按该站点弹窗征询一次授权，兼顾开发者自建系统 / <code>localhost</code> 与最小权限安全。</li>
+          <li><code>optional_host_permissions</code>（<code>http://*/*</code>、<code>https://*/*</code>）：<strong>安装时不索取全局网站访问权限</strong>，仅在您首次点击同步或抓取某站点时由浏览器按该站点弹窗征询一次授权。</li>
         </ul>
       </div>
 

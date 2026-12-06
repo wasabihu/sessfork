@@ -14,12 +14,12 @@ python3 scripts/package_cws_store.py
 
 | CWS Developer Dashboard Field | File Path | Specification |
 | :--- | :--- | :--- |
-| **Package** (ZIP upload) | `dist/cws-store/sessfork-cws-0.3.2.zip` | Deterministic MV3 ZIP (`"key"` stripped, `optional_host_permissions` only, no `tabs`, no `background`) |
+| **Package** (ZIP upload) | `dist/cws-store/sessfork-cws-0.4.1.zip` | Deterministic MV3 ZIP (`"key"` stripped, `optional_host_permissions` only, no `tabs`, no `background`) |
 | **Store Icon** (Required) | `dist/cws-store/icon-128x128.png` | `128 × 128` PNG |
 | **Small Promo Tile** | `dist/cws-store/tile-small-440x280.png` | `440 × 280` PNG (**24-bit RGB, zero alpha**) |
-| **Marquee Promo Tile** | `dist/cws-store/tile-large-1400x560.png` | `1400 × 560` PNG (**24-bit RGB, zero alpha**, `v0.3.2`) |
-| **Screenshot 1 (`en`)** | `dist/cws-store/screenshot-en-1280x800.png` | `1280 × 800` PNG (**24-bit RGB, zero alpha**, `v0.3.2`) |
-| **Screenshot 2 (`zh-CN`)** | `dist/cws-store/screenshot-zh-1280x800.png` | `1280 × 800` PNG (**24-bit RGB, zero alpha**, `v0.3.2`) |
+| **Marquee Promo Tile** | `dist/cws-store/tile-large-1400x560.png` | `1400 × 560` PNG (**24-bit RGB, zero alpha**, `v0.4.1`) |
+| **Screenshot 1 (`en`)** | `dist/cws-store/screenshot-en-1280x800.png` | `1280 × 800` PNG (**24-bit RGB, zero alpha**, `v0.4.1`) |
+| **Screenshot 2 (`zh-CN`)** | `dist/cws-store/screenshot-zh-1280x800.png` | `1280 × 800` PNG (**24-bit RGB, zero alpha**, `v0.4.1`) |
 
 ---
 
@@ -46,6 +46,8 @@ python3 scripts/package_cws_store.py
 
   Key Features:
   • Zero-focus-theft AI browsing: Keep working in your main Chrome window while your local AI coding agent (Antigravity, Claude Code, Cursor, Codex, or any MCP client) browses authenticated pages in an isolated background sandbox.
+  • Auto-expiring Session TTL (`15m / 1h / 4h`): Clamp synced session lifetimes locally so credentials automatically expire and clear instead of lingering on disk.
+  • Zero-CLI Read-Only IDOR Quick-Check: Built-in second tab lets founders test their own web apps immediately without installing any CLI — capture same-origin read-only GET endpoints as Identity A (salted SHA-256 fingerprints in RAM via `chrome.storage.session`, 15m TTL, zero raw PII saved), replay anonymously or as Identity B, and export a self-contained HTML report.
   • Windows Chrome v20 App-Bound Encryption ready: Reads cookies safely via Chrome's own APIs on Windows, macOS, and Linux — zero antivirus false positives and zero file lock conflicts.
   • Per-click explicit consent: Zero background service workers, zero timers, zero telemetry, zero remote servers.
   • Built-in session manager: Inspect per-domain cookie/key counts, include parent domain cookies when needed, remove individual domains in one click, or clear all cached local sessions safely.
@@ -103,7 +105,11 @@ Export cookies and localStorage strictly for the user-selected tab(s) upon expli
   ```
 - **`scripting`**:
   ```text
-  Required to run an inline, local-only script (zero remote code) inside the user-selected tab solely on explicit click, in order to read `window.localStorage` key/value pairs for SPA/JWT sessions and verify that the tab origin did not change before reading.
+  Required to run inline, local-only functions (zero remote code) inside the user-selected tab solely on explicit click, either to read `window.localStorage` for Session Bridge sync or to execute same-origin read-only GET requests during the user-triggered IDOR Check.
+  ```
+- **`storage`**:
+  ```text
+  Required solely for `chrome.storage.session` (in-memory only, wiped on browser close or 15m TTL) to temporarily hold salted SHA-256 response fingerprints during the dual-identity IDOR Check without saving raw PII or tokens to disk. Note: `storage` triggers zero install-time permission warnings.
   ```
 - **`nativeMessaging`**:
   ```text
@@ -138,10 +144,13 @@ Paste into **Notes for reviewers** (Test Instructions):
 This extension is a 100% local, MIT open-source developer companion for `sessfork-mcp` (https://github.com/wasabihu/sessfork). No user account, login, API key, or paid subscription is required to test this extension.
 
 How reviewers can verify behavior cleanly:
-1. Install the extension and open the popup on any http/https page (e.g., https://example.com):
-   - Notice zero broad host permissions are granted at install time (`optional_host_permissions` only).
-   - Without the local native binary installed, the popup cleanly shows "Setup needed", displays the one-time terminal registration command (`sessfork-mcp register-host --extension-id <id>`) with a Copy button, and provides an explanatory GitHub guide link. Zero errors or background network activity occur.
-2. Optional full end-to-end test with the open-source local native host:
+1. Pure-Browser Zero-CLI Flow (no terminal or native binary needed):
+   - Open any http/https page (e.g., https://example.com) and click the extension icon.
+   - Notice zero broad host permissions are granted at install time (`optional_host_permissions` only). The "Session Bridge" tab calmly shows "Setup needed", a one-time registration command, and a "Try Pure-Browser IDOR Check (No CLI)" button.
+   - Switch to the "IDOR Check" tab and click "1. Capture Identity A". Chrome prompts strictly for that single active site's origin permission.
+   - After allowing, the extension discovers/captures same-origin read-only GET endpoints and saves only salted SHA-256 fingerprints in RAM (`chrome.storage.session`, 15m TTL).
+   - Click "2a. Test Anonymous" to compare anonymous vs. baseline responses, then click "Download HTML Report" (offline self-contained HTML) or "Wipe RAM Snapshot" to clear immediately. Zero outbound traffic goes to any external/author server.
+2. Optional full Session Bridge end-to-end test with the open-source local native host:
    - Install `sessfork-mcp` from https://github.com/wasabihu/sessfork/releases (or `brew install wasabihu/tap/sessfork-mcp` on macOS/Linux).
    - Run: `sessfork-mcp register-host --extension-id <installed-chrome-extension-id>`
    - Re-open the popup on any http/https tab: the status badge turns green ("Connected").

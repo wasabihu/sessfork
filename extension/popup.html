@@ -56,7 +56,7 @@
     body {
       margin: 0;
       padding: 14px;
-      width: 364px;
+      width: 384px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
       font-size: 13px;
       line-height: 1.45;
@@ -403,6 +403,159 @@
     }
     .setup-link:hover { text-decoration: underline; }
 
+    /* Segmented 2-Tab Navigation */
+    .tablist {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 150ms var(--ease), color 150ms var(--ease);
+    }
+    .tab-btn[aria-selected="true"] {
+      background: var(--bg);
+      color: var(--fg);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+    }
+
+    /* Compact Session TTL Row & IDOR Controls */
+    .select-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 8px;
+      padding: 6px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .select-control {
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 7px;
+      font-size: 12px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+    }
+    .ttl-pill {
+      display: inline-block;
+      margin-left: 5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+    .paths-input {
+      width: 100%;
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      resize: vertical;
+      min-height: 54px;
+    }
+    .sev-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-bottom: 8px;
+    }
+    .sev-chip {
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .sev-chip.sev-critical { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+    .sev-chip.sev-high { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+    .sev-chip.sev-medium { background: var(--warn-soft); color: var(--warn); border-color: transparent; }
+    .sev-chip.sev-pass { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+    .sev-chip.sev-info { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+    .idor-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .idor-row {
+      padding: 7px 8px;
+      border-radius: var(--radius-sm);
+      background: var(--bg);
+      border: 1px solid var(--border);
+    }
+    .idor-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 3px;
+    }
+    .idor-path {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1;
+    }
+    .idor-meta {
+      font-size: 11px;
+      color: var(--subtle);
+      font-variant-numeric: tabular-nums;
+    }
+    .advisory-box {
+      margin-top: 8px;
+      padding: 7px 9px;
+      border-radius: var(--radius-sm);
+      background: var(--warn-soft);
+      color: var(--warn);
+      font-size: 11.5px;
+    }
+    .audit-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 8px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .audit-cta:hover { text-decoration: underline; }
+
     .footer {
       display: flex;
       align-items: center;
@@ -424,7 +577,7 @@
       padding: 8px 4px;
     }
 
-    button:focus-visible, input:focus-visible {
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
       outline: 2px solid var(--focus);
       outline-offset: 2px;
     }
@@ -452,6 +605,12 @@
     </div>
   </header>
 
+  <div class="tablist" role="tablist" aria-label="Workspace mode">
+    <button id="tabBridgeBtn" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panelBridge">Session Bridge</button>
+    <button id="tabIdorBtn" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panelIdor">IDOR Check</button>
+  </div>
+
+  <div id="panelBridge" role="tabpanel" aria-labelledby="tabBridgeBtn">
   <!-- Active Site Hero Card -->
   <section class="card" aria-label="Active site">
     <div class="card-hdr">
@@ -474,6 +633,16 @@
       <input id="rootDomainToggle" type="checkbox">
       <span id="rootDomainLabel">Also include parent domain</span>
     </label>
+
+    <div class="select-row">
+      <label id="lblTtl" for="ttlSelect">Auto-expire</label>
+      <select id="ttlSelect" class="select-control">
+        <option value="900">15 min</option>
+        <option value="3600" selected>1 hour</option>
+        <option value="14400">4 hours</option>
+        <option value="0">Manual</option>
+      </select>
+    </div>
 
     <div class="btn-row">
       <button id="syncBtn" class="btn btn-primary" type="button" disabled>
@@ -503,6 +672,9 @@
       <button id="copyCmdBtn" class="btn btn-secondary" style="flex:1" type="button">Copy Command</button>
       <button id="retryBtn" class="btn btn-primary" style="flex:0 0 auto" type="button">Retry</button>
     </div>
+    <div class="btn-row" style="margin-top:7px">
+      <button id="jumpIdorBtn" class="btn btn-secondary" style="flex:1; font-size:12px; padding:7px 10px" type="button">Try Pure-Browser IDOR Check (No CLI)</button>
+    </div>
     <a id="setupDocsLink" class="setup-link" href="https://github.com/wasabihu/sessfork" target="_blank" rel="noopener noreferrer">Install guide on GitHub →</a>
   </section>
 
@@ -530,6 +702,72 @@
     </div>
     <div id="sessionsList" class="session-list"></div>
   </section>
+  </div>
+
+  <!-- Layer 1 Pure-Browser Dual-Identity Read-Only IDOR Quick-Check Panel -->
+  <div id="panelIdor" role="tabpanel" aria-labelledby="tabIdorBtn" class="hidden">
+    <section class="card" aria-label="Read-only IDOR Quick-Check">
+      <div class="card-hdr">
+        <span id="lblIdorSite" class="section-label">Read-Only IDOR Quick-Check</span>
+        <span id="idorGuardPill" class="synced-chip">GET-Only · RAM 15m</span>
+      </div>
+      <div class="site-row">
+        <div class="site-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div class="site-meta">
+          <div id="idorDomainText" class="domain-title">—</div>
+          <div id="idorSubText" class="site-sub">Same-origin read-only GET diff · Zero raw PII stored</div>
+        </div>
+      </div>
+
+      <button id="idorCustomToggle" class="drawer-toggle" style="margin-top:10px" type="button" aria-expanded="false">
+        <span id="idorCustomLabel">Add specific GET endpoints (optional)</span>
+        <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polyline points="6 9 12 15 18 9"/>
+        </svg>
+      </button>
+      <div id="idorCustomBody" class="hidden">
+        <textarea id="idorCustomPaths" class="paths-input" placeholder="/api/invoices/123&#10;/api/org/export"></textarea>
+      </div>
+
+      <div class="btn-row">
+        <button id="idorCaptureBtn" class="btn btn-primary" type="button" disabled>1. Capture Identity A</button>
+      </div>
+      <div id="idorStatusMsg" class="feedback hidden" role="status" aria-live="polite"></div>
+    </section>
+
+    <section id="idorSnapshotCard" class="card hidden" aria-label="Captured baseline snapshot">
+      <div class="card-hdr">
+        <span id="lblIdorSnap" class="section-label">Identity A Snapshot</span>
+        <span id="idorTtlPill" class="ttl-pill">15m left</span>
+      </div>
+      <div id="idorSnapMeta" class="site-sub" style="margin-top:0"></div>
+      <div id="idorSwitchHint" class="site-sub" style="margin-top:6px"></div>
+      <div class="btn-row">
+        <button id="idorReplayAnonBtn" class="btn btn-secondary" style="flex:1; font-size:12px" type="button">2a. Test Anonymous</button>
+        <button id="idorReplayBBtn" class="btn btn-primary" style="flex:1; font-size:12px" type="button">2b. Replay Identity B</button>
+      </div>
+      <div class="btn-row" style="margin-top:6px">
+        <button id="idorWipeBtn" class="btn-danger-ghost" style="margin-left:auto" type="button">Wipe RAM Snapshot</button>
+      </div>
+    </section>
+
+    <section id="idorResultsCard" class="card hidden" aria-label="IDOR check results">
+      <div class="card-hdr">
+        <span id="lblIdorResults" class="section-label">Replay Diff Results</span>
+      </div>
+      <div id="idorSevBar" class="sev-bar"></div>
+      <div id="idorResultsList" class="idor-list"></div>
+      <div id="idorAdvisoryBox" class="advisory-box hidden"></div>
+      <div class="btn-row">
+        <button id="idorDownloadBtn" class="btn btn-secondary" style="flex:1" type="button">Download HTML Report</button>
+      </div>
+      <a id="idorAuditLink" class="audit-cta" href="https://wasabihu.github.io/blog/audit/" target="_blank" rel="noopener noreferrer">Need POST/webhook/RLS white-box audit? 48h Async Audit →</a>
+    </section>
+  </div>
 
   <footer class="footer">
     <span class="footer-shield">
@@ -541,6 +779,7 @@
     <span id="footerTotals" style="font-variant-numeric: tabular-nums;"></span>
   </footer>
 
+  <script src="idor_engine.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

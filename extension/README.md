@@ -39,7 +39,9 @@ An auditable, zero-dependency, bilingual (English / 简体中文) Chrome / Edge 
 
 ## Security Guarantee
 
-- **Least-Privilege Per-Site Authorization (`optional_host_permissions`)**: Zero upfront *"read and change all your data on all websites"* permission on install. Chrome / Edge prompts strictly per origin only when you explicitly click **Fork This Site** (or **Fork Selected**).
+- **Session TTL Auto-Purge (`15m / 1h / 4h`)**: Clamp synced cookie expiration locally and automatically clear expired domains from `~/.sessfork/state.json`.
+- **Zero-CLI Pure-Browser Read-Only IDOR Quick-Check**: Switch to the **IDOR Check** tab to capture same-origin read-only `GET` responses as Identity A (salted SHA-256 fingerprints in RAM only via `chrome.storage.session`, 15m TTL, zero raw PII stored), replay anonymously or as Identity B, and download a self-contained dark/light HTML report.
+- **Least-Privilege Per-Site Authorization (`optional_host_permissions`)**: Zero upfront *"read and change all your data on all websites"* permission on install. Chrome / Edge prompts strictly per origin only when you explicitly click **Fork This Site**, **Fork Selected**, or **Capture Identity A**.
 - **Zero background scripts or telemetry**: No `service_worker`, no timers, no outbound network requests. Code runs **only** while the popup is open and you click a button.
 - **Strict domain scoping**: The Rust `native-host` validates the target domain (rejecting overly broad public suffixes like `com.cn`, `co.uk`, `github.io`, `vercel.app`) and drops any cookie or origin outside the requested domain before writing `~/.sessfork/state.json`.
 - **Never echoes secrets**: Native host responses return only counts (`cookiesSynced`, `originsSynced`), never raw cookie or token values.

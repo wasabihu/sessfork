@@ -36,6 +36,7 @@ REQUIRED_EXT_FILES = (
     "icons/icon128.png",
     "icons/icon16.png",
     "icons/icon48.png",
+    "idor_engine.js",
     "popup.html",
     "popup.js",
 )
@@ -81,6 +82,7 @@ def build_cws_zip() -> tuple[pathlib.Path, str]:
             "https://*/*",
         ], f"Unexpected optional_host_permissions: {check.get('optional_host_permissions')}"
         perms = check.get("permissions", [])
+        assert "storage" in perms, "CWS ZIP must declare 'storage' permission for ephemeral session snapshots"
         assert "tabs" not in perms, "CWS ZIP must NOT declare 'tabs' permission"
         assert "background" not in check, "CWS ZIP must NOT declare background script"
         assert check["manifest_version"] == 3
@@ -342,11 +344,11 @@ h1 span{{color:#22c55e;display:block}}
       <div class="pill-tag">MIT Open Source · MV3 · v{ver}</div>
     </div>
     <h1>Fork Live Login Sessions.<span>Zero Window Focus Theft.</span></h1>
-    <p class="sub">Sync HttpOnly Cookies &amp; LocalStorage per explicitly selected site to your local Rust <code>sessfork-mcp</code> headless browser — 100% on-device, zero cloud, zero upfront host access.</p>
+    <p class="sub">Sync HttpOnly Cookies &amp; LocalStorage with auto-expiring TTL to local Rust <code>sessfork-mcp</code> — or run pure-browser read-only IDOR checks on your own sites with zero CLI setup.</p>
     <div class="feats">
       <div class="feat"><strong>Per-Site Optional Access</strong><span>Prompted only on click</span></div>
-      <div class="feat"><strong>100% Local Bridge</strong><span>Native Messaging only</span></div>
-      <div class="feat"><strong>EN / 简体中文</strong><span>Multi-Tab Batch Sync</span></div>
+      <div class="feat"><strong>Session TTL Auto-Purge</strong><span>15m / 1h / 4h local clamp</span></div>
+      <div class="feat"><strong>Read-Only IDOR Check</strong><span>0-CLI salted HTML report</span></div>
     </div>
   </div>
   <div class="card">
@@ -370,10 +372,10 @@ def _build_screenshot_html(icon_uri: str, version: str, lang: str) -> str:
         eyebrow = f"CHROME &amp; EDGE 伴生扩展 · v{ver}"
         h1_a = "一键同步当前登录态"
         h1_b = "后台浏览零抢焦点"
-        lead = "前台继续正常浏览和写代码，您手动选中的已登录站点（含 HttpOnly Cookie 与 LocalStorage）通过原生 Native Messaging 纯本地同步给本机 Rust sessfork-mcp。"
-        b1_t, b1_d = "按站点最小授权（optional_host_permissions）", "安装时不索取全部网站权限，仅在您手动点击同步时由浏览器弹窗确认当前站点。"
-        b2_t, b2_d = "完整支持 Windows v20 加密与 Mac/Linux", "通过 Chrome 原生扩展接口按需导出，零后台脚本、零杀软误报、零云端上传。"
-        b3_t, b3_d = "多标签页批量同步 + 一键清理会话", "内置已同步站点台账与计数面板，支持单站删除、父域名开关与二次确认全清。"
+        lead = "前台继续正常浏览和写代码，支持带过期 TTL 一键同步登录态给本机 Rust sessfork-mcp，并内置纯浏览器只读双身份越权（IDOR）快检。"
+        b1_t, b1_d = "按站点最小授权 + 自动过期 TTL", "安装零全局权限；支持 15m/1h/4h 自动清理本地会话，防止长期凭证滞留磁盘。"
+        b2_t, b2_d = "免终端：纯浏览器只读 GET 越权快检", "仅对同源只读 GET 做匿名/身份 B 加盐指纹对比，零原始 PII 留存并导出白/黑主题 HTML 报告。"
+        b3_t, b3_d = "原生支持 Windows v20 加密与 Mac/Linux", "通过浏览器官方接口按需导出与比对，零后台脚本、零杀软误报、零云端上传。"
         status_lbl = "已连接"
         active_lbl = "当前站点"
         synced_lbl = "已同步"
@@ -389,10 +391,10 @@ def _build_screenshot_html(icon_uri: str, version: str, lang: str) -> str:
         h1_a = "Fork Logged-In Sessions"
         h1_b = "to Local AI Agents."
         h1_c = "Zero Focus Theft."
-        lead = "Keep working in your main browser while Antigravity, Claude Code, or Cursor silently browses authenticated sites in the background via local Rust sessfork-mcp."
-        b1_t, b1_d = "Least-Privilege Optional Host Access", "Zero upfront all-sites permission on install; Chrome prompts per origin only when you click sync."
-        b2_t, b2_d = "HttpOnly Cookies + LocalStorage", "Native Chrome API support for Windows v20 App-Bound Encryption, macOS, and Linux."
-        b3_t, b3_d = "Multi-Tab Batch &amp; Session Manager", "Inspect synced domains, batch-fork selected tabs, or clear cached local sessions in one click."
+        lead = "Fork logged-in sessions with auto-expiring TTL to local Rust sessfork-mcp, or run zero-CLI pure-browser read-only IDOR checks on your apps."
+        b1_t, b1_d = "Least-Privilege Access + Session TTL", "Zero upfront all-sites access on install; clamp synced session lifetime to 15m / 1h / 4h with auto-purge."
+        b2_t, b2_d = "Zero-CLI Read-Only IDOR Quick-Check", "Compare Identity A vs. Anonymous or Identity B via same-origin GET salted fingerprints and export an HTML report."
+        b3_t, b3_d = "Windows v20 ABE, macOS &amp; Linux Ready", "Native Chrome APIs with zero background service workers, zero raw PII storage, and zero cloud uploads."
         status_lbl = "Connected"
         active_lbl = "ACTIVE SITE"
         synced_lbl = "Synced"

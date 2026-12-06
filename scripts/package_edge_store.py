@@ -134,6 +134,7 @@ def build_edge_zip() -> tuple[pathlib.Path, str]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     zip_path = OUT_DIR / f"sessfork-edge-store-{version}.zip"
     include_files = sorted([
+        "idor_engine.js",
         "popup.html",
         "popup.js",
         "icons/icon16.png",
@@ -163,6 +164,7 @@ def build_edge_zip() -> tuple[pathlib.Path, str]:
             "http://*/*",
             "https://*/*",
         ], f"Unexpected optional_host_permissions: {check.get('optional_host_permissions')}"
+        assert "storage" in check.get("permissions", []), "Edge Store ZIP must declare 'storage'"
         assert "tabs" not in check.get("permissions", []), "Edge Store ZIP must NOT declare 'tabs'"
         assert "background" not in check, "Edge Store ZIP must NOT declare background script"
         assert check["manifest_version"] == 3
