@@ -2,6 +2,19 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.2] - 2026-12-06
+
+Pre-release white-box security hardening, server-side TTL enforcement, and browser extension security updates on top of `v0.4.1`.
+
+### Added
+- **Pure-Browser Read-Only IDOR Quick-Check & Extension TTL Presets (`extension/{idor_engine.js, popup.js, popup.html}`, `4d5da74`)**: Added in-popup baseline capture + anonymous/cross-account GET replay diffing (`buildIdorHtmlReport` with `scrubSensitiveText` and `CSP`) alongside per-domain `15m`/`1h`/`4h` session expiration presets.
+
+### Security / Fixed
+- **Execution-Time Origin Locks & Fail-Closed Isolated World (`rust/sessfork-mcp/src/{browser.rs, storage.rs}`, `774bb94`)**: Added fail-closed `eval_in_isolated_world_strict` for hot-reload `localStorage` injection and live handoff extraction, embedded a runtime `location.origin.toLowerCase() !== __expected` guard inside `build_single_origin_local_storage_sync_script` (plus `:80`/`:443` stripping in `normalize_origin`), and enforced exact expected-origin verification inside `build_guarded_frame_eval_expression` for `browser_evaluate`.
+- **Server-Side Disk TTL Enforcement (`rust/sessfork-mcp/src/{native_host.rs, storage.rs}`, `src/sessfork/state.py`, `extension/popup.js`)**: Validated `ttlSecs` (`0..=604800`) on Native Host `sync`, clamped cookie `expires`, persisted `0600` TTL sidecars (`ttl.json` / `.sessfork-ttl.json`), filtered expired domains on every Rust/Python state read, and pruned expired entries on `status`/`clear`.
+- **Fail-Closed State & Key Cache Reads (`src/sessfork/{state.py, crypto.py, chrome.py, localstorage.py}`)**: Switched `load_storage_state` to `O_NOFOLLOW` + fail-closed `BrowserProfileError` on corrupt JSON (preventing silent multi-domain wipes on incremental sync/clear), enforced `O_NOFOLLOW` + UID + `0600` mode checks on `keys.json`, split `chrome.py` SQL column selection into static literal branches, bounded LevelDB `snappy_decompress` / WAL buffers at `16 MiB`, guarded `shared > len(prev_key)`, blocked `@` userinfo in LocalStorage origin keys, and aligned `localhost`/IP exact matching across Python and Rust.
+- **Process Cleanup, Upload Exclusions, IDOR Query Redaction & Windows Installer Pinning (`api_server.rs`, `handoff.rs`, `idor_engine.js`, `install.ps1`, `sessfork_mcp_client.py`)**: Tracked `reaped: bool` before `libc::killpg`, blocked public suffixes in `validated_handoff_end_host`, added `profiles_dir` & `active_default_storage_state` to `tool_file_upload` exclusions, extended `scrubSensitiveText` to sensitive URL query parameters/userinfo/modern token prefixes, pinned `install.ps1` to `v0.4.2` without unverified `ByPass` auto-execution of upstream Moli installers, and closed subprocess stdio pipes in `SessforkMcpClient.__exit__`.
+
 ## [0.4.1] - 2026-12-06
 
 Cross-platform Windows MSVC release-matrix fixes and pre-release security/lifecycle hardening on top of `v0.4.0`.

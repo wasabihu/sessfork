@@ -1,7 +1,7 @@
 # sessfork 后台静默浏览器接入 SOP — 零抢焦点、不删全局 CSP、省 85.4% Token
 
 > **定位**：`lsdefine/GenericAgent` 的互补后台浏览器技能（MIT 开源，不改动 GA 任何源码，通过 GA 的 `code_run` 直接调用，或配合 `GenericAgent-Harness` 挂载为 MCP 服务）。
-> **项目仓库**：https://github.com/wasabihu/sessfork（`v0.4.1`）
+> **项目仓库**：https://github.com/wasabihu/sessfork（`v0.4.2`）
 
 ---
 
@@ -22,10 +22,10 @@
 
 ```bash
 # macOS / Linux：安装 sessfork + ~1.18 MiB 预编译纯 Rust sessfork-mcp（SHA-256 校验，无需 Rust 工具链）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --with-rust-mcp
 
 # 仅需纯 Rust 无头浏览器 MCP（无登录态需求 / 免装 Python）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --rust-mcp-only
 
 # Windows PowerShell（自动装 Moli + 注册 MV3 伴侣扩展解决 Chrome v20 ABE）
 powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
@@ -99,7 +99,7 @@ python3 sessfork_mcp_client.py --cdp-url http://127.0.0.1:9222 --url https://exa
 }
 ```
 
-可用核心能力（`v0.4.1` 共 20 个工具，全部自带标准 MCP `annotations`，已通过 `29/29` 对抗安全测试 `scripts/security_verify.py`）：
+可用核心能力（`v0.4.2` 共 20 个工具，全部自带标准 MCP `annotations`，已通过 `29/29` 对抗安全测试 `scripts/security_verify.py`）：
 - **零布局蒸馏 & 差分**：`browser_navigate`、`browser_snapshot`、`browser_click`（支持 `trusted: true` 四点均值真鼠标点击）、`browser_type`（支持 `submit: true` 保留 SPA `preventDefault`）、`browser_press_key`、`browser_wait_for`、`browser_extract_markdown`；
 - **多步白名单批处理**：`browser_batch`（单轮最多 12 步，零密码明文回显，页面跳转立即 `STOPPED_NAVIGATED` 中止防误点）；
 - **安全跨域 `iframe`**：`browser_frames` + `browser_evaluate(frameId, expectedOrigin)`（同源默认隔离世界、跨域需显式双绑定校验、自动阻断 `data:` 与 sandboxed opaque origin）；

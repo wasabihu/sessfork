@@ -1,6 +1,6 @@
 {
   "name": "sessfork",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Fork live Chrome auth sessions into isolated headless browsers and drive pages via a 1.18 MiB zero-Tokio Rust CDP MCP server (-85.4% tokens, 29/29 security probes).",
   "author": {
     "name": "Wasabi",
