@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -14,6 +15,26 @@ from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlparse
 
 from sessfork.chrome import BrowserProfileError, real_user_home
+from sessfork.profiles import validate_profile_name
+
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _clean_profile_ref(name: str, *, allow_default: bool = False) -> str:
+    if not isinstance(name, str):
+        raise ValueError(f"Invalid profile name: {name!r}")
+    if allow_default and name.strip() == "default":
+        return "default"
+    try:
+        return validate_profile_name(name)
+    except BrowserProfileError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _clean_session_id(session_id: str) -> str:
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+        raise ValueError(f"Invalid session_id: {session_id!r}")
+    return session_id
 
 
 def _validate_loopback_base_url(raw: str) -> str:
@@ -133,14 +154,16 @@ class SessforkApiClient:
         return list(self._request("GET", "/v1/profiles").get("profiles") or [])
 
     def get_profile(self, name: str) -> Dict[str, Any]:
-        return dict(self._request("GET", f"/v1/profiles/{name}").get("profile") or {})
+        clean = _clean_profile_ref(name, allow_default=False)
+        return dict(self._request("GET", f"/v1/profiles/{clean}").get("profile") or {})
 
     def create_profile(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         return dict(self._request("POST", "/v1/profiles", spec).get("profile") or {})
 
     def delete_profile(self, name: str, *, force: bool = False) -> bool:
+        clean = _clean_profile_ref(name, allow_default=False)
         suffix = "?force=true" if force else ""
-        return bool(self._request("DELETE", f"/v1/profiles/{name}{suffix}").get("ok"))
+        return bool(self._request("DELETE", f"/v1/profiles/{clean}{suffix}").get("ok"))
 
     def list_sessions(self) -> List[Dict[str, Any]]:
         return list(self._request("GET", "/v1/sessions").get("sessions") or [])
@@ -153,12 +176,13 @@ class SessforkApiClient:
         layout: bool = False,
         block_private_networks: Optional[bool] = None,
     ) -> SessforkApiSession:
+        clean = _clean_profile_ref(name, allow_default=True)
         payload: Dict[str, Any] = {"layout": bool(layout)}
         if engine is not None:
             payload["engine"] = engine
         if block_private_networks is not None:
             payload["blockPrivateNetworks"] = bool(block_private_networks)
-        res = self._request("POST", f"/v1/profiles/{name}/start", payload)
+        res = self._request("POST", f"/v1/profiles/{clean}/start", payload)
         return SessforkApiSession(
             session_id=str(res["sessionId"]),
             profile=str(res["profile"]),
@@ -174,10 +198,12 @@ class SessforkApiClient:
         )
 
     def stop_session(self, session_id: str, *, save_state: bool = False) -> Dict[str, Any]:
-        return self._request("POST", f"/v1/sessions/{session_id}/stop", {"saveState": bool(save_state)})
+        clean_sid = _clean_session_id(session_id)
+        return self._request("POST", f"/v1/sessions/{clean_sid}/stop", {"saveState": bool(save_state)})
 
     def touch_session(self, session_id: str) -> Dict[str, Any]:
-        return self._request("POST", f"/v1/sessions/{session_id}/touch", {})
+        clean_sid = _clean_session_id(session_id)
+        return self._request("POST", f"/v1/sessions/{clean_sid}/touch", {})
 
     @contextlib.contextmanager
     def open_session(

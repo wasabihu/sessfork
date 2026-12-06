@@ -3625,13 +3625,60 @@ impl BrowserManager {
                     .filter(|c| start_allowed.iter().any(|d| host_matches_domain(&c.domain, d)))
                     .collect();
 
-                let scoped_origins: Vec<OriginState> = cached_origins
+                let mut scoped_origins: Vec<OriginState> = cached_origins
                     .into_iter()
                     .filter(|o| {
                         origin_host(&o.origin)
                             .is_some_and(|h| start_allowed.iter().any(|d| host_matches_domain(&h, d)))
                     })
                     .collect();
+
+                // Also carry live runtime `window.localStorage` (e.g. OAuth PKCE verifiers or
+                // nonces written dynamically before hitting 2FA/SSO) into the handoff window.
+                if let Ok(eval_res) = self.eval_in_isolated_world(
+                    &sid,
+                    &top_frame.frame_id,
+                    "(() => { try { return JSON.stringify(Object.entries(window.localStorage || {})); } catch (_) { return '[]'; } })()",
+                ) {
+                    if let Some(raw_entries) =
+                        eval_res.pointer("/result/value").and_then(|v| v.as_str())
+                    {
+                        if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(raw_entries)
+                        {
+                            let live_origin = crate::storage::normalize_origin(&start_url);
+                            if !pairs.is_empty() && !live_origin.is_empty() {
+                                let live_items: Vec<crate::storage::LocalStorageItem> = pairs
+                                    .into_iter()
+                                    .take(512)
+                                    .map(|(name, value)| crate::storage::LocalStorageItem {
+                                        name,
+                                        value,
+                                    })
+                                    .collect();
+                                if let Some(existing) = scoped_origins.iter_mut().find(|o| {
+                                    crate::storage::normalize_origin(&o.origin) == live_origin
+                                }) {
+                                    for item in live_items {
+                                        if let Some(slot) = existing
+                                            .local_storage
+                                            .iter_mut()
+                                            .find(|x| x.name == item.name)
+                                        {
+                                            slot.value = item.value;
+                                        } else {
+                                            existing.local_storage.push(item);
+                                        }
+                                    }
+                                } else {
+                                    scoped_origins.push(OriginState {
+                                        origin: live_origin,
+                                        local_storage: live_items,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let scoped_initial = StorageState {
                     cookies: scoped_cookies,

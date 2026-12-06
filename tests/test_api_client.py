@@ -80,6 +80,23 @@ class ApiClientTests(unittest.TestCase):
                             pass
                     self.assertEqual(ctx.exception.status, 409)
 
+    def test_rejects_path_or_query_injection_before_request(self) -> None:
+        client = SessforkApiClient("http://127.0.0.1:9003", token="sfk_dummy")
+        with mock.patch.object(client, "_request", side_effect=AssertionError("must not send HTTP")):
+            for bad_prof in ("../sessions", "vault?force=true", "vault#frag", "default"):
+                with self.assertRaises(ValueError):
+                    client.get_profile(bad_prof)
+                with self.assertRaises(ValueError):
+                    client.delete_profile(bad_prof)
+            for bad_start in ("../sessions", "vault?x=1", "BadUpper"):
+                with self.assertRaises(ValueError):
+                    client.start_profile(bad_start)
+            for bad_sid in ("s_bad/../../health", "s_1?force=true", ""):
+                with self.assertRaises(ValueError):
+                    client.stop_session(bad_sid)
+                with self.assertRaises(ValueError):
+                    client.touch_session(bad_sid)
+
 
 if __name__ == "__main__":
     unittest.main()

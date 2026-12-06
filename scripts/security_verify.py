@@ -2278,7 +2278,13 @@ def verify_d13_human_handoff_isolation(
                 )
 
                 # D13.2: Domain-scoped return (cookies + localStorage + persist=True) & zero secret echo
+                # Also verify live headless window.localStorage (e.g. PKCE verifier) carries into handoff window.
                 time.sleep(2.1)
+                res_pkce_set = client.call_tool(
+                    "browser_evaluate",
+                    {"function": "() => { localStorage.setItem('pkce_verifier', 'pkce_live_789'); return 'PKCE_SET'; }"},
+                )
+                assert not res_pkce_set.get("result", {}).get("isError"), f"pkce set failed: {res_pkce_set}"
                 res_s2 = client.call_tool("browser_handoff", {"action": "start"})
                 txt_s2 = _extract_mcp_text(res_s2)
                 ho2 = _parse_handoff_id(txt_s2)
@@ -2287,6 +2293,7 @@ def verify_d13_human_handoff_isolation(
                 ws_url2, page_tid2 = _wait_for_handoff_ws(handoff_dir2)
                 ho2_pids = [p for p in _find_child_pids(client.proc.pid) if p not in base_children]
 
+                pkce_carried = False
                 with _raw_cdp_ws_session(ws_url2) as call:
                     call(
                         "Storage.setCookies",
@@ -2311,6 +2318,16 @@ def verify_d13_human_handoff_isolation(
                     sid2 = str(att["result"]["sessionId"])
                     call("Page.enable", {}, sid2)
                     call("Runtime.enable", {}, sid2)
+                    for _ in range(40):
+                        ev_pk = call(
+                            "Runtime.evaluate",
+                            {"expression": "localStorage.getItem('pkce_verifier') || ''", "returnByValue": True},
+                            sid2,
+                        )
+                        if str(ev_pk.get("result", {}).get("result", {}).get("value", "")) == "pkce_live_789":
+                            pkce_carried = True
+                            break
+                        time.sleep(0.05)
                     call("Page.navigate", {"url": f"http://127.0.0.1:{srv_port}/handoff-step"}, sid2)
                     for _ in range(40):
                         ev = call(
@@ -2348,6 +2365,7 @@ def verify_d13_human_handoff_isolation(
                         "HANDOFF_TARGET_LS_SECRET",
                         "FOREIGN_COOKIE_MUST_DROP",
                         "DONT_ECHO_QUERY",
+                        "pkce_live_789",
                     )
                 )
                 time.sleep(0.15)
@@ -2360,6 +2378,7 @@ def verify_d13_human_handoff_isolation(
                     st_mode_ok
                     and "HANDOFF_TARGET_COOKIE_SECRET" in st_raw
                     and "HANDOFF_TARGET_LS_SECRET" in st_raw
+                    and "pkce_live_789" in st_raw
                     and "FOREIGN_COOKIE_MUST_DROP" not in st_raw
                 )
 
@@ -2367,6 +2386,7 @@ def verify_d13_human_handoff_isolation(
                     domain,
                     "handoff_domain_scoped_return_and_zero_secret_echo",
                     not res_comp.get("result", {}).get("isError")
+                    and pkce_carried
                     and "windowOpen=true" in txt_st2
                     and "droppedForeignCookies=1" in txt_comp
                     and "HANDOFF_VERIFIED_OK" in txt_comp
@@ -2374,7 +2394,7 @@ def verify_d13_human_handoff_isolation(
                     and persisted_scoped_ok
                     and dir2_gone
                     and pids2_dead,
-                    f"zero_echo={zero_secret_echo}, verified={'HANDOFF_VERIFIED_OK' in txt_comp}, "
+                    f"pkce_carried={pkce_carried}, zero_echo={zero_secret_echo}, verified={'HANDOFF_VERIFIED_OK' in txt_comp}, "
                     f"dropped_foreign={'droppedForeignCookies=1' in txt_comp}, persist_ok={persisted_scoped_ok}, "
                     f"dir_gone={dir2_gone}, pids_dead={pids2_dead}",
                 )

@@ -238,6 +238,22 @@ class ProfileVaultTests(unittest.TestCase):
             with self.assertRaises(BrowserProfileError):
                 profile_state_path("badstate", profiles_dir)
 
+    def test_load_profile_rejects_tampered_domains_schema_engine_encryption(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_tamper_") as tmp:
+            profiles_dir = Path(tmp) / "profiles"
+            cases = (
+                ("bad-dom", '{"schemaVersion":1,"name":"bad-dom","domains":["com"]}'),
+                ("bad-ver", '{"schemaVersion":2,"name":"bad-ver","domains":["example.com"]}'),
+                ("bad-enc", '{"schemaVersion":1,"name":"bad-enc","encryption":"aes"}'),
+                ("bad-eng", '{"schemaVersion":1,"name":"bad-eng","engine":"webkit"}'),
+            )
+            for pname, body in cases:
+                pdir = profiles_dir / pname
+                pdir.mkdir(parents=True, exist_ok=True)
+                (pdir / "profile.json").write_text(body, encoding="utf-8")
+                with self.assertRaises(BrowserProfileError, msg=f"must reject {pname}"):
+                    load_profile(pname, profiles_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

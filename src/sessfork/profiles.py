@@ -287,6 +287,38 @@ def load_profile(name: str, profiles_dir: Optional[Path] = None) -> Dict[str, An
         raise BrowserProfileError(f"Profile '{slug}' contains invalid profile.json") from exc
     if not isinstance(data, dict) or data.get("name") != slug:
         raise BrowserProfileError(f"Profile '{slug}' metadata mismatch in profile.json")
+    schema_ver = data.get("schemaVersion", PROFILE_SCHEMA_VERSION)
+    if isinstance(schema_ver, bool) or schema_ver != PROFILE_SCHEMA_VERSION:
+        raise BrowserProfileError(
+            f"Profile '{slug}' uses unsupported schemaVersion {schema_ver!r} (expected {PROFILE_SCHEMA_VERSION})"
+        )
+    enc = data.get("encryption", "none")
+    if enc != "none":
+        raise BrowserProfileError(f"Profile '{slug}' uses unsupported encryption mode {enc!r}")
+    if data.get("engine") is not None:
+        raw_eng = data["engine"]
+        if not isinstance(raw_eng, str):
+            raise BrowserProfileError(f"Profile '{slug}' engine must be a string")
+        norm_eng = raw_eng.strip().lower()
+        if not norm_eng:
+            data["engine"] = None
+        elif norm_eng not in VALID_PROFILE_ENGINES:
+            raise BrowserProfileError(
+                f"Profile '{slug}' has invalid engine {raw_eng!r} (expected 'moli' or 'chrome')"
+            )
+        else:
+            data["engine"] = norm_eng
+    raw_domains = data.get("domains", [])
+    if not isinstance(raw_domains, list) or not all(isinstance(d, str) for d in raw_domains):
+        raise BrowserProfileError(f"Profile '{slug}' domains must be a list of strings")
+    if len(raw_domains) > 64:
+        raise BrowserProfileError(f"Profile '{slug}' defines too many domains (max 64)")
+    clean_domains: List[str] = []
+    for raw_dom in raw_domains:
+        dom = normalize_domain_filter(raw_dom)
+        if dom not in clean_domains:
+            clean_domains.append(dom)
+    data["domains"] = clean_domains
     if data.get("proxy"):
         validate_proxy_url(str(data["proxy"]))
     if data.get("proxyBypassList"):

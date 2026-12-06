@@ -271,6 +271,7 @@ pub struct ActiveHandoff {
     pub cdp_session_id: String,
     pub temp_dir: PathBuf,
     pub child: Child,
+    terminated: bool,
     #[cfg(windows)]
     _job: Option<Win32JobGuard>,
     pub expires_at: Instant,
@@ -319,6 +320,10 @@ impl ActiveHandoff {
     }
 
     pub fn cleanup(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
         drop(self.cdp.take());
         #[cfg(unix)]
         {
@@ -608,6 +613,7 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         cdp_session_id,
         temp_dir,
         child,
+        terminated: false,
         #[cfg(windows)]
         _job,
         expires_at: now + req.timeout,

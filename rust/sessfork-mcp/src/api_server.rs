@@ -153,6 +153,7 @@ struct ManagedApiSession {
     hot_reload_mirror: Option<PathBuf>,
     temp_user_data_dir: Option<PathBuf>,
     child: Child,
+    terminated: bool,
     #[cfg(windows)]
     _job: Option<Win32JobGuard>,
     started_epoch_secs: u64,
@@ -162,6 +163,10 @@ struct ManagedApiSession {
 
 impl ManagedApiSession {
     fn terminate_and_cleanup(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
         drop(self.cdp.take());
         #[cfg(unix)]
         {
@@ -1598,6 +1603,7 @@ fn start_profile_session(
         hot_reload_mirror,
         temp_user_data_dir,
         child,
+        terminated: false,
         #[cfg(windows)]
         _job: job,
         started_epoch_secs: epoch_now_secs(),

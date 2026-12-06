@@ -271,6 +271,12 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
     let mut cfg: ProfileConfig = serde_json::from_str(&raw_json)
         .map_err(|_| format!("Profile '{}' contains invalid profile.json", name))?;
 
+    if cfg.schema_version != PROFILE_SCHEMA_VERSION {
+        return Err(format!(
+            "Profile '{}' uses unsupported schemaVersion {} (expected {})",
+            name, cfg.schema_version, PROFILE_SCHEMA_VERSION
+        ));
+    }
     if cfg.name != name {
         return Err(format!(
             "Profile '{}' metadata mismatch (profile.json declares '{}')",
@@ -282,6 +288,34 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
             "Profile '{}' uses unsupported encryption mode '{}'",
             name, cfg.encryption
         ));
+    }
+    if let Some(raw_eng) = cfg.engine.take() {
+        let eng = raw_eng.trim().to_ascii_lowercase();
+        if !eng.is_empty() {
+            if eng != "moli" && eng != "chrome" {
+                return Err(format!(
+                    "Profile '{}' has invalid engine '{}' (expected 'moli' or 'chrome')",
+                    name, raw_eng
+                ));
+            }
+            cfg.engine = Some(eng);
+        }
+    }
+    if cfg.domains.len() > 64 {
+        return Err(format!(
+            "Profile '{}' defines too many domains (max 64)",
+            name
+        ));
+    }
+    if !cfg.domains.is_empty() {
+        let mut clean_domains = Vec::with_capacity(cfg.domains.len());
+        for raw_dom in &cfg.domains {
+            let norm = validate_domain(raw_dom)?;
+            if !clean_domains.contains(&norm) {
+                clean_domains.push(norm);
+            }
+        }
+        cfg.domains = clean_domains;
     }
 
     let proxy = match cfg.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -846,5 +880,38 @@ mod tests {
         assert_eq!(now.len(), 20);
         assert!(now.ends_with('Z'));
         assert_eq!(&now[10..11], "T");
+    }
+
+    #[test]
+    fn load_named_profile_rejects_public_suffix_and_bad_schema() {
+        let root = unique_tmp_dir("bad_disk");
+        for (pname, body) in [
+            (
+                "bad-dom",
+                r#"{"schemaVersion":1,"name":"bad-dom","domains":["com"]}"#,
+            ),
+            (
+                "bad-etld",
+                r#"{"schemaVersion":1,"name":"bad-etld","domains":["co.uk"]}"#,
+            ),
+            (
+                "bad-ver",
+                r#"{"schemaVersion":99,"name":"bad-ver","domains":["example.com"]}"#,
+            ),
+            (
+                "bad-eng",
+                r#"{"schemaVersion":1,"name":"bad-eng","engine":"firefox"}"#,
+            ),
+        ] {
+            let pdir = root.join(pname);
+            fs::create_dir_all(&pdir).expect("mkdir");
+            fs::write(pdir.join("profile.json"), body).expect("write");
+            assert!(
+                load_named_profile(&root, pname).is_err(),
+                "must reject tampered profile '{}'",
+                pname
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }
