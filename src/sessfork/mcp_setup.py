@@ -275,6 +275,8 @@ def build_managed_moli_mcp_entry(
             f"--moli={resolved_moli}",
             f"--storage-state={resolved_state}",
             f"--output-dir={output_dir}",
+            "--compact",
+            "--diff",
         ]
         if upload_roots is not None:
             if isinstance(upload_roots, (str, bytes, os.PathLike)):
