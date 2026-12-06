@@ -147,7 +147,7 @@
     <section id="en">
       <div class="pill">100% Local On-Device · Zero Cloud · Zero Telemetry</div>
       <h1>Privacy Policy — sessfork Companion Extension</h1>
-      <p class="meta">Effective Date: November 26, 2026 · Open-Source MIT License · Project: <a class="link" href="https://github.com/wasabihu/sessfork">wasabihu/sessfork</a></p>
+      <p class="meta">Effective Date: December 6, 2026 · Open-Source MIT License · Project: <a class="link" href="https://github.com/wasabihu/sessfork">wasabihu/sessfork</a></p>
 
       <div class="card">
         <h2>1. Summary</h2>
@@ -180,12 +180,12 @@
       </div>
 
       <div class="card">
-        <h2>5. Permissions Justification</h2>
+        <h2>5. Permissions Justification (Chrome Web Store, Edge Add-ons &amp; Local Unpacked)</h2>
         <ul>
           <li><code>cookies</code>: Read cookies (including <code>HttpOnly</code> session cookies) strictly for the domain explicitly triggered by the user.</li>
-          <li><code>activeTab</code> &amp; <code>scripting</code>: Read <code>window.localStorage</code> from the user-selected tab(s) when the user clicks sync.</li>
+          <li><code>activeTab</code> &amp; <code>scripting</code>: Read <code>window.localStorage</code> from the user-selected tab(s) when the user clicks sync (inline local function only, zero remote code).</li>
           <li><code>nativeMessaging</code>: Send the user-selected snapshot directly to the user's local <code>com.wasabihu.sessfork</code> Rust Native Messaging host on the same computer.</li>
-          <li><code>http://*/*</code> &amp; <code>https://*/*</code>: Required so the user can choose to fork any logged-in web application (including internal portals and <code>http://localhost</code> dev servers) without hardcoding specific websites.</li>
+          <li><code>optional_host_permissions</code> (<code>http://*/*</code> &amp; <code>https://*/*</code>): Zero upfront all-sites permission is requested on installation. The browser prompts for permission strictly per explicitly selected origin when the user clicks "Fork This Site" or "Fork Selected", allowing developers to work with arbitrary self-hosted portals, SaaS dashboards, and <code>http://localhost</code> dev servers under least privilege.</li>
         </ul>
       </div>
 
@@ -200,7 +200,7 @@
     <section id="zh" lang="zh-CN">
       <div class="pill">纯本地运行 · 零云端回传 · 零遥测统计</div>
       <h1>隐私政策 — sessfork 伴生扩展</h1>
-      <p class="meta">生效日期：2026 年 11 月 26 日 · MIT 开源协议 · 项目仓库：<a class="link" href="https://github.com/wasabihu/sessfork">wasabihu/sessfork</a></p>
+      <p class="meta">生效日期：2026 年 12 月 6 日 · MIT 开源协议 · 项目仓库：<a class="link" href="https://github.com/wasabihu/sessfork">wasabihu/sessfork</a></p>
 
       <div class="card">
         <h2>1. 核心承诺</h2>
@@ -233,7 +233,17 @@
       </div>
 
       <div class="card">
-        <h2>5. 开源审计与联系方式</h2>
+        <h2>5. 权限最小化说明（适用 Chrome 商店、Edge 商店及本地加载版）</h2>
+        <ul>
+          <li><code>cookies</code>：仅在您显式点击同步时读取您选中站点的 Cookie（含 <code>HttpOnly</code> 会话凭证）。</li>
+          <li><code>activeTab</code> 与 <code>scripting</code>：仅在您手动点击同步后于当前选中标签页内执行纯本地内联函数读取 <code>window.localStorage</code>，绝不加载或执行远程代码。</li>
+          <li><code>nativeMessaging</code>：仅用于将选中域名的数据通过本机原生通信发给同一台电脑上的 Rust <code>com.wasabihu.sessfork</code> 进程。</li>
+          <li><code>optional_host_permissions</code>（<code>http://*/*</code>、<code>https://*/*</code>）：<strong>安装时不索取全局网站访问权限</strong>，仅在您首次点击同步某站点时由浏览器按该站点弹窗征询一次授权，兼顾开发者自建系统 / <code>localhost</code> 与最小权限安全。</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <h2>6. 开源审计与联系方式</h2>
         <p>扩展全部源码公开于 <a class="link" href="https://github.com/wasabihu/sessfork/tree/main/extension">github.com/wasabihu/sessfork/tree/main/extension</a>。如有隐私或安全疑问，请前往 GitHub Issues 或查阅 <a class="link" href="https://github.com/wasabihu/sessfork/blob/main/SECURITY.md">SECURITY.md</a>。</p>
       </div>
     </section>

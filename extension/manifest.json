@@ -15,7 +15,7 @@
     "scripting",
     "nativeMessaging"
   ],
-  "host_permissions": [
+  "optional_host_permissions": [
     "http://*/*",
     "https://*/*"
   ],

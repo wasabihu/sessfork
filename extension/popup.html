@@ -391,6 +391,17 @@
       user-select: all;
       color: var(--fg);
     }
+    .setup-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      margin-top: 9px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .setup-link:hover { text-decoration: underline; }
 
     .footer {
       display: flex;
@@ -492,6 +503,7 @@
       <button id="copyCmdBtn" class="btn btn-secondary" style="flex:1" type="button">Copy Command</button>
       <button id="retryBtn" class="btn btn-primary" style="flex:0 0 auto" type="button">Retry</button>
     </div>
+    <a id="setupDocsLink" class="setup-link" href="https://github.com/wasabihu/sessfork" target="_blank" rel="noopener noreferrer">Install guide on GitHub →</a>
   </section>
 
   <!-- Other Open Tabs Batch Fork Drawer -->

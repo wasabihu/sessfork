@@ -43,6 +43,11 @@ const I18N = {
     includeParent: (d) => `Also include parent domain (${d})`,
     forkSite: "Fork This Site",
     resyncSite: "Re-Sync Site",
+    permPromptSub: (d) => `Per-site access · Browser will ask once for ${d}`,
+    permDenied: (d) => `Permission not granted for ${d}. Click again and choose Allow to sync.`,
+    permBatchDenied: "Permission was not granted for one or more selected tabs.",
+    setupReadyInfo: "Local native host not registered yet. Follow the one-time step below.",
+    setupDocsLink: "Install guide on GitHub →",
     syncing: (d) => `Syncing ${d}…`,
     syncedOk: (d, c, k) => `Synced ${c} cookies + ${k} keys for ${d} (hot-reload ready)`,
     clearedSite: (d) => `Cleared saved session for ${d}`,
@@ -76,6 +81,11 @@ const I18N = {
     includeParent: (d) => `同时包含父域名 Cookie（${d}）`,
     forkSite: "同步当前站点",
     resyncSite: "重新同步",
+    permPromptSub: (d) => `按站点最小授权 · 首次同步将由浏览器弹窗确认 ${d}`,
+    permDenied: (d) => `未授予 ${d} 的站点访问权限，请再次点击并在浏览器弹窗中点「允许」。`,
+    permBatchDenied: "部分已选标签页未获得站点访问权限，已取消同步。",
+    setupReadyInfo: "尚未注册本机桥接程序，请先完成下方一次性终端注册。",
+    setupDocsLink: "查看 GitHub 安装说明 →",
     syncing: (d) => `正在同步 ${d}…`,
     syncedOk: (d, c, k) => `已同步 ${d}：${c} 条 Cookie + ${k} 条 LocalStorage（热重载就绪）`,
     clearedSite: (d) => `已移除 ${d} 的本地登录态`,
@@ -130,6 +140,28 @@ function hostMatchesDomain(host, domain) {
   if (!h || !d) return false;
   if (d === "localhost" || /^[0-9.]+$/.test(d)) return h === d;
   return h === d || h.endsWith(`.${d}`);
+}
+
+function buildOriginPatterns(tabUrl, domain, includeParent) {
+  if (!tabUrl || typeof tabUrl !== "string") return [];
+  let parsed;
+  try {
+    parsed = new URL(tabUrl);
+  } catch (err) {
+    console.warn("sessfork ignored invalid tab URL:", err);
+    return [];
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return [];
+  }
+  const host = (parsed.hostname || "").toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!host) return [];
+  const d = (domain || "").toLowerCase().replace(/^\.+|\.+$/g, "");
+  const isIp = /^[0-9.]+$/.test(d) || d.includes(":");
+  if (includeParent && d && d !== "localhost" && !isIp && !isUnsafePublicSuffix(d)) {
+    return [`https://*.${d}/*`, `http://*.${d}/*`];
+  }
+  return [`${parsed.protocol}//${host}/*`];
 }
 
 function sendNative(payload) {
@@ -249,6 +281,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     registerCmd: document.getElementById("registerCmd"),
     copyCmdBtn: document.getElementById("copyCmdBtn"),
     retryBtn: document.getElementById("retryBtn"),
+    setupDocsLink: document.getElementById("setupDocsLink"),
     otherTabsCard: document.getElementById("otherTabsCard"),
     otherTabsToggle: document.getElementById("otherTabsToggle"),
     otherTabsTitle: document.getElementById("otherTabsTitle"),
@@ -276,11 +309,30 @@ document.addEventListener("DOMContentLoaded", async () => {
   let rootDomain = "";
   let otherTabs = [];
   let hostReady = false;
+  let sitePermissionGranted = false;
   let domainStats = [];
   let totalCookies = 0;
   let clearAllTimer = null;
 
   const targetDomain = () => (el.rootDomainToggle.checked && rootDomain ? rootDomain : exactHost);
+
+  async function refreshSitePermission() {
+    const origins = buildOriginPatterns(
+      activeTab?.url,
+      targetDomain(),
+      Boolean(el.rootDomainToggle.checked && rootDomain)
+    );
+    if (origins.length === 0 || !chrome.permissions?.contains) {
+      sitePermissionGranted = false;
+      return;
+    }
+    try {
+      sitePermissionGranted = Boolean(await chrome.permissions.contains({ origins }));
+    } catch (permErr) {
+      console.warn("sessfork permission check skipped:", permErr);
+      sitePermissionGranted = false;
+    }
+  }
 
   function showFeedback(kind, text) {
     if (!text) {
@@ -327,7 +379,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       el.clearBtn.classList.remove("hidden");
     } else {
       el.siteSyncedChip.classList.add("hidden");
-      el.siteSubText.textContent = dom ? t().readySub : "";
+      if (dom) {
+        el.siteSubText.textContent =
+          hostReady && !sitePermissionGranted ? t().permPromptSub(dom) : t().readySub;
+      } else {
+        el.siteSubText.textContent = "";
+      }
       el.syncBtnText.textContent = t().forkSite;
       el.clearBtn.classList.add("hidden");
     }
@@ -450,6 +507,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     el.setupHint.textContent = t().setupHint;
     el.copyCmdBtn.textContent = t().copyCmd;
     el.retryBtn.textContent = t().retry;
+    if (el.setupDocsLink) {
+      el.setupDocsLink.textContent = t().setupDocsLink;
+    }
     el.footerSecurity.textContent = t().footerSecurity;
     el.hostBadgeText.textContent = hostReady ? t().connected : t().setupNeeded;
     el.footerTotals.textContent = hostReady ? t().totals(domainStats.length, totalCookies) : "";
@@ -487,6 +547,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     } catch (tabErr) {
       showFeedback("err", `Could not inspect tabs: ${tabErr?.message || tabErr}`);
     }
+    await refreshSitePermission();
   }
 
   async function refreshHostStatus() {
@@ -510,7 +571,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       totalCookies = 0;
       el.hostBadge.className = "status-pill err";
       el.setupCard.classList.remove("hidden");
-      showFeedback("err", err.message);
+      const msg = String(err?.message || err || "");
+      if (/native messaging host|not found|not installed/i.test(msg)) {
+        showFeedback("info", t().setupReadyInfo);
+      } else {
+        showFeedback("err", msg);
+      }
     }
     renderAllText();
   }
@@ -525,7 +591,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     renderAllText();
   });
 
-  el.rootDomainToggle.addEventListener("change", renderActiveSite);
+  el.rootDomainToggle.addEventListener("change", async () => {
+    await refreshSitePermission();
+    renderActiveSite();
+  });
 
   el.copyCmdBtn.addEventListener("click", async () => {
     try {
@@ -550,16 +619,23 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   el.syncBtn.addEventListener("click", async () => {
     const domain = targetDomain();
+    const includeParent = Boolean(el.rootDomainToggle.checked && rootDomain);
     if (!domain || !activeTab) return;
+    const origins = buildOriginPatterns(activeTab.url, domain, includeParent);
     el.syncBtn.disabled = true;
     el.syncIcon.classList.add("spin");
-    showFeedback("info", t().syncing(domain));
     try {
-      const resp = await syncOneTab(
-        activeTab,
-        domain,
-        Boolean(el.rootDomainToggle.checked && rootDomain)
-      );
+      // Request optional host access as the very first await so Chrome preserves the user gesture.
+      if (!sitePermissionGranted && chrome.permissions?.request && origins.length > 0) {
+        const granted = await chrome.permissions.request({ origins });
+        if (!granted) {
+          showFeedback("info", t().permDenied(domain));
+          return;
+        }
+        sitePermissionGranted = true;
+      }
+      showFeedback("info", t().syncing(domain));
+      const resp = await syncOneTab(activeTab, domain, includeParent);
       showFeedback(
         "ok",
         t().syncedOk(
@@ -570,7 +646,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       );
       await refreshHostStatus();
     } catch (err) {
-      showFeedback("err", err.message);
+      const msg = String(err?.message || err || "Sync failed");
+      if (/permission|host access|not allowed/i.test(msg)) {
+        sitePermissionGranted = false;
+        renderActiveSite();
+      }
+      showFeedback("err", msg);
     } finally {
       el.syncIcon.classList.remove("spin");
       el.syncBtn.disabled = !hostReady;
@@ -596,26 +677,52 @@ document.addEventListener("DOMContentLoaded", async () => {
   el.batchSyncBtn.addEventListener("click", async () => {
     const boxes = Array.from(el.otherTabsList.querySelectorAll("input[type=checkbox]:checked"));
     if (boxes.length === 0) return;
-    el.batchSyncBtn.disabled = true;
-    let okCount = 0;
-    let lastErr = "";
+    const selectedItems = [];
+    const seenOrigins = new Set();
+    const allOrigins = [];
     for (const cb of boxes) {
       const tabId = Number(cb.value);
       const item = otherTabs.find((x) => x.tab.id === tabId);
       if (!item) continue;
-      try {
-        await syncOneTab(item.tab, item.host, false);
-        okCount += 1;
-      } catch (err) {
-        lastErr = `${item.host}: ${err.message}`;
+      selectedItems.push(item);
+      for (const pat of buildOriginPatterns(item.tab.url, item.host, false)) {
+        if (!seenOrigins.has(pat)) {
+          seenOrigins.add(pat);
+          allOrigins.push(pat);
+        }
       }
     }
-    if (okCount === boxes.length) {
-      showFeedback("ok", t().batchDone(okCount, boxes.length));
-    } else {
-      showFeedback("err", `${t().batchDone(okCount, boxes.length)} (${lastErr})`);
+    if (selectedItems.length === 0) return;
+
+    el.batchSyncBtn.disabled = true;
+    try {
+      // Request batch origins as the very first await so Chrome preserves the user gesture.
+      if (chrome.permissions?.request && allOrigins.length > 0) {
+        const granted = await chrome.permissions.request({ origins: allOrigins });
+        if (!granted) {
+          showFeedback("info", t().permBatchDenied);
+          return;
+        }
+      }
+      let okCount = 0;
+      let lastErr = "";
+      for (const item of selectedItems) {
+        try {
+          await syncOneTab(item.tab, item.host, false);
+          okCount += 1;
+        } catch (err) {
+          lastErr = `${item.host}: ${err.message}`;
+        }
+      }
+      if (okCount === selectedItems.length) {
+        showFeedback("ok", t().batchDone(okCount, selectedItems.length));
+      } else {
+        showFeedback("err", `${t().batchDone(okCount, selectedItems.length)} (${lastErr})`);
+      }
+      await refreshHostStatus();
+    } finally {
+      updateBatchBtn();
     }
-    await refreshHostStatus();
   });
 
   el.clearAllBtn.addEventListener("click", async () => {

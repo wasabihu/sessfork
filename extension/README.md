@@ -39,6 +39,12 @@ An auditable, zero-dependency, bilingual (English / 简体中文) Chrome / Edge 
 
 ## Security Guarantee
 
+- **Least-Privilege Per-Site Authorization (`optional_host_permissions`)**: Zero upfront *"read and change all your data on all websites"* permission on install. Chrome / Edge prompts strictly per origin only when you explicitly click **Fork This Site** (or **Fork Selected**).
 - **Zero background scripts or telemetry**: No `service_worker`, no timers, no outbound network requests. Code runs **only** while the popup is open and you click a button.
 - **Strict domain scoping**: The Rust `native-host` validates the target domain (rejecting overly broad public suffixes like `com.cn`, `co.uk`, `github.io`, `vercel.app`) and drops any cookie or origin outside the requested domain before writing `~/.sessfork/state.json`.
 - **Never echoes secrets**: Native host responses return only counts (`cookiesSynced`, `originsSynced`), never raw cookie or token values.
+
+## Building Store Packages
+
+- **Chrome Web Store ZIP & 24-bit RGB assets**: `python3 scripts/package_cws_store.py` (outputs to `dist/cws-store/`)
+- **Microsoft Edge Add-ons ZIP & logo**: `python3 scripts/package_edge_store.py` (outputs to `dist/edge-store/`)

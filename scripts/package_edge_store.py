@@ -133,25 +133,38 @@ def build_edge_zip() -> tuple[pathlib.Path, str]:
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     zip_path = OUT_DIR / f"sessfork-edge-store-{version}.zip"
-    include_files = [
+    include_files = sorted([
         "popup.html",
         "popup.js",
         "icons/icon16.png",
         "icons/icon48.png",
         "icons/icon128.png",
-    ]
+    ])
+    fixed_dt = (1980, 1, 1, 0, 0, 0)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
+        entries = [("manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))]
         for rel in include_files:
             src = EXT_DIR / rel
             if not src.is_file():
                 raise FileNotFoundError(f"Missing required extension file: {src}")
-            zf.write(src, rel)
+            entries.append((rel, src.read_bytes()))
+        for arcname, data in sorted(entries, key=lambda item: item[0]):
+            info = zipfile.ZipInfo(filename=arcname, date_time=fixed_dt)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o100644 << 16
+            zf.writestr(info, data)
 
-    # Verify the generated archive meets Microsoft Partner Center manifest limits.
+    # Verify the generated archive meets Microsoft Partner Center & least-privilege MV3 limits.
     with zipfile.ZipFile(zip_path, "r") as zf:
         check = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert "key" not in check, "manifest.json in Edge Store ZIP must NOT contain 'key'"
+        assert "host_permissions" not in check, "Edge Store ZIP must NOT declare upfront host_permissions"
+        assert check.get("optional_host_permissions") == [
+            "http://*/*",
+            "https://*/*",
+        ], f"Unexpected optional_host_permissions: {check.get('optional_host_permissions')}"
+        assert "tabs" not in check.get("permissions", []), "Edge Store ZIP must NOT declare 'tabs'"
+        assert "background" not in check, "Edge Store ZIP must NOT declare background script"
         assert check["manifest_version"] == 3
         assert len(check["name"]) <= 45, f"name exceeds 45 chars: {len(check['name'])}"
         assert len(check["description"]) <= 132, f"description exceeds 132 chars: {len(check['description'])}"
