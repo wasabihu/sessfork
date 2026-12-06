@@ -12,6 +12,7 @@ Implements a pure-Python standard-library reader for `<Profile>/Local Storage/le
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import shutil
 import stat
@@ -26,6 +27,8 @@ LEVELDB_FOOTER_SIZE = 48
 LEVELDB_BLOCK_TRAILER_SIZE = 5
 LEVELDB_LOG_BLOCK_SIZE = 32768
 LEVELDB_LOG_HEADER_SIZE = 7
+MAX_SNAPPY_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+MAX_WAL_BATCH_BYTES = 16 * 1024 * 1024
 
 # LevelDB ValueType
 K_TYPE_DELETION = 0
@@ -66,6 +69,10 @@ def snappy_decompress(data: bytes) -> bytes:
     expected_len, pos = read_varint(data, 0)
     if expected_len == 0:
         return b""
+    if expected_len > MAX_SNAPPY_UNCOMPRESSED_BYTES:
+        raise LevelDBFormatError(
+            f"Snappy uncompressed size {expected_len} exceeds {MAX_SNAPPY_UNCOMPRESSED_BYTES} byte limit"
+        )
 
     out = bytearray()
     limit = len(data)
@@ -87,6 +94,8 @@ def snappy_decompress(data: bytes) -> bytes:
                 pos += extra
             if pos + lit_len > limit:
                 raise LevelDBFormatError("Truncated Snappy literal payload")
+            if len(out) + lit_len > expected_len:
+                raise LevelDBFormatError("Snappy output exceeds declared uncompressed size")
             out.extend(data[pos : pos + lit_len])
             pos += lit_len
         else:
@@ -111,6 +120,8 @@ def snappy_decompress(data: bytes) -> bytes:
 
             if offset <= 0 or offset > len(out):
                 raise LevelDBFormatError(f"Invalid Snappy backreference offset {offset}")
+            if len(out) + length > expected_len:
+                raise LevelDBFormatError("Snappy copy output exceeds declared uncompressed size")
 
             if offset >= length:
                 start = len(out) - offset
@@ -146,7 +157,7 @@ def _iter_block_entries(block: bytes) -> Iterator[Tuple[bytes, bytes]]:
             val_len, pos = read_varint(block, pos)
         except LevelDBFormatError:
             break
-        if pos + non_shared + val_len > entries_end:
+        if shared > len(prev_key) or pos + non_shared + val_len > entries_end:
             break
         key = prev_key[:shared] + block[pos : pos + non_shared]
         pos += non_shared
@@ -230,15 +241,25 @@ def _iter_wal_records(file_bytes: bytes) -> Iterator[Tuple[bytes, int, int, byte
             if rec_type == LOG_FULL:
                 frag.clear()
                 in_fragment = False
-                batches.append(payload)
+                if len(payload) <= MAX_WAL_BATCH_BYTES:
+                    batches.append(payload)
             elif rec_type == LOG_FIRST:
-                frag = bytearray(payload)
-                in_fragment = True
+                if len(payload) <= MAX_WAL_BATCH_BYTES:
+                    frag = bytearray(payload)
+                    in_fragment = True
+                else:
+                    frag.clear()
+                    in_fragment = False
             elif rec_type == LOG_MIDDLE and in_fragment:
-                frag.extend(payload)
+                if len(frag) + len(payload) <= MAX_WAL_BATCH_BYTES:
+                    frag.extend(payload)
+                else:
+                    frag.clear()
+                    in_fragment = False
             elif rec_type == LOG_LAST and in_fragment:
-                frag.extend(payload)
-                batches.append(bytes(frag))
+                if len(frag) + len(payload) <= MAX_WAL_BATCH_BYTES:
+                    frag.extend(payload)
+                    batches.append(bytes(frag))
                 frag.clear()
                 in_fragment = False
 
@@ -300,13 +321,29 @@ def _parse_localstorage_user_key(user_key: bytes) -> Optional[Tuple[str, str]]:
         return None
 
     parsed = urlparse(origin_text)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.netloc
+        or parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    ):
         return None
 
     js_key = decode_chromium_dom_string(raw_js_key)
     if js_key is None:
         return None
     return f"{parsed.scheme}://{parsed.netloc.lower()}", js_key
+
+
+def _is_ip_or_localhost(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
 
 
 def _origin_matches_domains(
@@ -321,7 +358,10 @@ def _origin_matches_domains(
         return False
     host = (urlparse(origin).hostname or "").lstrip(".").lower()
     for dom in normalized_domains:
-        if host == dom or host.endswith("." + dom):
+        if _is_ip_or_localhost(dom):
+            if host == dom:
+                return True
+        elif host == dom or host.endswith("." + dom):
             return True
     return False
 

@@ -316,6 +316,16 @@ def normalize_domain_filter(raw: str) -> str:
     return host
 
 
+def _is_ip_or_localhost(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def _domain_matches(
     host_key: str,
     filters: Optional[Sequence[str]],
@@ -328,7 +338,10 @@ def _domain_matches(
         return False
     clean_host = host_key.lstrip(".").lower()
     for dom in filters:
-        if clean_host == dom or clean_host.endswith("." + dom):
+        if _is_ip_or_localhost(dom):
+            if clean_host == dom:
+                return True
+        elif clean_host == dom or clean_host.endswith("." + dom):
             return True
     return False
 
@@ -458,6 +471,21 @@ def _cookie_priority_key(
     )
 
 
+_COOKIES_QUERY_WITH_TOP_FRAME = """
+    SELECT host_key, name, value, encrypted_value, path,
+           expires_utc, is_secure, is_httponly, has_expires, samesite,
+           top_frame_site_key
+    FROM cookies
+"""
+
+_COOKIES_QUERY_LEGACY = """
+    SELECT host_key, name, value, encrypted_value, path,
+           expires_utc, is_secure, is_httponly, has_expires, samesite,
+           ''
+    FROM cookies
+"""
+
+
 def extract_cookies(
     domains: Iterable[str],
     browser: str = "chrome",
@@ -499,15 +527,10 @@ def extract_cookies(
                 db_version = _read_meta_version(cur)
                 cur.execute("PRAGMA table_info(cookies)")
                 columns = {str(row[1]) for row in cur.fetchall() if len(row) > 1}
-                top_frame_col = "top_frame_site_key" if "top_frame_site_key" in columns else "''"
-                cur.execute(
-                    f"""
-                    SELECT host_key, name, value, encrypted_value, path,
-                           expires_utc, is_secure, is_httponly, has_expires, samesite,
-                           {top_frame_col}
-                    FROM cookies
-                    """
-                )
+                if "top_frame_site_key" in columns:
+                    cur.execute(_COOKIES_QUERY_WITH_TOP_FRAME)
+                else:
+                    cur.execute(_COOKIES_QUERY_LEGACY)
                 raw_rows = cur.fetchall()
             finally:
                 conn.close()

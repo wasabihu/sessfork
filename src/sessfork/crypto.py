@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.util
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -71,12 +72,52 @@ def _decode_aes_hex(value: object) -> Optional[bytes]:
     return raw if len(raw) == AES_BLOCK_SIZE else None
 
 
+MAX_KEY_CACHE_BYTES = 256 * 1024
+
+
 def _load_key_cache_dict(target: Path) -> Dict[str, str]:
-    if not target.is_file():
-        return {}
+    raw_target = target.expanduser()
+    if raw_target.is_symlink() or raw_target.parent.is_symlink():
+        raise CryptoError(f"Refusing to read symlinked key cache: {raw_target}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        fd = os.open(str(raw_target), flags)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise CryptoError(f"Refusing to read symlinked key cache: {raw_target}") from exc
+        raise CryptoError(f"Failed to open key cache {raw_target}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CryptoError(f"Refusing non-regular key cache file: {raw_target}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise CryptoError(f"Key cache file is not owned by current user: {raw_target}")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise CryptoError(
+                f"Key cache file {raw_target} has unsafe group/other permissions ({oct(stat.S_IMODE(st.st_mode))}); run 'sessfork --purge-keys'"
+            )
+        if st.st_size > MAX_KEY_CACHE_BYTES:
+            raise CryptoError(f"Key cache file exceeds {MAX_KEY_CACHE_BYTES} byte limit: {raw_target}")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_KEY_CACHE_BYTES:
+                raise CryptoError(f"Key cache file exceeds {MAX_KEY_CACHE_BYTES} byte limit: {raw_target}")
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    finally:
+        os.close(fd)
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         return {}
     if not isinstance(data, dict):
         return {}
@@ -202,14 +243,18 @@ def clear_cached_aes_keys(
     with _exclusive_key_cache_lock(target):
         if not target.is_file():
             return 0
-        keys = _load_key_cache_dict(target)
         if browser is None:
-            count = len(keys)
+            count = 1
+            try:
+                count = max(1, len(_load_key_cache_dict(target)))
+            except CryptoError:
+                pass
             try:
                 target.unlink()
             except OSError:
                 pass
             return count
+        keys = _load_key_cache_dict(target)
         if browser not in keys:
             return 0
         del keys[browser]

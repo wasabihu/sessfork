@@ -1,8 +1,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct StorageState {
@@ -49,6 +53,7 @@ pub struct LocalStorageItem {
 }
 
 const MAX_STORAGE_STATE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TTL_SIDECAR_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_MAX_UPLOAD_MB: u64 = 100;
 pub const MAX_CONFIGURABLE_UPLOAD_MB: u64 = 10_240;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024;
@@ -174,28 +179,188 @@ pub fn validate_allowed_path(
     Err(ACCESS_DENIED_MSG.to_string())
 }
 
-pub fn load_storage_state_file(path: &Path) -> Result<StorageState, String> {
-    let meta = fs::metadata(path).map_err(|_| "Failed to read storage state file".to_string())?;
-    if !meta.is_file() {
-        return Err("Storage state path is not a regular file".to_string());
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+struct TtlSidecarDoc {
+    #[serde(default)]
+    domains: BTreeMap<String, u64>,
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn ttl_sidecar_path(state_path: &Path) -> PathBuf {
+    let parent = match state_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let is_dot_mirror = state_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == ".sessfork-state.json");
+    if is_dot_mirror {
+        parent.join(".sessfork-ttl.json")
+    } else {
+        parent.join("ttl.json")
     }
-    if meta.len() > MAX_STORAGE_STATE_BYTES {
+}
+
+fn read_regular_file_bounded_nofollow(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<String>, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() {
+                return Err(format!("Refusing to read {} under symlinked directory", label));
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(format!("Failed to read {} file", label)),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Refusing to read symlinked {} file", label));
+                }
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return Err(format!("Refusing to read symlinked {} file", label));
+            }
+            let _ = e;
+            return Err(format!("Failed to read {} file", label));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("Failed to read {} file", label))?;
+    if !meta.is_file() {
         return Err(format!(
-            "Storage state file exceeds {} byte safety limit",
-            MAX_STORAGE_STATE_BYTES
+            "{} path is not a regular file",
+            label
         ));
     }
-    let raw =
-        fs::read_to_string(path).map_err(|_| "Failed to read storage state file".to_string())?;
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{} file exceeds {} byte safety limit",
+            label, max_bytes
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| format!("Failed to read {} file", label))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "{} file exceeds {} byte safety limit",
+            label, max_bytes
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| format!("Failed to read {} file", label))
+}
+
+pub fn load_ttl_sidecar(ttl_path: &Path) -> Result<BTreeMap<String, u64>, String> {
+    let Some(raw) = read_regular_file_bounded_nofollow(ttl_path, MAX_TTL_SIDECAR_BYTES, "TTL sidecar")? else {
+        return Ok(BTreeMap::new());
+    };
+    let doc = serde_json::from_str::<TtlSidecarDoc>(&raw).map_err(|e| {
+        format!(
+            "Invalid TTL sidecar JSON ({:?} at line {}, column {})",
+            e.classify(),
+            e.line(),
+            e.column()
+        )
+    })?;
+    let mut clean = BTreeMap::new();
+    for (dom, exp) in doc.domains {
+        let trimmed = dom.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !trimmed.is_empty() && exp > 0 {
+            clean.insert(trimmed, exp);
+        }
+    }
+    Ok(clean)
+}
+
+pub fn prune_expired_state_with_ttls(
+    state: &mut StorageState,
+    ttls: &mut BTreeMap<String, u64>,
+    now_epoch: u64,
+) -> bool {
+    let expired: Vec<String> = ttls
+        .iter()
+        .filter(|(_, &exp)| exp <= now_epoch)
+        .map(|(dom, _)| dom.clone())
+        .collect();
+    if expired.is_empty() {
+        return false;
+    }
+
+    let before_c = state.cookies.len();
+    let before_o = state.origins.len();
+    state.cookies.retain(|c| {
+        !expired
+            .iter()
+            .any(|d| crate::native_host::host_matches_domain(&c.domain, d))
+    });
+    state.origins.retain(|o| {
+        crate::native_host::origin_host(&o.origin)
+            .map(|h| {
+                !expired
+                    .iter()
+                    .any(|d| crate::native_host::host_matches_domain(&h, d))
+            })
+            .unwrap_or(true)
+    });
+    for dom in &expired {
+        ttls.remove(dom);
+    }
+    state.cookies.len() != before_c || state.origins.len() != before_o || !expired.is_empty()
+}
+
+pub fn load_storage_state_file(path: &Path) -> Result<StorageState, String> {
+    let raw = match read_regular_file_bounded_nofollow(path, MAX_STORAGE_STATE_BYTES, "Storage state")? {
+        Some(text) => text,
+        None => return Err("Failed to read storage state file".to_string()),
+    };
     // Sanitize serde_json errors so unexpected string field values are never echoed to the LLM.
-    serde_json::from_str::<StorageState>(&raw).map_err(|e| {
+    let mut state = serde_json::from_str::<StorageState>(&raw).map_err(|e| {
         format!(
             "Invalid storage state JSON ({:?} at line {}, column {})",
             e.classify(),
             e.line(),
             e.column()
         )
-    })
+    })?;
+    let ttl_path = ttl_sidecar_path(path);
+    let mut ttls = load_ttl_sidecar(&ttl_path)?;
+    if !ttls.is_empty() {
+        let _ = prune_expired_state_with_ttls(&mut state, &mut ttls, now_unix_secs());
+    }
+    Ok(state)
 }
 
 pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
@@ -235,13 +400,19 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
 pub fn normalize_origin(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+        let scheme_l = scheme.to_ascii_lowercase();
+        let authority = rest
+            .split(&['/', '?', '#'][..])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !authority.is_empty() {
-            return format!(
-                "{}://{}",
-                scheme.to_ascii_lowercase(),
-                authority.to_ascii_lowercase()
-            );
+            let clean_auth = match scheme_l.as_str() {
+                "http" => authority.strip_suffix(":80").unwrap_or(&authority),
+                "https" => authority.strip_suffix(":443").unwrap_or(&authority),
+                _ => &authority,
+            };
+            return format!("{}://{}", scheme_l, clean_auth);
         }
     }
     trimmed.to_ascii_lowercase()
@@ -275,9 +446,9 @@ pub fn build_local_storage_init_script(origins: &[OriginState], rev: u64) -> Str
     )
 }
 
-/// Build a single-origin live sync script containing ONLY the entries for `target_origin`.
-/// Untrusted origins receive an empty list `[]` (zero cross-origin secrets ever cross into
-/// another origin's renderer process or JS world).
+/// Build a single-origin live sync script containing ONLY the entries for `target_origin`,
+/// guarded at execution time by an explicit `location.origin` check so navigation TOCTOU
+/// between `Page.getFrameTree` and `Runtime.evaluate` can never write secrets to another origin.
 pub fn build_single_origin_local_storage_sync_script(
     target_origin: &str,
     origins: &[OriginState],
@@ -294,9 +465,11 @@ pub fn build_single_origin_local_storage_sync_script(
             }
         }
     }
+    let expected_json = serde_json::to_string(&wanted).unwrap_or_else(|_| "\"\"".to_string());
     let serialized = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(()=>{{try{{const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
+        "(()=>{{try{{const __expected={expected};if(!__expected||location.origin.toLowerCase()!==__expected)return;const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
+        expected = expected_json,
         rev = rev,
         entries = serialized,
     )
@@ -582,5 +755,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn normalizes_default_ports_and_guards_sync_script_origin() {
+        assert_eq!(normalize_origin("http://example.com:80/"), "http://example.com");
+        assert_eq!(normalize_origin("https://example.com:443/app"), "https://example.com");
+        assert_eq!(normalize_origin("http://[::1]:80/"), "http://[::1]");
+        assert_eq!(normalize_origin("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+
+        let origins = vec![OriginState {
+            origin: "https://app.example.com:443".to_string(),
+            local_storage: vec![LocalStorageItem {
+                name: "jwt".to_string(),
+                value: "tok_secret_123".to_string(),
+            }],
+        }];
+        let script =
+            build_single_origin_local_storage_sync_script("https://app.example.com", &origins, 7);
+        assert!(script.contains("location.origin.toLowerCase()!==__expected"));
+        assert!(script.contains("\"https://app.example.com\""));
+        assert!(script.contains("tok_secret_123"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_storage_state_file_rejects_symlinks_and_prunes_expired_ttl_sidecar() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_tmp_dir("ttl_and_sym");
+        let real_state = dir.join("real_state.json");
+        let sym_state = dir.join("state.json");
+        fs::write(
+            &real_state,
+            r#"{"cookies":[{"name":"c1","value":"v1","domain":".example.com","path":"/"}],"origins":[]}"#,
+        )
+        .expect("write real");
+        symlink(&real_state, &sym_state).expect("symlink");
+        let err = load_storage_state_file(&sym_state).expect_err("must reject symlink");
+        assert!(err.contains("symlink"));
+
+        let active_state = dir.join("active.json");
+        fs::write(
+            &active_state,
+            r#"{
+                "cookies":[
+                    {"name":"exp_ck","value":"v1","domain":".expired.example","path":"/"},
+                    {"name":"live_ck","value":"v2","domain":".keep.example","path":"/"}
+                ],
+                "origins":[
+                    {"origin":"https://app.expired.example","localStorage":[{"name":"k","value":"secret_ls"}]},
+                    {"origin":"https://app.keep.example","localStorage":[{"name":"k","value":"live_ls"}]}
+                ]
+            }"#,
+        )
+        .expect("write active");
+        fs::write(
+            ttl_sidecar_path(&active_state),
+            r#"{"domains":{"expired.example":1,"keep.example":4102444800}}"#,
+        )
+        .expect("write ttl");
+
+        let loaded = load_storage_state_file(&active_state).expect("load state");
+        assert_eq!(loaded.cookies.len(), 1);
+        assert_eq!(loaded.cookies[0].domain, ".keep.example");
+        assert_eq!(loaded.origins.len(), 1);
+        assert_eq!(loaded.origins[0].origin, "https://app.keep.example");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

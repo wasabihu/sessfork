@@ -670,9 +670,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (expired.length === 0) return 0;
 
     let pruned = 0;
-    const liveDomains = new Set(domainStats.map((s) => s.domain));
     for (const dom of expired) {
-      if (liveDomains.has(dom)) {
+      if (domainStats.some((s) => hostMatchesDomain(s.domain, dom))) {
         try {
           const resp = await sendNative({ action: "clear", domain: dom });
           if (resp?.ok) pruned += 1;
@@ -932,12 +931,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         const pathEl = document.createElement("span");
         pathEl.className = "idor-path";
+        const safeUrl = idorEngine.scrubSensitiveText(f.url || "");
         try {
-          const u = new URL(f.url);
+          const u = new URL(safeUrl);
           pathEl.textContent = `${u.pathname}${u.search}`;
-          pathEl.title = f.url;
+          pathEl.title = safeUrl;
         } catch {
-          pathEl.textContent = f.url;
+          pathEl.textContent = safeUrl;
         }
 
         const pill = document.createElement("span");
@@ -1042,6 +1042,21 @@ document.addEventListener("DOMContentLoaded", async () => {
         domainStats = resp.domains.map((d) => ({ domain: d, cookies: 0, localStorageKeys: 0 }));
       } else {
         domainStats = [];
+      }
+      if (resp.domainTtls && typeof resp.domainTtls === "object" && !Array.isArray(resp.domainTtls)) {
+        const mergedTtls = {};
+        for (const [dom, expSec] of Object.entries(resp.domainTtls)) {
+          if (typeof expSec === "number" && expSec > 0) {
+            mergedTtls[dom] = expSec * 1000;
+          }
+        }
+        for (const [dom, expMs] of Object.entries(domainTtls)) {
+          if (!Object.prototype.hasOwnProperty.call(mergedTtls, dom) && typeof expMs === "number" && expMs > Date.now()) {
+            mergedTtls[dom] = expMs;
+          }
+        }
+        domainTtls = mergedTtls;
+        saveDomainTtls(domainTtls);
       }
       const pruned = await pruneExpiredDomains();
       if (pruned > 0) {

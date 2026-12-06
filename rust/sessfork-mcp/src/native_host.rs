@@ -6,11 +6,12 @@
 //! workflow on macOS and Linux.
 
 use crate::storage::{
-    load_storage_state_file, normalize_origin, LocalStorageItem, OriginState, PlaywrightCookie,
-    StorageState,
+    load_storage_state_file, load_ttl_sidecar, normalize_origin, now_unix_secs,
+    prune_expired_state_with_ttls, ttl_sidecar_path, LocalStorageItem, OriginState,
+    PlaywrightCookie, StorageState,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -34,6 +35,7 @@ const MAX_OUTBOUND_MSG_BYTES: usize = 512 * 1024;
 const MAX_COOKIES_PER_SYNC: usize = 2_000;
 const MAX_LS_ITEMS_PER_ORIGIN: usize = 500;
 const MAX_ORIGINS_PER_SYNC: usize = 32;
+const MAX_TTL_SECS: u64 = 7 * 24 * 3600;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -235,13 +237,29 @@ pub(crate) fn validate_domain(raw: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Refusing domain/URL containing userinfo '@'".to_string());
     }
-    let clean = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_string();
+    let clean = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((inner, after)) = bracketed.split_once(']') else {
+            return Err(format!("Invalid bracketed IPv6 domain '{authority}'"));
+        };
+        if !(after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
+        {
+            return Err(format!("Invalid domain format '{authority}'"));
+        }
+        inner.to_string()
+    } else if authority.parse::<IpAddr>().is_ok() {
+        authority.to_string()
+    } else {
+        authority
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_string()
+    };
 
     if !is_valid_rfc1123_hostname(&clean) {
         return Err(format!("Invalid domain format '{clean}'"));
@@ -319,9 +337,24 @@ pub(crate) fn origin_host(origin: &str) -> Option<String> {
         return None;
     }
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next()?
+        let (inner, after) = bracketed.split_once(']')?;
+        if !(after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
+        {
+            return None;
+        }
+        inner
+    } else if authority.parse::<IpAddr>().is_ok() {
+        authority
+    } else if let Some((h, p)) = authority.split_once(':') {
+        if !p.parse::<u16>().is_ok_and(|n| n > 0) {
+            return None;
+        }
+        h
     } else {
-        authority.split(':').next()?
+        authority
     };
     let lower = host.to_ascii_lowercase();
     if is_valid_rfc1123_hostname(&lower) {
@@ -559,6 +592,47 @@ pub(crate) fn save_state_and_mirror(
     Ok(())
 }
 
+fn remove_non_symlink_if_exists(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot inspect '{}': {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Refusing to remove symlink '{}'", path.display()));
+            }
+            fs::remove_file(path).map_err(|e| format!("Failed to remove '{}': {e}", path.display()))
+        }
+    }
+}
+
+pub(crate) fn save_ttl_and_mirror(
+    ttls: &BTreeMap<String, u64>,
+    state_path: &Path,
+    hot_reload_path: Option<&Path>,
+) -> Result<(), String> {
+    let primary_ttl = ttl_sidecar_path(state_path);
+    if ttls.is_empty() {
+        remove_non_symlink_if_exists(&primary_ttl)?;
+        if let Some(mirror) = hot_reload_path {
+            let mirror_ttl = ttl_sidecar_path(mirror);
+            if mirror_ttl != primary_ttl {
+                remove_non_symlink_if_exists(&mirror_ttl)?;
+            }
+        }
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec_pretty(&json!({ "domains": ttls }))
+        .map_err(|e| format!("Failed to serialize TTL sidecar: {e}"))?;
+    write_file_atomic(&primary_ttl, &encoded, true)?;
+    if let Some(mirror) = hot_reload_path {
+        let mirror_ttl = ttl_sidecar_path(mirror);
+        if mirror_ttl != primary_ttl {
+            write_file_atomic(&mirror_ttl, &encoded, true)?;
+        }
+    }
+    Ok(())
+}
+
 fn summarize_domains(state: &StorageState) -> Vec<String> {
     let mut set = BTreeSet::new();
     for c in &state.cookies {
@@ -633,27 +707,72 @@ pub(crate) fn handle_native_message(
             "statePath": state_path.display().to_string(),
             "hotReloadPath": hot_reload_path.map(|p| p.display().to_string()),
         }),
-        "status" => match load_existing_state_strict(state_path) {
-            Ok(state) => {
-                let domains = summarize_domains(&state);
-                let domain_stats = summarize_domain_stats(&state);
-                json!({
-                    "ok": true,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "cookieCount": state.cookies.len(),
-                    "originCount": state.origins.len(),
-                    "domains": domains,
-                    "domainStats": domain_stats,
-                    "statePath": state_path.display().to_string(),
-                })
-            }
-            Err(e) => json!({ "ok": false, "error": e }),
-        },
+        "status" => {
+            let now_epoch = now_unix_secs();
+            let ttl_path = ttl_sidecar_path(state_path);
+            let mut ttls = match load_ttl_sidecar(&ttl_path) {
+                Ok(t) => t,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let has_expired = ttls.values().any(|&exp| exp <= now_epoch);
+            let state = if has_expired {
+                let _lock = match StateLockGuard::acquire(state_path) {
+                    Ok(g) => g,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                let mut disk_state = match load_existing_state_strict(state_path) {
+                    Ok(s) => s,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                ttls = match load_ttl_sidecar(&ttl_path) {
+                    Ok(t) => t,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                };
+                if prune_expired_state_with_ttls(&mut disk_state, &mut ttls, now_epoch) {
+                    if let Err(e) = save_state_and_mirror(&disk_state, state_path, hot_reload_path) {
+                        return json!({ "ok": false, "error": e });
+                    }
+                    if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
+                        return json!({ "ok": false, "error": e });
+                    }
+                }
+                disk_state
+            } else {
+                match load_existing_state_strict(state_path) {
+                    Ok(s) => s,
+                    Err(e) => return json!({ "ok": false, "error": e }),
+                }
+            };
+            let domains = summarize_domains(&state);
+            let domain_stats = summarize_domain_stats(&state);
+            json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "cookieCount": state.cookies.len(),
+                "originCount": state.origins.len(),
+                "domains": domains,
+                "domainStats": domain_stats,
+                "domainTtls": ttls,
+                "statePath": state_path.display().to_string(),
+            })
+        }
         "sync" => {
             let raw_domain = msg.get("domain").and_then(Value::as_str).unwrap_or("");
             let domain = match validate_domain(raw_domain) {
                 Ok(d) => d,
                 Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let ttl_secs: u64 = match msg.get("ttlSecs") {
+                None | Some(Value::Null) => 0,
+                Some(v) => match v.as_u64() {
+                    Some(n) if n <= MAX_TTL_SECS => n,
+                    _ => {
+                        return json!({
+                            "ok": false,
+                            "error": format!("Invalid ttlSecs: expected integer in 0..={MAX_TTL_SECS}")
+                        });
+                    }
+                },
             };
 
             let mut incoming_cookies: Vec<PlaywrightCookie> = Vec::new();
@@ -759,6 +878,27 @@ pub(crate) fn handle_native_message(
                 Ok(s) => s,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
+            let ttl_path = ttl_sidecar_path(state_path);
+            let mut ttls = match load_ttl_sidecar(&ttl_path) {
+                Ok(t) => t,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let now_epoch = now_unix_secs();
+            let _ = prune_expired_state_with_ttls(&mut merged, &mut ttls, now_epoch);
+
+            if ttl_secs > 0 {
+                let deadline = now_epoch.saturating_add(ttl_secs);
+                let deadline_f64 = deadline as f64;
+                for c in &mut incoming_cookies {
+                    c.expires = Some(match c.expires {
+                        Some(existing) if existing.is_finite() && existing < deadline_f64 => existing,
+                        _ => deadline_f64,
+                    });
+                }
+                ttls.insert(domain.clone(), deadline);
+            } else {
+                ttls.remove(&domain);
+            }
 
             // Replace targeted domain's cookies, and replace ONLY the exact incoming origin(s)'
             // localStorage entries so sibling subdomains' saved localStorage are never wiped.
@@ -776,6 +916,9 @@ pub(crate) fn handle_native_message(
             if let Err(e) = save_state_and_mirror(&merged, state_path, hot_reload_path) {
                 return json!({ "ok": false, "error": e });
             }
+            if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
+                return json!({ "ok": false, "error": e });
+            }
 
             json!({
                 "ok": true,
@@ -785,6 +928,7 @@ pub(crate) fn handle_native_message(
                 "localStorageKeysSynced": ls_keys_synced,
                 "totalCookies": merged.cookies.len(),
                 "totalOrigins": merged.origins.len(),
+                "ttlExpiresAt": ttls.get(&domain),
                 "hotReloadPath": hot_reload_path.map(|p| p.display().to_string()),
             })
         }
@@ -808,6 +952,12 @@ pub(crate) fn handle_native_message(
                 Ok(s) => s,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
+            let ttl_path = ttl_sidecar_path(state_path);
+            let mut ttls = match load_ttl_sidecar(&ttl_path) {
+                Ok(t) => t,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let _ = prune_expired_state_with_ttls(&mut state, &mut ttls, now_unix_secs());
 
             if let Some(domain) = target_domain {
                 state
@@ -818,11 +968,16 @@ pub(crate) fn handle_native_message(
                         .map(|h| !host_matches_domain(&h, &domain))
                         .unwrap_or(true)
                 });
+                ttls.retain(|d, _| !host_matches_domain(d, &domain));
             } else {
                 state.cookies.clear();
                 state.origins.clear();
+                ttls.clear();
             }
             if let Err(e) = save_state_and_mirror(&state, state_path, hot_reload_path) {
+                return json!({ "ok": false, "error": e });
+            }
+            if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
                 return json!({ "ok": false, "error": e });
             }
             json!({
@@ -1751,6 +1906,68 @@ mod tests {
         assert!(fs::read_to_string(&jsonc_cfg)
             .unwrap()
             .contains("// user comment"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn origin_host_rejects_malformed_ipv6_suffix_and_ttl_sidecar_prunes_disk_state() {
+        assert_eq!(origin_host("https://[127.0.0.1]evil.com"), None);
+        assert_eq!(origin_host("https://[::1]:8443/app").as_deref(), Some("::1"));
+        assert_eq!(origin_host("https://example.com:badport"), None);
+
+        let dir = env::temp_dir().join(format!(
+            "sessfork_nh_ttl_{}_{}",
+            std::process::id(),
+            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let state_path = dir.join("state.json");
+        let mirror_path = dir.join("playwright-output").join(".sessfork-state.json");
+
+        let sync_resp = handle_native_message(
+            &json!({
+                "action": "sync",
+                "domain": "ttl.example",
+                "ttlSecs": 60,
+                "cookies": [{
+                    "name": "sid",
+                    "value": "s_val",
+                    "domain": ".ttl.example",
+                    "path": "/",
+                    "httpOnly": true,
+                    "secure": true
+                }],
+                "origins": [{
+                    "origin": "https://app.ttl.example",
+                    "localStorage": [{"name": "jwt", "value": "ls_secret"}]
+                }]
+            }),
+            &state_path,
+            Some(&mirror_path),
+        );
+        assert_eq!(sync_resp["ok"], true);
+        assert!(sync_resp["ttlExpiresAt"].as_u64().unwrap_or(0) > 0);
+        assert!(ttl_sidecar_path(&state_path).is_file());
+        assert!(ttl_sidecar_path(&mirror_path).is_file());
+
+        // Force TTL deadline into the past and verify status + load_storage_state_file prune it.
+        save_ttl_and_mirror(
+            &std::collections::BTreeMap::from([("ttl.example".to_string(), 1u64)]),
+            &state_path,
+            Some(&mirror_path),
+        )
+        .expect("write expired ttl");
+        let loaded = load_storage_state_file(&state_path).expect("filtered load");
+        assert!(loaded.cookies.is_empty());
+        assert!(loaded.origins.is_empty());
+
+        let status_resp = handle_native_message(&json!({"action": "status"}), &state_path, Some(&mirror_path));
+        assert_eq!(status_resp["ok"], true);
+        assert_eq!(status_resp["cookieCount"], 0);
+        assert_eq!(status_resp["originCount"], 0);
+        assert!(!ttl_sidecar_path(&state_path).exists());
+        assert!(!ttl_sidecar_path(&mirror_path).exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -138,13 +138,24 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const SENSITIVE_QUERY_PARAM_RE =
+  /([?&])(token|access_token|refresh_token|id_token|auth|auth_token|api_key|apikey|key|secret|client_secret|password|passwd|pwd|code|session|session_id|sid|jwt|sig|signature|private_token|x-amz-security-token|x-amz-signature|x-api-key)=([^&#\s"'<>]+)/gi;
+
 function scrubSensitiveText(text) {
   return String(text || "")
     .replace(/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*/g, "[REDACTED_JWT]")
-    .replace(/\b(?:sk_live|sk_test|pk_live|ghp|gho|creem|sbp)_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{8,})\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:sk-(?:proj-|ant-)[A-Za-z0-9_-]{16,}|(?:sk_live|sk_test|pk_live|rk_live|whsec|creem|sbp|ntn|glpat)[_-][A-Za-z0-9_-]{8,})\b/g, "[REDACTED_KEY]")
+    .replace(/\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|hf_[A-Za-z0-9]{16,})\b/g, "[REDACTED_KEY]")
     .replace(/\b(?:AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})\b/g, "[REDACTED_KEY]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}/gi, "Bearer [REDACTED_TOKEN]")
+    .replace(/(https?:\/\/)([^/\s@]+)@/gi, "$1[REDACTED_CRED]@")
+    .replace(SENSITIVE_QUERY_PARAM_RE, "$1$2=[REDACTED_PARAM]")
     .replace(EMAIL_RE, "[REDACTED_EMAIL]");
+}
+
+function redactUrlForDisplay(rawUrl) {
+  return scrubSensitiveText(String(rawUrl || ""));
 }
 
 function extractJsonMetadata(bodyText) {
@@ -278,7 +289,7 @@ async function summarizeResponseForSnapshot(rawResp, salt) {
   }
 
   return {
-    url: String(r.url || ""),
+    url: redactUrlForDisplay(r.url || ""),
     method: "GET",
     authMode: String(r.authMode || "cookie"),
     status: Number.isFinite(Number(r.status)) ? Number(r.status) : 0,
@@ -685,6 +696,7 @@ if (typeof module !== "undefined" && module.exports) {
     generateSnapshotSalt,
     sha256Hex,
     scrubSensitiveText,
+    redactUrlForDisplay,
     extractJsonMetadata,
     detectLoginOrShellHtml,
     summarizeResponseForSnapshot,

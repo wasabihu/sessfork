@@ -118,6 +118,12 @@ class SessforkMcpClient:
             self._proc.kill()
             self._proc.wait(timeout=3)
         finally:
+            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
             self._proc = None
 
     def notify(self, method: str, params: dict[str, Any]) -> None:

@@ -187,6 +187,53 @@ const eng = require(process.argv[1]);
   assert.strictEqual(html.includes("default-src 'none'"), true);
   assert.strictEqual(html.includes("https://wasabihu.github.io/blog/audit/"), true);
   assert.strictEqual(html.includes("https://zeroink.tidyuse.com/sanitize/"), true);
+
+  // 5. Query param secrets & extended token formats are redacted across snapshot + HTML report
+  const queryLeakUrl =
+    "https://u1:PASS99@app.acme.test/api/export?org_id=42&access_token=tok_secret_abc&api_key=ntn_1234567890abcdef&code=oauth_code_99&signature=sig_xyz";
+  const fakeTokens = {
+    gh: ["github_pat", "11ABCDEFGH0123456789_secret"].join("_"),
+    ghu: ["ghu", "1234567890abcdef"].join("_"),
+    oai: ["sk", "proj", "1234567890abcdef123456"].join("-"),
+    ant: ["sk", "ant", "api03", "1234567890abcdef12"].join("-"),
+    ntn: ["ntn", "1234567890abcdef"].join("_"),
+    slack: ["xoxb", "1234567890", "1234567890", "abcdef"].join("-"),
+  };
+  const querySnap = await eng.summarizeResponseForSnapshot(
+    {
+      url: queryLeakUrl,
+      status: 200,
+      contentType: "application/json",
+      bodyText: JSON.stringify(fakeTokens),
+    },
+    salt
+  );
+  assert.strictEqual(querySnap.url.includes("PASS99"), false);
+  assert.strictEqual(querySnap.url.includes("tok_secret_abc"), false);
+  assert.strictEqual(querySnap.url.includes(fakeTokens.ntn), false);
+  assert.strictEqual(querySnap.url.includes("oauth_code_99"), false);
+  assert.strictEqual(querySnap.url.includes("sig_xyz"), false);
+  assert.strictEqual(querySnap.url.includes("org_id=42"), true);
+
+  const scrubCheck = eng.scrubSensitiveText(Object.values(fakeTokens).join(" "));
+  for (const rawTok of Object.values(fakeTokens)) {
+    assert.strictEqual(scrubCheck.includes(rawTok), false, `expected ${rawTok} redacted`);
+  }
+
+  const queryFinding = eng.classifyEndpointDiff(querySnap, querySnap, "identity_b", false);
+  const queryHtml = eng.buildIdorHtmlReport(
+    {
+      origin: "https://app.acme.test",
+      mode: "identity_b",
+      generatedAt: "2026-12-06T10:00:00Z",
+      findings: [queryFinding],
+      supabaseAdvisories: [],
+    },
+    "en"
+  );
+  assert.strictEqual(queryHtml.includes("tok_secret_abc"), false);
+  assert.strictEqual(queryHtml.includes("oauth_code_99"), false);
+  assert.strictEqual(queryHtml.includes("[REDACTED_PARAM]"), true);
 })().catch((err) => {
   console.error(err);
   process.exit(1);

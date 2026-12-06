@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
+import ipaddress
 import json
 import os
 import stat
@@ -41,9 +43,136 @@ def _cookie_identity(cookie: CookieDict) -> Tuple[str, str, str]:
     )
 
 
+def _is_ip_or_localhost(host: str) -> bool:
+    clean = host.strip().lstrip(".").rstrip(".").lower()
+    if clean == "localhost":
+        return True
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
 def _origin_matches_filters(origin_url: str, filters: Sequence[str]) -> bool:
     host = (urlparse(origin_url).hostname or origin_url).lstrip(".").lower()
-    return any(host == f or host.endswith("." + f) for f in filters)
+    for f in filters:
+        if _is_ip_or_localhost(f):
+            if host == f:
+                return True
+        elif host == f or host.endswith("." + f):
+            return True
+    return False
+
+
+def _ttl_sidecar_path(state_path: Path) -> Path:
+    raw = state_path.expanduser()
+    if raw.name == HOT_RELOAD_STATE_FILENAME:
+        return raw.parent / ".sessfork-ttl.json"
+    return raw.parent / "ttl.json"
+
+
+def _read_regular_file_nofollow(
+    path: Path,
+    *,
+    label: str = "state",
+    max_bytes: int = 16 * 1024 * 1024,
+) -> Optional[bytes]:
+    raw = path.expanduser()
+    if raw.parent.is_symlink() or raw.is_symlink():
+        raise BrowserProfileError(f"Refusing to read symlinked {label} file: {raw}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(raw), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise BrowserProfileError(f"Refusing to read symlinked {label} file: {raw}") from exc
+        raise BrowserProfileError(f"Failed to read {label} file {raw}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BrowserProfileError(f"Refusing non-regular {label} file: {raw}")
+        if st.st_size > max_bytes:
+            raise BrowserProfileError(f"{label.capitalize()} file exceeds {max_bytes} byte limit: {raw}")
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise BrowserProfileError(f"{label.capitalize()} file exceeds {max_bytes} byte limit: {raw}")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _load_ttl_domains(state_path: Path) -> Dict[str, float]:
+    ttl_path = _ttl_sidecar_path(state_path)
+    raw_bytes = _read_regular_file_nofollow(ttl_path, label="TTL sidecar", max_bytes=256 * 1024)
+    if raw_bytes is None:
+        return {}
+    try:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BrowserProfileError(f"Corrupt TTL sidecar JSON in {ttl_path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise BrowserProfileError(f"Invalid TTL sidecar structure in {ttl_path}")
+    domains_raw = doc.get("domains", {})
+    if not isinstance(domains_raw, dict):
+        raise BrowserProfileError(f"Invalid TTL domains mapping in {ttl_path}")
+    out: Dict[str, float] = {}
+    for k, v in domains_raw.items():
+        if isinstance(k, str) and isinstance(v, (int, float)) and v > 0:
+            clean = k.strip().lstrip(".").lower()
+            if clean:
+                out[clean] = float(v)
+    return out
+
+
+def _remove_ttl_domains_unlocked(
+    domains_to_clear: Optional[Sequence[str]],
+    state_path: Path,
+    mirror_path: Optional[Path] = None,
+) -> None:
+    targets = [state_path.expanduser()]
+    mirror = (
+        mirror_path.expanduser()
+        if mirror_path is not None
+        else targets[0].parent / PLAYWRIGHT_OUTPUT_DIRNAME / HOT_RELOAD_STATE_FILENAME
+    )
+    if mirror != targets[0]:
+        targets.append(mirror)
+
+    for st_p in targets:
+        ttl_p = _ttl_sidecar_path(st_p)
+        if ttl_p.is_symlink() or ttl_p.parent.is_symlink():
+            raise BrowserProfileError(f"Refusing symlinked TTL sidecar: {ttl_p}")
+        if not ttl_p.exists():
+            continue
+        if not domains_to_clear:
+            ttl_p.unlink()
+            continue
+        existing = _load_ttl_domains(st_p)
+        kept = {
+            dom: exp
+            for dom, exp in existing.items()
+            if not _origin_matches_filters(dom, domains_to_clear)
+        }
+        if not kept:
+            ttl_p.unlink()
+        elif len(kept) != len(existing):
+            _write_json_0600(
+                json.dumps({"domains": dict(sorted(kept.items()))}, indent=2) + "\n",
+                ttl_p,
+                label="TTL sidecar",
+            )
 
 
 def _ensure_private_target(raw_path: Path, label: str = "state") -> Path:
@@ -67,24 +196,45 @@ def _ensure_private_target(raw_path: Path, label: str = "state") -> Path:
 
 
 def load_storage_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
-    """Load an existing Playwright storageState JSON or return an empty skeleton."""
+    """Load an existing Playwright storageState JSON (fail-closed on corruption or symlinks)."""
     path = state_path.expanduser()
-    if path.is_symlink() or path.parent.is_symlink():
-        raise BrowserProfileError(f"Refusing to read symlinked state file: {path}")
-    if not path.is_file():
+    raw_bytes = _read_regular_file_nofollow(path, label="state", max_bytes=16 * 1024 * 1024)
+    if raw_bytes is None:
         return {"cookies": [], "origins": []}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            cookies = data.get("cookies")
-            origins = data.get("origins")
-            return {
-                "cookies": cookies if isinstance(cookies, list) else [],
-                "origins": origins if isinstance(origins, list) else [],
-            }
-    except (OSError, json.JSONDecodeError):
-        pass
-    return {"cookies": [], "origins": []}
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise BrowserProfileError(f"Invalid UTF-8 in state file {path} at byte {exc.start}") from exc
+    except json.JSONDecodeError as exc:
+        raise BrowserProfileError(
+            f"Corrupt storage state JSON in {path} (line {exc.lineno}, column {exc.colno})"
+        ) from exc
+    if not isinstance(data, dict):
+        raise BrowserProfileError(f"Invalid storage state structure in {path}: expected JSON object")
+    cookies = data.get("cookies", [])
+    origins = data.get("origins", [])
+    if not isinstance(cookies, list) or not isinstance(origins, list):
+        raise BrowserProfileError(
+            f"Invalid storage state structure in {path}: 'cookies' and 'origins' must be arrays"
+        )
+
+    ttls = _load_ttl_domains(path)
+    if ttls:
+        now = time.time()
+        expired = [dom for dom, exp in ttls.items() if exp <= now]
+        if expired:
+            cookies = [
+                c
+                for c in cookies
+                if not _origin_matches_filters(str(c.get("domain", "")), expired)
+            ]
+            origins = [
+                o
+                for o in origins
+                if not _origin_matches_filters(str(o.get("origin", "")), expired)
+            ]
+
+    return {"cookies": cookies, "origins": origins}
 
 
 def _write_json_0600(payload: str, target: Path, label: str = "state") -> Path:
@@ -257,6 +407,10 @@ def upsert_session_state(
             "origins": sorted_origins,
         }
         saved = _save_storage_state_unlocked(out_state, state_path, mirror_path=mirror_path)
+        if replace_all:
+            _remove_ttl_domains_unlocked(None, state_path, mirror_path=mirror_path)
+        elif norm_refreshed:
+            _remove_ttl_domains_unlocked(norm_refreshed, state_path, mirror_path=mirror_path)
         return saved, upserted_cookies, len(sorted_cookies), upserted_ls_keys, len(sorted_origins)
 
 
@@ -288,26 +442,41 @@ def clear_state(
     raw_domains = None if domains is None else list(domains)
     filters = [] if raw_domains is None else [normalize_domain_filter(d) for d in raw_domains]
     with _exclusive_state_lock(state_path):
+        if not filters:
+            # Explicit full wipe (`--clear` without domains) resets even a corrupt non-symlink state.
+            path_obj = state_path.expanduser()
+            if path_obj.is_symlink() or path_obj.parent.is_symlink():
+                raise BrowserProfileError(f"Refusing to clear symlinked state file: {path_obj}")
+            before_cookies = 0
+            before_origins = 0
+            if path_obj.is_file():
+                try:
+                    prev = load_storage_state(state_path)
+                    before_cookies = len(prev["cookies"])
+                    before_origins = len(prev["origins"])
+                except BrowserProfileError:
+                    pass
+            state = {"cookies": [], "origins": []}
+            _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
+            _remove_ttl_domains_unlocked(None, state_path, mirror_path=mirror_path)
+            return (before_cookies, 0, before_origins, 0)
+
         state = load_storage_state(state_path)
         before_cookies = len(state["cookies"])
         before_origins = len(state["origins"])
-
-        if not filters:
-            state["cookies"] = []
-            state["origins"] = []
-        else:
-            state["cookies"] = [
-                item
-                for item in state["cookies"]
-                if not _origin_matches_filters(str(item.get("domain", "")), filters)
-            ]
-            state["origins"] = [
-                entry
-                for entry in state["origins"]
-                if not _origin_matches_filters(str(entry.get("origin", "")), filters)
-            ]
+        state["cookies"] = [
+            item
+            for item in state["cookies"]
+            if not _origin_matches_filters(str(item.get("domain", "")), filters)
+        ]
+        state["origins"] = [
+            entry
+            for entry in state["origins"]
+            if not _origin_matches_filters(str(entry.get("origin", "")), filters)
+        ]
 
         _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
+        _remove_ttl_domains_unlocked(filters, state_path, mirror_path=mirror_path)
         rem_cookies = len(state["cookies"])
         rem_origins = len(state["origins"])
         return (

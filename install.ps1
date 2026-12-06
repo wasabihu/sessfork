@@ -4,10 +4,12 @@
 #   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
 #
 # Optional environment variables:
-#   $env:SESSFORK_VERSION        = "v0.4.1"
-#   $env:SESSFORK_INSTALL_DIR    = "$env:USERPROFILE\.local\bin"
-#   $env:SESSFORK_SKIP_MOLI      = "1"   # Skip auto-installing lexmount/moli if missing
-#   $env:SESSFORK_SKIP_MCP_SETUP = "1"   # Skip auto-wiring detected AI client MCP configs
+#   $env:SESSFORK_VERSION             = "v0.4.1"   # Pinned release by default; set "latest" to query GitHub latest
+#   $env:SESSFORK_INSTALL_DIR         = "$env:USERPROFILE\.local\bin"
+#   $env:SESSFORK_INSTALL_MOLI        = "1"        # Opt-in to install lexmount/moli if missing
+#   $env:SESSFORK_MOLI_INSTALLER_SHA256 = "<sha256>" # Required SHA-256 checksum for moli-installer.ps1
+#   $env:SESSFORK_SKIP_MOLI           = "1"        # Skip checking/installing lexmount/moli
+#   $env:SESSFORK_SKIP_MCP_SETUP      = "1"        # Skip auto-wiring detected AI client MCP configs
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -24,8 +26,9 @@ if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir.Contains(";")) {
     throw "Invalid SESSFORK_INSTALL_DIR: must be a non-empty path without ';'."
 }
 
-$Version = $env:SESSFORK_VERSION
-if (-not $Version) {
+$PinnedDefaultVersion = "v0.4.1"
+$Version = if ($env:SESSFORK_VERSION) { $env:SESSFORK_VERSION.Trim() } else { $PinnedDefaultVersion }
+if ($Version -eq "latest") {
     $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "sessfork-installer" }
     $Version = $Release.tag_name
 }
@@ -195,11 +198,35 @@ try {
     Write-Host "[2/4] Checking Moli headless browser engine..."
     $MoliPath = Find-LocalMoli
     if (-not $MoliPath -and $env:SESSFORK_SKIP_MOLI -ne "1") {
-        Write-Host "  Installing lexmount/moli via official installer..."
-        $MoliInstaller = Join-Path $TmpDir "moli-installer.ps1"
-        Invoke-WebRequest -Uri "https://github.com/lexmount/moli/releases/latest/download/moli-installer.ps1" -OutFile $MoliInstaller -UseBasicParsing
-        & powershell -NoProfile -ExecutionPolicy ByPass -File $MoliInstaller
-        $MoliPath = Find-LocalMoli
+        if ($env:SESSFORK_INSTALL_MOLI -eq "1") {
+            $MoliUrl = if ($env:SESSFORK_MOLI_INSTALLER_URL) { $env:SESSFORK_MOLI_INSTALLER_URL.Trim() } else { "https://github.com/lexmount/moli/releases/latest/download/moli-installer.ps1" }
+            if ($MoliUrl -notmatch '^https://') {
+                throw "Refusing non-HTTPS Moli installer URL: $MoliUrl"
+            }
+            $ExpectedMoliSha = if ($env:SESSFORK_MOLI_INSTALLER_SHA256) { $env:SESSFORK_MOLI_INSTALLER_SHA256.Trim().ToLowerInvariant() } else { "" }
+            if (-not $ExpectedMoliSha -and $env:SESSFORK_ALLOW_UNVERIFIED_MOLI -ne "1") {
+                throw "Refusing to execute unverified moli-installer.ps1. Provide `$env:SESSFORK_MOLI_INSTALLER_SHA256=<64-hex> (or set `$env:SESSFORK_ALLOW_UNVERIFIED_MOLI='1' explicitly)."
+            }
+            Write-Host "  Downloading lexmount/moli installer..."
+            $MoliInstaller = Join-Path $TmpDir "moli-installer.ps1"
+            Invoke-WebRequest -Uri $MoliUrl -OutFile $MoliInstaller -UseBasicParsing
+            if ($ExpectedMoliSha) {
+                if ($ExpectedMoliSha -notmatch '^[0-9a-f]{64}$') {
+                    throw "Invalid SESSFORK_MOLI_INSTALLER_SHA256: expected 64 hex characters."
+                }
+                $ActualMoliSha = (Get-FileHash -Path $MoliInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualMoliSha -ne $ExpectedMoliSha) {
+                    throw "SHA-256 mismatch for moli-installer.ps1 (expected $ExpectedMoliSha, got $ActualMoliSha)"
+                }
+            } else {
+                Write-Warning "Executing unverified moli-installer.ps1 because SESSFORK_ALLOW_UNVERIFIED_MOLI=1 was set."
+            }
+            & powershell -NoProfile -ExecutionPolicy RemoteSigned -File $MoliInstaller
+            $MoliPath = Find-LocalMoli
+        } else {
+            Write-Host "  Note: moli.exe not found locally (skipping unverified auto-download of external installer)."
+            Write-Host "  Install lexmount/moli manually from https://github.com/lexmount/moli/releases or pass SESSFORK_INSTALL_MOLI=1 + SESSFORK_MOLI_INSTALLER_SHA256=<sha256>."
+        }
     }
     if ($MoliPath) {
         Add-UserPathDir -Dir (Split-Path -Parent $MoliPath)

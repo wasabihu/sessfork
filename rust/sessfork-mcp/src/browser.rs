@@ -395,6 +395,20 @@ pub fn validate_expected_origin(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+pub(crate) fn build_guarded_frame_eval_expression(
+    expr: &str,
+    expected_origin: &str,
+) -> Result<String, String> {
+    let norm = validate_expected_origin(expected_origin)?;
+    let expected_json =
+        serde_json::to_string(&norm).map_err(|e| format!("Failed to encode expectedOrigin: {e}"))?;
+    Ok(format!(
+        "(() => {{ if (typeof window !== 'undefined' && window.origin === 'null') {{ throw new Error('Blocked opaque sandboxed frame origin'); }} const __exp = {expected}; if (typeof location !== 'undefined' && location.origin && location.origin.toLowerCase() !== __exp) {{ throw new Error('Blocked frame evaluation: frame origin changed before execution'); }} return {inner}; }})()",
+        expected = expected_json,
+        inner = expr,
+    ))
+}
+
 /// Authorize `browser_evaluate` against a specific `frameId` using browser-authoritative
 /// `Page.getFrameTree` metadata. Same-origin frames are allowed by default; cross-origin
 /// frames fail closed unless both `allowCrossOrigin=true` and an exact `expectedOrigin`
@@ -1292,6 +1306,45 @@ impl BrowserManager {
         Ok((top, map))
     }
 
+    fn eval_in_isolated_world_strict(
+        &self,
+        sid: &str,
+        frame_id: &str,
+        expression: &str,
+    ) -> Result<Value, String> {
+        if frame_id.is_empty() {
+            return Err("Missing frameId for isolated world execution".to_string());
+        }
+        let world = self.cdp()?.call(
+            "Page.createIsolatedWorld",
+            json!({
+                "frameId": frame_id,
+                "worldName": ISOLATED_WORLD_NAME,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        let ctx_id = world
+            .get("executionContextId")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| {
+                format!(
+                    "Failed to create isolated execution world for frame '{}'",
+                    frame_id
+                )
+            })?;
+        self.cdp()?.call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": ctx_id,
+                "returnByValue": true,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )
+    }
+
     fn eval_in_isolated_world(
         &self,
         sid: &str,
@@ -1414,7 +1467,8 @@ impl BrowserManager {
                         &state.origins,
                         next_rev,
                     );
-                    let _ = self.eval_in_isolated_world(&sid, &top_frame.frame_id, &live_src);
+                    let _ =
+                        self.eval_in_isolated_world_strict(&sid, &top_frame.frame_id, &live_src);
                 }
             }
         }
@@ -2506,16 +2560,24 @@ impl BrowserManager {
             ));
         }
 
-        let forbidden_dirs = std::slice::from_ref(&self.cfg.output_dir);
-        let forbidden_files = self.cfg.initial_storage_state.as_slice();
+        let forbidden_dirs = [self.cfg.output_dir.clone(), self.cfg.profiles_dir.clone()];
+        let mut forbidden_files: Vec<PathBuf> = Vec::new();
+        if let Some(ref p) = self.cfg.initial_storage_state {
+            forbidden_files.push(p.clone());
+        }
+        if let Some(ref p) = self.active_default_storage_state {
+            if !forbidden_files.contains(p) {
+                forbidden_files.push(p.clone());
+            }
+        }
         let mut canonical_strings = Vec::with_capacity(paths.len());
         let mut basenames = Vec::with_capacity(paths.len());
         for p in paths {
             let canon = validate_upload_path(
                 p,
                 &self.cfg.upload_roots,
-                forbidden_dirs,
-                forbidden_files,
+                &forbidden_dirs,
+                &forbidden_files,
                 self.cfg.max_upload_bytes,
             )?;
             let cdp_path = crate::native_host::strip_windows_verbatim_prefix(&canon);
@@ -2733,10 +2795,15 @@ impl BrowserManager {
                 validated_expected.as_deref(),
             )?;
             if target.is_top {
+                let top_expr = if let Some(ref exp) = validated_expected {
+                    build_guarded_frame_eval_expression(&expr, exp)?
+                } else {
+                    expr
+                };
                 self.cdp()?.call(
                     "Runtime.evaluate",
                     json!({
-                        "expression": expr,
+                        "expression": top_expr,
                         "awaitPromise": true,
                         "returnByValue": true,
                     }),
@@ -2764,13 +2831,10 @@ impl BrowserManager {
                             target.frame_id
                         )
                     })?;
-                // Defense-in-depth: even if an engine omits `securityOrigin: "null"` in
-                // Page.getFrameTree for a sandboxed iframe, enforce opaque-origin rejection
-                // inside the isolated world before running caller code.
-                let guarded_expr = format!(
-                    "(() => {{ if (typeof window !== 'undefined' && window.origin === 'null') {{ throw new Error('Blocked opaque sandboxed frame origin'); }} return {}; }})()",
-                    expr
-                );
+                // Defense-in-depth: enforce BOTH non-opaque origin and exact target origin
+                // inside the isolated world right before execution to defeat mid-navigation TOCTOU.
+                let expected_target = normalize_origin(&target.origin);
+                let guarded_expr = build_guarded_frame_eval_expression(&expr, &expected_target)?;
                 self.cdp()?.call(
                     "Runtime.evaluate",
                     json!({
@@ -2784,10 +2848,15 @@ impl BrowserManager {
                 )?
             }
         } else {
+            let root_expr = if let Some(ref exp) = validated_expected {
+                build_guarded_frame_eval_expression(&expr, exp)?
+            } else {
+                expr
+            };
             self.cdp()?.call(
                 "Runtime.evaluate",
                 json!({
-                    "expression": expr,
+                    "expression": root_expr,
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
@@ -3635,17 +3704,20 @@ impl BrowserManager {
 
                 // Also carry live runtime `window.localStorage` (e.g. OAuth PKCE verifiers or
                 // nonces written dynamically before hitting 2FA/SSO) into the handoff window.
-                if let Ok(eval_res) = self.eval_in_isolated_world(
-                    &sid,
-                    &top_frame.frame_id,
-                    "(() => { try { return JSON.stringify(Object.entries(window.localStorage || {})); } catch (_) { return '[]'; } })()",
-                ) {
+                let live_origin = crate::storage::normalize_origin(&start_url);
+                let live_origin_json =
+                    serde_json::to_string(&live_origin).unwrap_or_else(|_| "\"\"".to_string());
+                let ls_read_expr = format!(
+                    "(() => {{ try {{ const __exp={live_origin_json}; if(!__exp||location.origin.toLowerCase()!==__exp) return '[]'; return JSON.stringify(Object.entries(window.localStorage || {{}})); }} catch (_) {{ return '[]'; }} }})()"
+                );
+                if let Ok(eval_res) =
+                    self.eval_in_isolated_world_strict(&sid, &top_frame.frame_id, &ls_read_expr)
+                {
                     if let Some(raw_entries) =
                         eval_res.pointer("/result/value").and_then(|v| v.as_str())
                     {
                         if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(raw_entries)
                         {
-                            let live_origin = crate::storage::normalize_origin(&start_url);
                             if !pairs.is_empty() && !live_origin.is_empty() {
                                 let live_items: Vec<crate::storage::LocalStorageItem> = pairs
                                     .into_iter()
@@ -4303,5 +4375,38 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn guarded_frame_eval_and_profiles_upload_forbidden_dir() {
+        let guarded = build_guarded_frame_eval_expression("1 + 1", "https://app.example.com:443")
+            .expect("valid guarded expr");
+        assert!(guarded.contains("window.origin === 'null'"));
+        assert!(guarded.contains("location.origin.toLowerCase() !== __exp"));
+        assert!(guarded.contains("\"https://app.example.com\""));
+        assert!(build_guarded_frame_eval_expression("1+1", "file:///etc/passwd").is_err());
+
+        let base = std::env::temp_dir().join(format!("sf_prof_upload_guard_{}", std::process::id()));
+        let profiles_dir = base.join("custom_profiles");
+        let prof_item = profiles_dir.join("work");
+        let out_dir = base.join("out");
+        let ok_dir = base.join("docs");
+        fs::create_dir_all(&prof_item).expect("mkdir prof");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+        fs::create_dir_all(&ok_dir).expect("mkdir ok");
+        let prof_json = prof_item.join("profile.json");
+        let prof_state = prof_item.join("state.json");
+        let ok_file = ok_dir.join("report.pdf");
+        fs::write(&prof_json, r#"{"proxy":"http://u:secret@127.0.0.1:8080"}"#).expect("write prof");
+        fs::write(&prof_state, r#"{"cookies":[]}"#).expect("write state");
+        fs::write(&ok_file, b"%PDF").expect("write ok");
+
+        let roots = vec![base.clone()];
+        let forbidden_dirs = vec![out_dir, profiles_dir];
+        assert!(validate_upload_path(&prof_json, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err());
+        assert!(validate_upload_path(&prof_state, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err());
+        assert!(validate_upload_path(&ok_file, &roots, &forbidden_dirs, &[], 1024 * 1024).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

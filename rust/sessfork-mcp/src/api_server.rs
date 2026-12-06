@@ -153,6 +153,7 @@ struct ManagedApiSession {
     hot_reload_mirror: Option<PathBuf>,
     temp_user_data_dir: Option<PathBuf>,
     child: Child,
+    reaped: bool,
     terminated: bool,
     #[cfg(windows)]
     _job: Option<Win32JobGuard>,
@@ -168,19 +169,22 @@ impl ManagedApiSession {
         }
         self.terminated = true;
         drop(self.cdp.take());
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                // SAFETY: Each spawned child is placed in its own process group (`setpgid(0, 0)`).
-                // Sending SIGKILL to `-pid` terminates the child and any helper processes cleanly.
-                unsafe {
-                    let _ = libc::killpg(pid, libc::SIGKILL);
+        if !self.reaped {
+            #[cfg(unix)]
+            {
+                let pid = self.child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: Each spawned child is placed in its own process group (`setpgid(0, 0)`)
+                    // and has not yet been reaped (`!self.reaped`), pinning `pid` in the kernel.
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGKILL);
+                    }
                 }
             }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         if let Some(ref dir) = self.temp_user_data_dir {
             let _ = fs::remove_dir_all(dir);
         }
@@ -240,6 +244,7 @@ impl SessionRegistry {
         let now = Instant::now();
         for (sid, sess) in &mut self.sessions {
             if let Ok(Some(_)) = sess.child.try_wait() {
+                sess.reaped = true;
                 to_remove.push(sid.clone());
                 continue;
             }
@@ -1599,6 +1604,7 @@ fn start_profile_session(
         hot_reload_mirror,
         temp_user_data_dir,
         child,
+        reaped: false,
         terminated: false,
         #[cfg(windows)]
         _job: job,

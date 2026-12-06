@@ -17,6 +17,14 @@ from sessfork.localstorage import (
     LOG_FIRST,
     LOG_FULL,
     LOG_LAST,
+    LOG_MIDDLE,
+    MAX_SNAPPY_UNCOMPRESSED_BYTES,
+    MAX_WAL_BATCH_BYTES,
+    LevelDBFormatError,
+    _iter_block_entries,
+    _iter_wal_records,
+    _origin_matches_domains,
+    _parse_localstorage_user_key,
     extract_local_storage,
     snappy_decompress,
 )
@@ -213,6 +221,38 @@ class LocalStorageTestSuite(unittest.TestCase):
 
             origins = extract_local_storage(ldb_dir, ["evil.example"])
             self.assertEqual(origins, [])
+
+    def test_leveldb_adversarial_bounds_userinfo_and_ip_match(self) -> None:
+        # 1. Reject declared uncompressed length exceeding MAX_SNAPPY_UNCOMPRESSED_BYTES
+        huge_varint = _encode_varint(MAX_SNAPPY_UNCOMPRESSED_BYTES + 1) + b"\x00A"
+        with self.assertRaises(LevelDBFormatError):
+            snappy_decompress(huge_varint)
+
+        # 2. Reject copy output overflowing declared expected_len
+        overflow_stream = _snappy_literal_plus_copy(b"abc", repeat_offset=3, repeat_len=5)
+        # Corrupt declared expected_len down to 4 while payload emits 8 bytes
+        bad_stream = _encode_varint(4) + overflow_stream[1:]
+        with self.assertRaises(LevelDBFormatError):
+            snappy_decompress(bad_stream)
+
+        # 3. Block entry prefix compression with shared > len(prev_key) must not corrupt key
+        malformed_block = _encode_varint(99) + _encode_varint(1) + _encode_varint(1) + b"ab" + struct.pack("<II", 0, 1)
+        self.assertEqual(list(_iter_block_entries(malformed_block)), [])
+
+        # 4. Oversized fragmented WAL batch is dropped cleanly instead of unbounded buffering
+        chunk = b"x" * 32000
+        records = bytearray(struct.pack("<IHB", 0, len(chunk), LOG_FIRST) + chunk)
+        mid_needed = (MAX_WAL_BATCH_BYTES // len(chunk)) + 1
+        for _ in range(mid_needed):
+            records.extend(struct.pack("<IHB", 0, len(chunk), LOG_MIDDLE) + chunk)
+        records.extend(struct.pack("<IHB", 0, 4, LOG_LAST) + b"tail")
+        self.assertEqual(list(_iter_wal_records(bytes(records))), [])
+
+        # 5. Reject embedded userinfo in origin key and dot-suffix matching on IP/localhost
+        self.assertIsNone(_parse_localstorage_user_key(b"_https://user:pass@example.com\x00\x01k"))
+        self.assertFalse(_origin_matches_domains("https://evil.127.0.0.1", ["127.0.0.1"]))
+        self.assertFalse(_origin_matches_domains("https://evil.localhost", ["localhost"]))
+        self.assertTrue(_origin_matches_domains("http://127.0.0.1:8080", ["127.0.0.1"]))
 
 
 if __name__ == "__main__":

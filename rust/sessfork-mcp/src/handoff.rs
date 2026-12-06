@@ -128,6 +128,11 @@ pub fn sanitize_reason(raw: Option<&str>) -> Option<String> {
     }
 }
 
+pub fn validated_handoff_end_host(end_url: &str) -> Option<String> {
+    let host = origin_host(end_url)?;
+    validate_domain(&host).ok()
+}
+
 pub fn parse_allow_domains(raw: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(val) = raw else {
         return Ok(Vec::new());
@@ -271,6 +276,7 @@ pub struct ActiveHandoff {
     pub cdp_session_id: String,
     pub temp_dir: PathBuf,
     pub child: Child,
+    reaped: bool,
     terminated: bool,
     #[cfg(windows)]
     _job: Option<Win32JobGuard>,
@@ -298,7 +304,17 @@ impl ActiveHandoff {
     }
 
     pub fn is_window_alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        if self.reaped {
+            return false;
+        }
+        match self.child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.reaped = true;
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     pub fn query_current_url(&self) -> Option<String> {
@@ -325,19 +341,22 @@ impl ActiveHandoff {
         }
         self.terminated = true;
         drop(self.cdp.take());
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                // SAFETY: The spawned handoff browser is placed in its own process group (`setpgid(0, 0)`).
-                // Sending SIGKILL to `-pid` cleans up helper/renderer child processes atomically.
-                unsafe {
-                    let _ = libc::killpg(pid, libc::SIGKILL);
+        if !self.reaped {
+            #[cfg(unix)]
+            {
+                let pid = self.child.id() as libc::pid_t;
+                if pid > 0 {
+                    // SAFETY: The spawned handoff browser is placed in its own process group (`setpgid(0, 0)`)
+                    // and has not yet been reaped (`!self.reaped`), pinning `pid` in the kernel.
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGKILL);
+                    }
                 }
             }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.reaped = true;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         if !self.temp_dir.as_os_str().is_empty() {
             let _ = fs::remove_dir_all(&self.temp_dir);
         }
@@ -613,6 +632,7 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         cdp_session_id,
         temp_dir,
         child,
+        reaped: false,
         terminated: false,
         #[cfg(windows)]
         _job,
@@ -659,7 +679,7 @@ pub fn collect_handoff_state(
     if let Some(h) = origin_host(&ho.start_url) {
         allowed_set.insert(h);
     }
-    if let Some(h) = origin_host(&end_url) {
+    if let Some(h) = validated_handoff_end_host(&end_url) {
         allowed_set.insert(h);
     }
     for d in extra_allow_domains {
@@ -840,5 +860,15 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn validated_handoff_end_host_rejects_public_suffixes() {
+        assert_eq!(
+            validated_handoff_end_host("https://app.example.com/done").as_deref(),
+            Some("app.example.com")
+        );
+        assert_eq!(validated_handoff_end_host("https://github.io/"), None);
+        assert_eq!(validated_handoff_end_host("https://co.uk/login"), None);
     }
 }

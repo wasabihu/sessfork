@@ -23,17 +23,20 @@ from unittest import mock
 from sessfork.chrome import (
     CHROMIUM_EPOCH_DELTA_SECONDS,
     BrowserProfileError,
+    _domain_matches,
     extract_cookies,
     normalize_domain_filter,
 )
 from sessfork.cli import main
 from sessfork.crypto import (
     MACOS_ITERATIONS,
+    CryptoError,
     _read_macos_keychain,
     aes_128_cbc_encrypt_pkcs7,
     decrypt_chromium_cookie,
     derive_aes_key,
     get_safe_storage_key,
+    load_cached_aes_key,
 )
 from sessfork.mcp_setup import (
     DEFAULT_PLAYWRIGHT_MCP_PKG,
@@ -49,6 +52,7 @@ from sessfork.mcp_setup import (
 from sessfork.ui_server import create_ui_server
 from sessfork.state import (
     clear_cookies,
+    clear_state,
     hot_reload_state_path,
     list_state_domains,
     load_storage_state,
@@ -2191,6 +2195,83 @@ class SessforkTestSuite(unittest.TestCase):
                         rust_mcp_bin=fake_rust,
                         max_upload_mb=bad_mb,
                     )
+
+    def test_security_audit_regressions_fail_closed_ttl_perms_and_installer(self) -> None:
+        import re
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+
+            # 1. Corrupt state.json fails closed without silent wipe on incremental upsert / partial clear
+            corrupt_state = tmp_dir / "corrupt" / "state.json"
+            corrupt_state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            corrupt_bytes = "{corrupt_truncated_json"
+            corrupt_state.write_text(corrupt_bytes, encoding="utf-8")
+            with self.assertRaises(BrowserProfileError):
+                load_storage_state(corrupt_state)
+            with self.assertRaises(BrowserProfileError):
+                upsert_session_state(
+                    [{"name": "k", "value": "v", "domain": ".example.com", "path": "/"}],
+                    state_path=corrupt_state,
+                    replace_all=False,
+                )
+            with self.assertRaises(BrowserProfileError):
+                clear_state(["example.com"], state_path=corrupt_state)
+            self.assertEqual(corrupt_state.read_text(encoding="utf-8"), corrupt_bytes)
+
+            # Explicit recovery (clear_state(None) / replace_all=True) still succeeds cleanly
+            clear_state(None, state_path=corrupt_state)
+            self.assertEqual(load_storage_state(corrupt_state), {"cookies": [], "origins": []})
+
+            # 2. Sibling ttl.json filters expired domains in load_storage_state
+            ttl_state = tmp_dir / "ttl" / "state.json"
+            upsert_session_state(
+                new_cookies=[
+                    {"name": "old", "value": "v1", "domain": ".expired.example", "path": "/", "expires": -1},
+                    {"name": "ok", "value": "v2", "domain": ".keep.example", "path": "/", "expires": -1},
+                ],
+                new_origins=[
+                    {"origin": "https://app.expired.example", "localStorage": [{"name": "jwt", "value": "dead"}]},
+                    {"origin": "https://app.keep.example", "localStorage": [{"name": "jwt", "value": "live"}]},
+                ],
+                state_path=ttl_state,
+            )
+            (ttl_state.parent / "ttl.json").write_text(
+                json.dumps({"domains": {"expired.example": 1, "keep.example": int(time.time()) + 3600}}),
+                encoding="utf-8",
+            )
+            loaded_ttl = load_storage_state(ttl_state)
+            self.assertEqual([c["domain"] for c in loaded_ttl["cookies"]], [".keep.example"])
+            self.assertEqual([o["origin"] for o in loaded_ttl["origins"]], ["https://app.keep.example"])
+
+            # 3. load_cached_aes_key rejects 0644 permissions and symlinks
+            key_cache = tmp_dir / "keys_dir" / "keys.json"
+            key_cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key_cache.write_text(json.dumps({"keys": {"chrome": "00" * 16}}), encoding="utf-8")
+            os.chmod(key_cache, 0o644)
+            with self.assertRaises(CryptoError):
+                load_cached_aes_key("chrome", cache_path=key_cache)
+            os.chmod(key_cache, 0o600)
+            self.assertEqual(load_cached_aes_key("chrome", cache_path=key_cache), b"\x00" * 16)
+            sym_cache = tmp_dir / "keys_dir" / "sym_keys.json"
+            os.symlink(key_cache, sym_cache)
+            with self.assertRaises(CryptoError):
+                load_cached_aes_key("chrome", cache_path=sym_cache)
+
+            # 4. _domain_matches blocks dot-suffix spoofing on IP/localhost
+            self.assertFalse(_domain_matches("evil.127.0.0.1", ["127.0.0.1"]))
+            self.assertFalse(_domain_matches("evil.localhost", ["localhost"]))
+            self.assertTrue(_domain_matches("127.0.0.1", ["127.0.0.1"]))
+
+            # 5. install.ps1 pins default version matching pyproject.toml and avoids unverified ByPass execution
+            repo_root = Path(__file__).resolve().parents[1]
+            pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+            ver_match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, flags=re.MULTILINE)
+            self.assertIsNotNone(ver_match)
+            py_ver = ver_match.group(1)  # type: ignore[union-attr]
+            ps1_text = (repo_root / "install.ps1").read_text(encoding="utf-8")
+            self.assertIn(f'$PinnedDefaultVersion = "v{py_ver}"', ps1_text)
+            self.assertNotIn("-ExecutionPolicy ByPass -File $MoliInstaller", ps1_text)
 
 
 if __name__ == "__main__":
