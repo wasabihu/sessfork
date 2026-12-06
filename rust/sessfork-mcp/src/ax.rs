@@ -12,6 +12,9 @@ pub struct SnapshotOptions {
     /// When an active modal dialog (`role="alertdialog"` or `role="dialog"` with `modal=true`)
     /// is present and non-empty, scope snapshot output to the topmost modal subtree.
     pub scope_modal: bool,
+    /// Collapse page chrome landmarks (`banner`, `navigation`, `contentinfo`, `complementary`)
+    /// into 1-line summaries at the end whenever non-chrome content exists.
+    pub collapse_chrome: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +109,7 @@ struct NodeProps {
     modal: bool,
     disabled: bool,
     readonly: bool,
+    required: bool,
     checked: bool,
     selected: bool,
     expanded: bool,
@@ -146,6 +150,7 @@ fn parse_node_props(node: &Value) -> NodeProps {
             "modal" => out.modal |= value_is_truthy_prop(val),
             "disabled" => out.disabled |= value_is_truthy_prop(val),
             "readonly" => out.readonly |= value_is_truthy_prop(val),
+            "required" => out.required |= value_is_truthy_prop(val),
             "checked" => out.checked |= value_is_truthy_prop(val),
             "selected" => out.selected |= value_is_truthy_prop(val),
             "expanded" => out.expanded |= value_is_truthy_prop(val),
@@ -242,11 +247,25 @@ fn is_modal_dialog_node(props: NodeProps, role: &str) -> bool {
     role == "alertdialog" || (role == "dialog" && props.modal)
 }
 
+fn is_chrome_landmark_role(role: &str) -> bool {
+    matches!(
+        role,
+        "banner" | "navigation" | "contentinfo" | "complementary"
+    )
+}
+
+fn is_pua_icon_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
 fn clean_inline_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(200));
     let mut prev_ws = false;
     for ch in s.chars() {
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || is_pua_icon_char(ch) {
             if !prev_ws && !out.is_empty() {
                 out.push(' ');
                 prev_ws = true;
@@ -263,6 +282,21 @@ fn clean_inline_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+fn effective_node_name(node: &Value) -> String {
+    let primary = node
+        .pointer("/name/value")
+        .and_then(|v| v.as_str())
+        .map(clean_inline_text)
+        .unwrap_or_default();
+    if !primary.is_empty() {
+        return primary;
+    }
+    node.pointer("/description/value")
+        .and_then(|v| v.as_str())
+        .map(clean_inline_text)
+        .unwrap_or_default()
+}
+
 fn push_escaped_yaml_quote(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -274,9 +308,7 @@ fn push_escaped_yaml_quote(out: &mut String, s: &str) {
 }
 
 fn raw_non_empty_name(node: &Value) -> bool {
-    node.pointer("/name/value")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty())
+    !effective_node_name(node).is_empty()
 }
 
 fn node_is_actionable(node: &Value, role: &str, props: NodeProps, has_name: bool) -> bool {
@@ -337,11 +369,9 @@ fn summarize_subtree(
             let has_name = raw_non_empty_name(node);
 
             if role == "heading" && has_name && summary.first_heading.is_none() {
-                if let Some(raw) = node.pointer("/name/value").and_then(|v| v.as_str()) {
-                    let cleaned = clean_inline_text(raw);
-                    if !cleaned.is_empty() {
-                        summary.first_heading = Some(cleaned);
-                    }
+                let cleaned = effective_node_name(node);
+                if !cleaned.is_empty() {
+                    summary.first_heading = Some(cleaned);
                 }
             }
             if node_is_actionable(node, role, props, has_name) {
@@ -373,20 +403,24 @@ struct ModalInfo {
     interactive_count: usize,
 }
 
-fn detect_topmost_modal(
-    nodes: &[Value],
-    id_to_idx: &HashMap<&str, usize>,
-) -> (Option<ModalInfo>, usize) {
-    let mut stack: Vec<usize> = Vec::with_capacity(64);
+struct ModalDetection {
+    modal: Option<ModalInfo>,
+    total_interactive: usize,
+    has_non_chrome_content: bool,
+}
+
+fn detect_topmost_modal(nodes: &[Value], id_to_idx: &HashMap<&str, usize>) -> ModalDetection {
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(64);
     let mut visited = vec![false; nodes.len()];
     let mut total_interactive: usize = 0;
     let mut modal_candidates: Vec<usize> = Vec::new();
+    let mut has_non_chrome_content = false;
 
     if !nodes.is_empty() {
-        stack.push(0);
+        stack.push((0, false));
     }
 
-    while let Some(idx) = stack.pop() {
+    while let Some((idx, in_chrome)) = stack.pop() {
         if idx >= nodes.len() || visited[idx] {
             continue;
         }
@@ -402,15 +436,30 @@ fn detect_topmost_modal(
             .get("ignored")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let mut next_in_chrome = in_chrome;
         if !ignored {
             let role = node
                 .pointer("/role/value")
                 .and_then(|v| v.as_str())
                 .unwrap_or("none");
             let has_name = raw_non_empty_name(node);
+            if is_chrome_landmark_role(role) {
+                next_in_chrome = true;
+            }
 
             if node_is_actionable(node, role, props, has_name) {
                 total_interactive += 1;
+                if !next_in_chrome {
+                    has_non_chrome_content = true;
+                }
+            } else if !next_in_chrome
+                && !matches!(
+                    role,
+                    "RootWebArea" | "document" | "WebArea" | "InlineTextBox"
+                )
+                && (has_name || !is_structural_noise(role))
+            {
+                has_non_chrome_content = true;
             }
             if is_modal_dialog_node(props, role) {
                 modal_candidates.push(idx);
@@ -421,7 +470,7 @@ fn detect_topmost_modal(
             for cid in children.iter().rev() {
                 if let Some(cid_str) = cid.as_str() {
                     if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push(c_idx);
+                        stack.push((c_idx, next_in_chrome));
                     }
                 }
             }
@@ -434,25 +483,28 @@ fn detect_topmost_modal(
         if summary.has_visible_content {
             let direct_name = nodes
                 .get(modal_idx)
-                .and_then(|n| n.pointer("/name/value"))
-                .and_then(|v| v.as_str())
-                .map(clean_inline_text)
+                .map(effective_node_name)
                 .filter(|s| !s.is_empty());
             let title = direct_name
                 .or(summary.first_heading)
                 .unwrap_or_else(|| "Dialog".to_string());
-            return (
-                Some(ModalInfo {
+            return ModalDetection {
+                modal: Some(ModalInfo {
                     root_idx: modal_idx,
                     title,
                     interactive_count: summary.interactive_count,
                 }),
                 total_interactive,
-            );
+                has_non_chrome_content,
+            };
         }
     }
 
-    (None, total_interactive)
+    ModalDetection {
+        modal: None,
+        total_interactive,
+        has_non_chrome_content,
+    }
 }
 
 /// Convert CDP `Accessibility.getFullAXTree` `nodes` into a compact Playwright-style YAML snapshot
@@ -494,21 +546,27 @@ pub fn format_ax_tree_with_options(
         }
     }
 
-    let (modal_info, total_interactive) = detect_topmost_modal(nodes, &id_to_idx);
-    let (walk_root, active_modal, modal_scoped, obscured_interactive_count) = match modal_info {
+    let detection = detect_topmost_modal(nodes, &id_to_idx);
+    let (walk_root, active_modal, modal_scoped, obscured_interactive_count) = match detection.modal
+    {
         Some(m) if opts.scope_modal => (
             m.root_idx,
             Some(m.title),
             true,
-            total_interactive.saturating_sub(m.interactive_count),
+            detection
+                .total_interactive
+                .saturating_sub(m.interactive_count),
         ),
         Some(m) => (0, Some(m.title), false, 0),
         None => (0, None, false, 0),
     };
+    let should_collapse_chrome =
+        opts.collapse_chrome && !modal_scoped && detection.has_non_chrome_content;
 
     let mut yaml = String::with_capacity(4096);
     let mut ref_map: HashMap<String, i64> = HashMap::new();
     let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(64);
+    let mut collapsed_chrome: Vec<String> = Vec::new();
     let mut content_lines: usize = 0;
     // Count raw visible content nodes BEFORE `interactive_only` filtering so plain-text pages
     // (e.g. `<p>Hello</p>`) don't look like empty SPA loading shells in `--compact` mode.
@@ -546,6 +604,34 @@ pub fn format_ax_tree_with_options(
         let backend_id = node.get("backendDOMNodeId").and_then(|v| v.as_i64());
         let is_actionable = !ignored && node_is_actionable(node, role, props, has_name);
 
+        if should_collapse_chrome && !ignored && is_chrome_landmark_role(role) {
+            let summary = summarize_subtree(nodes, &id_to_idx, idx);
+            if summary.has_visible_content {
+                let mut label = effective_node_name(node);
+                if label.is_empty() {
+                    if let Some(h) = summary.first_heading {
+                        label = h;
+                    }
+                }
+                let line = if label.is_empty() {
+                    format!(
+                        "{} ({} controls collapsed; pass includeChrome=true or use browser_find)",
+                        role, summary.interactive_count
+                    )
+                } else {
+                    let mut escaped = String::with_capacity(label.len());
+                    push_escaped_yaml_quote(&mut escaped, &label);
+                    format!(
+                        "{} \"{}\" ({} controls collapsed; pass includeChrome=true or use browser_find)",
+                        role, escaped, summary.interactive_count
+                    )
+                };
+                collapsed_chrome.push(line);
+                raw_content_nodes += 1;
+            }
+            continue;
+        }
+
         if !ignored
             && role != "InlineTextBox"
             && !matches!(role, "RootWebArea" | "document" | "WebArea")
@@ -553,10 +639,9 @@ pub fn format_ax_tree_with_options(
         {
             raw_content_nodes += 1;
             if has_name {
-                if let Some(raw_n) = node.pointer("/name/value").and_then(|v| v.as_str()) {
-                    if is_loading_placeholder_text(raw_n) {
-                        saw_loading_placeholder = true;
-                    }
+                let eff_n = effective_node_name(node);
+                if is_loading_placeholder_text(&eff_n) {
+                    saw_loading_placeholder = true;
                 }
             }
         }
@@ -583,11 +668,7 @@ pub fn format_ax_tree_with_options(
         };
 
         let child_depth = if emit {
-            let name = node
-                .pointer("/name/value")
-                .and_then(|v| v.as_str())
-                .map(clean_inline_text)
-                .unwrap_or_default();
+            let name = effective_node_name(node);
             let val_str = node
                 .pointer("/value/value")
                 .and_then(|v| v.as_str())
@@ -617,6 +698,9 @@ pub fn format_ax_tree_with_options(
                     key.push_str(" value=\"");
                     push_escaped_yaml_quote(&mut key, &val_str);
                     key.push('"');
+                }
+                if props.required {
+                    key.push_str(" [required]");
                 }
                 if props.disabled {
                     key.push_str(" [disabled]");
@@ -690,6 +774,24 @@ pub fn format_ax_tree_with_options(
                     }
                 }
             }
+        }
+    }
+
+    if !truncated && !collapsed_chrome.is_empty() {
+        for line in collapsed_chrome {
+            let needed = 2 + line.len() + 1;
+            if yaml.len() + needed > max_chars {
+                truncated = true;
+                break;
+            }
+            yaml.push_str("- ");
+            yaml.push_str(&line);
+            yaml.push('\n');
+            entries.push(SnapshotEntry {
+                key: line.clone(),
+                rendered: line,
+            });
+            content_lines += 1;
         }
     }
 
@@ -794,6 +896,289 @@ pub fn format_snapshot_diff(diff: &SnapshotDiff, max_chars: usize) -> String {
     out
 }
 
+pub struct AxFindQuery<'a> {
+    pub text: Option<&'a str>,
+    pub any_of: &'a [String],
+    pub role: Option<&'a str>,
+    pub max_results: usize,
+    pub context_siblings: usize,
+}
+
+pub struct AxFindResult {
+    pub formatted: String,
+    pub ref_map: HashMap<String, i64>,
+    pub match_count: usize,
+    pub total_matches: usize,
+}
+
+struct FlatAxItem {
+    ancestor_path: String,
+    role: String,
+    key: String,
+    backend_id: Option<i64>,
+    is_actionable: bool,
+}
+
+fn is_landmark_context_role(role: &str) -> bool {
+    matches!(
+        role,
+        "banner"
+            | "navigation"
+            | "main"
+            | "contentinfo"
+            | "complementary"
+            | "region"
+            | "form"
+            | "dialog"
+            | "alertdialog"
+            | "table"
+            | "grid"
+            | "list"
+            | "heading"
+    )
+}
+
+/// Search the entire visible AX tree (including collapsed chrome landmarks) by text,
+/// multi-branch `any_of`, and/or ARIA role, returning compact context snippets with `[ref=eN]`.
+pub fn find_in_ax_tree(
+    nodes: &[Value],
+    query: &AxFindQuery<'_>,
+    registry: &mut RefRegistry,
+) -> AxFindResult {
+    const MAX_FIND_CHARS: usize = 24_000;
+    if nodes.is_empty() {
+        return AxFindResult {
+            formatted: "(empty accessibility tree)".to_string(),
+            ref_map: HashMap::new(),
+            match_count: 0,
+            total_matches: 0,
+        };
+    }
+
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(id) = node.get("nodeId").and_then(|v| v.as_str()) {
+            id_to_idx.insert(id, idx);
+        }
+    }
+
+    let mut items: Vec<FlatAxItem> = Vec::with_capacity(nodes.len().min(256));
+    let mut visited = vec![false; nodes.len()];
+    let mut stack: Vec<(usize, Vec<String>)> = Vec::with_capacity(64);
+    stack.push((0, Vec::new()));
+
+    while let Some((idx, path)) = stack.pop() {
+        if idx >= nodes.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(node) = nodes.get(idx) else {
+            continue;
+        };
+        let props = parse_node_props(node);
+        if props.hidden {
+            continue;
+        }
+        let ignored = node
+            .get("ignored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let role = node
+            .pointer("/role/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+        let name = effective_node_name(node);
+        let has_name = !name.is_empty();
+        let backend_id = node.get("backendDOMNodeId").and_then(|v| v.as_i64());
+        let is_actionable = !ignored && node_is_actionable(node, role, props, has_name);
+
+        let mut next_path = path.clone();
+        if !ignored && is_landmark_context_role(role) {
+            let seg = if name.is_empty() {
+                role.to_string()
+            } else {
+                format!("{} \"{}\"", role, name)
+            };
+            if next_path.len() < 4 {
+                next_path.push(seg);
+            }
+        }
+
+        let emit = !ignored
+            && role != "InlineTextBox"
+            && !matches!(role, "RootWebArea" | "document" | "WebArea")
+            && (is_actionable || has_name || !is_structural_noise(role));
+
+        if emit {
+            let val_str = node
+                .pointer("/value/value")
+                .and_then(|v| v.as_str())
+                .map(clean_inline_text)
+                .unwrap_or_default();
+            let mut key = String::with_capacity(96);
+            if role == "StaticText" && !name.is_empty() {
+                key.push_str("text: \"");
+                push_escaped_yaml_quote(&mut key, &name);
+                key.push('"');
+            } else {
+                key.push_str(role);
+                if !name.is_empty() {
+                    key.push_str(" \"");
+                    push_escaped_yaml_quote(&mut key, &name);
+                    key.push('"');
+                }
+                if !val_str.is_empty() && val_str != name {
+                    key.push_str(" value=\"");
+                    push_escaped_yaml_quote(&mut key, &val_str);
+                    key.push('"');
+                }
+                if props.required {
+                    key.push_str(" [required]");
+                }
+                if props.disabled {
+                    key.push_str(" [disabled]");
+                }
+                if props.readonly {
+                    key.push_str(" [readonly]");
+                }
+                if props.checked {
+                    key.push_str(" [checked]");
+                }
+                if props.selected {
+                    key.push_str(" [selected]");
+                }
+                if props.expanded {
+                    key.push_str(" [expanded]");
+                }
+                if props.pressed {
+                    key.push_str(" [pressed]");
+                }
+                if props.invalid {
+                    key.push_str(" [invalid]");
+                }
+            }
+            let ancestor_path = if path.is_empty() {
+                "page".to_string()
+            } else {
+                path.join(" > ")
+            };
+            items.push(FlatAxItem {
+                ancestor_path,
+                role: role.to_string(),
+                key,
+                backend_id,
+                is_actionable,
+            });
+        }
+
+        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
+            for cid in children.iter().rev() {
+                if let Some(cid_str) = cid.as_str() {
+                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
+                        stack.push((c_idx, next_path.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let text_needle = query
+        .text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let any_needles: Vec<String> = query
+        .any_of
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let role_needle = query.role.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(rn) = role_needle {
+            if !item.role.eq_ignore_ascii_case(rn) {
+                continue;
+            }
+        }
+        let hay_low = item.key.to_lowercase();
+        if let Some(ref tn) = text_needle {
+            if !hay_low.contains(tn) {
+                continue;
+            }
+        }
+        if !any_needles.is_empty() && !any_needles.iter().any(|n| hay_low.contains(n)) {
+            continue;
+        }
+        matched_indices.push(idx);
+    }
+
+    let total_matches = matched_indices.len();
+    let max_results = query.max_results.max(1);
+    let shown_matches: Vec<usize> = matched_indices.into_iter().take(max_results).collect();
+    let mut ref_map: HashMap<String, i64> = HashMap::new();
+
+    if shown_matches.is_empty() {
+        return AxFindResult {
+            formatted: "(no matching elements found)".to_string(),
+            ref_map,
+            match_count: 0,
+            total_matches: 0,
+        };
+    }
+
+    let mut out = String::with_capacity(1024);
+    for (m_no, &m_idx) in shown_matches.iter().enumerate() {
+        let Some(matched_item) = items.get(m_idx) else {
+            continue;
+        };
+        let header = format!(
+            "### Match {} (path: {})\n",
+            m_no + 1,
+            matched_item.ancestor_path
+        );
+        if out.len() + header.len() > MAX_FIND_CHARS {
+            out.push_str("... (results truncated)\n");
+            break;
+        }
+        out.push_str(&header);
+
+        let start = m_idx.saturating_sub(query.context_siblings);
+        let end = (m_idx + query.context_siblings).min(items.len().saturating_sub(1));
+        for ctx_idx in start..=end {
+            let Some(item) = items.get(ctx_idx) else {
+                continue;
+            };
+            let mut rendered = item.key.clone();
+            if item.is_actionable {
+                if let Some(bid) = item.backend_id {
+                    let ref_id = registry.get_or_assign(bid);
+                    ref_map.insert(ref_id.clone(), bid);
+                    rendered.push_str(" [ref=");
+                    rendered.push_str(&ref_id);
+                    rendered.push(']');
+                }
+            }
+            let prefix = if ctx_idx == m_idx { "> " } else { "  " };
+            let line = format!("{}{}\n", prefix, rendered);
+            if out.len() + line.len() > MAX_FIND_CHARS {
+                out.push_str("... (results truncated)\n");
+                break;
+            }
+            out.push_str(&line);
+        }
+        out.push('\n');
+    }
+
+    AxFindResult {
+        formatted: out,
+        ref_map,
+        match_count: shown_matches.len(),
+        total_matches,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,6 +1271,7 @@ mod tests {
             SnapshotOptions {
                 interactive_only: true,
                 scope_modal: true,
+                ..SnapshotOptions::default()
             },
             &mut reg,
         );
@@ -992,6 +1378,7 @@ mod tests {
             SnapshotOptions {
                 interactive_only: true,
                 scope_modal: true,
+                ..SnapshotOptions::default()
             },
             &mut reg,
         );
@@ -1086,6 +1473,7 @@ mod tests {
             SnapshotOptions {
                 interactive_only: true,
                 scope_modal: true,
+                ..SnapshotOptions::default()
             },
             &mut reg,
         );
@@ -1136,6 +1524,7 @@ mod tests {
             SnapshotOptions {
                 interactive_only: true,
                 scope_modal: true,
+                ..SnapshotOptions::default()
             },
             &mut reg,
         );
@@ -1149,6 +1538,7 @@ mod tests {
         let opts = SnapshotOptions {
             interactive_only: true,
             scope_modal: true,
+            ..SnapshotOptions::default()
         };
         let initial = vec![
             json!({
@@ -1312,6 +1702,7 @@ mod tests {
             SnapshotOptions {
                 interactive_only: true,
                 scope_modal: true,
+                ..SnapshotOptions::default()
             },
             &mut reg,
         );
@@ -1331,11 +1722,215 @@ mod tests {
             SnapshotOptions {
                 interactive_only: false,
                 scope_modal: false,
+                ..SnapshotOptions::default()
             },
             &mut reg2,
         );
         assert_eq!(unscoped.active_modal.as_deref(), Some("Delete Item"));
         assert!(!unscoped.modal_scoped);
         assert!(unscoped.yaml.contains("Background"));
+    }
+
+    #[test]
+    fn strips_pua_icons_uses_description_fallback_emits_required_and_collapses_chrome() {
+        let nodes = vec![
+            json!({
+                "nodeId": "0",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "childIds": ["nav", "main"]
+            }),
+            json!({
+                "nodeId": "nav",
+                "ignored": false,
+                "role": {"value": "navigation"},
+                "name": {"value": "Global"},
+                "childIds": ["nav_home", "nav_settings"]
+            }),
+            json!({
+                "nodeId": "nav_home",
+                "backendDOMNodeId": 101,
+                "ignored": false,
+                "role": {"value": "link"},
+                "name": {"value": "Home"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "nav_settings",
+                "backendDOMNodeId": 102,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "\u{E8C8}"},
+                "description": {"value": "Download CSV"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "main",
+                "ignored": false,
+                "role": {"value": "main"},
+                "childIds": ["email", "accept_btn"]
+            }),
+            json!({
+                "nodeId": "email",
+                "backendDOMNodeId": 201,
+                "ignored": false,
+                "role": {"value": "textbox"},
+                "name": {"value": "\u{F35F}Work Email"},
+                "properties": [{"name": "required", "value": {"value": true}}],
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "accept_btn",
+                "backendDOMNodeId": 202,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Accept credit"},
+                "childIds": []
+            }),
+        ];
+
+        let mut reg = RefRegistry::new();
+        let snap = format_ax_tree_with_options(
+            &nodes,
+            10_000,
+            SnapshotOptions {
+                interactive_only: true,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg,
+        );
+        assert!(snap
+            .yaml
+            .contains("textbox \"Work Email\" [required] [ref=e1]"));
+        assert!(snap.yaml.contains("button \"Accept credit\" [ref=e2]"));
+        assert!(snap
+            .yaml
+            .contains("navigation \"Global\" (2 controls collapsed"));
+        assert!(!snap.yaml.contains("link \"Home\""));
+
+        // `find_in_ax_tree` must still search inside collapsed chrome and recover description-based label.
+        let mut reg_find = RefRegistry::new();
+        let res_csv = find_in_ax_tree(
+            &nodes,
+            &AxFindQuery {
+                text: Some("Download CSV"),
+                any_of: &[],
+                role: Some("button"),
+                max_results: 5,
+                context_siblings: 1,
+            },
+            &mut reg_find,
+        );
+        assert_eq!(res_csv.match_count, 1);
+        assert!(res_csv
+            .formatted
+            .contains("button \"Download CSV\" [ref=e2]"));
+        assert!(res_csv.formatted.contains("navigation \"Global\""));
+        assert_eq!(res_csv.ref_map.get("e2"), Some(&102));
+
+        // Negative control: page with ONLY navigation must NOT collapse navigation away!
+        let nav_only = vec![
+            json!({
+                "nodeId": "0",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "childIds": ["nav"]
+            }),
+            json!({
+                "nodeId": "nav",
+                "ignored": false,
+                "role": {"value": "navigation"},
+                "name": {"value": "OnlyNav"},
+                "childIds": ["nav_home"]
+            }),
+            json!({
+                "nodeId": "nav_home",
+                "backendDOMNodeId": 101,
+                "ignored": false,
+                "role": {"value": "link"},
+                "name": {"value": "Home"},
+                "childIds": []
+            }),
+        ];
+        let mut reg_nav = RefRegistry::new();
+        let snap_nav = format_ax_tree_with_options(
+            &nav_only,
+            10_000,
+            SnapshotOptions {
+                interactive_only: true,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg_nav,
+        );
+        assert!(snap_nav.yaml.contains("link \"Home\" [ref=e1]"));
+    }
+
+    #[test]
+    fn find_preserves_oversized_registry_and_matches_unicode_case_insensitively() {
+        let mut nodes = vec![json!({
+            "nodeId": "0",
+            "ignored": false,
+            "role": {"value": "RootWebArea"},
+            "childIds": ["u1", "u2"]
+        })];
+        nodes.push(json!({
+            "nodeId": "u1",
+            "backendDOMNodeId": 9001,
+            "ignored": false,
+            "role": {"value": "button"},
+            "name": {"value": "Настройки профиля"},
+            "childIds": []
+        }));
+        nodes.push(json!({
+            "nodeId": "u2",
+            "backendDOMNodeId": 9002,
+            "ignored": false,
+            "role": {"value": "link"},
+            "name": {"value": "Übersicht"},
+            "childIds": []
+        }));
+
+        let mut reg = RefRegistry::new();
+        for bid in 1..=4200i64 {
+            reg.get_or_assign(bid);
+        }
+        let existing_ref = reg.get_or_assign(42);
+        let before_len = reg.backend_to_ref.len();
+        assert!(before_len > 4096);
+
+        let res_cyrillic = find_in_ax_tree(
+            &nodes,
+            &AxFindQuery {
+                text: Some("настройки"),
+                any_of: &[],
+                role: None,
+                max_results: 5,
+                context_siblings: 0,
+            },
+            &mut reg,
+        );
+        assert_eq!(res_cyrillic.match_count, 1);
+        assert!(res_cyrillic.formatted.contains("Настройки профиля"));
+        assert!(
+            reg.backend_to_ref.len() >= before_len,
+            "find_in_ax_tree must not prune unrelated active refs from RefRegistry"
+        );
+        assert_eq!(reg.backend_to_ref.get(&42), Some(&existing_ref));
+
+        let res_latin = find_in_ax_tree(
+            &nodes,
+            &AxFindQuery {
+                text: Some("übersicht"),
+                any_of: &[],
+                role: None,
+                max_results: 5,
+                context_siblings: 0,
+            },
+            &mut reg,
+        );
+        assert_eq!(res_latin.match_count, 1);
+        assert!(res_latin.formatted.contains("Übersicht"));
     }
 }

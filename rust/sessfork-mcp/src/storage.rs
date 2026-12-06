@@ -57,6 +57,7 @@ const MAX_TTL_SIDECAR_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_MAX_UPLOAD_MB: u64 = 100;
 pub const MAX_CONFIGURABLE_UPLOAD_MB: u64 = 10_240;
 pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024;
+pub const MAX_FORM_FILE_BYTES: u64 = 1024 * 1024;
 const ACCESS_DENIED_MSG: &str = "Access denied: path is outside allowed roots (--output-dir)";
 
 /// Parse `--max-upload-mb` value (`1..=10240` MiB) into validated `(mb, bytes)`.
@@ -115,6 +116,9 @@ pub fn validate_upload_path(
 
     if canonical.components().any(is_sessfork_component) {
         return Err(UPLOAD_ACCESS_DENIED_MSG.to_string());
+    }
+    if is_sensitive_secret_path(&canonical) {
+        return Err("Access denied: sensitive file cannot be uploaded or read".to_string());
     }
     for dir in forbidden_dirs {
         if let Ok(canon_dir) = fs::canonicalize(dir) {
@@ -179,6 +183,89 @@ pub fn validate_allowed_path(
     Err(ACCESS_DENIED_MSG.to_string())
 }
 
+/// Reject known credential/secret directories and filenames so `--upload-root`
+/// directories containing project checkouts never leak `.env` or private keys into form fields.
+pub fn is_sensitive_secret_path(path: &Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            let low = seg.to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                low.as_str(),
+                ".git" | ".ssh" | ".aws" | ".gnupg" | ".sessfork" | ".docker" | ".kube"
+            ) {
+                return true;
+            }
+        }
+    }
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let low = fname.to_ascii_lowercase();
+    low == ".env"
+        || low.starts_with(".env.")
+        || low == ".dev.vars"
+        || low.starts_with(".dev.vars.")
+        || matches!(
+            low.as_str(),
+            "secrets.env"
+                | "credentials.json"
+                | "auth.json"
+                | "cookies.txt"
+                | "kubeconfig"
+                | ".npmrc"
+                | ".netrc"
+                | ".pypirc"
+        )
+        || low.starts_with("id_rsa")
+        || low.starts_with("id_ed25519")
+        || low.starts_with("id_ecdsa")
+        || low.starts_with("id_dsa")
+        || low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+        || low.ends_with(".kdbx")
+        || low.ends_with(".jks")
+        || low.ends_with(".keystore")
+        || low.ends_with(".sqlite")
+        || low.ends_with(".sqlite3")
+        || low.ends_with(".sqlite-wal")
+        || low.ends_with(".sqlite-shm")
+        || low.ends_with(".db")
+}
+
+/// Strictly validate `requested` against `--upload-root` and read up to `MAX_FORM_FILE_BYTES`
+/// using `O_NOFOLLOW` while blocking known secret files/directories.
+pub fn read_form_value_file(
+    requested: &Path,
+    upload_roots: &[PathBuf],
+    forbidden_dirs: &[PathBuf],
+    forbidden_files: &[PathBuf],
+) -> Result<String, String> {
+    let canonical = validate_upload_path(
+        requested,
+        upload_roots,
+        forbidden_dirs,
+        forbidden_files,
+        MAX_FORM_FILE_BYTES,
+    )?;
+    if is_sensitive_secret_path(&canonical) {
+        return Err("Access denied: sensitive file cannot be read into form fields".to_string());
+    }
+    read_regular_file_bounded_nofollow(&canonical, MAX_FORM_FILE_BYTES, "form value")?.ok_or_else(
+        || "Access denied: upload path is outside allowed --upload-root directories".to_string(),
+    )
+}
+
+/// Return `(modified_time, byte_len)` when `path` exists as a regular file.
+pub fn file_mtime_fingerprint(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 struct TtlSidecarDoc {
     #[serde(default)]
@@ -216,7 +303,10 @@ fn read_regular_file_bounded_nofollow(
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(pmeta) = fs::symlink_metadata(parent) {
             if pmeta.file_type().is_symlink() {
-                return Err(format!("Refusing to read {} under symlinked directory", label));
+                return Err(format!(
+                    "Refusing to read {} under symlinked directory",
+                    label
+                ));
             }
         }
     }
@@ -256,10 +346,7 @@ fn read_regular_file_bounded_nofollow(
         .metadata()
         .map_err(|_| format!("Failed to read {} file", label))?;
     if !meta.is_file() {
-        return Err(format!(
-            "{} path is not a regular file",
-            label
-        ));
+        return Err(format!("{} path is not a regular file", label));
     }
     if meta.len() > max_bytes {
         return Err(format!(
@@ -284,7 +371,9 @@ fn read_regular_file_bounded_nofollow(
 }
 
 pub fn load_ttl_sidecar(ttl_path: &Path) -> Result<BTreeMap<String, u64>, String> {
-    let Some(raw) = read_regular_file_bounded_nofollow(ttl_path, MAX_TTL_SIDECAR_BYTES, "TTL sidecar")? else {
+    let Some(raw) =
+        read_regular_file_bounded_nofollow(ttl_path, MAX_TTL_SIDECAR_BYTES, "TTL sidecar")?
+    else {
         return Ok(BTreeMap::new());
     };
     let doc = serde_json::from_str::<TtlSidecarDoc>(&raw).map_err(|e| {
@@ -342,10 +431,11 @@ pub fn prune_expired_state_with_ttls(
 }
 
 pub fn load_storage_state_file(path: &Path) -> Result<StorageState, String> {
-    let raw = match read_regular_file_bounded_nofollow(path, MAX_STORAGE_STATE_BYTES, "Storage state")? {
-        Some(text) => text,
-        None => return Err("Failed to read storage state file".to_string()),
-    };
+    let raw =
+        match read_regular_file_bounded_nofollow(path, MAX_STORAGE_STATE_BYTES, "Storage state")? {
+            Some(text) => text,
+            None => return Err("Failed to read storage state file".to_string()),
+        };
     // Sanitize serde_json errors so unexpected string field values are never echoed to the LLM.
     let mut state = serde_json::from_str::<StorageState>(&raw).map_err(|e| {
         format!(
@@ -759,10 +849,19 @@ mod tests {
 
     #[test]
     fn normalizes_default_ports_and_guards_sync_script_origin() {
-        assert_eq!(normalize_origin("http://example.com:80/"), "http://example.com");
-        assert_eq!(normalize_origin("https://example.com:443/app"), "https://example.com");
+        assert_eq!(
+            normalize_origin("http://example.com:80/"),
+            "http://example.com"
+        );
+        assert_eq!(
+            normalize_origin("https://example.com:443/app"),
+            "https://example.com"
+        );
         assert_eq!(normalize_origin("http://[::1]:80/"), "http://[::1]");
-        assert_eq!(normalize_origin("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
+        assert_eq!(
+            normalize_origin("http://127.0.0.1:8080/"),
+            "http://127.0.0.1:8080"
+        );
 
         let origins = vec![OriginState {
             origin: "https://app.example.com:443".to_string(),
@@ -823,5 +922,82 @@ mod tests {
         assert_eq!(loaded.origins[0].origin, "https://app.keep.example");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_form_value_file_blocks_sensitive_files_and_reads_valid_utf8() {
+        let root = unique_tmp_dir("form_file_root");
+        let allowed = root.join("drafts");
+        let git_dir = allowed.join(".git");
+        fs::create_dir_all(&git_dir).expect("mkdir .git");
+
+        let ok_file = allowed.join("submission_form.json");
+        fs::write(&ok_file, r#"{"title":"Hello"}"#).expect("write ok");
+        let draft_md = allowed.join("draft.md");
+        fs::write(&draft_md, "# Report\n\nBody").expect("write md");
+
+        let dot_env = allowed.join(".env");
+        fs::write(&dot_env, "API_KEY=secret").expect("write .env");
+        let dot_env_local = allowed.join(".env.local");
+        fs::write(&dot_env_local, "TOKEN=secret").expect("write .env.local");
+        let secrets_env = allowed.join("secrets.env");
+        fs::write(&secrets_env, "SECRET=1").expect("write secrets.env");
+        let pem_file = allowed.join("private.pem");
+        fs::write(&pem_file, "-----BEGIN KEY-----").expect("write pem");
+        let git_cfg = git_dir.join("config");
+        fs::write(&git_cfg, "[core]").expect("write git config");
+
+        assert!(is_sensitive_secret_path(&dot_env));
+        assert!(is_sensitive_secret_path(&dot_env_local));
+        assert!(is_sensitive_secret_path(&secrets_env));
+        assert!(is_sensitive_secret_path(&pem_file));
+        assert!(is_sensitive_secret_path(&git_cfg));
+        assert!(!is_sensitive_secret_path(&ok_file));
+        assert!(!is_sensitive_secret_path(&draft_md));
+
+        let roots = vec![allowed.clone()];
+        assert_eq!(
+            read_form_value_file(&ok_file, &roots, &[], &[]).expect("read json"),
+            r#"{"title":"Hello"}"#
+        );
+        for blocked in [&dot_env, &dot_env_local, &secrets_env, &pem_file, &git_cfg] {
+            let err = read_form_value_file(blocked, &roots, &[], &[])
+                .expect_err("sensitive file must be rejected");
+            assert!(err.contains("sensitive file"));
+            let up_err = validate_upload_path(blocked, &roots, &[], &[], DEFAULT_MAX_UPLOAD_BYTES)
+                .expect_err("validate_upload_path must also reject sensitive file");
+            assert!(up_err.contains("sensitive file"));
+        }
+
+        let dev_vars = allowed.join(".dev.vars");
+        let dev_vars_prod = allowed.join(".dev.vars.production");
+        let sqlite_db = allowed.join("app.sqlite3");
+        let ecdsa_key = allowed.join("id_ecdsa");
+        let docker_dir = allowed.join(".docker");
+        fs::create_dir_all(&docker_dir).expect("mkdir .docker");
+        let docker_cfg = docker_dir.join("config.json");
+        for extra in [
+            &dev_vars,
+            &dev_vars_prod,
+            &sqlite_db,
+            &ecdsa_key,
+            &docker_cfg,
+        ] {
+            fs::write(extra, "secret-data").expect("write extra sensitive");
+            let err = validate_upload_path(extra, &roots, &[], &[], DEFAULT_MAX_UPLOAD_BYTES)
+                .expect_err("expanded sensitive pattern must be blocked");
+            assert!(err.contains("sensitive file"));
+        }
+
+        let too_big = allowed.join("oversized.txt");
+        let f_big = fs::File::create(&too_big).expect("create big");
+        f_big.set_len(MAX_FORM_FILE_BYTES + 1).expect("set len");
+        let big_err = read_form_value_file(&too_big, &roots, &[], &[]).expect_err("too big");
+        assert!(big_err.contains("exceeds"));
+
+        let fp = file_mtime_fingerprint(&ok_file).expect("fingerprint");
+        assert_eq!(fp.1, 17);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

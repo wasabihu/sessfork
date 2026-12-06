@@ -178,7 +178,10 @@ pub fn raw_cdp_cookie_unfiltered(raw: &Value) -> Option<PlaywrightCookie> {
         .get("expires")
         .and_then(|v| v.as_f64())
         .filter(|e| e.is_finite() && *e > 0.0);
-    let http_only = raw.get("httpOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+    let http_only = raw
+        .get("httpOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let secure = raw.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
     let same_site = normalize_same_site(raw.get("sameSite").and_then(|v| v.as_str()));
     Some(PlaywrightCookie {
@@ -292,6 +295,7 @@ pub struct HandoffLaunchRequest<'a> {
     pub initial_state: &'a StorageState,
     pub profile: Option<&'a LoadedProfile>,
     pub timeout: Duration,
+    pub wait_for_load: bool,
 }
 
 impl ActiveHandoff {
@@ -536,6 +540,9 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         let _ = resolve_loopback_cdp_ws(&ep, Duration::from_secs(5))?;
         let cdp = CdpPipeClient::connect_external_cdp(&cdp_http_url)?;
         let (_target_id, session_id) = find_or_create_target(&cdp, None)?;
+        for domain in ["Page.enable", "DOM.enable", "Runtime.enable"] {
+            let _ = cdp.call(domain, json!({}), Some(&session_id), HANDOFF_CDP_TIMEOUT);
+        }
 
         let cdp_cookies = cookies_to_cdp_params(&req.initial_state.cookies);
         if !cdp_cookies.is_empty() {
@@ -605,12 +612,40 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
             }
         }
 
+        let prev_seq = cdp.current_load_seq(&session_id);
         let _ = cdp.call(
             "Page.navigate",
             json!({ "url": &validated_url }),
             Some(&session_id),
             HANDOFF_CDP_TIMEOUT,
         )?;
+        if req.wait_for_load {
+            let _ = cdp.wait_for_load_advance(&session_id, prev_seq, Duration::from_secs(8));
+            let ready_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < ready_deadline {
+                let st = cdp
+                    .call(
+                        "Runtime.evaluate",
+                        json!({
+                            "expression": "document.readyState",
+                            "returnByValue": true,
+                        }),
+                        Some(&session_id),
+                        Duration::from_secs(2),
+                    )
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/result/value")
+                            .and_then(|s| s.as_str())
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_default();
+                if matches!(st.as_str(), "interactive" | "complete") {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+        }
         Ok((cdp, session_id))
     })();
 
@@ -618,7 +653,10 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         Ok(pair) => pair,
         Err(e) => {
             cleanup_failed_spawn(&mut child, &temp_dir);
-            return Err(format!("Failed to initialize handoff browser window: {}", e));
+            return Err(format!(
+                "Failed to initialize handoff browser window: {}",
+                e
+            ));
         }
     };
 

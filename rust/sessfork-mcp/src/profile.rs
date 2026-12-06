@@ -160,9 +160,10 @@ pub fn validate_timezone(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains("..") {
         return Err(format!("Invalid timezone '{}'", trimmed));
     }
-    if !trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.')
-    }) {
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+    {
         return Err(format!("Invalid timezone '{}'", trimmed));
     }
     Ok(trimmed.to_string())
@@ -188,7 +189,8 @@ pub fn validate_accept_language(raw: &str) -> Result<String, String> {
         return Err(format!("Invalid acceptLanguage '{}'", trimmed));
     }
     if !trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b',' | b';' | b'=' | b'.' | b' ' | b'*')
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b',' | b';' | b'=' | b'.' | b' ' | b'*')
     }) {
         return Err(format!("Invalid acceptLanguage '{}'", trimmed));
     }
@@ -199,16 +201,17 @@ fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "Refusing symlinked {}: {}",
-                    label,
-                    path.display()
-                ));
+                return Err(format!("Refusing symlinked {}: {}", label, path.display()));
             }
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("Cannot inspect {} ({}): {}", label, path.display(), e)),
+        Err(e) => Err(format!(
+            "Cannot inspect {} ({}): {}",
+            label,
+            path.display(),
+            e
+        )),
     }
 }
 
@@ -257,7 +260,10 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
     let cfg_meta = fs::symlink_metadata(&cfg_path)
         .map_err(|_| format!("Profile '{}' is missing profile.json", name))?;
     if !cfg_meta.is_file() {
-        return Err(format!("Profile '{}' profile.json is not a regular file", name));
+        return Err(format!(
+            "Profile '{}' profile.json is not a regular file",
+            name
+        ));
     }
     if cfg_meta.len() > MAX_PROFILE_JSON_BYTES {
         return Err(format!(
@@ -318,7 +324,12 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
         cfg.domains = clean_domains;
     }
 
-    let proxy = match cfg.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let proxy = match cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw_proxy) => {
             let bypass = cfg
                 .proxy_bypass_list
@@ -751,8 +762,7 @@ pub fn delete_named_profile(
         let ep = entry.path();
         reject_symlink_if_exists(&ep, "profile entry")?;
     }
-    fs::remove_dir_all(&pdir)
-        .map_err(|e| format!("Failed to remove profile '{}': {}", name, e))?;
+    fs::remove_dir_all(&pdir).map_err(|e| format!("Failed to remove profile '{}': {}", name, e))?;
 
     let mirror = profile_hot_reload_mirror_path(output_dir, &name);
     if fs::symlink_metadata(&mirror)
@@ -857,7 +867,8 @@ mod tests {
         let p1 = root.join("evil");
         fs::create_dir_all(&p1).expect("mkdir p1");
         symlink(&victim_cfg, p1.join("profile.json")).expect("symlink cfg");
-        let err1 = load_named_profile(&root, "evil").expect_err("must reject symlinked profile.json");
+        let err1 =
+            load_named_profile(&root, "evil").expect_err("must reject symlinked profile.json");
         assert!(err1.contains("symlink"));
 
         // 2. Symlinked state.json
@@ -865,7 +876,8 @@ mod tests {
         fs::create_dir_all(&p2).expect("mkdir p2");
         fs::write(p2.join("profile.json"), r#"{"name":"stlink"}"#).expect("write p2 cfg");
         symlink(&victim_cfg, p2.join("state.json")).expect("symlink state");
-        let err2 = load_named_profile(&root, "stlink").expect_err("must reject symlinked state.json");
+        let err2 =
+            load_named_profile(&root, "stlink").expect_err("must reject symlinked state.json");
         assert!(err2.contains("symlink"));
 
         let _ = fs::remove_dir_all(&root);

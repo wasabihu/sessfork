@@ -166,7 +166,10 @@ impl ProxySpec {
             return Err("Proxy URL must not be empty".to_string());
         }
         if trimmed.len() > MAX_PROXY_URL_LEN {
-            return Err(format!("Proxy URL exceeds {} characters", MAX_PROXY_URL_LEN));
+            return Err(format!(
+                "Proxy URL exceeds {} characters",
+                MAX_PROXY_URL_LEN
+            ));
         }
         if contains_forbidden_control_or_space(trimmed) {
             return Err("Proxy URL contains whitespace or control characters".to_string());
@@ -382,7 +385,9 @@ pub fn validate_preflight_url(raw: &str) -> Result<String, String> {
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
-        return Err("preflightUrl must have a valid host and must not contain userinfo".to_string());
+        return Err(
+            "preflightUrl must have a valid host and must not contain userinfo".to_string(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -505,9 +510,7 @@ mod tests {
         let live_port = listener.local_addr().expect("local addr").port();
         let live = ProxySpec::parse(&format!("http://127.0.0.1:{}", live_port), None)
             .expect("valid live proxy");
-        assert!(live
-            .probe_tcp_reachability(Duration::from_secs(2))
-            .is_ok());
+        assert!(live.probe_tcp_reachability(Duration::from_secs(2)).is_ok());
 
         // Bind-and-drop to obtain an unused port for negative control.
         let dead_port = {
@@ -530,9 +533,18 @@ mod tests {
     #[test]
     fn extracts_country_from_cloudflare_trace_and_json() {
         let cf = "fl=123\nh=cloudflare.com\nip=1.2.3.4\nloc=us\ntls=TLSv1.3\n";
-        assert_eq!(extract_country_from_preflight_body(cf).as_deref(), Some("US"));
+        assert_eq!(
+            extract_country_from_preflight_body(cf).as_deref(),
+            Some("US")
+        );
         let js = r#"{"ip":"1.2.3.4","country_code":"jp"}"#;
-        assert_eq!(extract_country_from_preflight_body(js).as_deref(), Some("JP"));
-        assert_eq!(extract_country_from_preflight_body("<html>error</html>"), None);
+        assert_eq!(
+            extract_country_from_preflight_body(js).as_deref(),
+            Some("JP")
+        );
+        assert_eq!(
+            extract_country_from_preflight_body("<html>error</html>"),
+            None
+        );
     }
 }

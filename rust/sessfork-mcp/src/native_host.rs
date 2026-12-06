@@ -729,7 +729,8 @@ pub(crate) fn handle_native_message(
                     Err(e) => return json!({ "ok": false, "error": e }),
                 };
                 if prune_expired_state_with_ttls(&mut disk_state, &mut ttls, now_epoch) {
-                    if let Err(e) = save_state_and_mirror(&disk_state, state_path, hot_reload_path) {
+                    if let Err(e) = save_state_and_mirror(&disk_state, state_path, hot_reload_path)
+                    {
                         return json!({ "ok": false, "error": e });
                     }
                     if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
@@ -891,7 +892,9 @@ pub(crate) fn handle_native_message(
                 let deadline_f64 = deadline as f64;
                 for c in &mut incoming_cookies {
                     c.expires = Some(match c.expires {
-                        Some(existing) if existing.is_finite() && existing < deadline_f64 => existing,
+                        Some(existing) if existing.is_finite() && existing < deadline_f64 => {
+                            existing
+                        }
                         _ => deadline_f64,
                     });
                 }
@@ -1492,6 +1495,8 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         .unwrap_or_else(|| PathBuf::from("sessfork-mcp"));
 
     let mut srv_args = vec![
+        "--compact".to_string(),
+        "--diff".to_string(),
         format!("--storage-state={}", state_path.display()),
         format!("--output-dir={}", output_dir.display()),
     ];
@@ -1816,6 +1821,8 @@ mod tests {
         let std_args = std_doc["mcpServers"]["sessfork-moli"]["args"]
             .as_array()
             .expect("args array");
+        assert!(std_args.iter().any(|v| v.as_str() == Some("--compact")));
+        assert!(std_args.iter().any(|v| v.as_str() == Some("--diff")));
         assert!(std_args
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("--upload-root=")));
@@ -1849,7 +1856,9 @@ mod tests {
         assert_eq!(entry["type"], "local");
         assert_eq!(entry["enabled"], true);
         let cmd_arr = entry["command"].as_array().expect("OpenCode command array");
-        assert!(cmd_arr.len() >= 3);
+        assert!(cmd_arr.len() >= 5);
+        assert!(cmd_arr.iter().any(|v| v.as_str() == Some("--compact")));
+        assert!(cmd_arr.iter().any(|v| v.as_str() == Some("--diff")));
         assert!(cmd_arr
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("--storage-state=")));
@@ -1913,7 +1922,10 @@ mod tests {
     #[test]
     fn origin_host_rejects_malformed_ipv6_suffix_and_ttl_sidecar_prunes_disk_state() {
         assert_eq!(origin_host("https://[127.0.0.1]evil.com"), None);
-        assert_eq!(origin_host("https://[::1]:8443/app").as_deref(), Some("::1"));
+        assert_eq!(
+            origin_host("https://[::1]:8443/app").as_deref(),
+            Some("::1")
+        );
         assert_eq!(origin_host("https://example.com:badport"), None);
 
         let dir = env::temp_dir().join(format!(
@@ -1962,7 +1974,11 @@ mod tests {
         assert!(loaded.cookies.is_empty());
         assert!(loaded.origins.is_empty());
 
-        let status_resp = handle_native_message(&json!({"action": "status"}), &state_path, Some(&mirror_path));
+        let status_resp = handle_native_message(
+            &json!({"action": "status"}),
+            &state_path,
+            Some(&mirror_path),
+        );
         assert_eq!(status_resp["ok"], true);
         assert_eq!(status_resp["cookieCount"], 0);
         assert_eq!(status_resp["originCount"], 0);

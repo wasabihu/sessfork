@@ -1,3 +1,4 @@
+use crate::downloads::MAX_TRACKED_DOWNLOADS;
 use crate::markdown::truncate_chars;
 use crate::webmcp::WebMcpTool;
 #[cfg(windows)]
@@ -45,6 +46,26 @@ struct WebMcpSessionState {
     nav_gen: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadEvent {
+    pub guid: String,
+    pub session_id: String,
+    pub url: String,
+    pub suggested_filename: String,
+    pub state: String,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub file_path: Option<std::path::PathBuf>,
+    pub completed_seq: u64,
+}
+
+#[derive(Default)]
+struct DownloadTracker {
+    entries: HashMap<String, DownloadEvent>,
+    order: VecDeque<String>,
+    completed_seq: u64,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum WebMcpInvokeWait {
     Responded(Value),
@@ -69,6 +90,8 @@ struct SharedState {
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
     webmcp: Mutex<HashMap<String, WebMcpSessionState>>,
     webmcp_cv: Condvar,
+    downloads: Mutex<DownloadTracker>,
+    download_cv: Condvar,
     closed: AtomicBool,
 }
 
@@ -81,6 +104,8 @@ impl SharedState {
             console_logs: Mutex::new(HashMap::new()),
             webmcp: Mutex::new(HashMap::new()),
             webmcp_cv: Condvar::new(),
+            downloads: Mutex::new(DownloadTracker::default()),
+            download_cv: Condvar::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -102,6 +127,9 @@ impl SharedState {
         if let Ok(_guard) = self.webmcp.lock() {
             self.webmcp_cv.notify_all();
         }
+        if let Ok(_guard) = self.downloads.lock() {
+            self.download_cv.notify_all();
+        }
     }
 
     fn bump_load(&self, session_id: &str) {
@@ -118,6 +146,188 @@ impl SharedState {
             .ok()
             .and_then(|m| m.get(session_id).copied())
             .unwrap_or(0)
+    }
+
+    fn record_download_begin(
+        &self,
+        session_id: &str,
+        guid: String,
+        url: String,
+        suggested_filename: String,
+    ) {
+        if guid.is_empty() {
+            return;
+        }
+        if let Ok(mut dt) = self.downloads.lock() {
+            if !dt.entries.contains_key(&guid) {
+                while dt.order.len() >= MAX_TRACKED_DOWNLOADS {
+                    if let Some(old) = dt.order.pop_front() {
+                        dt.entries.remove(&old);
+                    }
+                }
+                dt.order.push_back(guid.clone());
+            }
+            let entry = dt
+                .entries
+                .entry(guid.clone())
+                .or_insert_with(|| DownloadEvent {
+                    guid,
+                    session_id: session_id.to_string(),
+                    url: String::new(),
+                    suggested_filename: String::new(),
+                    state: "inProgress".to_string(),
+                    received_bytes: 0,
+                    total_bytes: 0,
+                    file_path: None,
+                    completed_seq: 0,
+                });
+            if !session_id.is_empty() {
+                entry.session_id = session_id.to_string();
+            }
+            if !url.is_empty() {
+                entry.url = url;
+            }
+            if !suggested_filename.is_empty() {
+                entry.suggested_filename = suggested_filename;
+            }
+            if entry.state.is_empty() {
+                entry.state = "inProgress".to_string();
+            }
+            self.download_cv.notify_all();
+        }
+    }
+
+    fn record_download_progress(
+        &self,
+        session_id: &str,
+        guid: String,
+        state: String,
+        received_bytes: u64,
+        total_bytes: u64,
+        file_path: Option<std::path::PathBuf>,
+    ) {
+        if guid.is_empty() {
+            return;
+        }
+        if let Ok(mut dt) = self.downloads.lock() {
+            if !dt.entries.contains_key(&guid) {
+                while dt.order.len() >= MAX_TRACKED_DOWNLOADS {
+                    if let Some(old) = dt.order.pop_front() {
+                        dt.entries.remove(&old);
+                    }
+                }
+                dt.order.push_back(guid.clone());
+            }
+            let prev_done = dt.entries.get(&guid).map(|e| e.completed_seq).unwrap_or(0);
+            let new_completed_seq = if state == "completed" && prev_done == 0 {
+                dt.completed_seq += 1;
+                dt.completed_seq
+            } else {
+                prev_done
+            };
+            let entry = dt
+                .entries
+                .entry(guid.clone())
+                .or_insert_with(|| DownloadEvent {
+                    guid,
+                    session_id: session_id.to_string(),
+                    url: String::new(),
+                    suggested_filename: String::new(),
+                    state: state.clone(),
+                    received_bytes,
+                    total_bytes,
+                    file_path: None,
+                    completed_seq: new_completed_seq,
+                });
+            if !session_id.is_empty() && entry.session_id.is_empty() {
+                entry.session_id = session_id.to_string();
+            }
+            if !state.is_empty() {
+                entry.state = state;
+            }
+            entry.received_bytes = received_bytes;
+            entry.total_bytes = total_bytes;
+            if let Some(fp) = file_path {
+                entry.file_path = Some(fp);
+            }
+            if entry.completed_seq == 0 && new_completed_seq > 0 {
+                entry.completed_seq = new_completed_seq;
+            }
+            self.download_cv.notify_all();
+        }
+    }
+
+    fn current_download_seq(&self) -> u64 {
+        self.downloads
+            .lock()
+            .ok()
+            .map(|dt| dt.completed_seq)
+            .unwrap_or(0)
+    }
+
+    fn has_in_progress_downloads(&self) -> bool {
+        self.downloads
+            .lock()
+            .ok()
+            .map(|dt| {
+                dt.entries.values().any(|e| {
+                    e.state == "inProgress" || (e.state == "completed" && e.file_path.is_none())
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    fn collect_completed_downloads_since(&self, after_seq: u64) -> Vec<DownloadEvent> {
+        let Ok(dt) = self.downloads.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<DownloadEvent> = dt
+            .entries
+            .values()
+            .filter(|e| e.state == "completed" && e.completed_seq > after_seq)
+            .cloned()
+            .collect();
+        out.sort_by_key(|e| e.completed_seq);
+        out
+    }
+
+    fn wait_for_download_since(&self, after_seq: u64, timeout: Duration) -> Vec<DownloadEvent> {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut dt) = self.downloads.lock() else {
+            return Vec::new();
+        };
+        loop {
+            let ready: Vec<DownloadEvent> = dt
+                .entries
+                .values()
+                .filter(|e| {
+                    e.state == "completed"
+                        && e.completed_seq > after_seq
+                        && (e.file_path.is_some() || Instant::now() >= deadline)
+                })
+                .cloned()
+                .collect();
+            if !ready.is_empty() {
+                let mut sorted = ready;
+                sorted.sort_by_key(|e| e.completed_seq);
+                return sorted;
+            }
+            if self.is_closed() || Instant::now() >= deadline {
+                let mut fallback: Vec<DownloadEvent> = dt
+                    .entries
+                    .values()
+                    .filter(|e| e.state == "completed" && e.completed_seq > after_seq)
+                    .cloned()
+                    .collect();
+                fallback.sort_by_key(|e| e.completed_seq);
+                return fallback;
+            }
+            let wait_for = deadline.saturating_duration_since(Instant::now());
+            match self.download_cv.wait_timeout(dt, wait_for) {
+                Ok((guard, _)) => dt = guard,
+                Err(_) => return Vec::new(),
+            }
+        }
     }
 
     fn wait_for_load_advance(&self, session_id: &str, after_seq: u64, timeout: Duration) -> bool {
@@ -931,6 +1141,22 @@ impl CdpPipeClient {
     pub fn clear_session_state(&self, session_id: &str) {
         self.shared.clear_session(session_id);
     }
+
+    pub fn current_download_seq(&self) -> u64 {
+        self.shared.current_download_seq()
+    }
+
+    pub fn has_in_progress_downloads(&self) -> bool {
+        self.shared.has_in_progress_downloads()
+    }
+
+    pub fn collect_completed_downloads_since(&self, after_seq: u64) -> Vec<DownloadEvent> {
+        self.shared.collect_completed_downloads_since(after_seq)
+    }
+
+    pub fn wait_for_download_since(&self, after_seq: u64, timeout: Duration) -> Vec<DownloadEvent> {
+        self.shared.wait_for_download_since(after_seq, timeout)
+    }
 }
 
 #[cfg(unix)]
@@ -1113,6 +1339,51 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
             if let Some(fid) = msg.pointer("/params/frameId").and_then(|v| v.as_str()) {
                 shared.webmcp_clear_frame(session_id, fid, false);
             }
+        }
+        "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
+            let guid = msg
+                .pointer("/params/guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = msg
+                .pointer("/params/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let suggested = msg
+                .pointer("/params/suggestedFilename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            shared.record_download_begin(session_id, guid, url, suggested);
+        }
+        "Page.downloadProgress" | "Browser.downloadProgress" => {
+            let guid = msg
+                .pointer("/params/guid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let state = msg
+                .pointer("/params/state")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let received = msg
+                .pointer("/params/receivedBytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let total = msg
+                .pointer("/params/totalBytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let fp = msg
+                .pointer("/params/filePath")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from);
+            shared.record_download_progress(session_id, guid, state, received, total, fp);
         }
         _ => {}
     }

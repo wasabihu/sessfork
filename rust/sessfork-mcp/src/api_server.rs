@@ -14,9 +14,7 @@ use crate::profile::{
     profile_hot_reload_mirror_path, resolve_profiles_dir, save_named_profile_from_json,
     summarize_default_profile, summarize_named_profile, validate_profile_name, LoadedProfile,
 };
-use crate::proxy::{
-    extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT,
-};
+use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
     build_local_storage_init_script, cookies_to_cdp_params, load_storage_state_file,
     PlaywrightCookie, StorageState,
@@ -365,7 +363,11 @@ fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
     if expected.is_empty() {
         return presented.is_empty();
     }
-    let mut diff: u8 = if presented.len() == expected.len() { 0 } else { 1 };
+    let mut diff: u8 = if presented.len() == expected.len() {
+        0
+    } else {
+        1
+    };
     for (i, &eb) in expected.iter().enumerate() {
         let pb = presented.get(i).copied().unwrap_or(0);
         diff |= pb ^ eb;
@@ -379,7 +381,10 @@ pub(crate) fn find_headless_chrome_binary(explicit: Option<&str>) -> Result<Path
         if pb.is_file() {
             return Ok(pb);
         }
-        return Err(format!("Specified --chrome binary not found: {}", pb.display()));
+        return Err(format!(
+            "Specified --chrome binary not found: {}",
+            pb.display()
+        ));
     }
     if let Ok(env_p) = env::var("SESSFORK_BROWSER_EXECUTABLE_PATH") {
         let trimmed = env_p.trim();
@@ -586,7 +591,10 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
             state_file = Some(PathBuf::from(require_non_empty_arg("--state-file", val)?));
         } else if a == "--state-file" && i + 1 < args.len() {
             i += 1;
-            state_file = Some(PathBuf::from(require_non_empty_arg("--state-file", &args[i])?));
+            state_file = Some(PathBuf::from(require_non_empty_arg(
+                "--state-file",
+                &args[i],
+            )?));
         } else if let Some(val) = a.strip_prefix("--profiles-dir=") {
             profiles_dir_arg = Some(PathBuf::from(require_non_empty_arg("--profiles-dir", val)?));
         } else if a == "--profiles-dir" && i + 1 < args.len() {
@@ -599,12 +607,18 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
             output_dir_arg = Some(PathBuf::from(require_non_empty_arg("--output-dir", val)?));
         } else if a == "--output-dir" && i + 1 < args.len() {
             i += 1;
-            output_dir_arg = Some(PathBuf::from(require_non_empty_arg("--output-dir", &args[i])?));
+            output_dir_arg = Some(PathBuf::from(require_non_empty_arg(
+                "--output-dir",
+                &args[i],
+            )?));
         } else if let Some(val) = a.strip_prefix("--token-file=") {
             token_file_arg = Some(PathBuf::from(require_non_empty_arg("--token-file", val)?));
         } else if a == "--token-file" && i + 1 < args.len() {
             i += 1;
-            token_file_arg = Some(PathBuf::from(require_non_empty_arg("--token-file", &args[i])?));
+            token_file_arg = Some(PathBuf::from(require_non_empty_arg(
+                "--token-file",
+                &args[i],
+            )?));
         } else if let Some(val) = a.strip_prefix("--max-sessions=") {
             max_sessions = val.trim().parse::<usize>().map_err(|_| {
                 eprintln!("sessfork-mcp serve-api: invalid --max-sessions '{}'", val);
@@ -613,7 +627,10 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
         } else if a == "--max-sessions" && i + 1 < args.len() {
             i += 1;
             max_sessions = args[i].trim().parse::<usize>().map_err(|_| {
-                eprintln!("sessfork-mcp serve-api: invalid --max-sessions '{}'", args[i]);
+                eprintln!(
+                    "sessfork-mcp serve-api: invalid --max-sessions '{}'",
+                    args[i]
+                );
                 2
             })?;
         } else if let Some(val) = a.strip_prefix("--idle-timeout-secs=") {
@@ -628,7 +645,10 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
                 2
             })?;
         } else {
-            eprintln!("sessfork-mcp serve-api: unknown or incomplete argument '{}'", a);
+            eprintln!(
+                "sessfork-mcp serve-api: unknown or incomplete argument '{}'",
+                a
+            );
             return Err(2);
         }
         i += 1;
@@ -1061,7 +1081,11 @@ fn run_preflight_on_cdp(
     let tgt = cdp
         .call("Target.createTarget", create_params, None, CDP_IO_TIMEOUT)
         .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
-    let Some(tid) = tgt.get("targetId").and_then(|v| v.as_str()).map(ToString::to_string) else {
+    let Some(tid) = tgt
+        .get("targetId")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string)
+    else {
         return Err("PROXY_PREFLIGHT_FAILED: failed to allocate probe tab".to_string());
     };
 
@@ -1092,7 +1116,10 @@ fn run_preflight_on_cdp(
             .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
         if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
             if !err_text.is_empty() {
-                return Err(format!("PROXY_PREFLIGHT_FAILED: {}", scrub(err_text.to_string())));
+                return Err(format!(
+                    "PROXY_PREFLIGHT_FAILED: {}",
+                    scrub(err_text.to_string())
+                ));
             }
         }
         let _ = cdp.wait_for_load_advance(&sid, prev_seq, CDP_IO_TIMEOUT);
@@ -1113,7 +1140,9 @@ fn run_preflight_on_cdp(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if body.trim().is_empty() {
-            return Err("PROXY_PREFLIGHT_FAILED: empty response body from preflightUrl".to_string());
+            return Err(
+                "PROXY_PREFLIGHT_FAILED: empty response body from preflightUrl".to_string(),
+            );
         }
         if let Some(want_cc) = expected_country {
             let got_cc = extract_country_from_preflight_body(body).ok_or_else(|| {
@@ -1139,12 +1168,18 @@ fn run_preflight_on_cdp(
     check_res
 }
 
-pub(crate) fn cdp_cookie_to_playwright(raw: &Value, allowed_domains: &[String]) -> Option<PlaywrightCookie> {
+pub(crate) fn cdp_cookie_to_playwright(
+    raw: &Value,
+    allowed_domains: &[String],
+) -> Option<PlaywrightCookie> {
     let name = raw.get("name").and_then(|v| v.as_str())?.trim();
     let value = raw.get("value").and_then(|v| v.as_str())?;
     let dom_raw = raw.get("domain").and_then(|v| v.as_str())?;
     let domain = sanitize_cookie_domain(dom_raw)?;
-    if !allowed_domains.iter().any(|d| host_matches_domain(&domain, d)) {
+    if !allowed_domains
+        .iter()
+        .any(|d| host_matches_domain(&domain, d))
+    {
         return None;
     }
     let path = raw
@@ -1157,7 +1192,10 @@ pub(crate) fn cdp_cookie_to_playwright(raw: &Value, allowed_domains: &[String]) 
         .get("expires")
         .and_then(|v| v.as_f64())
         .filter(|e| e.is_finite() && *e > 0.0);
-    let http_only = raw.get("httpOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+    let http_only = raw
+        .get("httpOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let secure = raw.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
     let same_site = normalize_same_site(raw.get("sameSite").and_then(|v| v.as_str()));
     Some(PlaywrightCookie {
@@ -1205,7 +1243,10 @@ fn persist_session_cookies(sess: &ManagedApiSession) -> Result<(usize, usize), A
     let mut params = json!({});
     if let Some(ref ctx_id) = sess.browser_context_id {
         if let Some(obj) = params.as_object_mut() {
-            obj.insert("browserContextId".to_string(), Value::String(ctx_id.clone()));
+            obj.insert(
+                "browserContextId".to_string(),
+                Value::String(ctx_id.clone()),
+            );
         }
     }
     let resp = cdp_ref
@@ -1230,8 +1271,12 @@ fn persist_session_cookies(sess: &ManagedApiSession) -> Result<(usize, usize), A
         .map_err(|e| ApiError::new(500, "Internal Server Error", e))?;
 
     // Replace cookies within the profile's domain allowlist while preserving others.
-    st.cookies
-        .retain(|c| !sess.domains.iter().any(|d| host_matches_domain(&c.domain, d)));
+    st.cookies.retain(|c| {
+        !sess
+            .domains
+            .iter()
+            .any(|d| host_matches_domain(&c.domain, d))
+    });
     let mut saved_count = 0usize;
     for rc in raw_cookies {
         if let Some(c) = cdp_cookie_to_playwright(rc, &sess.domains) {
@@ -1274,8 +1319,7 @@ fn start_profile_session(
     let profile_name = if is_default {
         "default".to_string()
     } else {
-        validate_profile_name(raw_profile)
-            .map_err(|e| ApiError::new(400, "Bad Request", e))?
+        validate_profile_name(raw_profile).map_err(|e| ApiError::new(400, "Bad Request", e))?
     };
 
     let req_obj = body.as_object();
@@ -1509,7 +1553,10 @@ fn start_profile_session(
             });
             if let Some(bypass) = proxy.bypass_list() {
                 if let Some(obj) = params.as_object_mut() {
-                    obj.insert("proxyBypassList".to_string(), Value::String(bypass.to_string()));
+                    obj.insert(
+                        "proxyBypassList".to_string(),
+                        Value::String(bypass.to_string()),
+                    );
                 }
             }
             let ctx_res = cdp
@@ -1810,12 +1857,9 @@ fn handle_api_route(
                     }
                 }
             }
-            let loaded = save_named_profile_from_json(
-                &reg.cfg.profiles_dir,
-                &reg.cfg.output_dir,
-                &body,
-            )
-            .map_err(|e| ApiError::new(400, "Bad Request", e))?;
+            let loaded =
+                save_named_profile_from_json(&reg.cfg.profiles_dir, &reg.cfg.output_dir, &body)
+                    .map_err(|e| ApiError::new(400, "Bad Request", e))?;
             let active_sid = reg
                 .active_by_profile
                 .get(&loaded.config.name)
@@ -1878,7 +1922,9 @@ fn handle_api_route(
                         );
                         return Ok(json!({ "ok": true, "profile": summary }));
                     } else if method == "DELETE" {
-                        let force = query.split('&').any(|kv| kv == "force=true" || kv == "force=1");
+                        let force = query
+                            .split('&')
+                            .any(|kv| kv == "force=true" || kv == "force=1");
                         let name = validate_profile_name(raw_name)
                             .map_err(|e| ApiError::new(400, "Bad Request", e))?;
                         let mut active_to_stop: Option<String> = None;
@@ -1891,10 +1937,7 @@ fn handle_api_route(
                                 return Err(ApiError::new(
                                     409,
                                     "Conflict",
-                                    format!(
-                                        "Profile '{}' has a session startup in progress",
-                                        name
-                                    ),
+                                    format!("Profile '{}' has a session startup in progress", name),
                                 ));
                             }
                             if let Some(sid) = reg.active_by_profile.get(&name) {
@@ -1916,12 +1959,9 @@ fn handle_api_route(
                         let reg = registry.lock().map_err(|_| {
                             ApiError::new(500, "Internal Server Error", "Session lock poisoned")
                         })?;
-                        let deleted = delete_named_profile(
-                            &reg.cfg.profiles_dir,
-                            &reg.cfg.output_dir,
-                            &name,
-                        )
-                        .map_err(|e| ApiError::new(400, "Bad Request", e))?;
+                        let deleted =
+                            delete_named_profile(&reg.cfg.profiles_dir, &reg.cfg.output_dir, &name)
+                                .map_err(|e| ApiError::new(400, "Bad Request", e))?;
                         if !deleted {
                             return Err(ApiError::new(
                                 404,
@@ -2030,7 +2070,11 @@ fn handle_http_connection(
         Ok(n) if n > MAX_HTTP_HEADER_BYTES => {
             send_api_error(
                 &mut stream,
-                &ApiError::new(431, "Request Header Fields Too Large", "Request line too large"),
+                &ApiError::new(
+                    431,
+                    "Request Header Fields Too Large",
+                    "Request line too large",
+                ),
             );
             return;
         }

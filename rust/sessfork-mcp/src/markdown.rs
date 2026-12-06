@@ -3,18 +3,34 @@ use serde_json::Value;
 /// Build a zero-layout DOM-to-Markdown JavaScript extractor.
 /// Reads live DOM nodes directly without calling getComputedStyle/getBoundingClientRect,
 /// keeping Moli on its structure-first (no layout/paint) fast path.
-pub fn build_markdown_extract_expression(selector: Option<&str>) -> Result<String, String> {
+pub fn build_markdown_extract_expression(
+    selector: Option<&str>,
+    main_only: bool,
+) -> Result<String, String> {
     let sel_json = match selector.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             serde_json::to_string(s).map_err(|e| format!("Invalid selector encoding: {}", e))?
         }
         None => "null".to_string(),
     };
+    let main_only_js = if main_only { "true" } else { "false" };
 
     Ok(format!(
         r##"(() => {{
   const sel = {sel_json};
-  const root = sel ? document.querySelector(sel) : (document.body || document.documentElement);
+  const mainOnly = {main_only_js};
+  let root = null;
+  if (sel) {{
+    root = document.querySelector(sel);
+  }} else if (mainOnly) {{
+    const cand = document.querySelector('main, [role="main"], article');
+    if (cand && ((cand.innerText || cand.textContent || "").trim().length >= 80)) {{
+      root = cand;
+    }}
+  }}
+  if (!sel && !root) {{
+    root = document.body || document.documentElement;
+  }}
   if (!root) {{
     return {{ ok: false, error: sel ? ("No element matched CSS selector: " + sel) : "Document has no body" }};
   }}
@@ -23,6 +39,8 @@ pub fn build_markdown_extract_expression(selector: Option<&str>) -> Result<Strin
   const SKIP_TAGS = new Set([
     "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "CANVAS", "IFRAME", "HEAD", "META", "LINK", "OBJECT", "EMBED"
   ]);
+  const CHROME_TAGS = new Set(["NAV", "FOOTER", "ASIDE"]);
+  const CHROME_ROLES = new Set(["navigation", "contentinfo", "complementary", "banner"]);
 
   function tagOf(node) {{
     return String(node.tagName || "").toUpperCase();
@@ -44,7 +62,7 @@ pub fn build_markdown_extract_expression(selector: Option<&str>) -> Result<Strin
   }}
 
   function cleanInline(s) {{
-    return String(s || "").replace(/\s+/g, " ");
+    return String(s || "").replace(/[\uE000-\uF8FF]/g, " ").replace(/\s+/g, " ");
   }}
 
   function wrapInlineCode(raw) {{
@@ -126,6 +144,11 @@ pub fn build_markdown_extract_expression(selector: Option<&str>) -> Result<Strin
     if (node.nodeType !== 1) return "";
     const tag = tagOf(node);
     if (SKIP_TAGS.has(tag) || isHidden(node)) return "";
+    if (!sel && mainOnly && node !== root) {{
+      if (CHROME_TAGS.has(tag)) return "";
+      const role = String((node.getAttribute && node.getAttribute("role")) || "").toLowerCase();
+      if (CHROME_ROLES.has(role)) return "";
+    }}
 
     if (tag === "BR") return "  \n";
     if (tag === "HR") return "\n\n---\n\n";
@@ -234,7 +257,8 @@ pub fn build_markdown_extract_expression(selector: Option<&str>) -> Result<Strin
     markdown: normalized
   }};
 }})()"##,
-        sel_json = sel_json
+        sel_json = sel_json,
+        main_only_js = main_only_js
     ))
 }
 
@@ -347,11 +371,15 @@ mod tests {
 
     #[test]
     fn escapes_css_selector_safely_in_expression() {
-        let expr = build_markdown_extract_expression(Some("main[data-id=\"a'b\"]"))
+        let expr = build_markdown_extract_expression(Some("main[data-id=\"a'b\"]"), true)
             .expect("selector json encoding");
         assert!(expr.contains(r#"const sel = "main[data-id=\"a'b\"]";"#));
+        assert!(expr.contains("const mainOnly = true;"));
         assert!(expr.contains("grid.reduce("));
         assert!(!expr.contains("Math.max(..."));
         assert!(!expr.contains("JSON.stringify"));
+
+        let expr_full = build_markdown_extract_expression(None, false).expect("full body");
+        assert!(expr_full.contains("const mainOnly = false;"));
     }
 }

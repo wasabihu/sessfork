@@ -1,12 +1,21 @@
 use crate::ax::{
-    compute_snapshot_diff, format_ax_tree_with_options, format_snapshot_diff, AxSnapshot,
-    RefRegistry, SnapshotEntry, SnapshotOptions,
+    compute_snapshot_diff, find_in_ax_tree, format_ax_tree_with_options, format_snapshot_diff,
+    AxFindQuery, AxSnapshot, RefRegistry, SnapshotEntry, SnapshotOptions,
 };
 use crate::cdp::{CdpPipeClient, WebMcpInvokeWait, WebMcpResponseWait};
+use crate::downloads::{ensure_downloads_incoming_dir, finalize_incoming_download};
+use crate::forms::{
+    build_find_control_by_label_expression, build_inspect_forms_expression,
+    build_post_fill_check_expression, build_submit_form_expression, contains_dangerous_html,
+    extract_json_pointer, extract_markdown_section, format_fill_receipt,
+    format_inspect_forms_response, parse_form_fill_fields, parse_handoff_uploads,
+    single_field_fill_function_decl, unique_selector_for_object_js, FormFieldMode, FormFillField,
+    ResolvedFormField,
+};
 use crate::handoff::{
     collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains,
-    raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt, validate_http_handoff_url,
-    ActiveHandoff, HandoffLaunchRequest, HANDOFF_START_COOLDOWN,
+    raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt,
+    validate_http_handoff_url, ActiveHandoff, HandoffLaunchRequest, HANDOFF_START_COOLDOWN,
 };
 use crate::markdown::{
     build_markdown_extract_expression, format_markdown_response, truncate_chars,
@@ -21,9 +30,10 @@ use crate::profile::{
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
     build_local_storage_init_script, build_single_origin_local_storage_sync_script,
-    cookies_to_cdp_params, load_storage_state_file, normalize_origin, validate_allowed_path,
-    validate_upload_path, OriginState, StorageState,
+    cookies_to_cdp_params, file_mtime_fingerprint, load_storage_state_file, normalize_origin,
+    read_form_value_file, validate_allowed_path, validate_upload_path, OriginState, StorageState,
 };
+use crate::table::{build_extract_table_expression, format_extract_table_response};
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -31,7 +41,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -156,11 +166,25 @@ pub enum BatchStep {
         clear: bool,
         submit: bool,
     },
+    Select {
+        ref_id: Option<String>,
+        selector: Option<String>,
+        value: Option<String>,
+        option_label: Option<String>,
+    },
+    Check {
+        ref_id: Option<String>,
+        selector: Option<String>,
+        checked: bool,
+    },
     PressKey {
         key: String,
     },
     WaitFor {
         text: Option<String>,
+        text_gone: Option<String>,
+        any_text: Vec<String>,
+        download: bool,
         seconds: Option<f64>,
     },
 }
@@ -259,6 +283,75 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                     submit,
                 });
             }
+            "select" => {
+                let ref_id = obj
+                    .get("ref")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let selector = obj
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if ref_id.is_none() && selector.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('select') requires 'ref' or 'selector'",
+                        step_no
+                    ));
+                }
+                let value = obj
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let option_label = obj
+                    .get("optionLabel")
+                    .or_else(|| obj.get("label"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if value.is_none() && option_label.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('select') requires 'value' or 'optionLabel'",
+                        step_no
+                    ));
+                }
+                out.push(BatchStep::Select {
+                    ref_id,
+                    selector,
+                    value,
+                    option_label,
+                });
+            }
+            "check" => {
+                let ref_id = obj
+                    .get("ref")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let selector = obj
+                    .get("selector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                if ref_id.is_none() && selector.is_none() {
+                    return Err(format!(
+                        "Batch step {} ('check') requires 'ref' or 'selector'",
+                        step_no
+                    ));
+                }
+                let checked = obj.get("checked").and_then(|v| v.as_bool()).unwrap_or(true);
+                out.push(BatchStep::Check {
+                    ref_id,
+                    selector,
+                    checked,
+                });
+            }
             "press_key" => {
                 let key = obj
                     .get("key")
@@ -281,6 +374,23 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let text_gone = obj
+                    .get("textGone")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let any_text: Vec<String> = obj
+                    .get("anyText")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let seconds = match obj.get("time") {
                     None | Some(Value::Null) => None,
                     Some(v) => {
@@ -305,9 +415,18 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                         Some(sec)
                     }
                 };
-                if text.is_none() && seconds.is_none() {
+                let download = obj
+                    .get("download")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if text.is_none()
+                    && text_gone.is_none()
+                    && any_text.is_empty()
+                    && !download
+                    && seconds.is_none()
+                {
                     return Err(format!(
-                        "Batch step {} ('wait_for') requires 'text' or 'time'",
+                        "Batch step {} ('wait_for') requires 'text', 'textGone', 'anyText', 'download', or 'time'",
                         step_no
                     ));
                 }
@@ -319,11 +438,17 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                         total_wait_secs, MAX_BATCH_TOTAL_WAIT_SECS
                     ));
                 }
-                out.push(BatchStep::WaitFor { text, seconds });
+                out.push(BatchStep::WaitFor {
+                    text,
+                    text_gone,
+                    any_text,
+                    download,
+                    seconds,
+                });
             }
             other => {
                 return Err(format!(
-                    "Unsupported batch action '{}' at step {} (allowed: click, type, press_key, wait_for)",
+                    "Unsupported batch action '{}' at step {} (allowed: click, type, select, check, press_key, wait_for)",
                     other, step_no
                 ));
             }
@@ -333,6 +458,7 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
 }
 
 /// Strip query strings, fragments, and embedded URL userinfo before returning
+/// frame URLs to callers (defense-in-depth against OAuth/session query token leakage).
 /// frame URLs to the model (prevents leaking OAuth codes/tokens/state).
 pub fn sanitize_frame_url_for_display(url: &str) -> String {
     let trimmed = url.trim();
@@ -400,8 +526,8 @@ pub(crate) fn build_guarded_frame_eval_expression(
     expected_origin: &str,
 ) -> Result<String, String> {
     let norm = validate_expected_origin(expected_origin)?;
-    let expected_json =
-        serde_json::to_string(&norm).map_err(|e| format!("Failed to encode expectedOrigin: {e}"))?;
+    let expected_json = serde_json::to_string(&norm)
+        .map_err(|e| format!("Failed to encode expectedOrigin: {e}"))?;
     Ok(format!(
         "(() => {{ if (typeof window !== 'undefined' && window.origin === 'null') {{ throw new Error('Blocked opaque sandboxed frame origin'); }} const __exp = {expected}; if (typeof location !== 'undefined' && location.origin && location.origin.toLowerCase() !== __exp) {{ throw new Error('Blocked frame evaluation: frame origin changed before execution'); }} return {inner}; }})()",
         expected = expected_json,
@@ -699,6 +825,7 @@ struct TabState {
     title: String,
     init_script_id: Option<String>,
     ref_map: HashMap<String, i64>,
+    selector_ref_map: HashMap<String, String>,
     ref_registry: RefRegistry,
     last_snapshot: Option<LastSnapshotState>,
     webmcp_error: Option<String>,
@@ -730,7 +857,10 @@ pub struct BrowserManager {
     tabs: Vec<TabState>,
     current_tab: usize,
     active_default_storage_state: Option<PathBuf>,
+    default_state_fingerprint: Option<(SystemTime, u64)>,
+    default_state_host_cookies: HashMap<String, usize>,
     last_activity: Option<Instant>,
+    last_observed_download_seq: u64,
     active_handoff: Option<ActiveHandoff>,
     last_handoff_started: Option<Instant>,
 }
@@ -745,7 +875,10 @@ impl BrowserManager {
             tabs: Vec::new(),
             current_tab: 0,
             active_default_storage_state,
+            default_state_fingerprint: None,
+            default_state_host_cookies: HashMap::new(),
             last_activity: None,
+            last_observed_download_seq: 0,
             active_handoff: None,
             last_handoff_started: None,
         }
@@ -864,6 +997,7 @@ impl BrowserManager {
                 if let Some(ref state_path) = explicit_state {
                     if state_path.is_file() {
                         let st = load_storage_state_file(state_path)?;
+                        self.record_default_state_meta(state_path, &st);
                         self.apply_storage_state_to_context("default", &st)?;
                     }
                 }
@@ -955,7 +1089,10 @@ impl BrowserManager {
                 .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
             if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
                 if !err_text.is_empty() {
-                    return Err(format!("PROXY_PREFLIGHT_FAILED: {}", scrub(err_text.to_string())));
+                    return Err(format!(
+                        "PROXY_PREFLIGHT_FAILED: {}",
+                        scrub(err_text.to_string())
+                    ));
                 }
             }
             let _ = self
@@ -977,7 +1114,9 @@ impl BrowserManager {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if body.trim().is_empty() {
-                return Err("PROXY_PREFLIGHT_FAILED: empty response body from preflightUrl".to_string());
+                return Err(
+                    "PROXY_PREFLIGHT_FAILED: empty response body from preflightUrl".to_string(),
+                );
             }
             if let Some(want_cc) = expected_country {
                 let got_cc = extract_country_from_preflight_body(body).ok_or_else(|| {
@@ -1146,6 +1285,20 @@ impl BrowserManager {
             }
         }
 
+        if let Ok((_dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) {
+            let _ = self.cdp()?.call(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allow",
+                    "browserContextId": &ctx_id,
+                    "downloadPath": incoming_dir.display().to_string(),
+                    "eventsEnabled": true,
+                }),
+                None,
+                DEFAULT_CDP_TIMEOUT,
+            );
+        }
+
         let env = profile.map(ContextEnv::from_profile).unwrap_or_default();
         self.contexts.insert(
             context_name.to_string(),
@@ -1172,7 +1325,8 @@ impl BrowserManager {
     ) -> Result<usize, String> {
         // Parse & validate profile state.json upfront BEFORE allocating any CDP context/tab
         // so corrupt state files fail closed cleanly with zero leaked targets.
-        let preloaded_state = if hydrate_profile_state && !self.contexts.contains_key(context_name) {
+        let preloaded_state = if hydrate_profile_state && !self.contexts.contains_key(context_name)
+        {
             if let Some(p) = profile {
                 if !p.config.ephemeral && p.state_path.is_file() {
                     Some(load_storage_state_file(&p.state_path)?)
@@ -1246,6 +1400,18 @@ impl BrowserManager {
             }
         }
 
+        if let Ok((_dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) {
+            let _ = self.cdp()?.call(
+                "Page.setDownloadBehavior",
+                json!({
+                    "behavior": "allow",
+                    "downloadPath": incoming_dir.display().to_string(),
+                }),
+                Some(&session_id),
+                DEFAULT_CDP_TIMEOUT,
+            );
+        }
+
         let mut init_script_id = None;
         if let Some(src) = self
             .contexts
@@ -1273,6 +1439,7 @@ impl BrowserManager {
             title: String::new(),
             init_script_id,
             ref_map: HashMap::new(),
+            selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
             webmcp_error,
@@ -1282,6 +1449,11 @@ impl BrowserManager {
 
         if created_new {
             if let Some(ref st) = preloaded_state {
+                if context_name == "default" {
+                    if let Some(p) = self.cfg.initial_storage_state.clone() {
+                        self.record_default_state_meta(&p, st);
+                    }
+                }
                 self.apply_storage_state_to_context(context_name, st)?;
             }
         }
@@ -1542,17 +1714,85 @@ impl BrowserManager {
         Ok((url, title, ready_state))
     }
 
+    fn record_default_state_meta(&mut self, state_path: &Path, state: &StorageState) {
+        self.default_state_fingerprint = file_mtime_fingerprint(state_path);
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for c in &state.cookies {
+            let dom = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+            if !dom.is_empty() {
+                *counts.entry(dom).or_insert(0) += 1;
+            }
+        }
+        self.default_state_host_cookies = counts;
+    }
+
+    fn count_default_cookies_for_url(&self, url: &str) -> usize {
+        let Some(host) = origin_host(url) else {
+            return 0;
+        };
+        if host.is_empty() {
+            return 0;
+        }
+        let mut total = 0usize;
+        for (dom, cnt) in &self.default_state_host_cookies {
+            if host_matches_domain(&host, dom) {
+                total += cnt;
+            }
+        }
+        total
+    }
+
+    fn maybe_auto_reload_default_state(&mut self) -> Option<String> {
+        let is_default = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.context_name == "default")
+            .unwrap_or(true);
+        if !is_default {
+            return None;
+        }
+        let state_path = self.active_default_storage_state.clone()?;
+        let cur_fp = file_mtime_fingerprint(&state_path)?;
+        if self.default_state_fingerprint == Some(cur_fp) {
+            return None;
+        }
+        match load_storage_state_file(&state_path) {
+            Ok(st) => {
+                self.record_default_state_meta(&state_path, &st);
+                match self.apply_storage_state_to_context("default", &st) {
+                    Ok((nc, _)) => Some(format!(
+                        "auto-reloaded {} cookie(s) from updated state file",
+                        nc
+                    )),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn resolve_snapshot_options_with_chrome(
+        &self,
+        compact: Option<bool>,
+        scope_modal: Option<bool>,
+        include_chrome: Option<bool>,
+    ) -> SnapshotOptions {
+        let interactive_only = compact.unwrap_or(self.cfg.default_compact);
+        let scope = scope_modal.unwrap_or(interactive_only);
+        let collapse_chrome = interactive_only && !include_chrome.unwrap_or(false);
+        SnapshotOptions {
+            interactive_only,
+            scope_modal: scope,
+            collapse_chrome,
+        }
+    }
+
     fn resolve_snapshot_options(
         &self,
         compact: Option<bool>,
         scope_modal: Option<bool>,
     ) -> SnapshotOptions {
-        let interactive_only = compact.unwrap_or(self.cfg.default_compact);
-        let scope = scope_modal.unwrap_or(interactive_only);
-        SnapshotOptions {
-            interactive_only,
-            scope_modal: scope,
-        }
+        self.resolve_snapshot_options_with_chrome(compact, scope_modal, None)
     }
 
     fn resolve_diff_mode(&self, diff: Option<bool>) -> bool {
@@ -1957,34 +2197,56 @@ impl BrowserManager {
         Ok(out)
     }
 
-    fn resolve_target_object_id(
-        &self,
+    fn resolve_target_on_cdp(
+        cdp: &CdpPipeClient,
         sid: &str,
+        ref_map: Option<&HashMap<String, i64>>,
+        selector_ref_map: Option<&HashMap<String, String>>,
         ref_id: Option<&str>,
         selector: Option<&str>,
     ) -> Result<String, String> {
         if let Some(r) = ref_id.filter(|s| !s.is_empty()) {
-            let bid = self
-                .tabs
-                .get(self.current_tab)
-                .and_then(|t| t.ref_map.get(r).copied())
-                .ok_or_else(|| {
-                    format!(
-                        "Element ref '{}' not found in current snapshot (run browser_snapshot first)",
-                        r
-                    )
-                })?;
-            let resolved = self.cdp()?.call(
-                "DOM.resolveNode",
-                json!({ "backendNodeId": bid }),
-                Some(sid),
-                DEFAULT_CDP_TIMEOUT,
-            )?;
-            return resolved
-                .pointer("/object/objectId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .ok_or_else(|| format!("Failed to resolve DOM node for ref '{}'", r));
+            if let Some(bid) = ref_map.and_then(|m| m.get(r).copied()) {
+                let resolved = cdp.call(
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": bid }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                return resolved
+                    .pointer("/object/objectId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| format!("Failed to resolve DOM node for ref '{}'", r));
+            }
+
+            if let Some(mapped_sel) = selector_ref_map.and_then(|m| m.get(r).cloned()) {
+                let expr = format!(
+                    "document.querySelector({})",
+                    serde_json::to_string(&mapped_sel).unwrap_or_else(|_| "\"\"".to_string())
+                );
+                let ev = cdp.call(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": false }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                return ev
+                    .pointer("/result/objectId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .ok_or_else(|| {
+                        format!(
+                            "Failed to resolve DOM node for ref '{}' (page may have updated)",
+                            r
+                        )
+                    });
+            }
+
+            return Err(format!(
+                "Element ref '{}' not found in current snapshot (run browser_snapshot, browser_inspect_forms, or browser_extract_table first)",
+                r
+            ));
         }
 
         if let Some(sel) = selector.filter(|s| !s.is_empty()) {
@@ -1992,12 +2254,15 @@ impl BrowserManager {
                 "document.querySelector({})",
                 serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".to_string())
             );
-            let ev = self.cdp()?.call(
+            let ev = cdp.call(
                 "Runtime.evaluate",
                 json!({ "expression": expr, "returnByValue": false }),
                 Some(sid),
                 DEFAULT_CDP_TIMEOUT,
             )?;
+            if let Some(exc) = ev.get("exceptionDetails") {
+                return Err(format!("Invalid CSS selector '{}': {}", sel, exc));
+            }
             return ev
                 .pointer("/result/objectId")
                 .and_then(|v| v.as_str())
@@ -2008,6 +2273,59 @@ impl BrowserManager {
         Err("Either 'ref' or 'selector' is required".to_string())
     }
 
+    fn resolve_target_object_id(
+        &self,
+        sid: &str,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+    ) -> Result<String, String> {
+        let tab = self.tabs.get(self.current_tab);
+        Self::resolve_target_on_cdp(
+            self.cdp()?,
+            sid,
+            tab.map(|t| &t.ref_map),
+            tab.map(|t| &t.selector_ref_map),
+            ref_id,
+            selector,
+        )
+    }
+
+    fn export_portable_selector_from_current_tab(&self, sid: &str, ref_id: &str) -> Option<String> {
+        let tab = self.tabs.get(self.current_tab)?;
+        if let Some(mapped) = tab.selector_ref_map.get(ref_id) {
+            return Some(mapped.clone());
+        }
+        let bid = tab.ref_map.get(ref_id).copied()?;
+        let cdp = self.cdp().ok()?;
+        let resolved = cdp
+            .call(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": bid }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .ok()?;
+        let obj_id = resolved.pointer("/object/objectId")?.as_str()?;
+        let sel_res = cdp
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": obj_id,
+                    "functionDeclaration": unique_selector_for_object_js(),
+                    "returnByValue": true,
+                }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .ok()?;
+        sel_res
+            .pointer("/result/value")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+
     pub fn tool_tabs(
         &mut self,
         action: &str,
@@ -2015,10 +2333,7 @@ impl BrowserManager {
         isolated_context: Option<&str>,
         profile: Option<&str>,
     ) -> Result<String, String> {
-        let loaded_profile = match (
-            action,
-            profile.map(str::trim).filter(|s| !s.is_empty()),
-        ) {
+        let loaded_profile = match (action, profile.map(str::trim).filter(|s| !s.is_empty())) {
             ("new", Some(prof_name)) => {
                 Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
             }
@@ -2109,6 +2424,7 @@ impl BrowserManager {
             .unwrap_or_else(|| "default".to_string());
         let (n_cookies, n_origins) = self.apply_storage_state_to_context(&ctx_name, &st)?;
         if ctx_name == "default" {
+            self.record_default_state_meta(&validated, &st);
             self.active_default_storage_state = Some(validated);
         }
         Ok(format!(
@@ -2124,6 +2440,7 @@ impl BrowserManager {
         max_chars: usize,
         compact: Option<bool>,
         scope_modal: Option<bool>,
+        include_chrome: Option<bool>,
     ) -> Result<String, String> {
         let trimmed = url.trim();
         let allowed_scheme = trimmed.starts_with("http://")
@@ -2136,6 +2453,7 @@ impl BrowserManager {
             ));
         }
         self.ensure_started()?;
+        let reload_note = self.maybe_auto_reload_default_state();
         let sid = self.current_session_id()?;
         let prev_seq = self.cdp()?.current_load_seq(&sid);
 
@@ -2156,11 +2474,42 @@ impl BrowserManager {
 
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             tab.ref_map.clear();
+            tab.selector_ref_map.clear();
             tab.last_snapshot = None;
             tab.ref_registry.reset();
         }
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        self.format_page_response(include_snapshot, max_chars, true, opts, false, true)
+        let opts = self.resolve_snapshot_options_with_chrome(compact, scope_modal, include_chrome);
+        let mut out =
+            self.format_page_response(include_snapshot, max_chars, true, opts, false, true)?;
+
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let landed_url = self
+                .tabs
+                .get(self.current_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_else(|| trimmed.to_string());
+            let cookie_cnt = self.count_default_cookies_for_url(&landed_url);
+            let req_is_auth = url_looks_like_auth_wall(trimmed);
+            let landed_is_auth = url_looks_like_auth_wall(&landed_url);
+            let mut hint_parts = Vec::new();
+            if let Some(note) = reload_note {
+                hint_parts.push(note);
+            }
+            hint_parts.push(format!("{} cookie(s) for host", cookie_cnt));
+            if !req_is_auth && landed_is_auth {
+                hint_parts.push(
+                    "redirected to login/auth page (run `sessfork <domain> -p \"Profile 4\"` or `browser_handoff`)"
+                        .to_string(),
+                );
+            }
+            let auth_line = format!("- Auth Hint: {}\n", hint_parts.join("; "));
+            if let Some(pos) = out.find("\n\n") {
+                out.insert_str(pos + 1, &auth_line);
+            } else {
+                out.push_str(&auth_line);
+            }
+        }
+        Ok(out)
     }
 
     pub fn tool_snapshot(
@@ -2169,9 +2518,10 @@ impl BrowserManager {
         compact: Option<bool>,
         diff: Option<bool>,
         scope_modal: Option<bool>,
+        include_chrome: Option<bool>,
     ) -> Result<String, String> {
         self.ensure_started()?;
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        let opts = self.resolve_snapshot_options_with_chrome(compact, scope_modal, include_chrome);
         // Explicit `browser_snapshot` defaults to full view unless `diff=true` is explicitly passed.
         let diff_mode = diff.unwrap_or(false);
         self.format_page_response(true, max_chars, false, opts, diff_mode, false)
@@ -2355,6 +2705,7 @@ impl BrowserManager {
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let prev_dl_seq = self.cdp()?.current_download_seq();
         let blocked_reason = if trusted {
             self.execute_trusted_click_once(&sid, ref_id, selector)?
         } else {
@@ -2366,6 +2717,11 @@ impl BrowserManager {
         } else {
             self.wait_after_interaction(&sid, &before_url, prev_seq, 300)
         };
+        let saved_downloads = if blocked_reason.is_some() {
+            Vec::new()
+        } else {
+            self.harvest_downloads(prev_dl_seq, Duration::from_millis(2_500))
+        };
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         let label = format!(
@@ -2373,7 +2729,7 @@ impl BrowserManager {
             ref_id.or(selector).unwrap_or("target"),
             if trusted { ", trusted=true" } else { "" }
         );
-        self.format_action_response(
+        let mut resp = self.format_action_response(
             &label,
             &before_url,
             blocked_reason.as_deref(),
@@ -2382,7 +2738,9 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
-        )
+        )?;
+        Self::append_download_receipt_lines(&mut resp, &saved_downloads);
+        Ok(resp)
     }
 
     fn execute_type_once(
@@ -2531,26 +2889,15 @@ impl BrowserManager {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn tool_file_upload(
-        &mut self,
-        ref_id: Option<&str>,
-        selector: Option<&str>,
+    fn validate_upload_paths_against_roots(
+        &self,
         paths: &[PathBuf],
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
-    ) -> Result<String, String> {
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         if self.cfg.upload_roots.is_empty() {
             return Err(
                 "File upload is disabled: pass one or more --upload-root <DIR> flags to allow uploading files from specific directories"
                     .to_string(),
             );
-        }
-        let trimmed_ref = ref_id.map(str::trim).filter(|s| !s.is_empty());
-        let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
-        if trimmed_ref.is_none() && trimmed_sel.is_none() {
-            return Err("Either 'ref' or 'selector' is required".to_string());
         }
         if paths.len() > MAX_UPLOAD_FILES {
             return Err(format!(
@@ -2593,21 +2940,19 @@ impl BrowserManager {
             canonical_strings.push(s);
             basenames.push(name);
         }
+        Ok((canonical_strings, basenames))
+    }
 
-        self.ensure_started()?;
-        let sid = self.current_session_id()?;
-        let before_url = self
-            .tabs
-            .get(self.current_tab)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let prev_seq = self.cdp()?.current_load_seq(&sid);
-        let obj_id = self.resolve_target_object_id(&sid, trimmed_ref, trimmed_sel)?;
-
-        if let Err(err) = self.cdp()?.call(
+    fn set_file_input_on_cdp(
+        cdp: &CdpPipeClient,
+        sid: &str,
+        obj_id: &str,
+        canonical_strings: &[String],
+    ) -> Result<String, String> {
+        if let Err(err) = cdp.call(
             "DOM.setFileInputFiles",
             json!({ "objectId": obj_id, "files": canonical_strings }),
-            Some(&sid),
+            Some(sid),
             DEFAULT_CDP_TIMEOUT,
         ) {
             if err.contains("UnableToSetFileInput") {
@@ -2619,6 +2964,76 @@ impl BrowserManager {
             return Err(err);
         }
 
+        let mut verified_summary = String::new();
+        if let Ok(sync_res) = cdp.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": obj_id,
+                "functionDeclaration": r#"function(){
+                    this.dispatchEvent(new Event('input', { bubbles: true }));
+                    this.dispatchEvent(new Event('change', { bubbles: true }));
+                    const files = this.files ? Array.from(this.files).map(f => ({ name: f.name, size: Number(f.size || 0) })) : [];
+                    return { count: files.length, files };
+                }"#,
+                "returnByValue": true,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        ) {
+            if let Some(files) = sync_res
+                .pointer("/result/value/files")
+                .and_then(|v| v.as_array())
+            {
+                let parts: Vec<String> = files
+                    .iter()
+                    .filter_map(|f| {
+                        let name = f.get("name").and_then(|v| v.as_str())?;
+                        let sz = f.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        Some(format!("{} ({} bytes)", name, sz))
+                    })
+                    .collect();
+                if !parts.is_empty() {
+                    verified_summary = parts.join(", ");
+                }
+            }
+        }
+        Ok(verified_summary)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_file_upload(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        paths: &[PathBuf],
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+    ) -> Result<String, String> {
+        let trimmed_ref = ref_id.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_ref.is_none() && trimmed_sel.is_none() {
+            return Err("Either 'ref' or 'selector' is required".to_string());
+        }
+        let (canonical_strings, basenames) = self.validate_upload_paths_against_roots(paths)?;
+
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let before_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let obj_id = self.resolve_target_object_id(&sid, trimmed_ref, trimmed_sel)?;
+        let verified_raw =
+            Self::set_file_input_on_cdp(self.cdp()?, &sid, &obj_id, &canonical_strings)?;
+        let verified_summary = if verified_raw.is_empty() {
+            String::new()
+        } else {
+            format!("; verified: {}", verified_raw)
+        };
+
         let (should_settle, page_reloaded) =
             self.wait_after_interaction(&sid, &before_url, prev_seq, 150);
         let opts = self.resolve_snapshot_options(compact, scope_modal);
@@ -2628,13 +3043,14 @@ impl BrowserManager {
             format!("browser_file_upload({}, cleared)", target_label)
         } else {
             format!(
-                "browser_file_upload({}, {} file(s): {})",
+                "browser_file_upload({}, {} file(s): {}{})",
                 target_label,
                 basenames.len(),
-                basenames.join(", ")
+                basenames.join(", "),
+                verified_summary
             )
         };
-        self.format_action_response(
+        let mut resp = self.format_action_response(
             &label,
             &before_url,
             None,
@@ -2643,7 +3059,24 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
-        )
+        )?;
+        if !verified_summary.is_empty() {
+            let line = format!(
+                "\n- Upload Verified: {}",
+                verified_summary.trim_start_matches("; verified: ")
+            );
+            if let Some(pos) = resp.find("\n### Receipt\n") {
+                let insert_at = resp[pos + 13..]
+                    .find('\n')
+                    .map(|off| pos + 13 + off)
+                    .unwrap_or(resp.len());
+                resp.insert_str(insert_at, &line);
+            } else {
+                resp.push_str(&line);
+                resp.push('\n');
+            }
+        }
+        Ok(resp)
     }
 
     pub fn tool_press_key(
@@ -2898,6 +3331,7 @@ impl BrowserManager {
             .unwrap_or_default();
 
         let batch_start = Instant::now();
+        let batch_dl_seq = self.cdp()?.current_download_seq();
         let mut logs: Vec<String> = Vec::with_capacity(steps.len());
         let mut blocked_reason: Option<String> = None;
         let mut should_settle = false;
@@ -3047,6 +3481,95 @@ impl BrowserManager {
                         }
                     }
                 }
+                BatchStep::Select {
+                    ref_id,
+                    selector,
+                    value,
+                    option_label,
+                } => {
+                    let target = ref_id
+                        .as_deref()
+                        .or(selector.as_deref())
+                        .unwrap_or("target");
+                    let spec = json!({
+                        "mode": "select",
+                        "value": value,
+                        "optionLabel": option_label,
+                    });
+                    match self.execute_single_form_field(
+                        &sid,
+                        ref_id.as_deref(),
+                        selector.as_deref(),
+                        None,
+                        &spec,
+                        true,
+                    ) {
+                        Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            logs.push(format!("step {}: select({}) -> OK", step_no, target));
+                        }
+                        Ok(res) => {
+                            let err_msg = res
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("select failed");
+                            return Err(format!(
+                                "Batch step {} select({}) failed: {}",
+                                step_no, target, err_msg
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "Batch step {} select({}) failed: {}",
+                                step_no, target, err
+                            ));
+                        }
+                    }
+                }
+                BatchStep::Check {
+                    ref_id,
+                    selector,
+                    checked,
+                } => {
+                    let target = ref_id
+                        .as_deref()
+                        .or(selector.as_deref())
+                        .unwrap_or("target");
+                    let spec = json!({
+                        "mode": "checkbox",
+                        "checked": checked,
+                    });
+                    match self.execute_single_form_field(
+                        &sid,
+                        ref_id.as_deref(),
+                        selector.as_deref(),
+                        None,
+                        &spec,
+                        true,
+                    ) {
+                        Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            logs.push(format!(
+                                "step {}: check({}, {}) -> OK",
+                                step_no, target, checked
+                            ));
+                        }
+                        Ok(res) => {
+                            let err_msg = res
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("check failed");
+                            return Err(format!(
+                                "Batch step {} check({}) failed: {}",
+                                step_no, target, err_msg
+                            ));
+                        }
+                        Err(err) => {
+                            return Err(format!(
+                                "Batch step {} check({}) failed: {}",
+                                step_no, target, err
+                            ));
+                        }
+                    }
+                }
                 BatchStep::PressKey { key } => {
                     for event_type in ["keyDown", "keyUp"] {
                         if let Err(err) = self.cdp()?.call(
@@ -3096,45 +3619,69 @@ impl BrowserManager {
                         break;
                     }
                 }
-                BatchStep::WaitFor { text, seconds } => {
-                    if let Some(needle) = text.as_deref() {
+                BatchStep::WaitFor {
+                    text,
+                    text_gone,
+                    any_text,
+                    download,
+                    seconds,
+                } => {
+                    if *download {
                         let cap_secs = seconds.unwrap_or(DEFAULT_BATCH_TEXT_WAIT_SECS);
-                        let deadline = Instant::now() + Duration::from_secs_f64(cap_secs);
-                        let expr = format!(
-                            "(document.body && document.body.innerText || '').includes({})",
-                            serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string())
-                        );
-                        let mut found = false;
-                        while Instant::now() < deadline
-                            && batch_start.elapsed() < MAX_BATCH_WALL_TIMEOUT
-                        {
-                            if let Ok(ev) = self.cdp()?.call(
-                                "Runtime.evaluate",
-                                json!({ "expression": expr, "returnByValue": true }),
-                                Some(&sid),
-                                Duration::from_secs(5),
-                            ) {
-                                if ev.pointer("/result/value").and_then(|v| v.as_bool())
-                                    == Some(true)
-                                {
-                                    found = true;
-                                    break;
-                                }
+                        let remaining_wall =
+                            MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
+                        let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
+                        match self.wait_for_downloads_impl(wait_cap) {
+                            Ok(files) => {
+                                let names: Vec<String> = files
+                                    .iter()
+                                    .map(|(p, bytes)| format!("{} ({} bytes)", p.display(), bytes))
+                                    .collect();
+                                logs.push(format!(
+                                    "step {}: wait_for(download=true) -> OK ({})",
+                                    step_no,
+                                    names.join(", ")
+                                ));
                             }
-                            thread::sleep(Duration::from_millis(100));
+                            Err(err_msg) => {
+                                let prefix = if logs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("Completed before failure: [{}]. ", logs.join("; "))
+                                };
+                                return Err(format!(
+                                    "{}Batch step {} {}",
+                                    prefix, step_no, err_msg
+                                ));
+                            }
                         }
-                        if !found {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} wait_for(text='{}') timed out",
-                                prefix, step_no, needle
-                            ));
+                    } else if text.is_some() || text_gone.is_some() || !any_text.is_empty() {
+                        let cap_secs = seconds.unwrap_or(DEFAULT_BATCH_TEXT_WAIT_SECS);
+                        let remaining_wall =
+                            MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
+                        let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
+                        match self.poll_wait_condition(
+                            &sid,
+                            text.as_deref(),
+                            text_gone.as_deref(),
+                            any_text,
+                            wait_cap,
+                        ) {
+                            Ok(msg) => {
+                                logs.push(format!("step {}: wait_for -> {}", step_no, msg));
+                            }
+                            Err(err_msg) => {
+                                let prefix = if logs.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("Completed before failure: [{}]. ", logs.join("; "))
+                                };
+                                return Err(format!(
+                                    "{}Batch step {} {}",
+                                    prefix, step_no, err_msg
+                                ));
+                            }
                         }
-                        logs.push(format!("step {}: wait_for(text) -> OK", step_no));
                     } else if let Some(sec) = seconds {
                         let remaining_wall =
                             MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
@@ -3150,6 +3697,7 @@ impl BrowserManager {
             }
         }
 
+        let saved_downloads = self.harvest_downloads(batch_dl_seq, Duration::from_millis(2_500));
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         let label = format!("browser_batch({}/{})", logs.len(), steps.len());
@@ -3179,6 +3727,7 @@ impl BrowserManager {
         } else {
             resp.push_str(&batch_section);
         }
+        Self::append_download_receipt_lines(&mut resp, &saved_downloads);
         Ok(resp)
     }
 
@@ -3217,6 +3766,7 @@ impl BrowserManager {
         if navigated {
             if let Some(tab) = self.tabs.get_mut(self.current_tab) {
                 tab.ref_map.clear();
+                tab.selector_ref_map.clear();
                 tab.last_snapshot = None;
                 tab.ref_registry.reset();
             }
@@ -3232,40 +3782,219 @@ impl BrowserManager {
         )
     }
 
+    fn poll_wait_condition(
+        &self,
+        sid: &str,
+        text: Option<&str>,
+        text_gone: Option<&str>,
+        any_text: &[String],
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let needle = text.map(str::trim).filter(|s| !s.is_empty());
+        let gone = text_gone.map(str::trim).filter(|s| !s.is_empty());
+        let branches: Vec<String> = any_text
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
+        let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
+        let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
+        let expr = format!(
+            r#"(() => {{
+  const bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const needle = {needle_js};
+  const gone = {gone_js};
+  const branches = {branches_js};
+  if (needle && bodyText.includes(needle)) return {{ done: true, reason: "Found text '" + needle + "'." }};
+  if (gone && !bodyText.includes(gone)) return {{ done: true, reason: "Text disappeared: '" + gone + "'." }};
+  if (branches.length) {{
+    for (const b of branches) {{
+      if (bodyText.includes(b)) return {{ done: true, reason: "Matched text: '" + b + "'." }};
+    }}
+  }}
+  return {{ done: false }};
+}})()"#,
+            needle_js = needle_js,
+            gone_js = gone_js,
+            branches_js = branches_js
+        );
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(ev) = self.cdp()?.call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+                Some(sid),
+                Duration::from_secs(5),
+            ) {
+                if ev.pointer("/result/value/done").and_then(|v| v.as_bool()) == Some(true) {
+                    let msg = ev
+                        .pointer("/result/value/reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Condition satisfied.")
+                        .to_string();
+                    return Ok(msg);
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        Err(format!(
+            "Timed out waiting for condition (text={:?}, textGone={:?}, anyText={:?})",
+            needle, gone, branches
+        ))
+    }
+
+    fn append_download_receipt_lines(out: &mut String, downloads: &[(PathBuf, u64)]) {
+        if downloads.is_empty() {
+            return;
+        }
+        let mut block = String::new();
+        for (path, bytes) in downloads {
+            block.push_str(&format!(
+                "- Download Saved: {} ({} bytes)\n",
+                path.display(),
+                bytes
+            ));
+        }
+        if let Some(pos) = out
+            .find("\n### Diff\n")
+            .or_else(|| out.find("\n### Snapshot\n"))
+        {
+            out.insert_str(pos, &format!("\n{}", block.trim_end()));
+        } else {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&block);
+        }
+    }
+
+    fn harvest_downloads(
+        &mut self,
+        after_seq: u64,
+        wait_in_progress: Duration,
+    ) -> Vec<(PathBuf, u64)> {
+        let mut out = Vec::new();
+        let Ok((dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) else {
+            return out;
+        };
+
+        let mut events = self
+            .cdp()
+            .map(|c| c.collect_completed_downloads_since(after_seq))
+            .unwrap_or_default();
+
+        let needs_wait = !wait_in_progress.is_zero()
+            && self.cdp().is_ok_and(|c| c.has_in_progress_downloads())
+            && (events.is_empty() || events.iter().any(|e| e.file_path.is_none()));
+        if needs_wait {
+            if let Ok(c) = self.cdp() {
+                let waited = c.wait_for_download_since(after_seq, wait_in_progress);
+                if !waited.is_empty() {
+                    events = waited;
+                }
+            }
+        }
+
+        let mut max_seq = self.last_observed_download_seq;
+        for ev in events {
+            if ev.completed_seq > max_seq {
+                max_seq = ev.completed_seq;
+            }
+            if let Ok((saved_path, bytes)) = finalize_incoming_download(
+                &dl_dir,
+                &incoming_dir,
+                ev.file_path.as_deref(),
+                &ev.suggested_filename,
+            ) {
+                out.push((saved_path, bytes));
+            }
+        }
+        self.last_observed_download_seq = max_seq;
+        out
+    }
+
+    fn wait_for_downloads_impl(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Vec<(PathBuf, u64)>, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let after_seq = self.last_observed_download_seq;
+            let got = self.harvest_downloads(after_seq, Duration::from_millis(200));
+            if !got.is_empty() {
+                return Ok(got);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "Timed out waiting for completed download after {:.1}s",
+                    timeout.as_secs_f64()
+                ));
+            }
+            let slice = remaining.min(Duration::from_millis(120));
+            if let Ok(c) = self.cdp() {
+                let waited = c.wait_for_download_since(after_seq, slice);
+                if !waited.is_empty() {
+                    let final_got = self.harvest_downloads(after_seq, Duration::from_millis(200));
+                    if !final_got.is_empty() {
+                        return Ok(final_got);
+                    }
+                }
+            } else {
+                thread::sleep(slice);
+            }
+        }
+    }
+
     pub fn tool_wait_for(
         &mut self,
         text: Option<&str>,
+        text_gone: Option<&str>,
+        any_text: &[String],
+        download: bool,
         seconds: Option<f64>,
     ) -> Result<String, String> {
         self.ensure_started()?;
+        if download {
+            let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
+            let files = self.wait_for_downloads_impl(Duration::from_secs_f64(wait_secs))?;
+            let mut out = String::from("Waited for completed download:\n");
+            for (path, bytes) in files {
+                out.push_str(&format!(
+                    "- Download Saved: {} ({} bytes)\n",
+                    path.display(),
+                    bytes
+                ));
+            }
+            return Ok(out);
+        }
+        let has_cond = text.is_some_and(|s| !s.trim().is_empty())
+            || text_gone.is_some_and(|s| !s.trim().is_empty())
+            || any_text.iter().any(|s| !s.trim().is_empty());
+        if has_cond {
+            let sid = self.current_session_id()?;
+            let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
+            return self.poll_wait_condition(
+                &sid,
+                text,
+                text_gone,
+                any_text,
+                Duration::from_secs_f64(wait_secs),
+            );
+        }
         if let Some(sec) = seconds {
             let bounded = sec.clamp(0.0, 30.0);
             thread::sleep(Duration::from_secs_f64(bounded));
             return Ok(format!("Waited {:.2}s.", bounded));
         }
-        if let Some(needle) = text.filter(|s| !s.is_empty()) {
-            let sid = self.current_session_id()?;
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let expr = format!(
-                "(document.body && document.body.innerText || '').includes({})",
-                serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".to_string())
-            );
-            while Instant::now() < deadline {
-                if let Ok(ev) = self.cdp()?.call(
-                    "Runtime.evaluate",
-                    json!({ "expression": expr, "returnByValue": true }),
-                    Some(&sid),
-                    Duration::from_secs(5),
-                ) {
-                    if ev.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true) {
-                        return Ok(format!("Found text '{}'.", needle));
-                    }
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            return Err(format!("Timed out waiting for text '{}'", needle));
-        }
-        Err("browser_wait_for requires either 'text' or 'time'".to_string())
+        Err(
+            "browser_wait_for requires 'text', 'textGone', 'anyText', 'download', or 'time'"
+                .to_string(),
+        )
     }
 
     pub fn tool_console_messages(&mut self) -> Result<String, String> {
@@ -3313,11 +4042,12 @@ impl BrowserManager {
         &mut self,
         selector: Option<&str>,
         max_chars: usize,
+        main_only: bool,
     ) -> Result<String, String> {
         self.ensure_started()?;
         let sid = self.current_session_id()?;
         let (top_frame, _) = self.query_frame_tree(&sid)?;
-        let expr = build_markdown_extract_expression(selector)?;
+        let expr = build_markdown_extract_expression(selector, main_only)?;
         let ev = self.eval_in_isolated_world(&sid, &top_frame.frame_id, &expr)?;
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("Markdown extraction JavaScript exception: {}", exc));
@@ -3326,6 +4056,391 @@ impl BrowserManager {
             .pointer("/result/value")
             .ok_or_else(|| "Markdown extractor returned no object payload".to_string())?;
         format_markdown_response(&top_frame.url, val, max_chars)
+    }
+
+    pub fn tool_find(
+        &mut self,
+        text: Option<&str>,
+        any_of: &[String],
+        role: Option<&str>,
+        max_results: usize,
+        context_siblings: usize,
+    ) -> Result<String, String> {
+        let has_text = text.is_some_and(|s| !s.trim().is_empty());
+        let has_any = any_of.iter().any(|s| !s.trim().is_empty());
+        let has_role = role.is_some_and(|s| !s.trim().is_empty());
+        if !has_text && !has_any && !has_role {
+            return Err(
+                "browser_find requires at least one of 'text', 'anyOf', or 'role'".to_string(),
+            );
+        }
+        self.ensure_started()?;
+        let (url, title, _) = self.sync_current_page_meta()?;
+        let sid = self.current_session_id()?;
+        let ax = self.cdp()?.call(
+            "Accessibility.getFullAXTree",
+            json!({}),
+            Some(&sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        let nodes = ax
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let query = AxFindQuery {
+            text,
+            any_of,
+            role,
+            max_results: max_results.clamp(1, 30),
+            context_siblings: context_siblings.min(6),
+        };
+        let mut fallback_reg = RefRegistry::new();
+        let res = if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            let r = find_in_ax_tree(nodes, &query, &mut tab.ref_registry);
+            for (k, v) in &r.ref_map {
+                tab.ref_map.insert(k.clone(), *v);
+            }
+            r
+        } else {
+            find_in_ax_tree(nodes, &query, &mut fallback_reg)
+        };
+
+        Ok(format!(
+            "### Page\n- Page URL: {}\n- Page Title: {}\n- Matches: {} shown / {} total\n\n{}",
+            url, title, res.match_count, res.total_matches, res.formatted
+        ))
+    }
+
+    pub fn tool_inspect_forms(&mut self, selector: Option<&str>) -> Result<String, String> {
+        self.ensure_started()?;
+        let (url, _, _) = self.sync_current_page_meta()?;
+        let sid = self.current_session_id()?;
+        let expr = build_inspect_forms_expression(selector)?;
+        let ev = self.cdp()?.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(&sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        if let Some(exc) = ev.get("exceptionDetails") {
+            return Err(format!("Form inspector JavaScript exception: {}", exc));
+        }
+        let val = ev
+            .pointer("/result/value")
+            .ok_or_else(|| "Form inspector returned no object payload".to_string())?;
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            format_inspect_forms_response(&url, val, &mut tab.selector_ref_map)
+        } else {
+            let mut tmp = HashMap::new();
+            format_inspect_forms_response(&url, val, &mut tmp)
+        }
+    }
+
+    fn execute_single_form_field_on_cdp(
+        cdp: &CdpPipeClient,
+        sid: &str,
+        tab: Option<&TabState>,
+        target: (Option<&str>, Option<&str>, Option<&str>),
+        spec: &Value,
+        allow_mount_wait: bool,
+    ) -> Result<Value, String> {
+        let ref_map = tab.map(|t| &t.ref_map);
+        let selector_ref_map = tab.map(|t| &t.selector_ref_map);
+        let (ref_id, selector, label) = target;
+        let obj_id = if ref_id.is_some() || selector.is_some() {
+            match Self::resolve_target_on_cdp(cdp, sid, ref_map, selector_ref_map, ref_id, selector)
+            {
+                Ok(id) => id,
+                Err(first_err) if allow_mount_wait && selector.is_some() && ref_id.is_none() => {
+                    let deadline = Instant::now() + Duration::from_millis(750);
+                    let mut last_err = first_err;
+                    let mut found_id = None;
+                    while Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(60));
+                        match Self::resolve_target_on_cdp(
+                            cdp,
+                            sid,
+                            ref_map,
+                            selector_ref_map,
+                            None,
+                            selector,
+                        ) {
+                            Ok(id) => {
+                                found_id = Some(id);
+                                break;
+                            }
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    match found_id {
+                        Some(id) => id,
+                        None => return Err(last_err),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        } else if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
+            let expr = build_find_control_by_label_expression(lbl)?;
+            let ev = cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": false }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            ev.pointer("/result/objectId")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("No form control matched label '{}'", lbl))?
+        } else {
+            return Err("Control requires 'ref', 'selector', or 'label'".to_string());
+        };
+
+        let call_res = cdp.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": obj_id,
+                "functionDeclaration": single_field_fill_function_decl(),
+                "arguments": [{ "value": spec }],
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        if let Some(exc) = call_res.get("exceptionDetails") {
+            return Err(format!("Form fill JavaScript exception: {}", exc));
+        }
+        call_res
+            .pointer("/result/value")
+            .cloned()
+            .ok_or_else(|| "Form fill returned no receipt object".to_string())
+    }
+
+    fn execute_single_form_field(
+        &self,
+        sid: &str,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        label: Option<&str>,
+        spec: &Value,
+        allow_mount_wait: bool,
+    ) -> Result<Value, String> {
+        let tab = self.tabs.get(self.current_tab);
+        Self::execute_single_form_field_on_cdp(
+            self.cdp()?,
+            sid,
+            tab,
+            (ref_id, selector, label),
+            spec,
+            allow_mount_wait,
+        )
+    }
+
+    fn resolve_form_fields_from_config(
+        &self,
+        fields: &[FormFillField],
+    ) -> Result<Vec<ResolvedFormField>, String> {
+        let forbidden_dirs = [self.cfg.output_dir.clone(), self.cfg.profiles_dir.clone()];
+        let mut forbidden_files: Vec<PathBuf> = Vec::new();
+        if let Some(ref p) = self.cfg.initial_storage_state {
+            forbidden_files.push(p.clone());
+        }
+        if let Some(ref p) = self.active_default_storage_state {
+            if !forbidden_files.contains(p) {
+                forbidden_files.push(p.clone());
+            }
+        }
+
+        let mut resolved_fields: Vec<ResolvedFormField> = Vec::with_capacity(fields.len());
+        for f in fields {
+            let final_value = if let Some(ref file_spec) = f.value_from_file {
+                let raw = read_form_value_file(
+                    &file_spec.path,
+                    &self.cfg.upload_roots,
+                    &forbidden_dirs,
+                    &forbidden_files,
+                )?;
+                let extracted = if let Some(ref ptr) = file_spec.json_pointer {
+                    extract_json_pointer(&raw, ptr)?
+                } else if let Some(ref sec) = file_spec.markdown_section {
+                    extract_markdown_section(&raw, sec)?
+                } else {
+                    raw
+                };
+                if f.mode == FormFieldMode::Richtext && contains_dangerous_html(&extracted) {
+                    return Err(format!(
+                        "Refused dangerous HTML (<script>/<iframe>/on*=) in file '{}'",
+                        file_spec.path.display()
+                    ));
+                }
+                Some(extracted)
+            } else {
+                if let Some(ref inline_val) = f.value {
+                    if f.mode == FormFieldMode::Richtext && contains_dangerous_html(inline_val) {
+                        return Err(
+                            "Refused dangerous HTML (<script>/<iframe>/on*=) in richtext field"
+                                .to_string(),
+                        );
+                    }
+                }
+                f.value.clone()
+            };
+
+            let display_target = f
+                .ref_id
+                .clone()
+                .or_else(|| f.selector.clone())
+                .or_else(|| f.label.clone())
+                .unwrap_or_else(|| "field".to_string());
+
+            resolved_fields.push(ResolvedFormField {
+                display_target,
+                ref_id: f.ref_id.clone(),
+                selector: f.selector.clone(),
+                label: f.label.clone(),
+                mode: f.mode,
+                value: final_value,
+                checked: f.checked,
+                option_label: f.option_label.clone(),
+                clear: f.clear,
+                wait_after_ms: f.wait_after_ms,
+            });
+        }
+        Ok(resolved_fields)
+    }
+
+    pub fn tool_fill_form(
+        &mut self,
+        fields: &[FormFillField],
+        submit: bool,
+        scroll_to_submit: bool,
+    ) -> Result<String, String> {
+        if fields.is_empty() {
+            return Err("Parameter 'fields' must be a non-empty array".to_string());
+        }
+        let resolved_fields = self.resolve_form_fields_from_config(fields)?;
+
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let mut results: Vec<(String, Value)> = Vec::with_capacity(resolved_fields.len());
+        for (idx, rf) in resolved_fields.iter().enumerate() {
+            let spec = json!({
+                "mode": rf.mode.as_str(),
+                "value": rf.value,
+                "checked": rf.checked,
+                "optionLabel": rf.option_label,
+                "clear": rf.clear,
+            });
+            match self.execute_single_form_field(
+                &sid,
+                rf.ref_id.as_deref(),
+                rf.selector.as_deref(),
+                rf.label.as_deref(),
+                &spec,
+                idx > 0,
+            ) {
+                Ok(v) => results.push((rf.display_target.clone(), v)),
+                Err(e) => results.push((
+                    rf.display_target.clone(),
+                    json!({ "ok": false, "verified": false, "retried": false, "error": e }),
+                )),
+            }
+            if rf.wait_after_ms > 0 {
+                thread::sleep(Duration::from_millis(rf.wait_after_ms));
+            }
+        }
+
+        let scope_form_selector = results.iter().rev().find_map(|(_, res)| {
+            res.get("formSelector")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        });
+
+        let check_expr = build_post_fill_check_expression(
+            scroll_to_submit && !submit,
+            scope_form_selector.as_deref(),
+        );
+        let check_ev = self.cdp()?.call(
+            "Runtime.evaluate",
+            json!({ "expression": check_expr, "returnByValue": true }),
+            Some(&sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        let post_check = check_ev
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let mut actually_submitted = false;
+        if submit {
+            let before_url = self
+                .tabs
+                .get(self.current_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            let prev_seq = self.cdp()?.current_load_seq(&sid);
+            let submit_expr = build_submit_form_expression(scope_form_selector.as_deref());
+            let sub_ev = self.cdp()?.call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": submit_expr,
+                    "returnByValue": true
+                }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            if sub_ev.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true) {
+                actually_submitted = true;
+                let _ = self.wait_after_interaction(&sid, &before_url, prev_seq, 400);
+            }
+        }
+
+        Ok(format_fill_receipt(
+            &results,
+            &post_check,
+            actually_submitted,
+        ))
+    }
+
+    pub fn tool_extract_table(
+        &mut self,
+        selector: Option<&str>,
+        table_index: usize,
+        filter_text: Option<&str>,
+        max_rows: usize,
+        max_chars: usize,
+    ) -> Result<String, String> {
+        self.ensure_started()?;
+        let (url, _, _) = self.sync_current_page_meta()?;
+        let sid = self.current_session_id()?;
+        let expr = build_extract_table_expression(
+            selector,
+            table_index,
+            filter_text,
+            max_rows.clamp(1, 200),
+        )?;
+        let ev = self.cdp()?.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(&sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        if let Some(exc) = ev.get("exceptionDetails") {
+            return Err(format!("Table extractor JavaScript exception: {}", exc));
+        }
+        let val = ev
+            .pointer("/result/value")
+            .ok_or_else(|| "Table extractor returned no object payload".to_string())?;
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            format_extract_table_response(&url, val, max_chars, &mut tab.selector_ref_map)
+        } else {
+            let mut tmp = HashMap::new();
+            format_extract_table_response(&url, val, max_chars, &mut tmp)
+        }
     }
 
     fn ensure_webmcp_supported(&self) -> Result<(), String> {
@@ -3594,6 +4709,150 @@ impl BrowserManager {
         }
     }
 
+    fn apply_handoff_prefill_and_uploads(
+        ho: &ActiveHandoff,
+        resolved_fields: &[ResolvedFormField],
+        validated_uploads: &[(String, Vec<String>, Vec<String>)],
+        scroll_to_submit: bool,
+    ) -> Result<String, String> {
+        let cdp = ho
+            .cdp
+            .as_ref()
+            .filter(|c| !c.is_closed())
+            .ok_or_else(|| "Handoff browser CDP connection is closed".to_string())?;
+        let sid = ho.cdp_session_id.as_str();
+
+        // Briefly wait up to 3s for SPA/CSR form controls to mount in the headed Chrome tab.
+        let mount_probe_sel = resolved_fields
+            .iter()
+            .find_map(|rf| rf.selector.as_deref())
+            .or_else(|| validated_uploads.first().map(|(sel, _, _)| sel.as_str()));
+        if let Some(probe_sel) = mount_probe_sel {
+            let probe_expr = format!(
+                "Boolean(document.querySelector({}))",
+                serde_json::to_string(probe_sel).unwrap_or_else(|_| "\"\"".to_string())
+            );
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let found = cdp
+                    .call(
+                        "Runtime.evaluate",
+                        json!({ "expression": probe_expr, "returnByValue": true }),
+                        Some(sid),
+                        Duration::from_secs(2),
+                    )
+                    .ok()
+                    .and_then(|v| v.pointer("/result/value").and_then(|b| b.as_bool()))
+                    .unwrap_or(false);
+                if found {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(120));
+            }
+        }
+
+        let mut receipt_parts: Vec<String> = Vec::new();
+        let mut scope_form_selector: Option<String> = None;
+
+        if !resolved_fields.is_empty() {
+            let mut results: Vec<(String, Value)> = Vec::with_capacity(resolved_fields.len());
+            for (idx, rf) in resolved_fields.iter().enumerate() {
+                let spec = json!({
+                    "mode": rf.mode.as_str(),
+                    "value": rf.value,
+                    "checked": rf.checked,
+                    "optionLabel": rf.option_label,
+                    "clear": rf.clear,
+                });
+                let eff_sel = rf.selector.as_deref();
+                let res = if eff_sel.is_none() && rf.label.is_none() {
+                    Err(format!(
+                        "Ref '{}' could not be mapped to a CSS selector for the headed window; pass 'selector' or 'label'",
+                        rf.ref_id.as_deref().unwrap_or("?")
+                    ))
+                } else {
+                    Self::execute_single_form_field_on_cdp(
+                        cdp,
+                        sid,
+                        None,
+                        (None, eff_sel, rf.label.as_deref()),
+                        &spec,
+                        idx > 0,
+                    )
+                };
+                match res {
+                    Ok(v) => results.push((rf.display_target.clone(), v)),
+                    Err(e) => results.push((
+                        rf.display_target.clone(),
+                        json!({ "ok": false, "verified": false, "retried": false, "error": e }),
+                    )),
+                }
+                if rf.wait_after_ms > 0 {
+                    thread::sleep(Duration::from_millis(rf.wait_after_ms));
+                }
+            }
+            scope_form_selector = results.iter().rev().find_map(|(_, res)| {
+                res.get("formSelector")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+            });
+            let check_expr =
+                build_post_fill_check_expression(scroll_to_submit, scope_form_selector.as_deref());
+            let post_check = cdp
+                .call(
+                    "Runtime.evaluate",
+                    json!({ "expression": check_expr, "returnByValue": true }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )
+                .ok()
+                .and_then(|ev| ev.pointer("/result/value").cloned())
+                .unwrap_or_else(|| json!({}));
+            // Security invariant: browser_handoff NEVER clicks Submit automatically.
+            receipt_parts.push(format_fill_receipt(&results, &post_check, false));
+        }
+
+        if !validated_uploads.is_empty() {
+            let mut upload_lines = Vec::with_capacity(validated_uploads.len());
+            for (sel, canon_strings, basenames) in validated_uploads {
+                match Self::resolve_target_on_cdp(cdp, sid, None, None, None, Some(sel.as_str())) {
+                    Ok(obj_id) => {
+                        match Self::set_file_input_on_cdp(cdp, sid, &obj_id, canon_strings) {
+                            Ok(summary) => {
+                                let label = if summary.is_empty() {
+                                    basenames.join(", ")
+                                } else {
+                                    summary
+                                };
+                                upload_lines.push(format!("- Upload Verified: {}", label));
+                            }
+                            Err(err) => {
+                                upload_lines.push(format!("- Upload FAILED ({}): {}", sel, err));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        upload_lines.push(format!("- Upload FAILED ({}): {}", sel, err));
+                    }
+                }
+            }
+            receipt_parts.push(upload_lines.join("\n"));
+        } else if resolved_fields.is_empty() && scroll_to_submit {
+            let check_expr = build_post_fill_check_expression(true, scope_form_selector.as_deref());
+            let _ = cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": check_expr, "returnByValue": true }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            );
+        }
+
+        Ok(receipt_parts.join("\n"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn tool_handoff(
         &mut self,
         action: &str,
@@ -3601,6 +4860,10 @@ impl BrowserManager {
         reason: Option<&str>,
         persist: bool,
         allow_domains_val: Option<&Value>,
+        fields_val: Option<&Value>,
+        uploads_val: Option<&Value>,
+        scroll_to_submit: bool,
+        replace_existing: bool,
         snapshot_opts: (Option<bool>, Option<bool>),
     ) -> Result<String, String> {
         let (compact, scope_modal) = snapshot_opts;
@@ -3620,10 +4883,56 @@ impl BrowserManager {
 
         match action.trim() {
             "start" => {
+                // Parse & fail-closed validate prefill specs BEFORE spawning any window.
+                let parsed_fields = match fields_val {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => parse_form_fill_fields(v)?,
+                };
+                let mut resolved_fields = if parsed_fields.is_empty() {
+                    Vec::new()
+                } else {
+                    self.resolve_form_fields_from_config(&parsed_fields)?
+                };
+                struct PreparedHandoffUpload {
+                    ref_id: Option<String>,
+                    selector: Option<String>,
+                    canon: Vec<String>,
+                    names: Vec<String>,
+                }
+                let parsed_uploads = parse_handoff_uploads(uploads_val)?;
+                let mut validated_uploads_raw = Vec::with_capacity(parsed_uploads.len());
+                for u in &parsed_uploads {
+                    let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
+                    validated_uploads_raw.push(PreparedHandoffUpload {
+                        ref_id: u.ref_id.clone(),
+                        selector: u.selector.clone(),
+                        canon,
+                        names,
+                    });
+                }
+
+                if self
+                    .active_handoff
+                    .as_mut()
+                    .is_some_and(|ho| !ho.is_window_alive())
+                {
+                    if let Some(mut dead_ho) = self.active_handoff.take() {
+                        dead_ho.cleanup();
+                    }
+                }
+                if replace_existing {
+                    if let Some(mut old_ho) = self.active_handoff.take() {
+                        old_ho.cleanup();
+                    }
+                }
                 if let Some(ref existing) = self.active_handoff {
+                    let existing_url = existing
+                        .query_current_url()
+                        .unwrap_or_else(|| existing.start_url.clone());
                     return Err(format!(
-                        "A human handoff session is already active (id={}); check status, complete, or cancel it before starting another",
-                        existing.handoff_id
+                        "A human handoff session is already active (id={}, url={}); pass replaceExisting=true on start to close and replace it, or call status/fill/complete/cancel",
+                        existing.handoff_id,
+                        sanitize_url_for_receipt(&existing_url)
                     ));
                 }
                 if let Some(last) = self.last_handoff_started {
@@ -3652,6 +4961,28 @@ impl BrowserManager {
                 let tab_target_id = tab.target_id.clone();
                 let sid = tab.session_id.clone();
                 let src_context_name = tab.context_name.clone();
+
+                // Map Moli `eN`/`fN`/`tN` refs to portable CSS selectors before opening headed Chrome.
+                for rf in &mut resolved_fields {
+                    if rf.selector.is_none() {
+                        if let Some(ref r) = rf.ref_id {
+                            rf.selector = self.export_portable_selector_from_current_tab(&sid, r);
+                        }
+                    }
+                }
+                let mut validated_uploads: Vec<(String, Vec<String>, Vec<String>)> =
+                    Vec::with_capacity(validated_uploads_raw.len());
+                for item in validated_uploads_raw {
+                    let eff_sel = item
+                        .selector
+                        .or_else(|| {
+                            item.ref_id
+                                .as_deref()
+                                .and_then(|r| self.export_portable_selector_from_current_tab(&sid, r))
+                        })
+                        .unwrap_or_else(|| "input[type='file']".to_string());
+                    validated_uploads.push((eff_sel, item.canon, item.names));
+                }
 
                 let (top_frame, _) = self.query_frame_tree(&sid)?;
                 let start_url = validate_http_handoff_url(&top_frame.url)?;
@@ -3769,6 +5100,7 @@ impl BrowserManager {
                     .unwrap_or(&self.cfg.output_dir)
                     .join("handoff");
 
+                let has_prefill = !resolved_fields.is_empty() || !validated_uploads.is_empty();
                 let ho = launch_handoff_window(HandoffLaunchRequest {
                     headed_bin: &headed_bin,
                     handoff_root: &handoff_root,
@@ -3778,10 +5110,25 @@ impl BrowserManager {
                     initial_state: &scoped_initial,
                     profile: profile_loaded.as_ref(),
                     timeout: self.cfg.handoff_timeout,
+                    wait_for_load: has_prefill,
                 })?;
 
                 let id = ho.handoff_id.clone();
                 let expires_secs = ho.remaining_secs(Instant::now());
+                let prefill_receipt = if has_prefill {
+                    match Self::apply_handoff_prefill_and_uploads(
+                        &ho,
+                        &resolved_fields,
+                        &validated_uploads,
+                        scroll_to_submit,
+                    ) {
+                        Ok(r) => Some(r),
+                        Err(err) => Some(format!("Prefill warning (window kept open for manual retry via browser_handoff action=\"fill\"): {}", err)),
+                    }
+                } else {
+                    None
+                };
+
                 self.last_handoff_started = Some(Instant::now());
                 self.active_handoff = Some(ho);
 
@@ -3793,11 +5140,78 @@ impl BrowserManager {
                 if let Some(clean_reason) = sanitize_reason(reason) {
                     msg.push_str(&format!(" reason={:?}", clean_reason));
                 }
-                msg.push_str(&format!(
-                    "\nAsk the user to complete manual verification/login in the opened isolated window, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
-                    id
-                ));
+                if let Some(receipt) = prefill_receipt {
+                    if !receipt.is_empty() {
+                        msg.push_str("\n\n");
+                        msg.push_str(receipt.trim_end());
+                    }
+                    msg.push_str(&format!(
+                        "\n\nReview the prefilled fields & attachments in the opened isolated window, manually click Submit when ready, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
+                        id
+                    ));
+                } else {
+                    msg.push_str(&format!(
+                        "\nAsk the user to complete manual verification/login in the opened isolated window, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
+                        id
+                    ));
+                }
                 Ok(msg)
+            }
+            "fill" => {
+                let parsed_fields = match fields_val {
+                    None | Some(Value::Null) => Vec::new(),
+                    Some(v) => parse_form_fill_fields(v)?,
+                };
+                let resolved_fields = if parsed_fields.is_empty() {
+                    Vec::new()
+                } else {
+                    self.resolve_form_fields_from_config(&parsed_fields)?
+                };
+                let parsed_uploads = parse_handoff_uploads(uploads_val)?;
+                if resolved_fields.is_empty() && parsed_uploads.is_empty() {
+                    return Err("browser_handoff action='fill' requires non-empty 'fields' or 'uploads'".to_string());
+                }
+                let mut validated_uploads = Vec::with_capacity(parsed_uploads.len());
+                for u in &parsed_uploads {
+                    let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
+                    let eff_sel = u
+                        .selector
+                        .clone()
+                        .unwrap_or_else(|| "input[type='file']".to_string());
+                    validated_uploads.push((eff_sel, canon, names));
+                }
+
+                let req_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
+                let Some(ho) = self.active_handoff.as_mut() else {
+                    return Err("No active browser_handoff session".to_string());
+                };
+                if ho.handoff_id != req_id {
+                    return Err(format!(
+                        "Handoff '{}' does not match active handoff '{}'",
+                        req_id, ho.handoff_id
+                    ));
+                }
+                if !ho.is_window_alive() {
+                    return Err(format!("Handoff '{}' window is already closed", req_id));
+                }
+
+                let cur_url = ho
+                    .query_current_url()
+                    .unwrap_or_else(|| ho.start_url.clone());
+                let receipt = Self::apply_handoff_prefill_and_uploads(
+                    ho,
+                    &resolved_fields,
+                    &validated_uploads,
+                    scroll_to_submit,
+                )?;
+                let sanitized = sanitize_url_for_receipt(&cur_url);
+                Ok(format!(
+                    "HANDOFF_FILLED id={} url={}\n\n{}\n\nAsk the user to review and manually click Submit in the opened window, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
+                    req_id, sanitized, receipt.trim_end(), req_id
+                ))
             }
             "status" => {
                 let req_id = handoff_id
@@ -3991,6 +5405,7 @@ impl BrowserManager {
                     DEFAULT_MAX_SNAPSHOT_CHARS,
                     compact,
                     scope_modal,
+                    None,
                 )?;
                 let sanitized_end = sanitize_url_for_receipt(&collected.end_url);
                 Ok(format!(
@@ -4005,7 +5420,7 @@ impl BrowserManager {
                 ))
             }
             other => Err(format!(
-                "Invalid browser_handoff action '{}': expected 'start', 'status', 'complete', or 'cancel'",
+                "Invalid browser_handoff action '{}': expected 'start', 'fill', 'status', 'complete', or 'cancel'",
                 other
             )),
         }
@@ -4079,6 +5494,33 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn url_looks_like_auth_wall(url: &str) -> bool {
+    let low = url.trim().to_ascii_lowercase();
+    let host = origin_host(&low).unwrap_or_default();
+    if matches!(
+        host.as_str(),
+        "login.microsoftonline.com" | "accounts.google.com" | "login.live.com"
+    ) {
+        return true;
+    }
+    let after_scheme = low
+        .strip_prefix("https://")
+        .or_else(|| low.strip_prefix("http://"))
+        .unwrap_or(&low);
+    let path_q = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => "/",
+    };
+    let path = path_q.split(['?', '#']).next().unwrap_or("/");
+    [
+        "/login", "/signin", "/sign-in", "/session", "/oauth", "/sso", "/auth",
+    ]
+    .iter()
+    .any(|p| {
+        path == *p || path.starts_with(&format!("{}/", p)) || path.starts_with(&format!("{}.", p))
+    })
 }
 
 #[cfg(test)]
@@ -4386,7 +5828,8 @@ mod tests {
         assert!(guarded.contains("\"https://app.example.com\""));
         assert!(build_guarded_frame_eval_expression("1+1", "file:///etc/passwd").is_err());
 
-        let base = std::env::temp_dir().join(format!("sf_prof_upload_guard_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("sf_prof_upload_guard_{}", std::process::id()));
         let profiles_dir = base.join("custom_profiles");
         let prof_item = profiles_dir.join("work");
         let out_dir = base.join("out");
@@ -4403,10 +5846,30 @@ mod tests {
 
         let roots = vec![base.clone()];
         let forbidden_dirs = vec![out_dir, profiles_dir];
-        assert!(validate_upload_path(&prof_json, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err());
-        assert!(validate_upload_path(&prof_state, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err());
+        assert!(
+            validate_upload_path(&prof_json, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err()
+        );
+        assert!(
+            validate_upload_path(&prof_state, &roots, &forbidden_dirs, &[], 1024 * 1024).is_err()
+        );
         assert!(validate_upload_path(&ok_file, &roots, &forbidden_dirs, &[], 1024 * 1024).is_ok());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_batch_steps_supports_select_check_and_extended_wait_for() {
+        let steps = parse_batch_steps(&json!([
+            { "action": "select", "ref": "f1", "optionLabel": "Japan" },
+            { "action": "check", "selector": "#agree", "checked": true },
+            { "action": "wait_for", "textGone": "Submitting...", "time": 4.0 },
+            { "action": "wait_for", "anyText": ["Submitted OK", "CAPTCHA"], "time": 4.0 }
+        ]))
+        .expect("extended batch steps");
+        assert_eq!(steps.len(), 4);
+
+        assert!(parse_batch_steps(&json!([{ "action": "select", "ref": "f1" }])).is_err());
+        assert!(parse_batch_steps(&json!([{ "action": "check", "checked": true }])).is_err());
+        assert!(parse_batch_steps(&json!([{ "action": "wait_for" }])).is_err());
     }
 }

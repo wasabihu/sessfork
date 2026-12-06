@@ -1,4 +1,5 @@
 use crate::browser::{parse_batch_steps, parse_upload_paths, BrowserManager};
+use crate::forms::parse_form_fill_fields;
 use serde_json::{json, Value};
 
 const SERVER_NAME: &str = "sessfork-mcp";
@@ -22,8 +23,8 @@ fn tool_annotations(
 }
 
 pub fn tools_manifest() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "browser_navigate",
             "description": "Navigate the current tab to a URL and return the page title, URL, and compact accessibility snapshot.",
             "annotations": tool_annotations("Navigate to URL", false, false, false, true),
@@ -34,12 +35,13 @@ pub fn tools_manifest() -> Value {
                     "snapshot": { "type": "boolean", "description": "Include accessibility snapshot (default: true)" },
                     "maxChars": { "type": "integer", "description": "Max snapshot characters (default: 32000)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" },
+                    "includeChrome": { "type": "boolean", "description": "Include full header/nav/footer/sidebar chrome in compact mode instead of collapsing landmarks" }
                 },
                 "required": ["url"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_snapshot",
             "description": "Capture the accessibility tree of the current page with clickable [ref=eN] handles.",
             "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
@@ -49,11 +51,75 @@ pub fn tools_manifest() -> Value {
                     "maxChars": { "type": "integer", "description": "Max snapshot characters (default: 32000)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "diff": { "type": "boolean", "description": "Return only +/- changes since previous snapshot on the same URL" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" },
+                    "includeChrome": { "type": "boolean", "description": "Include full header/nav/footer/sidebar chrome in compact mode instead of collapsing landmarks" }
                 }
             }
-        },
-        {
+        }),
+        json!({
+            "name": "browser_find",
+            "description": "Search the current page accessibility tree (including collapsed navigation/chrome) by text, multi-branch anyOf, and/or ARIA role; returns compact snippets with ancestor path and [ref=eN].",
+            "annotations": tool_annotations("Find Page Elements", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Case-insensitive substring to search for" },
+                    "anyOf": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Match nodes containing any of these case-insensitive substrings"
+                    },
+                    "role": { "type": "string", "description": "Optional ARIA role filter (e.g. 'button', 'link', 'textbox')" },
+                    "maxResults": { "type": "integer", "description": "Maximum matches to return (1..30, default: 8)" },
+                    "contextSiblings": { "type": "integer", "description": "Surrounding AX items to show around each match (0..6, default: 2)" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_inspect_forms",
+            "description": "Inspect visible forms and controls on the current page, returning structured schema (labels, types, required/disabled, <select> options, validation errors, redacted secret fields) with stable [ref=fN] handles.",
+            "annotations": tool_annotations("Inspect Page Forms", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "Optional CSS selector to scope inspection to a specific form or container" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_fill_form",
+            "description": "Atomically fill 1..40 form fields (text, select, checkbox/radio with hidden <label> fallback, richtext/CodeMirror/contenteditable, async searchable combobox), optionally reading values directly from --upload-root files (valueFromFile + jsonPointer/markdownSection), with 50ms read-back verification + 1 retry and zero plaintext echo. Never auto-clicks submit unless submit=true.",
+            "annotations": tool_annotations("Fill Structured Form", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fields": {
+                        "type": "array",
+                        "description": "Ordered list of 1..40 field specs: { ref|selector|label, mode?: auto|text|select|checkbox|radio|richtext|combobox, value?, checked?, optionLabel?, valueFromFile?, jsonPointer?, markdownSection?, clear?, waitAfterMs? }",
+                        "items": { "type": "object" }
+                    },
+                    "submit": { "type": "boolean", "description": "Click the form's submit button after filling (default: false)" },
+                    "scrollToSubmit": { "type": "boolean", "description": "Scroll submit button into view for human review when submit=false (default: true)" }
+                },
+                "required": ["fields"]
+            }
+        }),
+        json!({
+            "name": "browser_extract_table",
+            "description": "Extract visible <table> / [role=table] / [role=grid] into a compact Markdown table with inline [Label ref=tN] action handles, pagination links, and optional row filtering.",
+            "annotations": tool_annotations("Extract Structured Table", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "Optional CSS selector scoping to a table or container" },
+                    "tableIndex": { "type": "integer", "description": "0-based table index when multiple tables exist (default: 0)" },
+                    "filterText": { "type": "string", "description": "Case-insensitive substring filter across row text" },
+                    "maxRows": { "type": "integer", "description": "Maximum rows to return (1..200, default: 50)" },
+                    "maxChars": { "type": "integer", "description": "Max Markdown characters (default: 32000)" }
+                }
+            }
+        }),
+        json!({
             "name": "browser_tabs",
             "description": "List, create (optionally in a named isolatedContext sandbox or pre-registered local profile), select, or close tabs.",
             "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
@@ -67,8 +133,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_set_storage_state",
             "description": "Hot-reload Cookies and LocalStorage from a sessfork Playwright storageState JSON file inside --output-dir into the current context (credentials are never echoed).",
             "annotations": tool_annotations("Hot-Reload Session Storage State", false, false, true, false),
@@ -79,8 +145,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["filename"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_click",
             "description": "Click an element by snapshot ref (e.g. 'e3') or CSS selector and return an Action Receipt plus snapshot or diff.",
             "annotations": tool_annotations("Click Element", false, true, false, true),
@@ -96,8 +162,8 @@ pub fn tools_manifest() -> Value {
                     "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_type",
             "description": "Type text into an input/textarea by snapshot ref or CSS selector (React/Vue compatible) with Action Receipt.",
             "annotations": tool_annotations("Type Text", false, true, false, true),
@@ -115,8 +181,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["text"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_press_key",
             "description": "Dispatch a keyboard key press (e.g. 'Enter', 'Escape', 'Tab') and return an Action Receipt.",
             "annotations": tool_annotations("Press Keyboard Key", false, true, false, true),
@@ -130,8 +196,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["key"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_file_upload",
             "description": "Upload one or more local files inside configured --upload-root directories to an <input type=\"file\"> element (pass paths=[] to clear). Disabled by default unless --upload-root is configured.",
             "annotations": tool_annotations("Upload Local Files", false, true, false, true),
@@ -151,8 +217,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["paths"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_frames",
             "description": "List the top frame and child iframes of the current tab with browser-authoritative origins and sanitized URLs (query/fragment/userinfo stripped).",
             "annotations": tool_annotations("List Page Frames", true, false, true, false),
@@ -160,8 +226,8 @@ pub fn tools_manifest() -> Value {
                 "type": "object",
                 "properties": {}
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_batch",
             "description": "Execute up to 12 whitelisted UI steps (click, type, press_key, wait_for) in one call with hard fail-fast on errors, disabled targets, or navigation, returning a single Action Receipt + Diff (typed text is never echoed).",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
@@ -170,7 +236,7 @@ pub fn tools_manifest() -> Value {
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered list of 1..12 steps. Allowed actions: click (ref|selector), type (ref|selector, text, clear?, submit? on final step only), press_key (key), wait_for (text?, time? <= 10s, total <= 15s).",
+                        "description": "Ordered list of 1..12 steps. Allowed actions: click (ref|selector), type (ref|selector, text, clear?, submit? on final step only), select (ref|selector, value?|optionLabel?), check (ref|selector, checked?), press_key (key), wait_for (text?, textGone?, anyText?, time? <= 10s, total <= 15s).",
                         "items": { "type": "object" }
                     },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
@@ -179,8 +245,8 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["steps"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_evaluate",
             "description": "Evaluate a JavaScript expression or arrow function in the current page or an authorized child iframe (same-origin by default; cross-origin requires both allowCrossOrigin=true and exact expectedOrigin).",
             "annotations": tool_annotations("Evaluate JavaScript", false, true, false, true),
@@ -194,32 +260,39 @@ pub fn tools_manifest() -> Value {
                     "expectedOrigin": { "type": "string", "description": "Exact http(s):// origin required when allowCrossOrigin=true (prevents cross-origin TOCTOU)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_navigate_back",
             "description": "Go back to the previous page in tab history.",
             "annotations": tool_annotations("Navigate Back", false, false, false, true),
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "browser_wait_for",
-            "description": "Wait for specific text to appear on the page or sleep for a bounded duration.",
+            "description": "Wait for text to appear, text to disappear (textGone), any of multiple branch texts (anyText), a completed file download (download=true), or sleep for a bounded duration.",
             "annotations": tool_annotations("Wait for Page State", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "text": { "type": "string" },
-                    "time": { "type": "number", "description": "Seconds to wait (max 30)" }
+                    "text": { "type": "string", "description": "Wait until this text appears in page text" },
+                    "textGone": { "type": "string", "description": "Wait until this loading/progress text disappears" },
+                    "anyText": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Wait until any branch string appears (race wait)"
+                    },
+                    "download": { "type": "boolean", "description": "Wait until a file download finishes saving into --output-dir/downloads" },
+                    "time": { "type": "number", "description": "Seconds to wait or condition timeout (max 30)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_console_messages",
             "description": "Return recent browser console log messages for the current tab.",
             "annotations": tool_annotations("Read Console Messages", true, false, true, false),
             "inputSchema": { "type": "object", "properties": {} }
-        },
-        {
+        }),
+        json!({
             "name": "browser_take_screenshot",
             "description": "Capture a PNG screenshot into --output-dir (requires --layout).",
             "annotations": tool_annotations("Capture PNG Screenshot", false, false, true, false),
@@ -229,20 +302,21 @@ pub fn tools_manifest() -> Value {
                     "filename": { "type": "string", "description": "Output filename inside --output-dir" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_extract_markdown",
-            "description": "Extract clean, structure-first Markdown from the current page DOM without triggering layout or paint (optionally scoped to a CSS selector).",
+            "description": "Extract clean, structure-first Markdown from the current page DOM without triggering layout or paint (defaults to main/article content while stripping nav/footer chrome).",
             "annotations": tool_annotations("Extract Clean Markdown", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string", "description": "Optional CSS selector to scope extraction (e.g. 'main', 'article')" },
+                    "mainOnly": { "type": "boolean", "description": "Focus on <main>/<article> and skip <nav>/<footer>/<aside> when selector is omitted (default: true)" },
                     "maxChars": { "type": "integer", "description": "Max Markdown characters (default: 32000)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_webmcp_list",
             "description": "List native WebMCP tools registered by the current page (and its child frames) via Moli's WebMCP CDP domain.",
             "annotations": tool_annotations("List Page WebMCP Tools", true, false, true, false),
@@ -253,8 +327,8 @@ pub fn tools_manifest() -> Value {
                     "waitMs": { "type": "integer", "description": "Optional milliseconds to wait for late-registering tools if empty (max 5000)" }
                 }
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_webmcp_call",
             "description": "Invoke a native WebMCP tool registered by the current page with JSON arguments (zero clicks, inherits current tab auth session).",
             "annotations": tool_annotations("Invoke Page WebMCP Tool", false, true, false, true),
@@ -269,16 +343,16 @@ pub fn tools_manifest() -> Value {
                 },
                 "required": ["name"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_handoff",
-            "description": "Hand off the current headless tab to a temporary isolated headed browser window for manual human verification/login (CAPTCHA, 2FA, SSO), then pull the updated domain-scoped session state back into the headless context without ever echoing credentials.",
+            "description": "Hand off the current headless tab to a temporary isolated headed Chrome window for manual verification/login or human-in-the-loop prefilled form review & submission (never auto-clicks Submit), then pull updated domain-scoped session state back without echoing credentials.",
             "annotations": tool_annotations("Hand Off Tab to Human Window", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["start", "status", "complete", "cancel"] },
-                    "handoffId": { "type": "string", "description": "Required for status, complete, and cancel" },
+                    "action": { "type": "string", "enum": ["start", "fill", "status", "complete", "cancel"] },
+                    "handoffId": { "type": "string", "description": "Required for fill, status, complete, and cancel" },
                     "reason": { "type": "string", "description": "Short prompt explaining what manual step the user needs to perform" },
                     "persist": { "type": "boolean", "description": "On complete: persist updated domain-scoped state to disk Profile/state.json (default: false)" },
                     "allowDomains": {
@@ -286,18 +360,38 @@ pub fn tools_manifest() -> Value {
                         "items": { "type": "string" },
                         "description": "Optional additional allowed domains (validated against public-suffix rules) for state return"
                     },
+                    "fields": {
+                        "type": "array",
+                        "description": "Optional form fields (same schema as browser_fill_form) to prefill in the isolated headed window for human review before manual Submit",
+                        "items": { "type": "object" }
+                    },
+                    "uploads": {
+                        "type": "array",
+                        "description": "Optional file uploads [{ ref?, selector?, paths: [...] }] validated against --upload-root and attached inside the headed window",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "ref": { "type": "string" },
+                                "selector": { "type": "string" },
+                                "paths": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["paths"]
+                        }
+                    },
+                    "scrollToSubmit": { "type": "boolean", "description": "Scroll target form Submit button into view after prefill (default: true; never clicks Submit)" },
+                    "replaceExisting": { "type": "boolean", "description": "On start: cleanly close and replace any existing active handoff window instead of returning an error (default: false; closed windows are reaped automatically)" },
                     "compact": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" }
                 },
                 "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "browser_close",
             "description": "Close the underlying Moli browser instance cleanly.",
             "annotations": tool_annotations("Close Browser Session", false, false, true, false),
             "inputSchema": { "type": "object", "properties": {} }
-        }
+        }),
     ])
 }
 
@@ -401,7 +495,15 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
-            browser.tool_navigate(url, include_snapshot, max_chars, compact, scope_modal)
+            let include_chrome = args.get("includeChrome").and_then(|v| v.as_bool());
+            browser.tool_navigate(
+                url,
+                include_snapshot,
+                max_chars,
+                compact,
+                scope_modal,
+                include_chrome,
+            )
         }
         "browser_snapshot" => {
             let max_chars = args
@@ -412,7 +514,68 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
-            browser.tool_snapshot(max_chars, compact, diff, scope_modal)
+            let include_chrome = args.get("includeChrome").and_then(|v| v.as_bool());
+            browser.tool_snapshot(max_chars, compact, diff, scope_modal, include_chrome)
+        }
+        "browser_find" => {
+            let text = args.get("text").and_then(|v| v.as_str());
+            let any_of: Vec<String> = args
+                .get("anyOf")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let role = args.get("role").and_then(|v| v.as_str());
+            let max_results = args
+                .get("maxResults")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(1, 30) as usize)
+                .unwrap_or(8);
+            let context_siblings = args
+                .get("contextSiblings")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.min(6) as usize)
+                .unwrap_or(2);
+            browser.tool_find(text, &any_of, role, max_results, context_siblings)
+        }
+        "browser_inspect_forms" => {
+            let selector = args.get("selector").and_then(|v| v.as_str());
+            browser.tool_inspect_forms(selector)
+        }
+        "browser_fill_form" => {
+            let fields_val = args
+                .get("fields")
+                .ok_or_else(|| "Missing required parameter 'fields'".to_string())?;
+            let fields = parse_form_fill_fields(fields_val)?;
+            let submit = args
+                .get("submit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let scroll_to_submit = args
+                .get("scrollToSubmit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            browser.tool_fill_form(&fields, submit, scroll_to_submit)
+        }
+        "browser_extract_table" => {
+            let selector = args.get("selector").and_then(|v| v.as_str());
+            let table_index = args.get("tableIndex").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let filter_text = args.get("filterText").and_then(|v| v.as_str());
+            let max_rows = args
+                .get("maxRows")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(1, 200) as usize)
+                .unwrap_or(50);
+            let max_chars = args
+                .get("maxChars")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(512, 200_000) as usize)
+                .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
+            browser.tool_extract_table(selector, table_index, filter_text, max_rows, max_chars)
         }
         "browser_tabs" => {
             if args.get("proxy").is_some()
@@ -533,8 +696,23 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         "browser_navigate_back" => browser.tool_navigate_back(),
         "browser_wait_for" => {
             let text = args.get("text").and_then(|v| v.as_str());
+            let text_gone = args.get("textGone").and_then(|v| v.as_str());
+            let any_text: Vec<String> = args
+                .get("anyText")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let download = args
+                .get("download")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let time = args.get("time").and_then(|v| v.as_f64());
-            browser.tool_wait_for(text, time)
+            browser.tool_wait_for(text, text_gone, &any_text, download, time)
         }
         "browser_console_messages" => browser.tool_console_messages(),
         "browser_take_screenshot" => {
@@ -543,12 +721,16 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         }
         "browser_extract_markdown" => {
             let selector = args.get("selector").and_then(|v| v.as_str());
+            let main_only = args
+                .get("mainOnly")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let max_chars = args
                 .get("maxChars")
                 .and_then(|v| v.as_u64())
                 .map(|v| v.clamp(512, 200_000) as usize)
                 .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
-            browser.tool_extract_markdown(selector, max_chars)
+            browser.tool_extract_markdown(selector, max_chars, main_only)
         }
         "browser_webmcp_list" => {
             let frame_id = args.get("frameId").and_then(|v| v.as_str());
@@ -589,6 +771,16 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let allow_domains_val = args.get("allowDomains");
+            let fields_val = args.get("fields");
+            let uploads_val = args.get("uploads");
+            let scroll_to_submit = args
+                .get("scrollToSubmit")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let replace_existing = args
+                .get("replaceExisting")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             browser.tool_handoff(
@@ -597,6 +789,10 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 reason,
                 persist,
                 allow_domains_val,
+                fields_val,
+                uploads_val,
+                scroll_to_submit,
+                replace_existing,
                 (compact, scope_modal),
             )
         }
@@ -659,6 +855,10 @@ mod tests {
             .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
             .collect();
         assert!(names.contains(&"browser_navigate"));
+        assert!(names.contains(&"browser_find"));
+        assert!(names.contains(&"browser_inspect_forms"));
+        assert!(names.contains(&"browser_fill_form"));
+        assert!(names.contains(&"browser_extract_table"));
         assert!(names.contains(&"browser_set_storage_state"));
         assert!(names.contains(&"browser_tabs"));
         assert!(names.contains(&"browser_extract_markdown"));
@@ -668,11 +868,36 @@ mod tests {
         assert!(names.contains(&"browser_batch"));
         assert!(names.contains(&"browser_file_upload"));
         assert!(names.contains(&"browser_handoff"));
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), 24);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
         assert!(!names.contains(&"browser_localstorage_get"));
+
+        let fill_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("browser_fill_form"))
+            .expect("browser_fill_form schema");
+        let fill_fields_desc = fill_tool
+            .pointer("/inputSchema/properties/fields/description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(
+            fill_fields_desc.contains("waitAfterMs"),
+            "missing waitAfterMs hint in {}",
+            fill_fields_desc
+        );
+
+        let ho_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("browser_handoff"))
+            .expect("browser_handoff schema");
+        assert!(
+            ho_tool
+                .pointer("/inputSchema/properties/replaceExisting")
+                .is_some(),
+            "browser_handoff missing replaceExisting schema"
+        );
         // Verify browser_click exposes opt-in trusted mouse click flag.
         let click_tool = tools
             .iter()
@@ -1080,10 +1305,13 @@ mod tests {
     fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
         let manifest = tools_manifest();
         let tools = manifest.as_array().expect("tools manifest array");
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 24);
 
         let expected_read_only = [
             "browser_snapshot",
+            "browser_find",
+            "browser_inspect_forms",
+            "browser_extract_table",
             "browser_frames",
             "browser_wait_for",
             "browser_console_messages",
@@ -1100,6 +1328,7 @@ mod tests {
         let expected_destructive_open = [
             "browser_click",
             "browser_type",
+            "browser_fill_form",
             "browser_press_key",
             "browser_file_upload",
             "browser_batch",
@@ -1300,10 +1529,7 @@ mod tests {
                 11,
                 json!({"action": "new", "proxy": "socks5://evil.example:1080"}),
             ),
-            (
-                12,
-                json!({"action": "new", "proxyBypassList": "localhost"}),
-            ),
+            (12, json!({"action": "new", "proxyBypassList": "localhost"})),
         ] {
             let resp = handle_jsonrpc_message(
                 &json!({
@@ -1393,5 +1619,118 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         assert!(msg.contains("--no-handoff"), "unexpected msg: {}", msg);
+    }
+
+    #[test]
+    fn new_semantic_and_form_tools_fail_closed_before_spawning_moli() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_new_tools"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+        });
+
+        for (req_id, tool_name, arguments, expected_substr) in [
+            (101, "browser_find", json!({}), "requires at least one of"),
+            (102, "browser_fill_form", json!({}), "fields"),
+            (
+                103,
+                "browser_fill_form",
+                json!({ "fields": [] }),
+                "non-empty",
+            ),
+            (
+                104,
+                "browser_fill_form",
+                json!({ "fields": [{ "ref": "f1", "mode": "richtext", "value": "<p>ok</p><script>x</script>" }] }),
+                "dangerous HTML",
+            ),
+            (
+                105,
+                "browser_fill_form",
+                json!({ "fields": [{ "ref": "f1", "valueFromFile": "/etc/passwd" }] }),
+                "File upload is disabled",
+            ),
+            (
+                106,
+                "browser_batch",
+                json!({ "steps": [{ "action": "select", "ref": "f1" }] }),
+                "requires 'value' or 'optionLabel'",
+            ),
+            (
+                107,
+                "browser_batch",
+                json!({ "steps": [{ "action": "check" }] }),
+                "requires 'ref' or 'selector'",
+            ),
+            (
+                108,
+                "browser_handoff",
+                json!({
+                    "action": "start",
+                    "fields": [{ "selector": "#title", "valueFromFile": "/etc/passwd" }]
+                }),
+                "File upload is disabled",
+            ),
+            (
+                109,
+                "browser_handoff",
+                json!({
+                    "action": "start",
+                    "uploads": [{ "paths": ["/etc/passwd"] }]
+                }),
+                "File upload is disabled",
+            ),
+            (
+                110,
+                "browser_handoff",
+                json!({
+                    "action": "fill",
+                    "fields": [{ "selector": "#title", "value": "hello" }]
+                }),
+                "Missing required parameter 'handoffId'",
+            ),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": arguments }
+                }),
+                &mut mgr,
+            )
+            .expect("fail-closed response");
+            assert_eq!(
+                resp.pointer("/result/isError"),
+                Some(&json!(true)),
+                "req_id={} expected error, got {}",
+                req_id,
+                resp
+            );
+            let msg = resp
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                msg.contains(expected_substr),
+                "req_id={} expected '{}' in '{}'",
+                req_id,
+                expected_substr,
+                msg
+            );
+        }
     }
 }

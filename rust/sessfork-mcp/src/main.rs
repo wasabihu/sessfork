@@ -2,6 +2,8 @@ mod api_server;
 mod ax;
 mod browser;
 mod cdp;
+mod downloads;
+mod forms;
 mod handoff;
 mod markdown;
 mod mcp;
@@ -9,6 +11,7 @@ mod native_host;
 mod profile;
 mod proxy;
 mod storage;
+mod table;
 mod webmcp;
 mod ws_cdp;
 
@@ -668,10 +671,8 @@ mod tests {
 
     #[test]
     fn parse_args_validates_profile_and_block_private_networks_flags() {
-        let tmp_root = std::env::temp_dir().join(format!(
-            "sessfork_main_profile_test_{}",
-            std::process::id()
-        ));
+        let tmp_root =
+            std::env::temp_dir().join(format!("sessfork_main_profile_test_{}", std::process::id()));
         let pdir = tmp_root.join("profiles").join("us-qa");
         std::fs::create_dir_all(&pdir).expect("mkdir profile");
         std::fs::write(
@@ -708,10 +709,8 @@ mod tests {
 
     #[test]
     fn parse_args_validates_handoff_flags() {
-        let fake_bin = std::env::temp_dir().join(format!(
-            "sessfork_main_headed_dummy_{}",
-            std::process::id()
-        ));
+        let fake_bin =
+            std::env::temp_dir().join(format!("sessfork_main_headed_dummy_{}", std::process::id()));
         std::fs::write(&fake_bin, b"dummy").expect("write dummy headed bin");
 
         let ok_args = vec![
