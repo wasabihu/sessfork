@@ -30,7 +30,7 @@ use crate::ws_cdp::{
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -321,7 +321,7 @@ fn epoch_now_secs() -> u64 {
 pub(crate) fn fill_csprng_bytes(buf: &mut [u8]) -> Result<(), String> {
     #[cfg(unix)]
     {
-        let mut f = File::open("/dev/urandom")
+        let mut f = fs::File::open("/dev/urandom")
             .map_err(|e| format!("Failed to open /dev/urandom for API token generation: {e}"))?;
         f.read_exact(buf)
             .map_err(|e| format!("Failed to read random bytes from /dev/urandom: {e}"))?;
@@ -390,7 +390,8 @@ pub(crate) fn find_headless_chrome_binary(explicit: Option<&str>) -> Result<Path
     }
 
     let home = default_home_dir();
-    let mut pw_cache_candidates = vec![if cfg!(target_os = "macos") {
+    let mut pw_cache_candidates = Vec::with_capacity(2);
+    pw_cache_candidates.push(if cfg!(target_os = "macos") {
         home.join("Library").join("Caches").join("ms-playwright")
     } else if cfg!(windows) {
         env::var("LOCALAPPDATA")
@@ -399,33 +400,28 @@ pub(crate) fn find_headless_chrome_binary(explicit: Option<&str>) -> Result<Path
             .join("ms-playwright")
     } else {
         home.join(".cache").join("ms-playwright")
-    }];
+    });
+    #[cfg(unix)]
     if let Some(user) = env::var("USER")
         .ok()
         .or_else(|| env::var("LOGNAME").ok())
         .map(|u| u.trim().to_string())
         .filter(|u| !u.is_empty() && !u.contains('/') && !u.contains('\\') && u != "..")
     {
-        #[cfg(target_os = "macos")]
-        {
-            let real_cache = PathBuf::from("/Users")
+        let real_cache = if cfg!(target_os = "macos") {
+            PathBuf::from("/Users")
                 .join(&user)
                 .join("Library")
                 .join("Caches")
-                .join("ms-playwright");
-            if !pw_cache_candidates.contains(&real_cache) {
-                pw_cache_candidates.push(real_cache);
-            }
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let real_cache = PathBuf::from("/home")
+                .join("ms-playwright")
+        } else {
+            PathBuf::from("/home")
                 .join(&user)
                 .join(".cache")
-                .join("ms-playwright");
-            if !pw_cache_candidates.contains(&real_cache) {
-                pw_cache_candidates.push(real_cache);
-            }
+                .join("ms-playwright")
+        };
+        if !pw_cache_candidates.contains(&real_cache) {
+            pw_cache_candidates.push(real_cache);
         }
     }
 

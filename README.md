@@ -21,12 +21,12 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.4.0` · Isolated Profile Vaults + Local `serve-api` + 2-Phase Human `browser_handoff` (`~1.18 MiB` pure Rust MCP, `20` tools, `29/29` security checks):**
+> **New in `v0.4.1` · Isolated Profile Vaults + Local `serve-api` + 2-Phase Human `browser_handoff` (`~1.18 MiB` pure Rust MCP, `20` tools, `29/29` security checks):**
 > - **Named Profile Vaults + Per-Context Proxy & Emulation (`P0-1`):** `sessfork profile create <name> --proxy ... --timezone ... --locale ...` + `sessfork <domain> --vault <name>` + `browser_tabs(action="new", profile="<name>")` with fail-closed TCP/optional-outlet leak guard, `--block-private-networks`, and memory-only `--ephemeral` vaults.
 > - **Pure-Rust Local CDP Lifecycle REST API (`P0-2`):** `sessfork-mcp serve-api` (`127.0.0.1`, `0600` 256-bit Bearer token, anti-DNS-rebinding, single-owner `409` lock, `0` secret-read endpoints) + zero-dep Python `open_profile_session()` (`3.1 MiB` server + `42.2 MiB` avg per isolated Moli process across 8 sessions, `0` orphans).
 > - **2-Phase Non-Blocking Human Takeover (`P0-3`):** `browser_handoff(action="start" -> manual login/2FA -> "complete")` pops an isolated `0700` `--user-data-dir` desktop browser window (leaving your main Chrome untouched) and merges only domain-scoped cookies & isolated-world `localStorage` back into headless Moli with zero credential echo (`--compact --diff` still saves **`-85.4%`** input tokens).
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
+> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
 > ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
 >
@@ -45,13 +45,13 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash
 ```
 
 Want to fork your first domains in the very same command? Pass them right after `--`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
@@ -202,7 +202,7 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.1/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.88; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -215,9 +215,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## Isolated Profile Vaults, `serve-api` & Human Handoff (`v0.4.0`)
+## Isolated Profile Vaults, `serve-api` & Human Handoff (`v0.4.1`)
 
-Beyond zero-focus single-profile forking, `v0.4.0` lets teams run isolated regional/persona vaults, programmatic CDP pools, and temporary desktop verification windows:
+Beyond zero-focus single-profile forking, `v0.4.1` lets teams run isolated regional/persona vaults, programmatic CDP pools, and temporary desktop verification windows:
 
 ### 1. Named Profile Vaults + Per-Context Proxy & Preflight Leak Guard
 

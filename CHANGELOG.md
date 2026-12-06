@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-06
+
+Cross-platform Windows MSVC release-matrix fixes and pre-release security/lifecycle hardening on top of `v0.4.0`.
+
+### Fixed
+- **Windows `x86_64-pc-windows-msvc` Clippy `-D warnings` Compatibility (`rust/sessfork-mcp/src/{api_server.rs, cdp.rs}`)**: Scoped Unix-only `/dev/urandom` file handle & `/Users`/`/home` cache probe in `api_server.rs` cleanly under `#[cfg(unix)]`, removed unused `std::fs::File` import on Windows, and dropped the unused `#[cfg(all(not(unix), test))] CdpPipeClient::spawn_moli` helper in `cdp.rs`.
+- **On-Disk Profile Load Validation & Lifecycle Hardening (`20fbb38`)**: Added strict `schemaVersion == 1`, `encryption == "none"`, `engine`, and public-suffix `domains` validation on `profile.json` load in both Rust (`profile.rs`) and Python (`profiles.py`), idempotent `terminated: bool` process-group teardown guards in `ActiveHandoff` and `ManagedApiSession`, URL path/query slug & session-ID guards in `SessforkApiClient`, and live headless `window.localStorage` (PKCE/CSRF nonce) carryover into `browser_handoff(action="start")`.
+
 ## [0.4.0] - 2026-12-06
 
 Named isolated Profile Vaults with per-context proxy/emulation & preflight leak guards (`P0-1`), pure-Rust loopback CDP lifecycle REST API (`serve-api` + zero-dependency Python client, `P0-2`), 2-phase non-blocking human takeover (`browser_handoff`, `P0-3`), real desktop macOS Chrome headed takeover verification, and expanded `29/29` (`D1..D13`) adversarial security suite — with zero new Rust crates or Python dependencies (`~1.18 MiB` stripped Release binary).

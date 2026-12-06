@@ -609,11 +609,6 @@ impl CdpPipeClient {
         Ok(client)
     }
 
-    #[cfg(all(not(unix), test))]
-    pub fn spawn_moli(moli_bin: &Path, enable_layout: bool) -> Result<Self, String> {
-        Self::spawn_moli_ws_with_options(moli_bin, enable_layout, false)
-    }
-
     #[cfg(not(unix))]
     pub fn spawn_moli_with_options(
         moli_bin: &Path,
