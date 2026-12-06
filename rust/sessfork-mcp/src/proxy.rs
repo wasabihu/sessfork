@@ -266,7 +266,6 @@ impl ProxySpec {
         self.port
     }
 
-    #[cfg(test)]
     pub fn has_auth(&self) -> bool {
         self.auth.is_some()
     }

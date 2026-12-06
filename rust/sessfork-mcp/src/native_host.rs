@@ -254,7 +254,7 @@ pub(crate) fn validate_domain(raw: &str) -> Result<String, String> {
     Ok(clean)
 }
 
-fn sanitize_cookie_domain(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_cookie_domain(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
@@ -284,7 +284,7 @@ fn sanitize_cookie_domain(raw: &str) -> Option<String> {
     })
 }
 
-fn host_matches_domain(host: &str, domain: &str) -> bool {
+pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     let h = host
         .trim()
         .trim_start_matches('.')
@@ -331,7 +331,7 @@ fn origin_host(origin: &str) -> Option<String> {
     }
 }
 
-fn normalize_same_site(raw: Option<&str>) -> Option<String> {
+pub(crate) fn normalize_same_site(raw: Option<&str>) -> Option<String> {
     match raw?.trim().to_ascii_lowercase().as_str() {
         "strict" => Some("Strict".to_string()),
         "lax" => Some("Lax".to_string()),
@@ -347,7 +347,7 @@ fn normalize_parent_dir(target: &Path) -> &Path {
     }
 }
 
-fn ensure_dir_no_symlink(dir: &Path, enforce_private: bool) -> Result<(), String> {
+pub(crate) fn ensure_dir_no_symlink(dir: &Path, enforce_private: bool) -> Result<(), String> {
     if fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -465,13 +465,13 @@ pub(crate) fn write_file_atomic(
     Ok(())
 }
 
-struct StateLockGuard {
+pub(crate) struct StateLockGuard {
     #[cfg(unix)]
     file: fs::File,
 }
 
 impl StateLockGuard {
-    fn acquire(state_path: &Path) -> Result<Self, String> {
+    pub(crate) fn acquire(state_path: &Path) -> Result<Self, String> {
         let parent = normalize_parent_dir(state_path);
         ensure_dir_no_symlink(parent, true)?;
         #[cfg(unix)]
@@ -527,7 +527,7 @@ impl Drop for StateLockGuard {
 /// Strictly load existing `state.json`: returns empty state ONLY when the file does not exist
 /// (`NotFound`). Propagates I/O or JSON parse errors so a transient read failure never silently
 /// overwrites and wipes other synced domains!
-fn load_existing_state_strict(state_path: &Path) -> Result<StorageState, String> {
+pub(crate) fn load_existing_state_strict(state_path: &Path) -> Result<StorageState, String> {
     match fs::symlink_metadata(state_path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(StorageState::default()),
         Err(e) => Err(format!("Cannot inspect existing state file: {e}")),
@@ -543,7 +543,7 @@ fn load_existing_state_strict(state_path: &Path) -> Result<StorageState, String>
     }
 }
 
-fn save_state_and_mirror(
+pub(crate) fn save_state_and_mirror(
     state: &StorageState,
     state_path: &Path,
     hot_reload_path: Option<&Path>,

@@ -1609,6 +1609,470 @@ def verify_d12_profile_vault_foundation(
         )
 
 
+def _raw_cdp_navigate_and_read(cdp_ws_url: str, target_id: str, url: str) -> str:
+    """Minimal zero-dependency Python RFC 6455 CDP client on a single persistent WS connection."""
+    import base64
+    import hashlib
+    from urllib.parse import urlparse
+
+    parsed = urlparse(cdp_ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 80
+    path = parsed.path or "/"
+    sock = socket.create_connection((host, port), timeout=10)
+    sock.settimeout(10)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode("ascii")
+        sock.sendall(req)
+        hdr = b""
+        while b"\r\n\r\n" not in hdr:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("WS handshake EOF")
+            hdr += chunk
+        if b"101 " not in hdr.split(b"\r\n", 1)[0]:
+            raise RuntimeError(f"WS handshake failed: {hdr[:120]!r}")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+        ).decode("ascii")
+        if expected_accept.encode("ascii") not in hdr:
+            raise RuntimeError("Invalid Sec-WebSocket-Accept")
+
+        def send_text(text: str) -> None:
+            payload = text.encode("utf-8")
+            mask = os.urandom(4)
+            header = bytearray([0x81])
+            n = len(payload)
+            if n < 126:
+                header.append(0x80 | n)
+            elif n < 65536:
+                header.append(0x80 | 126)
+                header.extend(struct.pack("!H", n))
+            else:
+                header.append(0x80 | 127)
+                header.extend(struct.pack("!Q", n))
+            header.extend(mask)
+            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            sock.sendall(bytes(header) + masked)
+
+        def recv_exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                c = sock.recv(n - len(buf))
+                if not c:
+                    raise RuntimeError("WS EOF")
+                buf.extend(c)
+            return bytes(buf)
+
+        def recv_text() -> str:
+            while True:
+                b0, b1 = recv_exact(2)
+                opcode = b0 & 0x0F
+                ln = b1 & 0x7F
+                if ln == 126:
+                    ln = struct.unpack("!H", recv_exact(2))[0]
+                elif ln == 127:
+                    ln = struct.unpack("!Q", recv_exact(8))[0]
+                if b1 & 0x80:
+                    mask = recv_exact(4)
+                    raw = bytes(b ^ mask[i % 4] for i, b in enumerate(recv_exact(ln)))
+                else:
+                    raw = recv_exact(ln)
+                if opcode == 0x8:
+                    raise RuntimeError("WS closed")
+                if opcode == 0x9:
+                    sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                    continue
+                if opcode == 0x1:
+                    return raw.decode("utf-8")
+
+        next_id = [0]
+
+        def call(method: str, params: Dict[str, Any], sid: Optional[str] = None) -> Dict[str, Any]:
+            next_id[0] += 1
+            cid = next_id[0]
+            msg: Dict[str, Any] = {"id": cid, "method": method, "params": params}
+            if sid:
+                msg["sessionId"] = sid
+            send_text(json.dumps(msg))
+            while True:
+                resp = json.loads(recv_text())
+                if resp.get("id") == cid:
+                    return resp
+
+        att = call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        sid = str(att["result"]["sessionId"])
+        call("Page.enable", {}, sid)
+        call("Runtime.enable", {}, sid)
+        call("Page.navigate", {"url": url}, sid)
+        for _ in range(40):
+            ev = call(
+                "Runtime.evaluate",
+                {"expression": "document.body ? document.body.innerText : ''", "returnByValue": True},
+                sid,
+            )
+            val = str(ev.get("result", {}).get("result", {}).get("value", ""))
+            if val.strip():
+                return val
+            time.sleep(0.05)
+        return ""
+    finally:
+        sock.close()
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _find_child_pids(parent_pid: int) -> List[int]:
+    try:
+        out = subprocess.check_output(["pgrep", "-P", str(parent_pid)], text=True, stderr=subprocess.DEVNULL)
+        return [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def verify_d12_serve_api_lifecycle_and_isolation(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D12_serve_api_lifecycle"
+    from sessfork.api_client import SessforkApiClient, SessforkApiError
+    from sessfork.profiles import create_or_update_profile, profile_state_path
+    from sessfork.state import save_storage_state_atomic
+
+    proxy_hits: List[str] = []
+
+    class ApiProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            proxy_hits.append(self.path)
+            cookie_hdr = self.headers.get("Cookie", "")
+            cookie_js = json.dumps(cookie_hdr)
+            body = (
+                "<!doctype html><html><body><div id='out'></div><script>"
+                "const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';"
+                "const lang = navigator.language || '';"
+                "const ls = localStorage.getItem('ls_k') || 'NO_LS';"
+                f"document.getElementById('out').textContent = 'PROXY_API_HIT|' + {cookie_js} + '|' + tz + '|' + lang + '|' + ls;"
+                "</script></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class DirectEchoHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            cookie_hdr = self.headers.get("Cookie", "")
+            body = f"<!doctype html><html><body>DIRECT_API_HIT|{cookie_hdr}</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ApiProxyHandler)
+    proxy_port = proxy_srv.server_address[1]
+    direct_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DirectEchoHandler)
+    direct_port = direct_srv.server_address[1]
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=direct_srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory(prefix="sf_sec_d12_api_") as tmp:
+        tmp_p = Path(tmp)
+        root_state = tmp_p / "state.json"
+        out_dir = tmp_p / "playwright-output"
+        profiles_dir = tmp_p / "profiles"
+        token_file = tmp_p / "api-token"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        create_or_update_profile(
+            "vault-a",
+            profiles_dir=profiles_dir,
+            domains=["127.0.0.1", "probe.invalid"],
+            proxy=f"http://127.0.0.1:{proxy_port}",
+            require_proxy=True,
+            timezone_id="America/New_York",
+            locale="en-US",
+        )
+        create_or_update_profile(
+            "vault-b",
+            profiles_dir=profiles_dir,
+            domains=["127.0.0.1"],
+        )
+        create_or_update_profile(
+            "scratch-api",
+            profiles_dir=profiles_dir,
+            ephemeral=True,
+        )
+
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "tok_a",
+                        "value": "VAULT_A_API_COOKIE",
+                        "domain": "probe.invalid",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": False,
+                        "secure": False,
+                        "sameSite": "Lax",
+                    }
+                ],
+                "origins": [
+                    {
+                        "origin": "http://probe.invalid",
+                        "localStorage": [{"name": "ls_k", "value": "VAULT_A_LS_OK"}],
+                    }
+                ],
+            },
+            state_path=profile_state_path("vault-a", profiles_dir),
+            mirror_path=out_dir / ".sessfork-profile-vault-a.json",
+        )
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "tok_b",
+                        "value": "VAULT_B_API_COOKIE",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": False,
+                        "secure": False,
+                        "sameSite": "Lax",
+                    }
+                ],
+                "origins": [],
+            },
+            state_path=profile_state_path("vault-b", profiles_dir),
+            mirror_path=out_dir / ".sessfork-profile-vault-b.json",
+        )
+
+        proc = subprocess.Popen(
+            [
+                str(rust_mcp_bin),
+                "serve-api",
+                "--port=0",
+                f"--moli={moli_bin}",
+                f"--state-file={root_state}",
+                f"--profiles-dir={profiles_dir}",
+                f"--output-dir={out_dir}",
+                f"--token-file={token_file}",
+                "--max-sessions=4",
+                "--idle-timeout-secs=60",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        spawned_child_pids: List[int] = []
+        try:
+            ready_line = ""
+            for _ in range(50):
+                if proc.stderr is None:
+                    break
+                line = proc.stderr.readline()
+                if line.strip().startswith("{"):
+                    ready_line = line.strip()
+                    break
+            ready = json.loads(ready_line)
+            base_url = str(ready["baseUrl"])
+            api_port = int(ready["port"])
+            raw_token = token_file.read_text(encoding="utf-8").strip()
+
+            token_mode_ok = stat.S_IMODE(os.lstat(token_file).st_mode) == 0o600
+            token_not_in_stderr = raw_token not in ready_line
+
+            # D12.2: Auth, DNS rebinding Host guard, CORS Origin/Sec-Fetch-Site, 413 body cap, and 0 secret routes
+            def raw_http(method: str, path: str, headers: Dict[str, str], body: bytes = b"") -> Tuple[int, str]:
+                conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=5)
+                try:
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    return resp.status, resp.read().decode("utf-8", errors="replace")
+                finally:
+                    conn.close()
+
+            st_no_auth, _ = raw_http("GET", "/v1/health", {"Host": f"127.0.0.1:{api_port}"})
+            st_bad_auth, _ = raw_http(
+                "GET",
+                "/v1/health",
+                {"Host": f"127.0.0.1:{api_port}", "Authorization": "Bearer sfk_wrong"},
+            )
+            st_bad_host, _ = raw_http(
+                "GET",
+                "/v1/health",
+                {"Host": "evil.com", "Authorization": f"Bearer {raw_token}"},
+            )
+            st_bad_origin, _ = raw_http(
+                "GET",
+                "/v1/health",
+                {
+                    "Host": f"127.0.0.1:{api_port}",
+                    "Origin": "https://evil.com",
+                    "Authorization": f"Bearer {raw_token}",
+                },
+            )
+            st_bad_sfs, _ = raw_http(
+                "GET",
+                "/v1/health",
+                {
+                    "Host": f"127.0.0.1:{api_port}",
+                    "Sec-Fetch-Site": "cross-site",
+                    "Authorization": f"Bearer {raw_token}",
+                },
+            )
+            st_oversize, _ = raw_http(
+                "POST",
+                "/v1/profiles",
+                {
+                    "Host": f"127.0.0.1:{api_port}",
+                    "Authorization": f"Bearer {raw_token}",
+                    "Content-Type": "application/json",
+                },
+                body=b"{" + b"a" * (66 * 1024) + b"}",
+            )
+            st_cookies_route, _ = raw_http(
+                "GET",
+                "/v1/profiles/vault-a/cookies",
+                {"Host": f"127.0.0.1:{api_port}", "Authorization": f"Bearer {raw_token}"},
+            )
+            st_state_route, _ = raw_http(
+                "GET",
+                "/v1/profiles/vault-a/state",
+                {"Host": f"127.0.0.1:{api_port}", "Authorization": f"Bearer {raw_token}"},
+            )
+            st_list_ok, list_body = raw_http(
+                "GET",
+                "/v1/profiles",
+                {"Host": f"127.0.0.1:{api_port}", "Authorization": f"Bearer {raw_token}"},
+            )
+            zero_secret_in_list = (
+                st_list_ok == 200
+                and "VAULT_A_API_COOKIE" not in list_body
+                and "VAULT_B_API_COOKIE" not in list_body
+            )
+
+            runner.record(
+                domain,
+                "serve_api_auth_rebinding_cors_limits_and_zero_secret_routes",
+                token_mode_ok
+                and token_not_in_stderr
+                and st_no_auth == 401
+                and st_bad_auth == 401
+                and st_bad_host == 403
+                and st_bad_origin == 403
+                and st_bad_sfs == 403
+                and st_oversize == 413
+                and st_cookies_route == 404
+                and st_state_route == 404
+                and zero_secret_in_list,
+                f"tok_0600={token_mode_ok}, no_auth={st_no_auth}, bad_auth={st_bad_auth}, "
+                f"bad_host={st_bad_host}, bad_origin={st_bad_origin}, bad_sfs={st_bad_sfs}, "
+                f"oversize={st_oversize}, secret_routes=[{st_cookies_route},{st_state_route}], zero_secret_list={zero_secret_in_list}",
+            )
+
+            # D12.3: Lease lock (409), process-level CDP isolation, mock proxy, ephemeral save refusal & orphan reaping
+            client = SessforkApiClient(base_url, token_file=token_file)
+            sess_a = client.start_profile("vault-a")
+            sess_b = client.start_profile("vault-b")
+            sess_eph = client.start_profile("scratch-api")
+            spawned_child_pids = _find_child_pids(proc.pid)
+
+            dup_conflict_409 = False
+            try:
+                client.start_profile("vault-a")
+            except SessforkApiError as exc:
+                dup_conflict_409 = exc.status == 409
+
+            # Connect directly to sess_a.cdp_ws_url and sess_b.cdp_ws_url as an external CDP client!
+            body_a = _raw_cdp_navigate_and_read(
+                sess_a.cdp_ws_url,
+                sess_a.target_id,
+                "http://probe.invalid/api-check",
+            )
+            body_b = _raw_cdp_navigate_and_read(
+                sess_b.cdp_ws_url,
+                sess_b.target_id,
+                f"http://127.0.0.1:{direct_port}/b-check",
+            )
+
+            iso_ok = (
+                "PROXY_API_HIT" in body_a
+                and "VAULT_A_API_COOKIE" in body_a
+                and "VAULT_B_API_COOKIE" not in body_a
+                and "America/New_York" in body_a
+                and "en-US" in body_a
+                and "VAULT_A_LS_OK" in body_a
+                and "DIRECT_API_HIT" in body_b
+                and "VAULT_B_API_COOKIE" in body_b
+                and "VAULT_A_API_COOKIE" not in body_b
+            )
+
+            # Ephemeral profile rejects saveState=True (400) and writes 0 disk state files.
+            eph_save_blocked = False
+            try:
+                client.stop_session(sess_eph.session_id, save_state=True)
+            except SessforkApiError as exc:
+                eph_save_blocked = exc.status == 400
+            eph_zero_files = not profile_state_path("scratch-api", profiles_dir).exists()
+
+            # Stop vault-b cleanly, leave vault-a running to test server-exit zero-orphan reaping.
+            client.stop_session(sess_b.session_id, save_state=False)
+
+            proc.terminate()
+            proc.wait(timeout=5)
+            time.sleep(0.2)
+            orphans_left = [p for p in spawned_child_pids if _pid_exists(p)]
+
+            runner.record(
+                domain,
+                "serve_api_lease_lock_process_isolation_proxy_and_zero_orphan",
+                dup_conflict_409
+                and iso_ok
+                and eph_save_blocked
+                and eph_zero_files
+                and len(orphans_left) == 0,
+                f"dup_409={dup_conflict_409}, iso={iso_ok}, eph_save_blocked={eph_save_blocked}, "
+                f"eph_zero_files={eph_zero_files}, spawned_children={len(spawned_child_pids)}, orphans={len(orphans_left)}",
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for pid in spawned_child_pids:
+                if _pid_exists(pid):
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+            proxy_srv.shutdown()
+            direct_srv.shutdown()
+            proxy_srv.server_close()
+            direct_srv.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -1633,6 +2097,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d10_file_upload_sandbox(runner, rust_mcp_bin, moli_bin)
     verify_d11_proxy_and_leak_guard(runner, rust_mcp_bin, moli_bin)
     verify_d12_profile_vault_foundation(runner, rust_mcp_bin, moli_bin)
+    verify_d12_serve_api_lifecycle_and_isolation(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

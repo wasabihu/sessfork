@@ -1,12 +1,17 @@
 //! Named Profile Vault loader & strict path/slug/symlink guards shared across
 //! `sessfork` (Python CLI) and `sessfork-mcp` (native Rust CDP MCP).
 
+use crate::native_host::{ensure_dir_no_symlink, validate_domain, write_file_atomic};
 use crate::proxy::{
     validate_country_code, validate_preflight_url, validate_proxy_bypass_list, ProxySpec,
 };
+use crate::storage::load_storage_state_file;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 const MAX_PROFILE_NAME_LEN: usize = 48;
@@ -337,6 +342,394 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
     })
 }
 
+pub fn profile_hot_reload_mirror_path(output_dir: &Path, name: &str) -> PathBuf {
+    output_dir.join(format!(".sessfork-profile-{}.json", name))
+}
+
+fn state_counts(state_path: &Path) -> (usize, usize) {
+    if !state_path.is_file() {
+        return (0, 0);
+    }
+    match load_storage_state_file(state_path) {
+        Ok(st) => (st.cookies.len(), st.origins.len()),
+        Err(_) => (0, 0),
+    }
+}
+
+pub fn summarize_named_profile(
+    loaded: &LoadedProfile,
+    output_dir: &Path,
+    active_session_id: Option<&str>,
+) -> Value {
+    let (cookie_count, origin_count) = if loaded.config.ephemeral {
+        (0, 0)
+    } else {
+        state_counts(&loaded.state_path)
+    };
+    let mirror = if loaded.config.ephemeral {
+        Value::Null
+    } else {
+        Value::String(
+            profile_hot_reload_mirror_path(output_dir, &loaded.config.name)
+                .display()
+                .to_string(),
+        )
+    };
+    let state_file = if loaded.config.ephemeral {
+        Value::Null
+    } else {
+        Value::String(loaded.state_path.display().to_string())
+    };
+    json!({
+        "name": loaded.config.name,
+        "domains": loaded.config.domains,
+        "cookieCount": cookie_count,
+        "originCount": origin_count,
+        "proxyRedacted": loaded.proxy.as_ref().map(ProxySpec::redacted_url),
+        "hasProxyAuth": loaded.proxy.as_ref().is_some_and(ProxySpec::has_auth),
+        "proxyBypassList": loaded.config.proxy_bypass_list,
+        "requireProxy": loaded.config.require_proxy,
+        "preflightUrl": loaded.config.preflight_url,
+        "expectedCountry": loaded.config.expected_country,
+        "timezone": loaded.config.timezone,
+        "locale": loaded.config.locale,
+        "acceptLanguage": loaded.config.accept_language,
+        "engine": loaded.config.engine,
+        "ephemeral": loaded.config.ephemeral,
+        "encryption": loaded.config.encryption,
+        "stateFile": state_file,
+        "hotReloadStateFile": mirror,
+        "activeSessionId": active_session_id,
+    })
+}
+
+pub fn summarize_default_profile(
+    root_state_path: &Path,
+    output_dir: &Path,
+    active_session_id: Option<&str>,
+) -> Value {
+    let (cookie_count, origin_count) = state_counts(root_state_path);
+    json!({
+        "name": "default",
+        "domains": [],
+        "cookieCount": cookie_count,
+        "originCount": origin_count,
+        "proxyRedacted": Value::Null,
+        "hasProxyAuth": false,
+        "proxyBypassList": Value::Null,
+        "requireProxy": false,
+        "preflightUrl": Value::Null,
+        "expectedCountry": Value::Null,
+        "timezone": Value::Null,
+        "locale": Value::Null,
+        "acceptLanguage": Value::Null,
+        "engine": Value::Null,
+        "ephemeral": false,
+        "encryption": "none",
+        "stateFile": root_state_path.display().to_string(),
+        "hotReloadStateFile": output_dir.join(".sessfork-state.json").display().to_string(),
+        "activeSessionId": active_session_id,
+    })
+}
+
+pub fn list_profiles_redacted(
+    profiles_dir: &Path,
+    root_state_path: &Path,
+    output_dir: &Path,
+    active_by_profile: &HashMap<String, String>,
+) -> Result<Vec<Value>, String> {
+    reject_symlink_if_exists(profiles_dir, "profiles directory")?;
+    let mut out = vec![summarize_default_profile(
+        root_state_path,
+        output_dir,
+        active_by_profile.get("default").map(String::as_str),
+    )];
+
+    if !profiles_dir.exists() {
+        return Ok(out);
+    }
+    let dir_meta = fs::symlink_metadata(profiles_dir)
+        .map_err(|e| format!("Cannot inspect profiles directory: {}", e))?;
+    if !dir_meta.is_dir() {
+        return Err("Profiles path is not a regular directory".to_string());
+    }
+
+    let mut names = Vec::new();
+    let entries = fs::read_dir(profiles_dir)
+        .map_err(|e| format!("Failed to read profiles directory: {}", e))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if let Some(raw_name) = entry.file_name().to_str() {
+            if validate_profile_name(raw_name).is_ok() {
+                names.push(raw_name.to_string());
+            }
+        }
+    }
+    names.sort();
+
+    for name in names {
+        if let Ok(loaded) = load_named_profile(profiles_dir, &name) {
+            out.push(summarize_named_profile(
+                &loaded,
+                output_dir,
+                active_by_profile.get(&name).map(String::as_str),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn format_utc_iso8601(secs: u64) -> String {
+    let sec_of_day = (secs % 86_400) as u32;
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+    // Howard Hinnant's civil-from-days algorithm in pure std.
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, m, d, hour, minute, second
+    )
+}
+
+fn epoch_timestamp_iso() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc_iso8601(secs)
+}
+
+pub fn save_named_profile_from_json(
+    profiles_dir: &Path,
+    output_dir: &Path,
+    body: &Value,
+) -> Result<LoadedProfile, String> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "Request body must be a JSON object".to_string())?;
+    let raw_name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing required field 'name'".to_string())?;
+    let name = validate_profile_name(raw_name)?;
+
+    ensure_dir_no_symlink(profiles_dir, true)?;
+    let pdir = profiles_dir.join(&name);
+    ensure_dir_no_symlink(&pdir, true)?;
+    let cfg_path = pdir.join("profile.json");
+    reject_symlink_if_exists(&cfg_path, "profile.json")?;
+
+    let existing_created = if cfg_path.exists() {
+        load_named_profile(profiles_dir, &name)
+            .ok()
+            .and_then(|p| p.config.created_at)
+    } else {
+        None
+    };
+
+    let mut domains = Vec::new();
+    if let Some(arr) = obj.get("domains").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(raw_d) = item.as_str() else {
+                return Err("Profile 'domains' must contain strings only".to_string());
+            };
+            let clean = validate_domain(raw_d)?;
+            if !domains.contains(&clean) {
+                domains.push(clean);
+            }
+        }
+    }
+
+    let proxy = obj
+        .get("proxy")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let proxy_bypass_list = obj
+        .get("proxyBypassList")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_proxy_bypass_list)
+        .transpose()?;
+
+    if let Some(ref p) = proxy {
+        let _ = ProxySpec::parse(p, proxy_bypass_list.as_deref())?;
+    }
+
+    let require_proxy = obj
+        .get("requireProxy")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let preflight_url = obj
+        .get("preflightUrl")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_preflight_url)
+        .transpose()?;
+    let expected_country = obj
+        .get("expectedCountry")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_country_code)
+        .transpose()?;
+    let timezone = obj
+        .get("timezone")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_timezone)
+        .transpose()?;
+    let locale = obj
+        .get("locale")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_locale)
+        .transpose()?;
+    let accept_language = obj
+        .get("acceptLanguage")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_accept_language)
+        .transpose()?;
+    let geolocation = match obj.get("geolocation") {
+        Some(v) if !v.is_null() => {
+            let geo: GeoCoords = serde_json::from_value(v.clone())
+                .map_err(|_| "Invalid 'geolocation' object".to_string())?;
+            geo.validate()?;
+            Some(geo)
+        }
+        _ => None,
+    };
+    let engine = match obj
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some("moli") => Some("moli".to_string()),
+        Some("chrome") => Some("chrome".to_string()),
+        Some(other) => {
+            return Err(format!(
+                "Invalid profile engine '{}': expected 'moli' or 'chrome'",
+                other
+            ));
+        }
+        None => None,
+    };
+    let ephemeral = obj
+        .get("ephemeral")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let encryption = obj
+        .get("encryption")
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .to_string();
+    if encryption != "none" {
+        return Err(format!(
+            "Unsupported encryption mode '{}': only 'none' is supported",
+            encryption
+        ));
+    }
+
+    if ephemeral {
+        let st_path = pdir.join("state.json");
+        reject_symlink_if_exists(&st_path, "profile state.json")?;
+        if st_path.exists() {
+            let _ = fs::remove_file(&st_path);
+        }
+        let mirror = profile_hot_reload_mirror_path(output_dir, &name);
+        reject_symlink_if_exists(&mirror, "profile hot-reload mirror")?;
+        if mirror.exists() {
+            let _ = fs::remove_file(&mirror);
+        }
+    }
+
+    let now_ts = epoch_timestamp_iso();
+    let cfg = ProfileConfig {
+        schema_version: PROFILE_SCHEMA_VERSION,
+        name: name.clone(),
+        domains,
+        proxy,
+        proxy_bypass_list,
+        require_proxy,
+        preflight_url,
+        expected_country,
+        timezone,
+        locale,
+        accept_language,
+        geolocation,
+        engine,
+        ephemeral,
+        encryption,
+        created_at: Some(existing_created.unwrap_or_else(|| now_ts.clone())),
+        updated_at: Some(now_ts),
+    };
+
+    let encoded = serde_json::to_vec_pretty(&cfg)
+        .map_err(|e| format!("Failed to serialize profile.json: {}", e))?;
+    write_file_atomic(&cfg_path, &encoded, true)?;
+    load_named_profile(profiles_dir, &name)
+}
+
+pub fn delete_named_profile(
+    profiles_dir: &Path,
+    output_dir: &Path,
+    raw_name: &str,
+) -> Result<bool, String> {
+    let name = validate_profile_name(raw_name)?;
+    reject_symlink_if_exists(profiles_dir, "profiles directory")?;
+    let pdir = profiles_dir.join(&name);
+    reject_symlink_if_exists(&pdir, "profile directory")?;
+    if !pdir.exists() {
+        return Ok(false);
+    }
+    let dir_meta = fs::symlink_metadata(&pdir)
+        .map_err(|e| format!("Cannot inspect profile '{}': {}", name, e))?;
+    if !dir_meta.is_dir() {
+        return Err(format!("Profile '{}' is not a regular directory", name));
+    }
+    let entries = fs::read_dir(&pdir)
+        .map_err(|e| format!("Cannot list profile '{}' entries: {}", name, e))?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        reject_symlink_if_exists(&ep, "profile entry")?;
+    }
+    fs::remove_dir_all(&pdir)
+        .map_err(|e| format!("Failed to remove profile '{}': {}", name, e))?;
+
+    let mirror = profile_hot_reload_mirror_path(output_dir, &name);
+    if fs::symlink_metadata(&mirror)
+        .map(|m| !m.file_type().is_symlink() && m.is_file())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_file(&mirror);
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,5 +836,15 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn formats_utc_iso8601_timestamps() {
+        assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_iso8601(951_782_400), "2000-02-29T00:00:00Z");
+        let now = epoch_timestamp_iso();
+        assert_eq!(now.len(), 20);
+        assert!(now.ends_with('Z'));
+        assert_eq!(&now[10..11], "T");
     }
 }

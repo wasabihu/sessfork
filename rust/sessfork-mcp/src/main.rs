@@ -1,3 +1,4 @@
+mod api_server;
 mod ax;
 mod browser;
 mod cdp;
@@ -39,7 +40,7 @@ fn local_app_data_moli_candidates(local_app_data: &Path) -> Vec<PathBuf> {
     ]
 }
 
-fn find_moli_binary(explicit: Option<&str>) -> Result<PathBuf, String> {
+pub(crate) fn find_moli_binary(explicit: Option<&str>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         let pb = PathBuf::from(p);
         if pb.is_file() {
@@ -113,6 +114,7 @@ fn print_help() {
         "sessfork-mcp {} — Native Rust CDP MCP server & Native Messaging host for sessfork + lexmount/moli\n\n\
          USAGE:\n\
            sessfork-mcp [OPTIONS]                      Run stdio MCP server (default)\n\
+           sessfork-mcp serve-api [OPTIONS]            Run local loopback CDP lifecycle REST API\n\
            sessfork-mcp native-host [OPTIONS]          Run Chrome/Edge Native Messaging session bridge\n\
            sessfork-mcp register-host --extension-id <ID> [--browser chrome|edge|brave|chromium|all]\n\
            sessfork-mcp setup --mcp-file <PATH> [--format auto|standard|opencode]\n\n\
@@ -379,6 +381,9 @@ fn main() {
     // Auto-detect Chrome/Edge Native Messaging host launch (argv[1] is `chrome-extension://<id>/`
     // or Windows passes `--parent-window=<hwnd>`), as well as explicit subcommands.
     if let Some(first) = args.first() {
+        if first == "serve-api" {
+            process::exit(api_server::run_serve_api(&args[1..]));
+        }
         if first == "native-host" {
             process::exit(native_host::run_stdio_native_host(&args[1..]));
         }
