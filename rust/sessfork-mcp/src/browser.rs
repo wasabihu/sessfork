@@ -3,15 +3,26 @@ use crate::ax::{
     RefRegistry, SnapshotEntry, SnapshotOptions,
 };
 use crate::cdp::{CdpPipeClient, WebMcpInvokeWait, WebMcpResponseWait};
+use crate::handoff::{
+    collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains,
+    raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt, validate_http_handoff_url,
+    ActiveHandoff, HandoffLaunchRequest, HANDOFF_START_COOLDOWN,
+};
 use crate::markdown::{
     build_markdown_extract_expression, format_markdown_response, truncate_chars,
 };
-use crate::profile::{load_named_profile, GeoCoords, LoadedProfile};
+use crate::native_host::{
+    default_home_dir, host_matches_domain, load_existing_state_strict, origin_host,
+    save_state_and_mirror, StateLockGuard,
+};
+use crate::profile::{
+    load_named_profile, profile_hot_reload_mirror_path, GeoCoords, LoadedProfile,
+};
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
     build_local_storage_init_script, build_single_origin_local_storage_sync_script,
     cookies_to_cdp_params, load_storage_state_file, normalize_origin, validate_allowed_path,
-    validate_upload_path, StorageState,
+    validate_upload_path, OriginState, StorageState,
 };
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
@@ -654,6 +665,7 @@ struct ContextState {
     init_script_source: Option<String>,
     state_rev: u64,
     env: ContextEnv,
+    origins_cache: Vec<OriginState>,
 }
 
 struct LastSnapshotState {
@@ -692,6 +704,9 @@ pub struct BrowserConfig {
     pub default_compact: bool,
     pub default_diff: bool,
     pub idle_timeout: Option<Duration>,
+    pub headed_browser: Option<PathBuf>,
+    pub handoff_enabled: bool,
+    pub handoff_timeout: Duration,
 }
 
 pub struct BrowserManager {
@@ -702,6 +717,8 @@ pub struct BrowserManager {
     current_tab: usize,
     active_default_storage_state: Option<PathBuf>,
     last_activity: Option<Instant>,
+    active_handoff: Option<ActiveHandoff>,
+    last_handoff_started: Option<Instant>,
 }
 
 impl BrowserManager {
@@ -715,6 +732,8 @@ impl BrowserManager {
             current_tab: 0,
             active_default_storage_state,
             last_activity: None,
+            active_handoff: None,
+            last_handoff_started: None,
         }
     }
 
@@ -725,6 +744,9 @@ impl BrowserManager {
     }
 
     pub fn next_idle_deadline(&self) -> Option<Instant> {
+        if let Some(ref ho) = self.active_handoff {
+            return Some(ho.expires_at);
+        }
         if self.cfg.cdp_url.is_some() {
             return None;
         }
@@ -737,6 +759,22 @@ impl BrowserManager {
     }
 
     pub fn reap_if_idle(&mut self, now: Instant) -> bool {
+        if self
+            .active_handoff
+            .as_ref()
+            .is_some_and(|ho| ho.is_expired(now))
+        {
+            if let Some(mut ho) = self.active_handoff.take() {
+                ho.cleanup();
+            }
+            if self.cdp.as_ref().is_some_and(|c| !c.is_closed()) {
+                self.last_activity = Some(now);
+            }
+            return true;
+        }
+        if self.active_handoff.is_some() {
+            return false;
+        }
         let Some(deadline) = self.next_idle_deadline() else {
             return false;
         };
@@ -1102,6 +1140,7 @@ impl BrowserManager {
                 init_script_source: None,
                 state_rev: 0,
                 env,
+                origins_cache: Vec::new(),
             },
         );
         Ok((ctx_id, true))
@@ -1330,6 +1369,7 @@ impl BrowserManager {
         let init_src = build_local_storage_init_script(&state.origins, next_rev);
         if let Some(ctx) = self.contexts.get_mut(context_name) {
             ctx.init_script_source = Some(init_src.clone());
+            ctx.origins_cache = state.origins.clone();
         }
 
         let tab_indices: Vec<usize> = self
@@ -3485,7 +3525,377 @@ impl BrowserManager {
         }
     }
 
+    pub fn tool_handoff(
+        &mut self,
+        action: &str,
+        handoff_id: Option<&str>,
+        reason: Option<&str>,
+        persist: bool,
+        allow_domains_val: Option<&Value>,
+        snapshot_opts: (Option<bool>, Option<bool>),
+    ) -> Result<String, String> {
+        let (compact, scope_modal) = snapshot_opts;
+        let now = Instant::now();
+        if self
+            .active_handoff
+            .as_ref()
+            .is_some_and(|ho| ho.is_expired(now))
+        {
+            if let Some(mut ho) = self.active_handoff.take() {
+                ho.cleanup();
+            }
+        }
+        if !self.cfg.handoff_enabled {
+            return Err("browser_handoff is disabled by --no-handoff configuration".to_string());
+        }
+
+        match action.trim() {
+            "start" => {
+                if let Some(ref existing) = self.active_handoff {
+                    return Err(format!(
+                        "A human handoff session is already active (id={}); check status, complete, or cancel it before starting another",
+                        existing.handoff_id
+                    ));
+                }
+                if let Some(last) = self.last_handoff_started {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed < HANDOFF_START_COOLDOWN {
+                        let rem_ms = (HANDOFF_START_COOLDOWN - elapsed).as_millis();
+                        return Err(format!(
+                            "browser_handoff start cooldown active ({}ms remaining); wait briefly before opening another window",
+                            rem_ms
+                        ));
+                    }
+                }
+
+                let extra_allow = parse_allow_domains(allow_domains_val)?;
+                if self.cdp.as_ref().is_none_or(|c| c.is_closed()) || self.tabs.is_empty() {
+                    return Err(
+                        "browser_handoff requires an active http:// or https:// tab (run browser_navigate first)"
+                            .to_string(),
+                    );
+                }
+
+                let tab = self
+                    .tabs
+                    .get(self.current_tab)
+                    .ok_or_else(|| "No active tab open".to_string())?;
+                let tab_target_id = tab.target_id.clone();
+                let sid = tab.session_id.clone();
+                let src_context_name = tab.context_name.clone();
+
+                let (top_frame, _) = self.query_frame_tree(&sid)?;
+                let start_url = validate_http_handoff_url(&top_frame.url)?;
+                let start_host = origin_host(&start_url)
+                    .ok_or_else(|| "Unable to determine active tab host".to_string())?;
+
+                let mut start_allowed = vec![start_host];
+                for d in &extra_allow {
+                    if !start_allowed.contains(d) {
+                        start_allowed.push(d.clone());
+                    }
+                }
+
+                let (src_ctx_id, src_env, cached_origins) = self
+                    .contexts
+                    .get(&src_context_name)
+                    .map(|c| {
+                        (
+                            c.browser_context_id.clone(),
+                            c.env.clone(),
+                            c.origins_cache.clone(),
+                        )
+                    })
+                    .ok_or_else(|| format!("Unknown context '{}'", src_context_name))?;
+
+                let cookies_resp = self.cdp()?.call(
+                    "Storage.getCookies",
+                    json!({ "browserContextId": &src_ctx_id }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let raw_cookies = cookies_resp
+                    .get("cookies")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let scoped_cookies = raw_cookies
+                    .iter()
+                    .filter_map(raw_cdp_cookie_unfiltered)
+                    .filter(|c| start_allowed.iter().any(|d| host_matches_domain(&c.domain, d)))
+                    .collect();
+
+                let scoped_origins: Vec<OriginState> = cached_origins
+                    .into_iter()
+                    .filter(|o| {
+                        origin_host(&o.origin)
+                            .is_some_and(|h| start_allowed.iter().any(|d| host_matches_domain(&h, d)))
+                    })
+                    .collect();
+
+                let scoped_initial = StorageState {
+                    cookies: scoped_cookies,
+                    origins: scoped_origins,
+                };
+
+                let headed_bin = find_headed_browser_binary(self.cfg.headed_browser.as_deref())?;
+                let profile_loaded = match src_env.profile_name {
+                    Some(ref pname) => Some(load_named_profile(&self.cfg.profiles_dir, pname)?),
+                    None => None,
+                };
+                let handoff_root = self
+                    .cfg
+                    .profiles_dir
+                    .parent()
+                    .unwrap_or(&self.cfg.output_dir)
+                    .join("handoff");
+
+                let ho = launch_handoff_window(HandoffLaunchRequest {
+                    headed_bin: &headed_bin,
+                    handoff_root: &handoff_root,
+                    tab_target_id: &tab_target_id,
+                    source_context_name: &src_context_name,
+                    start_url: &start_url,
+                    initial_state: &scoped_initial,
+                    profile: profile_loaded.as_ref(),
+                    timeout: self.cfg.handoff_timeout,
+                })?;
+
+                let id = ho.handoff_id.clone();
+                let expires_secs = ho.remaining_secs(Instant::now());
+                self.last_handoff_started = Some(Instant::now());
+                self.active_handoff = Some(ho);
+
+                let sanitized_url = sanitize_url_for_receipt(&start_url);
+                let mut msg = format!(
+                    "HANDOFF_STARTED id={} url={} expiresInSecs={}",
+                    id, sanitized_url, expires_secs
+                );
+                if let Some(clean_reason) = sanitize_reason(reason) {
+                    msg.push_str(&format!(" reason={:?}", clean_reason));
+                }
+                msg.push_str(&format!(
+                    "\nAsk the user to complete manual verification/login in the opened isolated window, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
+                    id
+                ));
+                Ok(msg)
+            }
+            "status" => {
+                let req_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
+                let Some(ho) = self.active_handoff.as_mut() else {
+                    return Err("No active browser_handoff session".to_string());
+                };
+                if ho.handoff_id != req_id {
+                    return Err(format!(
+                        "Handoff '{}' does not match active handoff '{}'",
+                        req_id, ho.handoff_id
+                    ));
+                }
+                let alive = ho.is_window_alive();
+                let cur_url = ho
+                    .query_current_url()
+                    .unwrap_or_else(|| ho.start_url.clone());
+                let sanitized = sanitize_url_for_receipt(&cur_url);
+                let rem = ho.remaining_secs(Instant::now());
+                Ok(format!(
+                    "HANDOFF_STATUS id={} windowOpen={} url={} expiresInSecs={}",
+                    ho.handoff_id, alive, sanitized, rem
+                ))
+            }
+            "cancel" => {
+                let req_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
+                let matches = self
+                    .active_handoff
+                    .as_ref()
+                    .is_some_and(|ho| ho.handoff_id == req_id);
+                if !matches {
+                    return Err(format!("No active handoff matching '{}'", req_id));
+                }
+                if let Some(mut ho) = self.active_handoff.take() {
+                    ho.cleanup();
+                }
+                Ok(format!(
+                    "HANDOFF_CANCELLED id={} — temporary handoff window closed cleanly and state discarded.",
+                    req_id
+                ))
+            }
+            "complete" => {
+                let req_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
+                let extra_allow = parse_allow_domains(allow_domains_val)?;
+
+                let (src_context_name, tab_target_id) = {
+                    let Some(ho) = self.active_handoff.as_ref() else {
+                        return Err("No active browser_handoff session".to_string());
+                    };
+                    if ho.handoff_id != req_id {
+                        return Err(format!(
+                            "Handoff '{}' does not match active handoff '{}'",
+                            req_id, ho.handoff_id
+                        ));
+                    }
+                    (ho.source_context_name.clone(), ho.tab_target_id.clone())
+                };
+
+                let (src_ctx_id, src_env, existing_origins) = self
+                    .contexts
+                    .get(&src_context_name)
+                    .map(|c| {
+                        (
+                            c.browser_context_id.clone(),
+                            c.env.clone(),
+                            c.origins_cache.clone(),
+                        )
+                    })
+                    .ok_or_else(|| {
+                        format!("Source headless context '{}' no longer exists", src_context_name)
+                    })?;
+
+                let persist_targets: Option<(PathBuf, Option<PathBuf>)> = if persist {
+                    if src_env.ephemeral {
+                        return Err("Refusing persist=true on an ephemeral profile".to_string());
+                    }
+                    if let Some(ref prof_name) = src_env.profile_name {
+                        let loaded = load_named_profile(&self.cfg.profiles_dir, prof_name)?;
+                        let mirror = profile_hot_reload_mirror_path(&self.cfg.output_dir, prof_name);
+                        Some((loaded.state_path, Some(mirror)))
+                    } else if src_context_name == "default" {
+                        let st_path = self
+                            .active_default_storage_state
+                            .clone()
+                            .unwrap_or_else(|| default_home_dir().join(".sessfork").join("state.json"));
+                        let mirror = self.cfg.output_dir.join(".sessfork-state.json");
+                        Some((st_path, Some(mirror)))
+                    } else {
+                        return Err(
+                            "Refusing persist=true on an unnamed isolatedContext; use persist=false for memory-only return or attach a named profile"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    None
+                };
+
+                let collected = {
+                    let ho = self
+                        .active_handoff
+                        .as_ref()
+                        .ok_or_else(|| "Handoff disappeared unexpectedly".to_string())?;
+                    collect_handoff_state(ho, &extra_allow)?
+                };
+
+                // Preserve existing headless-context cookies and origins outside the handoff domain scope.
+                let cur_cookies_resp = self.cdp()?.call(
+                    "Storage.getCookies",
+                    json!({ "browserContextId": &src_ctx_id }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let mut merged_cookies: Vec<_> = cur_cookies_resp
+                    .get("cookies")
+                    .and_then(|v| v.as_array())
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter_map(raw_cdp_cookie_unfiltered)
+                    .filter(|c| {
+                        !collected
+                            .allowed_domains
+                            .iter()
+                            .any(|d| host_matches_domain(&c.domain, d))
+                    })
+                    .collect();
+                merged_cookies.extend(collected.state.cookies.clone());
+
+                let mut merged_origins: Vec<OriginState> = existing_origins
+                    .into_iter()
+                    .filter(|o| {
+                        let norm = normalize_origin(&o.origin);
+                        !collected
+                            .state
+                            .origins
+                            .iter()
+                            .any(|no| normalize_origin(&no.origin) == norm)
+                    })
+                    .collect();
+                merged_origins.extend(collected.state.origins.clone());
+
+                let merged_ctx_state = StorageState {
+                    cookies: merged_cookies,
+                    origins: merged_origins,
+                };
+                self.apply_storage_state_to_context(&src_context_name, &merged_ctx_state)?;
+
+                if let Some((ref state_path, ref mirror_opt)) = persist_targets {
+                    let _lock = StateLockGuard::acquire(state_path)?;
+                    let mut disk_state = load_existing_state_strict(state_path)?;
+                    disk_state.cookies.retain(|c| {
+                        !collected
+                            .allowed_domains
+                            .iter()
+                            .any(|d| host_matches_domain(&c.domain, d))
+                    });
+                    disk_state.cookies.extend(collected.state.cookies.clone());
+                    disk_state.origins.retain(|o| {
+                        let norm = normalize_origin(&o.origin);
+                        !collected
+                            .state
+                            .origins
+                            .iter()
+                            .any(|no| normalize_origin(&no.origin) == norm)
+                    });
+                    disk_state.origins.extend(collected.state.origins.clone());
+                    save_state_and_mirror(&disk_state, state_path, mirror_opt.as_deref())?;
+                    if src_context_name == "default" {
+                        self.active_default_storage_state = Some(state_path.clone());
+                    }
+                }
+
+                if let Some(mut ho) = self.active_handoff.take() {
+                    ho.cleanup();
+                }
+
+                if let Some(idx) = self.tabs.iter().position(|t| t.target_id == tab_target_id) {
+                    self.current_tab = idx;
+                }
+                let nav_out = self.tool_navigate(
+                    &collected.end_url,
+                    true,
+                    DEFAULT_MAX_SNAPSHOT_CHARS,
+                    compact,
+                    scope_modal,
+                )?;
+                let sanitized_end = sanitize_url_for_receipt(&collected.end_url);
+                Ok(format!(
+                    "HANDOFF_COMPLETED id={} url={} restoredCookies={} restoredOrigins={} droppedForeignCookies={} persisted={}\n\n{}",
+                    req_id,
+                    sanitized_end,
+                    collected.state.cookies.len(),
+                    collected.state.origins.len(),
+                    collected.dropped_foreign_cookies,
+                    persist,
+                    nav_out
+                ))
+            }
+            other => Err(format!(
+                "Invalid browser_handoff action '{}': expected 'start', 'status', 'complete', or 'cancel'",
+                other
+            )),
+        }
+    }
+
     pub fn tool_close(&mut self) -> Result<String, String> {
+        if let Some(mut ho) = self.active_handoff.take() {
+            ho.cleanup();
+        }
         // When attached to an external browser (--cdp-url), dispose only the isolated
         // BrowserContexts we created so zero tabs/cookies leak inside the host browser.
         if self.cfg.cdp_url.is_some() {
@@ -3519,6 +3929,9 @@ impl BrowserManager {
 
 impl Drop for BrowserManager {
     fn drop(&mut self) {
+        if let Some(mut ho) = self.active_handoff.take() {
+            ho.cleanup();
+        }
         if self.cdp.is_some() {
             let _ = self.tool_close();
         }

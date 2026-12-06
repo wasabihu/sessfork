@@ -11,6 +11,7 @@ Exits 0 if and only if every security invariant passes.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import http.client
 import http.server
 import io
@@ -240,6 +241,7 @@ document.title = 'ORIGB:' + b + '|LEAKA:' + a;
                 "browser_batch",
                 "browser_evaluate",
                 "browser_webmcp_call",
+                "browser_handoff",
             }
             ann_issues: List[str] = []
             for t in tools_list:
@@ -1609,8 +1611,9 @@ def verify_d12_profile_vault_foundation(
         )
 
 
-def _raw_cdp_navigate_and_read(cdp_ws_url: str, target_id: str, url: str) -> str:
-    """Minimal zero-dependency Python RFC 6455 CDP client on a single persistent WS connection."""
+@contextlib.contextmanager
+def _raw_cdp_ws_session(cdp_ws_url: str) -> Any:
+    """Minimal zero-dependency Python RFC 6455 CDP WebSocket session."""
     import base64
     import hashlib
     from urllib.parse import urlparse
@@ -1708,6 +1711,13 @@ def _raw_cdp_navigate_and_read(cdp_ws_url: str, target_id: str, url: str) -> str
                 if resp.get("id") == cid:
                     return resp
 
+        yield call
+    finally:
+        sock.close()
+
+
+def _raw_cdp_navigate_and_read(cdp_ws_url: str, target_id: str, url: str) -> str:
+    with _raw_cdp_ws_session(cdp_ws_url) as call:
         att = call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
         sid = str(att["result"]["sessionId"])
         call("Page.enable", {}, sid)
@@ -1724,8 +1734,6 @@ def _raw_cdp_navigate_and_read(cdp_ws_url: str, target_id: str, url: str) -> str
                 return val
             time.sleep(0.05)
         return ""
-    finally:
-        sock.close()
 
 
 def _pid_exists(pid: int) -> bool:
@@ -2073,6 +2081,359 @@ def verify_d12_serve_api_lifecycle_and_isolation(
             direct_srv.server_close()
 
 
+def _parse_handoff_id(text: str) -> str:
+    for tok in text.split():
+        if tok.startswith("id="):
+            return tok[3:].strip()
+    return ""
+
+
+def _wait_for_handoff_ws(handoff_dir: Path) -> Tuple[str, str]:
+    import http.client
+
+    port_file = handoff_dir / "DevToolsActivePort"
+    port = 0
+    for _ in range(100):
+        if port_file.is_file():
+            lines = port_file.read_text(encoding="utf-8").splitlines()
+            if lines and lines[0].strip().isdigit():
+                port = int(lines[0].strip())
+                if port > 0:
+                    break
+        time.sleep(0.05)
+    if port <= 0:
+        raise RuntimeError(f"Missing DevToolsActivePort under {handoff_dir}")
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/json/version")
+        ver = json.loads(conn.getresponse().read().decode("utf-8"))
+        ws_url = str(ver["webSocketDebuggerUrl"])
+        conn.request("GET", "/json/list")
+        targets = json.loads(conn.getresponse().read().decode("utf-8"))
+        page_tid = ""
+        for t in targets:
+            if t.get("type") == "page":
+                page_tid = str(t.get("id", ""))
+                break
+        return ws_url, page_tid
+    finally:
+        conn.close()
+
+
+def verify_d13_human_handoff_isolation(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D13_human_handoff_isolation"
+
+    class HandoffSiteHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            cookie_hdr = self.headers.get("Cookie", "")
+            cookie_js = json.dumps(cookie_hdr)
+            if path == "/handoff-step":
+                body = (
+                    "<!doctype html><html><head><title>HandoffStep</title></head><body>"
+                    "<div id='step'></div><script>"
+                    "localStorage.setItem('ho_ls', 'HANDOFF_TARGET_LS_SECRET');"
+                    "document.getElementById('step').textContent = 'STEP_SET_OK';"
+                    "</script></body></html>"
+                ).encode("utf-8")
+            elif path == "/verified":
+                body = (
+                    "<!doctype html><html><head><title>Verified</title></head><body>"
+                    "<div id='res'></div><script>"
+                    f"const ck = {cookie_js};"
+                    "const ls = localStorage.getItem('ho_ls') || '';"
+                    "document.getElementById('res').textContent = "
+                    "(ck.includes('HANDOFF_TARGET_COOKIE_SECRET') && ls === 'HANDOFF_TARGET_LS_SECRET')"
+                    " ? 'HANDOFF_VERIFIED_OK' : 'MISSING';"
+                    "</script></body></html>"
+                ).encode("utf-8")
+            else:
+                body = (
+                    "<!doctype html><html><head><title>Challenge</title></head>"
+                    "<body><h1>CHALLENGE_PAGE</h1></body></html>"
+                ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HandoffSiteHandler)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        # D13.1: CLI bounds, --no-handoff refusal, scheme guard, max-1 concurrency, public-suffix allowDomains, cooldown
+        bad_timeout_codes = []
+        for bad_t in ("0", "59", "3601"):
+            r = subprocess.run(
+                [
+                    str(rust_mcp_bin),
+                    "--cdp-url=http://127.0.0.1:9222",
+                    f"--handoff-timeout-secs={bad_t}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            bad_timeout_codes.append(r.returncode)
+
+        with tempfile.TemporaryDirectory(prefix="sf_sec_d13_") as tmp:
+            tmp_p = Path(tmp)
+            out_dir = tmp_p / "playwright-output"
+            profiles_dir = tmp_p / "profiles"
+            state_path = tmp_p / "state.json"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            profiles_dir.mkdir(parents=True, exist_ok=True)
+
+            # Verify --no-handoff fails closed before spawning any browser window
+            no_ho_client = MCPStdioClient(
+                str(rust_mcp_bin),
+                [
+                    f"--moli={moli_bin}",
+                    f"--output-dir={out_dir}",
+                    f"--profiles-dir={profiles_dir}",
+                    "--no-handoff",
+                ],
+                {"SESSFORK_HANDOFF_HEADLESS": "1"},
+            )
+            no_handoff_blocked = False
+            try:
+                no_ho_client.initialize()
+                res_disabled = no_ho_client.call_tool("browser_handoff", {"action": "start"})
+                no_handoff_blocked = bool(res_disabled.get("result", {}).get("isError"))
+            finally:
+                no_ho_client.close()
+
+            client = MCPStdioClient(
+                str(rust_mcp_bin),
+                [
+                    f"--moli={moli_bin}",
+                    f"--output-dir={out_dir}",
+                    f"--profiles-dir={profiles_dir}",
+                    f"--storage-state={state_path}",
+                    "--handoff-timeout-secs=120",
+                ],
+                {"SESSFORK_HANDOFF_HEADLESS": "1"},
+            )
+            ho4_pids: List[int] = []
+            try:
+                client.initialize()
+                res_blank = client.call_tool("browser_handoff", {"action": "start"})
+                blank_blocked = bool(res_blank.get("result", {}).get("isError"))
+
+                res_nav = client.call_tool(
+                    "browser_navigate",
+                    {"url": f"http://127.0.0.1:{srv_port}/challenge?secret_q=DONT_ECHO_QUERY"},
+                )
+                assert not res_nav.get("result", {}).get("isError"), f"nav failed: {res_nav}"
+                base_children = set(_find_child_pids(client.proc.pid))
+
+                res_s1 = client.call_tool(
+                    "browser_handoff",
+                    {"action": "start", "reason": "Complete login"},
+                )
+                txt_s1 = _extract_mcp_text(res_s1)
+                ho1 = _parse_handoff_id(txt_s1)
+                s1_ok = (
+                    not res_s1.get("result", {}).get("isError")
+                    and ho1.startswith("ho_")
+                    and "DONT_ECHO_QUERY" not in txt_s1
+                )
+
+                res_conc = client.call_tool("browser_handoff", {"action": "start"})
+                conc_blocked = bool(res_conc.get("result", {}).get("isError"))
+
+                res_bad_allow = client.call_tool(
+                    "browser_handoff",
+                    {"action": "complete", "handoffId": ho1, "allowDomains": ["co.uk"]},
+                )
+                bad_allow_blocked = bool(res_bad_allow.get("result", {}).get("isError"))
+
+                res_c1 = client.call_tool("browser_handoff", {"action": "cancel", "handoffId": ho1})
+                c1_ok = not res_c1.get("result", {}).get("isError") and "HANDOFF_CANCELLED" in _extract_mcp_text(res_c1)
+
+                res_cool = client.call_tool("browser_handoff", {"action": "start"})
+                cooldown_blocked = bool(res_cool.get("result", {}).get("isError"))
+
+                runner.record(
+                    domain,
+                    "handoff_scheme_allowlist_concurrency_lock_and_cooldown",
+                    bad_timeout_codes == [2, 2, 2]
+                    and no_handoff_blocked
+                    and blank_blocked
+                    and s1_ok
+                    and conc_blocked
+                    and bad_allow_blocked
+                    and c1_ok
+                    and cooldown_blocked,
+                    f"bad_t={bad_timeout_codes}, no_ho={no_handoff_blocked}, blank={blank_blocked}, "
+                    f"s1={s1_ok}, conc={conc_blocked}, bad_allow={bad_allow_blocked}, c1={c1_ok}, cooldown={cooldown_blocked}",
+                )
+
+                # D13.2: Domain-scoped return (cookies + localStorage + persist=True) & zero secret echo
+                time.sleep(2.1)
+                res_s2 = client.call_tool("browser_handoff", {"action": "start"})
+                txt_s2 = _extract_mcp_text(res_s2)
+                ho2 = _parse_handoff_id(txt_s2)
+                handoff_dir2 = tmp_p / "handoff" / ho2
+
+                ws_url2, page_tid2 = _wait_for_handoff_ws(handoff_dir2)
+                ho2_pids = [p for p in _find_child_pids(client.proc.pid) if p not in base_children]
+
+                with _raw_cdp_ws_session(ws_url2) as call:
+                    call(
+                        "Storage.setCookies",
+                        {
+                            "cookies": [
+                                {
+                                    "name": "ho_auth",
+                                    "value": "HANDOFF_TARGET_COOKIE_SECRET",
+                                    "domain": "127.0.0.1",
+                                    "path": "/",
+                                },
+                                {
+                                    "name": "evil_other",
+                                    "value": "FOREIGN_COOKIE_MUST_DROP",
+                                    "domain": ".evil-foreign.example",
+                                    "path": "/",
+                                },
+                            ]
+                        },
+                    )
+                    att = call("Target.attachToTarget", {"targetId": page_tid2, "flatten": True})
+                    sid2 = str(att["result"]["sessionId"])
+                    call("Page.enable", {}, sid2)
+                    call("Runtime.enable", {}, sid2)
+                    call("Page.navigate", {"url": f"http://127.0.0.1:{srv_port}/handoff-step"}, sid2)
+                    for _ in range(40):
+                        ev = call(
+                            "Runtime.evaluate",
+                            {"expression": "document.body ? document.body.innerText : ''", "returnByValue": True},
+                            sid2,
+                        )
+                        if "STEP_SET_OK" in str(ev.get("result", {}).get("result", {}).get("value", "")):
+                            break
+                        time.sleep(0.05)
+                    call("Page.navigate", {"url": f"http://127.0.0.1:{srv_port}/verified"}, sid2)
+                    for _ in range(40):
+                        ev = call(
+                            "Runtime.evaluate",
+                            {"expression": "document.body ? document.body.innerText : ''", "returnByValue": True},
+                            sid2,
+                        )
+                        if "HANDOFF_VERIFIED_OK" in str(ev.get("result", {}).get("result", {}).get("value", "")):
+                            break
+                        time.sleep(0.05)
+
+                res_st2 = client.call_tool("browser_handoff", {"action": "status", "handoffId": ho2})
+                txt_st2 = _extract_mcp_text(res_st2)
+                res_comp = client.call_tool(
+                    "browser_handoff",
+                    {"action": "complete", "handoffId": ho2, "persist": True},
+                )
+                txt_comp = _extract_mcp_text(res_comp)
+
+                all_replies = txt_s2 + "\n" + txt_st2 + "\n" + txt_comp
+                zero_secret_echo = all(
+                    secret not in all_replies
+                    for secret in (
+                        "HANDOFF_TARGET_COOKIE_SECRET",
+                        "HANDOFF_TARGET_LS_SECRET",
+                        "FOREIGN_COOKIE_MUST_DROP",
+                        "DONT_ECHO_QUERY",
+                    )
+                )
+                time.sleep(0.15)
+                dir2_gone = not handoff_dir2.exists()
+                pids2_dead = all(not _pid_exists(p) for p in ho2_pids)
+
+                st_raw = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+                st_mode_ok = state_path.is_file() and stat.S_IMODE(os.lstat(state_path).st_mode) == 0o600
+                persisted_scoped_ok = (
+                    st_mode_ok
+                    and "HANDOFF_TARGET_COOKIE_SECRET" in st_raw
+                    and "HANDOFF_TARGET_LS_SECRET" in st_raw
+                    and "FOREIGN_COOKIE_MUST_DROP" not in st_raw
+                )
+
+                runner.record(
+                    domain,
+                    "handoff_domain_scoped_return_and_zero_secret_echo",
+                    not res_comp.get("result", {}).get("isError")
+                    and "windowOpen=true" in txt_st2
+                    and "droppedForeignCookies=1" in txt_comp
+                    and "HANDOFF_VERIFIED_OK" in txt_comp
+                    and zero_secret_echo
+                    and persisted_scoped_ok
+                    and dir2_gone
+                    and pids2_dead,
+                    f"zero_echo={zero_secret_echo}, verified={'HANDOFF_VERIFIED_OK' in txt_comp}, "
+                    f"dropped_foreign={'droppedForeignCookies=1' in txt_comp}, persist_ok={persisted_scoped_ok}, "
+                    f"dir_gone={dir2_gone}, pids_dead={pids2_dead}",
+                )
+
+                # D13.3: cancel and process Drop (stdin EOF) cleanup zero temp dir and zero orphan leak
+                time.sleep(2.1)
+                res_s3 = client.call_tool("browser_handoff", {"action": "start"})
+                ho3 = _parse_handoff_id(_extract_mcp_text(res_s3))
+                dir3 = tmp_p / "handoff" / ho3
+                ho3_pids = [p for p in _find_child_pids(client.proc.pid) if p not in base_children]
+                ho3_alive_during = dir3.is_dir() and len(ho3_pids) > 0
+                res_c3 = client.call_tool("browser_handoff", {"action": "cancel", "handoffId": ho3})
+                time.sleep(0.15)
+                ho3_cleaned = (
+                    not res_c3.get("result", {}).get("isError")
+                    and not dir3.exists()
+                    and all(not _pid_exists(p) for p in ho3_pids)
+                )
+
+                time.sleep(2.1)
+                res_s4 = client.call_tool("browser_handoff", {"action": "start"})
+                ho4 = _parse_handoff_id(_extract_mcp_text(res_s4))
+                dir4 = tmp_p / "handoff" / ho4
+                ho4_pids = [p for p in _find_child_pids(client.proc.pid) if p not in base_children]
+                ho4_alive_before_eof = dir4.is_dir() and len(ho4_pids) > 0
+
+                if client.proc.stdin is not None:
+                    client.proc.stdin.close()
+                client.proc.wait(timeout=8)
+                time.sleep(0.2)
+
+                rem_dirs = list((tmp_p / "handoff").glob("ho_*")) if (tmp_p / "handoff").exists() else []
+                rem_orphans = [p for p in ho4_pids if _pid_exists(p)]
+
+                runner.record(
+                    domain,
+                    "handoff_cancel_and_drop_zero_temp_dir_and_orphan_leak",
+                    ho3_alive_during
+                    and ho3_cleaned
+                    and ho4_alive_before_eof
+                    and len(rem_dirs) == 0
+                    and len(rem_orphans) == 0,
+                    f"ho3_alive={ho3_alive_during}, ho3_cleaned={ho3_cleaned}, "
+                    f"ho4_alive={ho4_alive_before_eof}, rem_dirs={len(rem_dirs)}, rem_orphans={len(rem_orphans)}",
+                )
+            finally:
+                for p in ho4_pids:
+                    if _pid_exists(p):
+                        try:
+                            os.kill(p, 9)
+                        except OSError:
+                            pass
+                if client.proc.poll() is None:
+                    client.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -2098,6 +2459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d11_proxy_and_leak_guard(runner, rust_mcp_bin, moli_bin)
     verify_d12_profile_vault_foundation(runner, rust_mcp_bin, moli_bin)
     verify_d12_serve_api_lifecycle_and_isolation(runner, rust_mcp_bin, moli_bin)
+    verify_d13_human_handoff_isolation(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

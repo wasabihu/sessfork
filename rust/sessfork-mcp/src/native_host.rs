@@ -305,7 +305,7 @@ pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
     h == d || h.ends_with(&format!(".{d}"))
 }
 
-fn origin_host(origin: &str) -> Option<String> {
+pub(crate) fn origin_host(origin: &str) -> Option<String> {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
         return None;

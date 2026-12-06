@@ -2,6 +2,7 @@ mod api_server;
 mod ax;
 mod browser;
 mod cdp;
+mod handoff;
 mod markdown;
 mod mcp;
 mod native_host;
@@ -130,6 +131,9 @@ fn print_help() {
            --upload-root <PATH>    Allowed root directory for browser_file_upload (repeatable; disabled by default)\n\
            --max-upload-mb <MB>    Max single-file size in MiB for browser_file_upload (default: 100, range: 1..10240)\n\
            --idle-timeout-secs <N> Auto-close managed Moli after N idle seconds (default: 300, 0 disables; env: SESSFORK_MOLI_IDLE_TIMEOUT_SECS)\n\
+           --headed-browser <PATH> Path to desktop Chrome/Chromium/Edge/Brave binary for browser_handoff\n\
+           --no-handoff            Disable browser_handoff human-takeover tool explicitly\n\
+           --handoff-timeout-secs <N> Handoff window TTL in seconds (default: 600, range: 60..=3600)\n\
            --layout                Enable Moli layout engine (required for screenshots)\n\
            --compact               Default to zero-layout distilled snapshots & modal scoping\n\
            --diff                  Default to Action Receipt + delta diff on click/type/press_key\n\
@@ -160,6 +164,9 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
     let mut enable_layout = false;
     let mut default_compact = false;
     let mut default_diff = false;
+    let mut headed_browser: Option<PathBuf> = None;
+    let mut handoff_enabled = true;
+    let mut handoff_timeout = Duration::from_secs(handoff::DEFAULT_HANDOFF_TIMEOUT_SECS);
 
     let mut i = 0;
     while i < args.len() {
@@ -178,6 +185,56 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
             default_diff = true;
         } else if a == "--block-private-networks" {
             block_private_networks = true;
+        } else if a == "--no-handoff" {
+            handoff_enabled = false;
+        } else if let Some(val) = a.strip_prefix("--headed-browser=") {
+            let trimmed = val.trim();
+            let pb = PathBuf::from(trimmed);
+            if trimmed.is_empty() || !pb.is_file() {
+                eprintln!(
+                    "sessfork-mcp: --headed-browser must point to an existing binary file ('{}')",
+                    val
+                );
+                return Err(2);
+            }
+            headed_browser = Some(pb);
+        } else if a == "--headed-browser" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --headed-browser requires a path");
+                return Err(2);
+            }
+            i += 1;
+            let trimmed = args[i].trim();
+            let pb = PathBuf::from(trimmed);
+            if trimmed.is_empty() || !pb.is_file() {
+                eprintln!(
+                    "sessfork-mcp: --headed-browser must point to an existing binary file ('{}')",
+                    args[i]
+                );
+                return Err(2);
+            }
+            headed_browser = Some(pb);
+        } else if let Some(val) = a.strip_prefix("--handoff-timeout-secs=") {
+            handoff_timeout = match handoff::parse_handoff_timeout_secs(val) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if a == "--handoff-timeout-secs" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --handoff-timeout-secs requires a value");
+                return Err(2);
+            }
+            i += 1;
+            handoff_timeout = match handoff::parse_handoff_timeout_secs(&args[i]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            };
         } else if let Some(val) = a.strip_prefix("--profile=") {
             match profile::validate_profile_name(val) {
                 Ok(name) => default_profile_arg = Some(name),
@@ -367,6 +424,9 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
         default_compact,
         default_diff,
         idle_timeout,
+        headed_browser,
+        handoff_enabled,
+        handoff_timeout,
     })
 }
 
@@ -644,5 +704,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn parse_args_validates_handoff_flags() {
+        let fake_bin = std::env::temp_dir().join(format!(
+            "sessfork_main_headed_dummy_{}",
+            std::process::id()
+        ));
+        std::fs::write(&fake_bin, b"dummy").expect("write dummy headed bin");
+
+        let ok_args = vec![
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            format!("--headed-browser={}", fake_bin.display()),
+            "--no-handoff".to_string(),
+            "--handoff-timeout-secs=120".to_string(),
+        ];
+        let cfg = parse_args_with_env(&ok_args, None).expect("valid handoff flags");
+        assert_eq!(cfg.headed_browser.as_deref(), Some(fake_bin.as_path()));
+        assert!(!cfg.handoff_enabled);
+        assert_eq!(cfg.handoff_timeout, std::time::Duration::from_secs(120));
+
+        for bad in [
+            "--handoff-timeout-secs=0",
+            "--handoff-timeout-secs=59",
+            "--handoff-timeout-secs=3601",
+            "--headed-browser=",
+            "--headed-browser=/nonexistent_sessfork_headed_bin_12345",
+        ] {
+            let err = parse_args_with_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    bad.to_string(),
+                ],
+                None,
+            )
+            .err();
+            assert_eq!(err, Some(2), "expected exit 2 for {}", bad);
+        }
+
+        let _ = std::fs::remove_file(&fake_bin);
     }
 }

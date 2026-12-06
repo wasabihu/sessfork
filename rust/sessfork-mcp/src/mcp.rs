@@ -271,6 +271,28 @@ pub fn tools_manifest() -> Value {
             }
         },
         {
+            "name": "browser_handoff",
+            "description": "Hand off the current headless tab to a temporary isolated headed browser window for manual human verification/login (CAPTCHA, 2FA, SSO), then pull the updated domain-scoped session state back into the headless context without ever echoing credentials.",
+            "annotations": tool_annotations("Hand Off Tab to Human Window", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "status", "complete", "cancel"] },
+                    "handoffId": { "type": "string", "description": "Required for status, complete, and cancel" },
+                    "reason": { "type": "string", "description": "Short prompt explaining what manual step the user needs to perform" },
+                    "persist": { "type": "boolean", "description": "On complete: persist updated domain-scoped state to disk Profile/state.json (default: false)" },
+                    "allowDomains": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional additional allowed domains (validated against public-suffix rules) for state return"
+                    },
+                    "compact": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
             "name": "browser_close",
             "description": "Close the underlying Moli browser instance cleanly.",
             "annotations": tool_annotations("Close Browser Session", false, false, true, false),
@@ -555,6 +577,29 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .unwrap_or(15_000);
             browser.tool_webmcp_call(tool_name, tool_args, frame_id, confirm, timeout_ms)
         }
+        "browser_handoff" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "Missing required parameter 'action'".to_string())?;
+            let handoff_id = args.get("handoffId").and_then(|v| v.as_str());
+            let reason = args.get("reason").and_then(|v| v.as_str());
+            let persist = args
+                .get("persist")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let allow_domains_val = args.get("allowDomains");
+            let compact = args.get("compact").and_then(|v| v.as_bool());
+            let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
+            browser.tool_handoff(
+                action,
+                handoff_id,
+                reason,
+                persist,
+                allow_domains_val,
+                (compact, scope_modal),
+            )
+        }
         "browser_close" => browser.tool_close(),
         other => Err(format!("Unknown tool '{}'", other)),
     }
@@ -582,6 +627,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         let init = handle_jsonrpc_message(
@@ -617,7 +667,8 @@ mod tests {
         assert!(names.contains(&"browser_frames"));
         assert!(names.contains(&"browser_batch"));
         assert!(names.contains(&"browser_file_upload"));
-        assert_eq!(names.len(), 19);
+        assert!(names.contains(&"browser_handoff"));
+        assert_eq!(names.len(), 20);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
@@ -686,6 +737,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         let too_many_steps: Vec<Value> = (0..13)
@@ -815,6 +871,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         for (req_id, arguments, expected_substr) in [
@@ -913,6 +974,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -960,6 +1026,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         for (req_id, args, substr) in [
@@ -1009,7 +1080,7 @@ mod tests {
     fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
         let manifest = tools_manifest();
         let tools = manifest.as_array().expect("tools manifest array");
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 20);
 
         let expected_read_only = [
             "browser_snapshot",
@@ -1034,6 +1105,7 @@ mod tests {
             "browser_batch",
             "browser_evaluate",
             "browser_webmcp_call",
+            "browser_handoff",
         ];
 
         assert_eq!(
@@ -1130,6 +1202,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: Some(std::time::Duration::from_secs(300)),
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         let resp = handle_jsonrpc_message(
@@ -1173,6 +1250,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: Some(std::time::Duration::from_secs(300)),
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         let _ = handle_jsonrpc_message(
@@ -1202,6 +1284,11 @@ mod tests {
             default_compact: false,
             default_diff: false,
             idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
         });
 
         for (req_id, bad_arg) in [
@@ -1267,5 +1354,44 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[test]
+    fn handles_handoff_disabled_by_cli_flag() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_no_handoff"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: std::time::Duration::from_secs(600),
+        });
+
+        let resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": { "name": "browser_handoff", "arguments": { "action": "start" } }
+            }),
+            &mut mgr,
+        )
+        .expect("disabled handoff error response");
+        assert_eq!(resp.pointer("/result/isError"), Some(&json!(true)));
+        let msg = resp
+            .pointer("/result/content/0/text")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        assert!(msg.contains("--no-handoff"), "unexpected msg: {}", msg);
     }
 }
