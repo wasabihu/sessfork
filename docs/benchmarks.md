@@ -226,6 +226,17 @@ Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **`sessfork-mcp 0.4.0`** (
 | **Cross-Session CDP & Timezone Verification** | **`8 / 8 PASS`** (`0` leaks) | Every session matched its exact cookie & JS `timeZone` |
 | **Orphan Processes After `SIGTERM`** | **`0`** | Guaranteed Unix `killpg` / Win32 Job Object teardown |
 
+---
+
+## Real-World Agent Workflow Benchmarks (`v0.5.0`: Table/CSV Export & 14-Field Cascading Form Handoff)
+
+Measured on real production multi-step tasks in Google Antigravity (`macOS arm64`) comparing the prior `@playwright/mcp` + manual `evaluate` / foreground `chrome-devtools` flow against clean `sessfork-moli` (`v0.5.0`, `--compact --diff`, native `moli 1.1.29` CDP):
+
+| Production Workflow | Previous Baseline | **`sessfork-moli v0.5.0`** | Improvement |
+| :--- | :---: | :---: | :--- |
+| **Authenticated Webmaster Backlink Table & Dual CSV Export** | `760 s` (`12.7 min`), `27` hand-written `browser_evaluate` calls, `116,407`–`494,163` peak input tokens | **`57 s`** (`0` `browser_evaluate`, `11` MCP calls, **`61,322`** peak input tokens) | **`13.3×` faster**, `-100%` custom table JS, **`-87.6%` peak context** |
+| **14-Field Cascading Vulnerability Advisory Form + Attachment Handoff** *(same-day, same-portal A/B)* | `2,506 s` (`41.8 min`) active time, `97` turns, `11` user interruptions, `1,174,607` in / `142,341` out tokens | **`615 s` (`10.2 min`)** active (`32 s` core `browser_handoff` prefill), `50` turns, `2` user turns, `513,637` in / `59,923` out tokens | **`4.1×` faster**, **`-56%` input / `-58%` output tokens**, `-82%` human interruptions |
+
 ## Caveats & Scope
 
 - Local benchmarks measure against a loopback `127.0.0.1` server; real-world external sites add network RTT and site-specific JS execution time.

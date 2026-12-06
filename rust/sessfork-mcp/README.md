@@ -53,7 +53,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --rust-mcp-only
 ```
 
 **Windows (PowerShell — 1 command, zero Python / zero Node.js; auto-installs `moli.exe`, registers fixed extension ID, wires AI clients):**
@@ -134,7 +134,7 @@ Want your Moli MCP agent to browse **authenticated** sites (GitHub, Linear, Noti
 
 ```bash
 # Install full sessfork + sessfork-mcp together, then enable Dual mode (Rust Moli primary + lazy 0 MB Chrome fallback)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --with-rust-mcp
 sessfork --engine dual
 sessfork github.com linear.app
 ```
@@ -168,7 +168,7 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 
 ## Small-Model Ergonomic Mode (`--compact --diff`, Zero Layout)
 
-Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 20 tools and zero-layout Moli speed while slashing LLM context overhead:
+Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, `scopeModal` flags) keeps the exact same 24 tools and zero-layout Moli speed while slashing LLM context overhead:
 
 - **Zero-layout observation distillation (`--compact`)**: Strips non-interactive boilerplate and deep YAML indentation straight from CDP `Accessibility.getFullAXTree` (never invokes `getBoundingClientRect` / layout), surfacing `[disabled]`/`[checked]`/`[selected]`/`[invalid]` states plus `heading`/`alert`/`status` callouts.
 - **Active modal scoping (`scopeModal`)**: When an active `alertdialog` or `aria-modal="true"` `dialog` opens, scopes the snapshot strictly to the modal subtree and suppresses obscured background controls.
@@ -191,7 +191,7 @@ Running `sessfork-mcp --compact --diff` (or passing per-call `compact`, `diff`, 
 
 ## Exposed Tools & Security Guarantees
 
-- **20 core tools** (`6` read-only closed-world, `6` navigation/local-state/lifecycle, `8` destructive/open-world — all carrying truthful MCP `annotations`): `browser_navigate`, `browser_snapshot`, `browser_extract_markdown` (structure-first DOM-to-Markdown), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` and `profile` vaults), `browser_set_storage_state`, `browser_click` (with optional `trusted=true`), `browser_type` (React/Vue compatible), `browser_press_key`, `browser_file_upload` (opt-in via `--upload-root`), `browser_frames`, `browser_batch`, `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for`, `browser_console_messages`, `browser_take_screenshot` (with `--layout`), `browser_handoff` (2-phase non-blocking human takeover via temporary `0700` desktop window with domain-scoped return), and `browser_close`.
+- **24 core tools** (`9` read-only closed-world, `6` navigation/local-state/lifecycle, `9` destructive/open-world — all carrying truthful MCP `annotations`): `browser_navigate`, `browser_snapshot`, `browser_find` (semantic AX search with collapsed chrome), `browser_extract_markdown` (structure-first DOM-to-Markdown with `mainOnly`), `browser_extract_table` (Markdown tables with inline `[Label ref=tN]` row actions), `browser_inspect_forms` (redacted control + option inspection), `browser_fill_form` (zero-echo `valueFromFile`, sanitized `richtext`, searchable `combobox`, `waitAfterMs` + `750ms` conditional-mount polling, never auto-submits by default), `browser_webmcp_list`, `browser_webmcp_call` (imperative + declarative WebMCP with manual-confirm guard), `browser_tabs` (including named `isolatedContext` and `profile` vaults), `browser_set_storage_state`, `browser_click` (with optional `trusted=true` & native download capture), `browser_type` (React/Vue compatible), `browser_press_key`, `browser_file_upload` (opt-in via `--upload-root`), `browser_frames`, `browser_batch` (atomic step batching + download capture), `browser_evaluate` (sync + async), `browser_navigate_back`, `browser_wait_for` (including `download=true` native CDP archival), `browser_console_messages`, `browser_take_screenshot` (with `--layout`), `browser_handoff` (2-phase non-blocking human takeover via temporary `0700` desktop window with prefilled `fields`/`uploads`, `replaceExisting`, auto-reap & domain-scoped return), and `browser_close`.
 - **Zero raw secret export tools**: Deliberately omits `browser_cookie_list`, `browser_cookie_get`, `browser_storage_state`, and `browser_localstorage_get` (and `serve-api` exposes zero `/cookies` or `/state` routes) so raw session tokens are never echoed into LLM context or HTTP bodies.
 - **Strict `--output-dir` & `--upload-root` confinement**: Canonicalizes paths, rejects `..` traversal and escaping symlinks, disables `browser_file_upload` unless `--upload-root` is explicitly configured (with configurable `--max-upload-mb`, default `100` MiB), and unconditionally blocks uploading `--output-dir`, `--storage-state`, or any `.sessfork` directory.
 - **Zero orphan child processes**: Uses OS pipe FD 3/4 (`--remote-debugging-pipe`), Unix `killpg` on process groups, and Win32 Job Objects on `serve-api` / `browser_handoff` children so parent exit (`browser_close` or `SIGKILL`/EOF) leaves `0` surviving processes.

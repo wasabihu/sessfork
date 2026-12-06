@@ -4,7 +4,7 @@
 #   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
 #
 # Optional environment variables:
-#   $env:SESSFORK_VERSION             = "v0.4.2"   # Pinned release by default; set "latest" to query GitHub latest
+#   $env:SESSFORK_VERSION             = "v0.5.0"   # Pinned release by default; set "latest" to query GitHub latest
 #   $env:SESSFORK_INSTALL_DIR         = "$env:USERPROFILE\.local\bin"
 #   $env:SESSFORK_INSTALL_MOLI        = "1"        # Opt-in to install lexmount/moli if missing
 #   $env:SESSFORK_MOLI_INSTALLER_SHA256 = "<sha256>" # Required SHA-256 checksum for moli-installer.ps1
@@ -26,14 +26,14 @@ if ([string]::IsNullOrWhiteSpace($InstallDir) -or $InstallDir.Contains(";")) {
     throw "Invalid SESSFORK_INSTALL_DIR: must be a non-empty path without ';'."
 }
 
-$PinnedDefaultVersion = "v0.4.2"
+$PinnedDefaultVersion = "v0.5.0"
 $Version = if ($env:SESSFORK_VERSION) { $env:SESSFORK_VERSION.Trim() } else { $PinnedDefaultVersion }
 if ($Version -eq "latest") {
     $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "sessfork-installer" }
     $Version = $Release.tag_name
 }
 if (-not $Version -or $Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
-    throw "Invalid release tag '$Version' (expected semantic version tag like v0.4.2)."
+    throw "Invalid release tag '$Version' (expected semantic version tag like v0.5.0)."
 }
 
 $Asset = "sessfork-mcp-windows-x64.zip"

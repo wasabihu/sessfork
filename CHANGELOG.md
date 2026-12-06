@@ -2,6 +2,24 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-07
+
+Semantic page lookup, structured Markdown table extraction, zero-echo cascading form filling (`valueFromFile`), native CDP download archival, and prefilled human-in-the-loop `browser_handoff` — cutting real-world authenticated dashboard export time by **`13.3×`** and 14-field cascading form prefill active time by **`4.1×`** (`-58%` output tokens).
+
+### Added
+- **Semantic Search, Chrome Collapse, Tables & Main-Content Extraction (`rust/sessfork-mcp/src/{ax.rs, table.rs, markdown.rs, mcp.rs}`)**:
+  - Added `browser_find` (case-insensitive multi-term `text` / `anyOf` + `role` search across the full AX tree including collapsed chrome, returning compact parent/sibling snippets with `[ref=eN]`).
+  - Added `browser_extract_table` (extracts visible `<table>` / `[role=table]` / `[role=grid]` grids into compact Markdown tables with inline `[Label ref=tN]` row action handles, pagination links, `filterText`, and `maxRows`).
+  - Added `mainOnly: true` / `maxChars` controls on `browser_extract_markdown` to strip site navigation/footer boilerplate, collapsed `<nav>`/`<header>`/`<footer>`/`<aside>` chrome in `--compact`, and enabled `--compact --diff` by default in `sessfork-mcp setup` / `mcp_setup.py`.
+- **Zero-Echo Structured Form Engine (`rust/sessfork-mcp/src/{forms.rs, browser.rs}`)**:
+  - Added `browser_inspect_forms` (compact form summary with `[ref=fN]`, `<select>` options, `[required]`, combobox inner-input deduplication, and redacted `[REDACTED len=N]` secrets).
+  - Added `browser_fill_form` supporting `text`, `select`, `checkbox`/`radio` (hidden input `<label>` fallback), `richtext` (`CodeMirror` / `DOMParser`-sanitized `contenteditable`), searchable `combobox` (`40ms` post-pick commit wait), `--upload-root`-confined `valueFromFile` + `jsonPointer`/`markdownSection`, `50ms` read-back verification + 1 retry, owner `<form>` scoped submit lookup (`submitted=false` by default), `waitAfterMs` (`0..=5000`), and `750ms` automatic conditional-mount polling for cascading fields.
+- **Native CDP Download Archiver (`rust/sessfork-mcp/src/{downloads.rs, cdp.rs, browser.rs}`)**:
+  - Intercepted HTTP attachments as well as frontend `blob:` / `data:` exports via `Browser.setDownloadBehavior` + `.incoming/` (`0700`) atomic non-clobbering `hard_link` archival into `--output-dir/downloads/`, emitting `- Download Saved: <path> (<bytes> bytes)` receipts on `browser_click` / `browser_batch` and adding `browser_wait_for(download=true)`.
+- **Human-in-the-Loop Prefilled `browser_handoff` & Sensitive-Path Guard (`handoff.rs`, `forms.rs`, `storage.rs`, `browser.rs`)**:
+  - Extended `browser_handoff` (`action="start"|"fill"`) with `fields`, `uploads`, `scrollToSubmit` (`submitted=false` hardcoded), `replaceExisting: true`, automatic reaping of closed handoff windows, and Moli `eN`/`fN`/`tN` portable CSS selector export.
+  - Unified `is_sensitive_secret_path` across both `browser_file_upload` and `valueFromFile` (blocking `.git`, `.ssh`, `.aws`, `.gnupg`, `.sessfork`, `.env*`, `*.pem`, `*.key`, `*.sqlite*`, `*.db`, etc.), raising the total MCP toolset from `20` to `24` (`94/94` Rust tests, `69/69` Python tests, `29/29` adversarial security probes).
+
 ## [0.4.2] - 2026-12-06
 
 Pre-release white-box security hardening, server-side TTL enforcement, and browser extension security updates on top of `v0.4.1`.

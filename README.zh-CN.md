@@ -21,12 +21,12 @@
 `sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
 
 > [!TIP]
-> **`v0.4.2` 新特性 · 隔离 Profile Vault + 本地 `serve-api` + 两阶段人工接管 `browser_handoff`（`~1.18 MiB` 纯 Rust MCP，20 工具，29/29 对抗安全全绿）：**
-> - **命名 Profile Vault + Per-Context 代理与指纹环境对齐（`P0-1`）：** 支持 `sessfork profile create <name> --proxy ... --timezone ... --locale ...`、`sessfork <域名> --vault <name>` 与 `browser_tabs(action="new", profile="<name>")`，内置启动前代理防漏熔断、`--block-private-networks` 与阅后即焚 `--ephemeral`。
-> - **纯 Rust 本地 CDP 生命周期 REST API（`P0-2`）：** `sessfork-mcp serve-api`（严格 `127.0.0.1`、`0600` 256-bit Bearer Token、抗 DNS 重绑定、单主 `409` 租约锁、零凭证读取路由）配合零依赖 `open_profile_session()`（8 路隔离 `moli` 平均每路仅 `42.2 MiB`、零孤儿进程）。
-> - **两阶段非阻塞人工接管（`P0-3`）：** 遇 2FA / 登录校验时调用 `browser_handoff(action="start" -> 用户手动过验证 -> "complete")`，拉起独立 `0700` `--user-data-dir` 桌面窗口（绝不碰主力 Chrome），完成后按 `{起始域, 结束域} ∪ allowDomains` 仅回流白名单 Cookie 与隔离世界 `localStorage`，零凭据回显（`--compact --diff` 仍省 **`-85.4%`** 输入 Token）。
+> **`v0.5.0` 新特性 · 语义查找、结构化表格、原生下载与零回显级联表单人工交接（`~1.4 MiB` 纯 Rust MCP，24 工具，29/29 对抗安全全绿）：**
+> - **语义检索 + Markdown 表格 + 原生下载归档（实测提速 `13.3×`）：** 新增 `browser_find`、`browser_extract_table`（行内 `[Label ref=tN]` 动作句柄）、`mainOnly` 正文提取、默认开启 `--compact --diff`（仪表盘查询与双 CSV 导出峰值上下文降 **`-87.6%`**），以及对 HTTP 附件、`blob:`、`data:` 导出的原生 CDP 原子落盘（`browser_wait_for(download=true)`）。
+> - **零回显级联填表 + 预填桌面人工接管 `browser_handoff`（提速 `4.1×`、输出省 `58%`）：** `browser_inspect_forms` 识别控件 → `browser_fill_form` 支持 `--upload-root` 受控 `valueFromFile`、`waitAfterMs` 与 `750ms` 条件挂载自动轮询 → `browser_handoff(action="start", fields=..., uploads=..., replaceExisting=true)` 直接拉起预填妥并滚至提交按钮的独立桌面窗，**严守永不自动点提交**。
+> - **隔离 Profile Vault + 本地 `serve-api`（`v0.4.x`）：** 支持 `sessfork profile create` 分身金库与 Per-Context 代理/指纹、`sessfork-mcp serve-api` 进程池与 `--upload-root` / 敏感路径双检防漏。
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
-> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
+> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
 > ![sessfork v0.3.2 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
 >
@@ -43,13 +43,13 @@
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，自动注册 `sessfork-browser` 无头 MCP 服务并安装全局 Agent `SKILL.md`：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash
 ```
 
 如果你想顺手把常用网站登录态也一起同步好，直接把域名接在后面即可：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- github.com linear.app
 ```
 
 *(提示：每次提取 Cookie 时，macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可。如果目标网站只用 LocalStorage JWT 登录，加 `--no-cookies` 可做到全程零弹窗。想免弹窗可参考 FAQ 里的 `--cache-key`（需自行权衡）。)*
@@ -194,11 +194,11 @@ asyncio.run(main())
 > **为什么推荐 `--engine dual` 双通道？** 装上纯 Rust `sessfork-mcp` 后，日常 `sessfork-moli` 直接做到 **总内存小 `9.72×`–`10.78×`、耗时快 `1.94×`–`14.8×`、空载仅 `1.7 MB`、零 Node.js**；只有遇到 WebGL 或强风控反爬站点时再惰性唤醒 Chrome（未调用前常驻 `0 MB`），性能与 99.9% 兼容兼得。
 
 ```bash
-# 通过 Homebrew 安装 ~1.18 MiB 预编译纯 Rust 原生 CDP MCP（macOS & Linux）
+# 通过 Homebrew 安装 ~1.4 MiB 预编译纯 Rust 原生 CDP MCP（macOS & Linux）
 brew install wasabihu/tap/sessfork-mcp
 
 # 或通过带 SHA-256 校验的安装脚本下载（免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.4.2/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.88；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -211,9 +211,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## 隔离 Profile Vault、`serve-api` 与人工接管（`v0.4.2`）
+## 隔离 Profile Vault、`serve-api`、语义表单与人工接管（`v0.5.0`）
 
-除了单人日常无抢焦点分叉之外，`v0.4.2` 还提供多环境分身金库、脚本侧 CDP 生命周期 API 以及两阶段人工接管闭环：
+除了单人日常无抢焦点分叉之外，`v0.5.0` 还将全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、原生下载捕获与多环境金库、`serve-api` 及预填人工复核窗口整合为一站式后台工作台：
 
 ### 1. 命名 Profile Vault + Per-Context 代理与启动前防漏熔断
 
