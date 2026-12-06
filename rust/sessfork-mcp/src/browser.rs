@@ -6,6 +6,8 @@ use crate::cdp::{CdpPipeClient, WebMcpInvokeWait, WebMcpResponseWait};
 use crate::markdown::{
     build_markdown_extract_expression, format_markdown_response, truncate_chars,
 };
+use crate::profile::{load_named_profile, GeoCoords, LoadedProfile};
+use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
     build_local_storage_init_script, build_single_origin_local_storage_sync_script,
     cookies_to_cdp_params, load_storage_state_file, normalize_origin, validate_allowed_path,
@@ -598,10 +600,60 @@ fn write_private_screenshot_file(
     Ok(out_path)
 }
 
+#[derive(Debug, Clone, Default)]
+struct ContextEnv {
+    profile_name: Option<String>,
+    proxy_redacted: Option<String>,
+    timezone: Option<String>,
+    locale: Option<String>,
+    accept_language: Option<String>,
+    geolocation: Option<GeoCoords>,
+    ephemeral: bool,
+}
+
+impl ContextEnv {
+    fn from_profile(p: &LoadedProfile) -> Self {
+        Self {
+            profile_name: Some(p.config.name.clone()),
+            proxy_redacted: p.proxy.as_ref().map(ProxySpec::redacted_url),
+            timezone: p.config.timezone.clone(),
+            locale: p.config.locale.clone(),
+            accept_language: p.config.accept_language.clone(),
+            geolocation: p.config.geolocation.clone(),
+            ephemeral: p.config.ephemeral,
+        }
+    }
+
+    fn redacted_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref name) = self.profile_name {
+            parts.push(format!("profile={}", name));
+        }
+        if let Some(ref proxy) = self.proxy_redacted {
+            parts.push(format!("proxy={}", proxy));
+        }
+        if let Some(ref tz) = self.timezone {
+            parts.push(format!("tz={}", tz));
+        }
+        if let Some(ref loc) = self.locale {
+            parts.push(format!("locale={}", loc));
+        }
+        if self.ephemeral {
+            parts.push("ephemeral".to_string());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", parts.join(" "))
+        }
+    }
+}
+
 struct ContextState {
     browser_context_id: String,
     init_script_source: Option<String>,
     state_rev: u64,
+    env: ContextEnv,
 }
 
 struct LastSnapshotState {
@@ -631,6 +683,9 @@ pub struct BrowserConfig {
     pub cdp_url: Option<String>,
     pub initial_storage_state: Option<PathBuf>,
     pub output_dir: PathBuf,
+    pub profiles_dir: PathBuf,
+    pub default_profile: Option<String>,
+    pub block_private_networks: bool,
     pub upload_roots: Vec<PathBuf>,
     pub max_upload_bytes: u64,
     pub enable_layout: bool,
@@ -727,17 +782,34 @@ impl BrowserManager {
                 .moli_bin
                 .as_deref()
                 .ok_or_else(|| "Neither --moli nor --cdp-url is configured".to_string())?;
-            CdpPipeClient::spawn_moli(moli_bin, self.cfg.enable_layout)?
+            CdpPipeClient::spawn_moli_with_options(
+                moli_bin,
+                self.cfg.enable_layout,
+                self.cfg.block_private_networks,
+            )?
         };
         self.cdp = Some(client);
 
         let init_res: Result<(), String> = (|| {
+            let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
+                Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
+            } else {
+                None
+            };
+            let explicit_state = self.active_default_storage_state.clone();
             // Create default isolated context + initial blank tab (index 0).
-            let _ = self.open_tab_in_context("default")?;
+            let _ = self.open_tab_in_context_with_profile(
+                "default",
+                default_profile_loaded.as_ref(),
+                hydrate_default_state && explicit_state.is_none(),
+            )?;
 
             // Auto-load initial --storage-state or most recent hot-reloaded default state.
-            if hydrate_default_state {
-                if let Some(ref state_path) = self.active_default_storage_state.clone() {
+            let is_ephemeral = default_profile_loaded
+                .as_ref()
+                .is_some_and(|p| p.config.ephemeral);
+            if hydrate_default_state && !is_ephemeral {
+                if let Some(ref state_path) = explicit_state {
                     if state_path.is_file() {
                         let st = load_storage_state_file(state_path)?;
                         self.apply_storage_state_to_context("default", &st)?;
@@ -768,16 +840,231 @@ impl BrowserManager {
             .ok_or_else(|| "Browser engine is not started".to_string())
     }
 
-    fn ensure_context(&mut self, context_name: &str) -> Result<String, String> {
-        if let Some(ctx) = self.contexts.get(context_name) {
-            return Ok(ctx.browser_context_id.clone());
+    fn verify_context_preflight(
+        &self,
+        ctx_id: &str,
+        preflight_url: &str,
+        expected_country: Option<&str>,
+        proxy: Option<&ProxySpec>,
+    ) -> Result<(), String> {
+        let scrub = |msg: String| -> String {
+            match proxy {
+                Some(p) => p.redact_secrets_in_text(&msg),
+                None => msg,
+            }
+        };
+        let tgt = self
+            .cdp()?
+            .call(
+                "Target.createTarget",
+                json!({ "url": "about:blank", "browserContextId": ctx_id }),
+                None,
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .map_err(&scrub)?;
+        let Some(target_id) = tgt
+            .get("targetId")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+        else {
+            return Err("PROXY_PREFLIGHT_FAILED: failed to allocate probe tab".to_string());
+        };
+
+        let mut session_id_opt: Option<String> = None;
+        let check_res: Result<(), String> = (|| {
+            let att = self
+                .cdp()?
+                .call(
+                    "Target.attachToTarget",
+                    json!({ "targetId": &target_id, "flatten": true }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )
+                .map_err(&scrub)?;
+            let sid = att
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "PROXY_PREFLIGHT_FAILED: missing CDP sessionId".to_string())?
+                .to_string();
+            session_id_opt = Some(sid.clone());
+
+            let _ = self
+                .cdp()?
+                .call("Page.enable", json!({}), Some(&sid), DEFAULT_CDP_TIMEOUT);
+            let prev_seq = self.cdp()?.current_load_seq(&sid);
+            let nav = self
+                .cdp()?
+                .call(
+                    "Page.navigate",
+                    json!({ "url": preflight_url }),
+                    Some(&sid),
+                    DEFAULT_LOAD_TIMEOUT,
+                )
+                .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
+            if let Some(err_text) = nav.get("errorText").and_then(|v| v.as_str()) {
+                if !err_text.is_empty() {
+                    return Err(format!("PROXY_PREFLIGHT_FAILED: {}", scrub(err_text.to_string())));
+                }
+            }
+            let _ = self
+                .cdp()?
+                .wait_for_load_advance(&sid, prev_seq, DEFAULT_LOAD_TIMEOUT);
+
+            let (top_frame, _) = self
+                .query_frame_tree(&sid)
+                .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
+            let ev = self
+                .eval_in_isolated_world(
+                    &sid,
+                    &top_frame.frame_id,
+                    "String((document.body && document.body.innerText) || '')",
+                )
+                .map_err(|e| format!("PROXY_PREFLIGHT_FAILED: {}", scrub(e)))?;
+            let body = ev
+                .pointer("/result/value")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if body.trim().is_empty() {
+                return Err("PROXY_PREFLIGHT_FAILED: empty response body from preflightUrl".to_string());
+            }
+            if let Some(want_cc) = expected_country {
+                let got_cc = extract_country_from_preflight_body(body).ok_or_else(|| {
+                    "PROXY_PREFLIGHT_FAILED: could not extract 2-letter country code from preflightUrl response"
+                        .to_string()
+                })?;
+                if got_cc != want_cc {
+                    return Err(format!(
+                        "PROXY_COUNTRY_MISMATCH: expected exit country {}, got {}",
+                        want_cc, got_cc
+                    ));
+                }
+            }
+            Ok(())
+        })();
+
+        let _ = self.cdp().map(|c| {
+            let _ = c.call(
+                "Target.closeTarget",
+                json!({ "targetId": target_id }),
+                None,
+                DEFAULT_CDP_TIMEOUT,
+            );
+            if let Some(ref sid) = session_id_opt {
+                c.clear_session_state(sid);
+            }
+        });
+        check_res
+    }
+
+    fn apply_context_emulation(&self, sid: &str, env: &ContextEnv) -> Result<(), String> {
+        if let Some(ref tz) = env.timezone {
+            self.cdp()?.call(
+                "Emulation.setTimezoneOverride",
+                json!({ "timezoneId": tz }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
         }
-        let res = self.cdp()?.call(
-            "Target.createBrowserContext",
-            json!({}),
-            None,
-            DEFAULT_CDP_TIMEOUT,
-        )?;
+        if let Some(ref loc) = env.locale {
+            self.cdp()?.call(
+                "Emulation.setLocaleOverride",
+                json!({ "locale": loc }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+        }
+        if let Some(ref lang) = env.accept_language {
+            let ua = self
+                .cdp()?
+                .call("Browser.getVersion", json!({}), None, DEFAULT_CDP_TIMEOUT)
+                .ok()
+                .and_then(|v| {
+                    v.get("userAgent")
+                        .and_then(|u| u.as_str())
+                        .map(ToString::to_string)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Mozilla/5.0".to_string());
+            self.cdp()?.call(
+                "Emulation.setUserAgentOverride",
+                json!({ "userAgent": ua, "acceptLanguage": lang }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+        }
+        if let Some(ref geo) = env.geolocation {
+            self.cdp()?.call(
+                "Emulation.setGeolocationOverride",
+                json!({
+                    "latitude": geo.latitude,
+                    "longitude": geo.longitude,
+                    "accuracy": geo.accuracy.unwrap_or(50.0),
+                }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn ensure_context(&mut self, context_name: &str) -> Result<String, String> {
+        let (ctx_id, _) = self.ensure_context_with_profile(context_name, None)?;
+        Ok(ctx_id)
+    }
+
+    fn ensure_context_with_profile(
+        &mut self,
+        context_name: &str,
+        profile: Option<&LoadedProfile>,
+    ) -> Result<(String, bool), String> {
+        if let Some(ctx) = self.contexts.get(context_name) {
+            if let Some(p) = profile {
+                if ctx.env.profile_name.as_deref() != Some(p.config.name.as_str()) {
+                    return Err(format!(
+                        "Context '{}' already exists with a different profile configuration",
+                        context_name
+                    ));
+                }
+            }
+            return Ok((ctx.browser_context_id.clone(), false));
+        }
+
+        let mut create_params = json!({});
+        if let Some(p) = profile {
+            if let Some(ref proxy) = p.proxy {
+                if p.config.require_proxy {
+                    proxy.probe_tcp_reachability(DEFAULT_PROXY_PROBE_TIMEOUT)?;
+                }
+                if let Some(obj) = create_params.as_object_mut() {
+                    obj.insert(
+                        "proxyServer".to_string(),
+                        Value::String(proxy.cdp_proxy_server_internal()),
+                    );
+                    if let Some(bypass) = proxy.bypass_list() {
+                        obj.insert(
+                            "proxyBypassList".to_string(),
+                            Value::String(bypass.to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let res = self
+            .cdp()?
+            .call(
+                "Target.createBrowserContext",
+                create_params,
+                None,
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .map_err(|err| {
+                if let Some(proxy) = profile.and_then(|p| p.proxy.as_ref()) {
+                    proxy.redact_secrets_in_text(&err)
+                } else {
+                    err
+                }
+            })?;
         let ctx_id = res
             .get("browserContextId")
             .and_then(|v| v.as_str())
@@ -785,19 +1072,68 @@ impl BrowserManager {
                 "CDP Target.createBrowserContext returned no browserContextId".to_string()
             })?
             .to_string();
+
+        if let Some(p) = profile {
+            if let Some(ref preflight_url) = p.config.preflight_url {
+                if let Err(err) = self.verify_context_preflight(
+                    &ctx_id,
+                    preflight_url,
+                    p.config.expected_country.as_deref(),
+                    p.proxy.as_ref(),
+                ) {
+                    let _ = self.cdp().map(|c| {
+                        let _ = c.call(
+                            "Target.disposeBrowserContext",
+                            json!({ "browserContextId": &ctx_id }),
+                            None,
+                            DEFAULT_CDP_TIMEOUT,
+                        );
+                    });
+                    return Err(err);
+                }
+            }
+        }
+
+        let env = profile.map(ContextEnv::from_profile).unwrap_or_default();
         self.contexts.insert(
             context_name.to_string(),
             ContextState {
                 browser_context_id: ctx_id.clone(),
                 init_script_source: None,
                 state_rev: 0,
+                env,
             },
         );
-        Ok(ctx_id)
+        Ok((ctx_id, true))
     }
 
     fn open_tab_in_context(&mut self, context_name: &str) -> Result<usize, String> {
-        let ctx_id = self.ensure_context(context_name)?;
+        self.open_tab_in_context_with_profile(context_name, None, true)
+    }
+
+    fn open_tab_in_context_with_profile(
+        &mut self,
+        context_name: &str,
+        profile: Option<&LoadedProfile>,
+        hydrate_profile_state: bool,
+    ) -> Result<usize, String> {
+        // Parse & validate profile state.json upfront BEFORE allocating any CDP context/tab
+        // so corrupt state files fail closed cleanly with zero leaked targets.
+        let preloaded_state = if hydrate_profile_state && !self.contexts.contains_key(context_name) {
+            if let Some(p) = profile {
+                if !p.config.ephemeral && p.state_path.is_file() {
+                    Some(load_storage_state_file(&p.state_path)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (ctx_id, created_new) = self.ensure_context_with_profile(context_name, profile)?;
         let tgt = self.cdp()?.call(
             "Target.createTarget",
             json!({ "url": "about:blank", "browserContextId": ctx_id }),
@@ -842,6 +1178,21 @@ impl BrowserManager {
             )
             .err();
 
+        if let Some(ctx_env) = self.contexts.get(context_name).map(|c| c.env.clone()) {
+            if let Err(err) = self.apply_context_emulation(&session_id, &ctx_env) {
+                let _ = self.cdp().map(|c| {
+                    let _ = c.call(
+                        "Target.closeTarget",
+                        json!({ "targetId": &target_id }),
+                        None,
+                        DEFAULT_CDP_TIMEOUT,
+                    );
+                    c.clear_session_state(&session_id);
+                });
+                return Err(err);
+            }
+        }
+
         let mut init_script_id = None;
         if let Some(src) = self
             .contexts
@@ -875,6 +1226,12 @@ impl BrowserManager {
         });
         let idx = self.tabs.len() - 1;
         self.current_tab = idx;
+
+        if created_new {
+            if let Some(ref st) = preloaded_state {
+                self.apply_storage_state_to_context(context_name, st)?;
+            }
+        }
         Ok(idx)
     }
 
@@ -1045,7 +1402,15 @@ impl BrowserManager {
             } else {
                 &t.title
             };
-            out.push_str(&format!("- {}: {}[{}]({})\n", i, marker, title, t.url));
+            let env_suffix = self
+                .contexts
+                .get(&t.context_name)
+                .map(|c| c.env.redacted_suffix())
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- {}: {}[{}]({}){}\n",
+                i, marker, title, t.url, env_suffix
+            ));
         }
         out
     }
@@ -1554,16 +1919,41 @@ impl BrowserManager {
         action: &str,
         index: Option<usize>,
         isolated_context: Option<&str>,
+        profile: Option<&str>,
     ) -> Result<String, String> {
+        let loaded_profile = match (
+            action,
+            profile.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            ("new", Some(prof_name)) => {
+                Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
+            }
+            (_, Some(_)) => {
+                return Err(
+                    "Parameter 'profile' is only supported with browser_tabs action='new'"
+                        .to_string(),
+                );
+            }
+            _ => None,
+        };
         self.ensure_started()?;
         match action {
             "list" => Ok(self.format_open_tabs()),
             "new" => {
-                let ctx_name = isolated_context
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("default");
-                let _ = self.open_tab_in_context(ctx_name)?;
+                if let Some(ref loaded) = loaded_profile {
+                    let ctx_name = isolated_context
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("profile:{}", loaded.config.name));
+                    let _ = self.open_tab_in_context_with_profile(&ctx_name, Some(loaded), true)?;
+                } else {
+                    let ctx_name = isolated_context
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default");
+                    let _ = self.open_tab_in_context(ctx_name)?;
+                }
                 Ok(self.format_open_tabs())
             }
             "select" => {

@@ -142,19 +142,31 @@ def _exclusive_state_lock(state_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _save_storage_state_unlocked(state: Dict[str, Any], state_path: Path = DEFAULT_STATE_PATH) -> Path:
+def _save_storage_state_unlocked(
+    state: Dict[str, Any],
+    state_path: Path = DEFAULT_STATE_PATH,
+    mirror_path: Optional[Path] = None,
+) -> Path:
     payload = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
     saved = _write_json_0600(payload, state_path, label="state")
-    mirror = saved.parent / PLAYWRIGHT_OUTPUT_DIRNAME / HOT_RELOAD_STATE_FILENAME
+    mirror = (
+        mirror_path.expanduser()
+        if mirror_path is not None
+        else saved.parent / PLAYWRIGHT_OUTPUT_DIRNAME / HOT_RELOAD_STATE_FILENAME
+    )
     if mirror != saved:
         _write_json_0600(payload, mirror, label="hot-reload mirror")
     return saved
 
 
-def save_storage_state_atomic(state: Dict[str, Any], state_path: Path = DEFAULT_STATE_PATH) -> Path:
+def save_storage_state_atomic(
+    state: Dict[str, Any],
+    state_path: Path = DEFAULT_STATE_PATH,
+    mirror_path: Optional[Path] = None,
+) -> Path:
     """Atomically write storageState JSON (and its Playwright --output-dir mirror) with 0600 mode."""
     with _exclusive_state_lock(state_path):
-        return _save_storage_state_unlocked(state, state_path)
+        return _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
 
 
 def upsert_session_state(
@@ -163,6 +175,7 @@ def upsert_session_state(
     refreshed_domains: Optional[Iterable[str]] = None,
     state_path: Path = DEFAULT_STATE_PATH,
     replace_all: bool = False,
+    mirror_path: Optional[Path] = None,
 ) -> tuple[Path, int, int, int, int]:
     """Merge cookies and LocalStorage origins into Playwright storageState.
 
@@ -243,7 +256,7 @@ def upsert_session_state(
             "cookies": sorted_cookies,
             "origins": sorted_origins,
         }
-        saved = _save_storage_state_unlocked(out_state, state_path)
+        saved = _save_storage_state_unlocked(out_state, state_path, mirror_path=mirror_path)
         return saved, upserted_cookies, len(sorted_cookies), upserted_ls_keys, len(sorted_origins)
 
 
@@ -265,6 +278,7 @@ def upsert_cookies(
 def clear_state(
     domains: Optional[Iterable[str]] = None,
     state_path: Path = DEFAULT_STATE_PATH,
+    mirror_path: Optional[Path] = None,
 ) -> tuple[int, int, int, int]:
     """Remove cookies AND LocalStorage origins matching `domains` (or all if `domains` is None/empty).
 
@@ -293,7 +307,7 @@ def clear_state(
                 if not _origin_matches_filters(str(entry.get("origin", "")), filters)
             ]
 
-        _save_storage_state_unlocked(state, state_path)
+        _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
         rem_cookies = len(state["cookies"])
         rem_origins = len(state["origins"])
         return (

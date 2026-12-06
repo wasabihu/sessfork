@@ -482,8 +482,17 @@ fn close_fd_quiet(fd: RawFd) {
 }
 
 impl CdpPipeClient {
-    #[cfg(unix)]
+    #[cfg(all(unix, test))]
     pub fn spawn_moli(moli_bin: &Path, enable_layout: bool) -> Result<Self, String> {
+        Self::spawn_moli_with_options(moli_bin, enable_layout, false)
+    }
+
+    #[cfg(unix)]
+    pub fn spawn_moli_with_options(
+        moli_bin: &Path,
+        enable_layout: bool,
+        block_private_networks: bool,
+    ) -> Result<Self, String> {
         let (r_in, w_in) = create_cloexec_pipe()?;
         let (r_out, w_out) = match create_cloexec_pipe() {
             Ok(pair) => pair,
@@ -498,6 +507,10 @@ impl CdpPipeClient {
         cmd.arg("serve").arg("--remote-debugging-pipe");
         if enable_layout {
             cmd.arg("--layout");
+        }
+        if block_private_networks {
+            cmd.arg("--block-private-networks")
+                .arg("--block-host-file-access");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -596,17 +609,35 @@ impl CdpPipeClient {
         Ok(client)
     }
 
-    #[cfg(not(unix))]
+    #[cfg(all(not(unix), test))]
     pub fn spawn_moli(moli_bin: &Path, enable_layout: bool) -> Result<Self, String> {
-        Self::spawn_moli_ws(moli_bin, enable_layout)
+        Self::spawn_moli_ws_with_options(moli_bin, enable_layout, false)
+    }
+
+    #[cfg(not(unix))]
+    pub fn spawn_moli_with_options(
+        moli_bin: &Path,
+        enable_layout: bool,
+        block_private_networks: bool,
+    ) -> Result<Self, String> {
+        Self::spawn_moli_ws_with_options(moli_bin, enable_layout, block_private_networks)
     }
 
     /// Spawn `moli serve --host 127.0.0.1 --port 0` (kernel-assigned port reported directly on
     /// child stderr — eliminating bind-then-close port TOCTOU) and connect via loopback RFC 6455
     /// WebSocket CDP (default transport on Windows with Win32 Job Object orphan-reaping, and
     /// testable cross-platform against real `moli` on macOS/Linux as well).
-    #[cfg_attr(unix, allow(dead_code))]
+    #[cfg(test)]
     pub fn spawn_moli_ws(moli_bin: &Path, enable_layout: bool) -> Result<Self, String> {
+        Self::spawn_moli_ws_with_options(moli_bin, enable_layout, false)
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub fn spawn_moli_ws_with_options(
+        moli_bin: &Path,
+        enable_layout: bool,
+        block_private_networks: bool,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(moli_bin);
         cmd.arg("serve")
             .arg("--host")
@@ -615,6 +646,10 @@ impl CdpPipeClient {
             .arg("0");
         if enable_layout {
             cmd.arg("--layout");
+        }
+        if block_private_networks {
+            cmd.arg("--block-private-networks")
+                .arg("--block-host-file-access");
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())

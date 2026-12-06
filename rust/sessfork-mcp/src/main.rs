@@ -4,6 +4,8 @@ mod cdp;
 mod markdown;
 mod mcp;
 mod native_host;
+mod profile;
+mod proxy;
 mod storage;
 mod webmcp;
 mod ws_cdp;
@@ -120,6 +122,9 @@ fn print_help() {
                                    e.g. http://127.0.0.1:9222 or ws://127.0.0.1:9222/devtools/...)\n\
            --storage-state <PATH>  Initial Playwright storageState JSON file\n\
            --output-dir <PATH>     Allowed root directory for storageState hot-reload & screenshots\n\
+           --profile <NAME>        Pre-registered local sessfork profile name for the default context\n\
+           --profiles-dir <PATH>   Root directory for named profiles (default: ~/.sessfork/profiles)\n\
+           --block-private-networks  Forward --block-private-networks & --block-host-file-access to managed Moli\n\
            --upload-root <PATH>    Allowed root directory for browser_file_upload (repeatable; disabled by default)\n\
            --max-upload-mb <MB>    Max single-file size in MiB for browser_file_upload (default: 100, range: 1..10240)\n\
            --idle-timeout-secs <N> Auto-close managed Moli after N idle seconds (default: 300, 0 disables; env: SESSFORK_MOLI_IDLE_TIMEOUT_SECS)\n\
@@ -142,6 +147,9 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
     let mut output_dir: Option<PathBuf> = None;
+    let mut profiles_dir_arg: Option<PathBuf> = None;
+    let mut default_profile_arg: Option<String> = None;
+    let mut block_private_networks = false;
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_bytes: u64 = storage::DEFAULT_MAX_UPLOAD_BYTES;
     let mut idle_timeout: Option<Duration> =
@@ -166,6 +174,48 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
             default_compact = true;
         } else if a == "--diff" {
             default_diff = true;
+        } else if a == "--block-private-networks" {
+            block_private_networks = true;
+        } else if let Some(val) = a.strip_prefix("--profile=") {
+            match profile::validate_profile_name(val) {
+                Ok(name) => default_profile_arg = Some(name),
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            }
+        } else if a == "--profile" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --profile requires a profile name");
+                return Err(2);
+            }
+            i += 1;
+            match profile::validate_profile_name(&args[i]) {
+                Ok(name) => default_profile_arg = Some(name),
+                Err(e) => {
+                    eprintln!("sessfork-mcp: {}", e);
+                    return Err(2);
+                }
+            }
+        } else if let Some(val) = a.strip_prefix("--profiles-dir=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp: --profiles-dir requires a non-empty path");
+                return Err(2);
+            }
+            profiles_dir_arg = Some(PathBuf::from(trimmed));
+        } else if a == "--profiles-dir" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --profiles-dir requires a path");
+                return Err(2);
+            }
+            i += 1;
+            let trimmed = args[i].trim();
+            if trimmed.is_empty() {
+                eprintln!("sessfork-mcp: --profiles-dir requires a non-empty path");
+                return Err(2);
+            }
+            profiles_dir_arg = Some(PathBuf::from(trimmed));
         } else if let Some(val) = a.strip_prefix("--moli=") {
             moli_arg = Some(val.to_string());
         } else if a == "--moli" && i + 1 < args.len() {
@@ -282,27 +332,33 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
         }
     };
 
+    let default_home = default_home_dir();
     let out_dir = output_dir.unwrap_or_else(|| {
         if let Some(ref st) = state_arg {
             st.parent()
                 .map(|p| p.join("playwright-output"))
-                .unwrap_or_else(|| {
-                    default_home_dir()
-                        .join(".sessfork")
-                        .join("playwright-output")
-                })
+                .unwrap_or_else(|| default_home.join(".sessfork").join("playwright-output"))
         } else {
-            default_home_dir()
-                .join(".sessfork")
-                .join("playwright-output")
+            default_home.join(".sessfork").join("playwright-output")
         }
     });
+    let profiles_dir = profile::resolve_profiles_dir(profiles_dir_arg, &out_dir, &default_home);
+
+    if let Some(ref prof_name) = default_profile_arg {
+        if let Err(e) = profile::load_named_profile(&profiles_dir, prof_name) {
+            eprintln!("sessfork-mcp error: {}", e);
+            return Err(2);
+        }
+    }
 
     Ok(BrowserConfig {
         moli_bin,
         cdp_url: cdp_url_arg,
         initial_storage_state: state_arg,
         output_dir: out_dir,
+        profiles_dir,
+        default_profile: default_profile_arg,
+        block_private_networks,
         upload_roots,
         max_upload_bytes,
         enable_layout,
@@ -543,5 +599,45 @@ mod tests {
             parse_args_with_env(&["--idle-timeout-secs".to_string()], None).err(),
             Some(2)
         );
+    }
+
+    #[test]
+    fn parse_args_validates_profile_and_block_private_networks_flags() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sessfork_main_profile_test_{}",
+            std::process::id()
+        ));
+        let pdir = tmp_root.join("profiles").join("us-qa");
+        std::fs::create_dir_all(&pdir).expect("mkdir profile");
+        std::fs::write(
+            pdir.join("profile.json"),
+            r#"{"schemaVersion":1,"name":"us-qa","timezone":"America/New_York","locale":"en-US"}"#,
+        )
+        .expect("write profile.json");
+
+        let ok_args = vec![
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            format!("--profiles-dir={}", tmp_root.join("profiles").display()),
+            "--profile=us-qa".to_string(),
+            "--block-private-networks".to_string(),
+        ];
+        let cfg = parse_args_with_env(&ok_args, None).expect("valid profile args");
+        assert_eq!(cfg.default_profile.as_deref(), Some("us-qa"));
+        assert!(cfg.block_private_networks);
+
+        for bad_prof in ["../pwn", "default", "missing-profile"] {
+            let err = parse_args_with_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    format!("--profiles-dir={}", tmp_root.join("profiles").display()),
+                    format!("--profile={}", bad_prof),
+                ],
+                None,
+            )
+            .err();
+            assert_eq!(err, Some(2), "expected exit 2 for --profile={}", bad_prof);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

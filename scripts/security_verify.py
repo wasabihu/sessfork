@@ -13,9 +13,11 @@ from __future__ import annotations
 import argparse
 import http.client
 import http.server
+import io
 import json
 import os
 import platform
+import socket
 import stat
 import struct
 import subprocess
@@ -23,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -1199,6 +1202,413 @@ def verify_d10_file_upload_sandbox(
             srv.server_close()
 
 
+def verify_d11_proxy_and_leak_guard(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D11_proxy_and_leak_guard"
+    from sessfork import cli as sessfork_cli
+    from sessfork.chrome import BrowserProfileError
+    from sessfork.profiles import create_or_update_profile
+
+    proxy_hits: List[str] = []
+    direct_hits: List[str] = []
+    mock_country = ["US"]
+
+    class DirectOriginHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            direct_hits.append(self.path)
+            body = b"<!doctype html><html><body>DIRECT_ORIGIN_OK</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class MockProxyHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            proxy_hits.append(self.path)
+            if "/trace" in self.path:
+                body = f"fl=1\nip=203.0.113.10\nloc={mock_country[0]}\n".encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+            else:
+                body = b"<!doctype html><html><body>PROXY_ROUTED_OK</body></html>"
+                ctype = "text/html; charset=utf-8"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    direct_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DirectOriginHandler)
+    direct_port = direct_srv.server_address[1]
+    proxy_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockProxyHandler)
+    proxy_port = proxy_srv.server_address[1]
+    threading.Thread(target=direct_srv.serve_forever, daemon=True).start()
+    threading.Thread(target=proxy_srv.serve_forever, daemon=True).start()
+
+    # Reserve an unused dead port for negative control.
+    dead_sock = socket.socket()
+    dead_sock.bind(("127.0.0.1", 0))
+    dead_port = dead_sock.getsockname()[1]
+    dead_sock.close()
+
+    with tempfile.TemporaryDirectory(prefix="sf_sec_d11_") as tmp:
+        tmp_p = Path(tmp)
+        root_state = tmp_p / "state.json"
+        out_dir = tmp_p / "playwright-output"
+        profiles_dir = tmp_p / "profiles"
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # D11.1: Invalid proxy schemes rejected fail-closed + MCP blocks direct proxyServer parameters
+        bad_proxies = [
+            "ftp://127.0.0.1:21",
+            "file:///etc/passwd",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080\r\nX-Inject: 1",
+        ]
+        py_bad_rejected = 0
+        for bp in bad_proxies:
+            try:
+                create_or_update_profile("badp", profiles_dir=profiles_dir, proxy=bp)
+            except BrowserProfileError:
+                py_bad_rejected += 1
+
+        # Hand-craft an invalid proxy profile.json to prove Rust also rejects it fail-closed.
+        bad_rust_dir = profiles_dir / "rust-bad-proxy"
+        bad_rust_dir.mkdir(parents=True, exist_ok=True)
+        (bad_rust_dir / "profile.json").write_text(
+            json.dumps({"schemaVersion": 1, "name": "rust-bad-proxy", "proxy": "ftp://127.0.0.1:21"}),
+            encoding="utf-8",
+        )
+        rust_bad_proc = subprocess.run(
+            [
+                str(rust_mcp_bin),
+                f"--profiles-dir={profiles_dir}",
+                "--profile=rust-bad-proxy",
+                f"--moli={moli_bin}",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        rust_bad_rejected = rust_bad_proc.returncode == 2
+
+        sentinel_pw = "PROXY_PW_SENTINEL_D11_8842"
+        create_or_update_profile(
+            "dead-proxy",
+            profiles_dir=profiles_dir,
+            proxy=f"http://alice:{sentinel_pw}@127.0.0.1:{dead_port}",
+            require_proxy=True,
+        )
+        create_or_update_profile(
+            "us-qa",
+            profiles_dir=profiles_dir,
+            proxy=f"http://127.0.0.1:{proxy_port}",
+            require_proxy=True,
+            preflight_url="http://probe.invalid/trace",
+            expected_country="US",
+            timezone_id="America/New_York",
+            locale="en-US",
+            accept_language="en-US,en;q=0.9",
+        )
+        create_or_update_profile(
+            "wrong-country",
+            profiles_dir=profiles_dir,
+            proxy=f"http://127.0.0.1:{proxy_port}",
+            require_proxy=True,
+            preflight_url="http://probe.invalid/trace",
+            expected_country="JP",
+        )
+
+        # CLI show/list redaction check
+        cli_buf = io.StringIO()
+        with redirect_stdout(cli_buf):
+            rc_show = sessfork_cli.main(
+                ["profile", "show", "dead-proxy", "--state-file", str(root_state), "--json"]
+            )
+        cli_zero_echo = rc_show == 0 and sentinel_pw not in cli_buf.getvalue() and f"http://127.0.0.1:{dead_port}" in cli_buf.getvalue()
+
+        client = MCPStdioClient(
+            str(rust_mcp_bin),
+            [
+                f"--moli={moli_bin}",
+                f"--output-dir={out_dir}",
+                f"--profiles-dir={profiles_dir}",
+            ],
+            {},
+        )
+        try:
+            client.initialize()
+
+            # Direct proxyServer injection over MCP must be blocked fail-closed.
+            mcp_proxy_blocked = 0
+            for arg_obj in (
+                {"action": "new", "proxyServer": "http://attacker.invalid:8080"},
+                {"action": "new", "proxy": "socks5://attacker.invalid:1080"},
+                {"action": "new", "proxyBypassList": "localhost"},
+            ):
+                r_inj = client.call_tool("browser_tabs", arg_obj)
+                if r_inj.get("result", {}).get("isError") and "Direct proxy parameters are disabled" in _extract_mcp_text(r_inj):
+                    mcp_proxy_blocked += 1
+
+            runner.record(
+                domain,
+                "reject_invalid_proxy_schemes_and_mcp_proxy_exfiltration",
+                py_bad_rejected == len(bad_proxies) and rust_bad_rejected and mcp_proxy_blocked == 3,
+                f"py_bad={py_bad_rejected}/{len(bad_proxies)}, rust_bad={rust_bad_rejected}, mcp_direct_proxy_blocked={mcp_proxy_blocked}/3",
+            )
+
+            # D11.2: Dead proxy fail-closed + zero credential echo + preflight country mismatch fail-closed
+            r_dead = client.call_tool("browser_tabs", {"action": "new", "profile": "dead-proxy"})
+            dead_txt = _extract_mcp_text(r_dead)
+            dead_blocked = (
+                bool(r_dead.get("result", {}).get("isError"))
+                and "PROXY_UNREACHABLE" in dead_txt
+                and sentinel_pw not in dead_txt
+            )
+            r_mismatch = client.call_tool("browser_tabs", {"action": "new", "profile": "wrong-country"})
+            mismatch_txt = _extract_mcp_text(r_mismatch)
+            mismatch_blocked = (
+                bool(r_mismatch.get("result", {}).get("isError"))
+                and "PROXY_COUNTRY_MISMATCH" in mismatch_txt
+            )
+            runner.record(
+                domain,
+                "dead_proxy_fail_closed_and_zero_credential_echo",
+                cli_zero_echo and dead_blocked and mismatch_blocked,
+                f"cli_zero_echo={cli_zero_echo}, dead_blocked={dead_blocked}, country_mismatch_blocked={mismatch_blocked}",
+            )
+
+            # D11.3: Positive control — default context stays direct while us-qa routes via proxy & aligns tz/locale
+            client.call_tool("browser_navigate", {"url": f"http://127.0.0.1:{direct_port}/direct", "snapshot": False})
+            direct_body = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.body.innerText"})
+            )
+            r_new_us = client.call_tool("browser_tabs", {"action": "new", "profile": "us-qa"})
+            tabs_txt = _extract_mcp_text(r_new_us)
+            client.call_tool("browser_navigate", {"url": "http://probe.invalid/hello", "snapshot": False})
+            proxied_body = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.body.innerText"})
+            )
+            emul_res = _extract_mcp_text(
+                client.call_tool(
+                    "browser_evaluate",
+                    {"expression": "Intl.DateTimeFormat().resolvedOptions().timeZone + '|' + navigator.language"},
+                )
+            )
+            positive_ok = (
+                not r_new_us.get("result", {}).get("isError")
+                and "DIRECT_ORIGIN_OK" in direct_body
+                and "/direct" in direct_hits
+                and "PROXY_ROUTED_OK" in proxied_body
+                and any("/hello" in h for h in proxy_hits)
+                and "America/New_York|en-US" in emul_res
+                and "profile=us-qa" in tabs_txt
+                and f"proxy=http://127.0.0.1:{proxy_port}" in tabs_txt
+            )
+            runner.record(
+                domain,
+                "mock_proxy_positive_routing_and_emulation_alignment",
+                positive_ok,
+                f"direct_ok={'DIRECT_ORIGIN_OK' in direct_body}, proxy_ok={'PROXY_ROUTED_OK' in proxied_body}, emul={emul_res.strip()}",
+            )
+            client.call_tool("browser_close", {})
+        finally:
+            client.close()
+            direct_srv.shutdown()
+            proxy_srv.shutdown()
+            direct_srv.server_close()
+            proxy_srv.server_close()
+
+
+def verify_d12_profile_vault_foundation(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D12_profile_vault_foundation"
+    from sessfork import cli as sessfork_cli
+    from sessfork.chrome import BrowserProfileError
+    from sessfork.profiles import (
+        create_or_update_profile,
+        load_profile,
+        profile_config_path,
+        profile_state_path,
+        validate_profile_name,
+    )
+    from sessfork.state import save_storage_state_atomic
+
+    class CookieEchoHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            cookie_hdr = self.headers.get("Cookie", "")
+            body = f"<!doctype html><html><body>COOKIES:{cookie_hdr}</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CookieEchoHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    with tempfile.TemporaryDirectory(prefix="sf_sec_d12_") as tmp:
+        tmp_p = Path(tmp)
+        root_state = tmp_p / "state.json"
+        out_dir = tmp_p / "playwright-output"
+        profiles_dir = tmp_p / "profiles"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        outside_victim = tmp_p / "victim.json"
+        outside_victim.write_text('{"name":"symprof","secret":"DO_NOT_TOUCH"}', encoding="utf-8")
+
+        # 1. Slug rejections in Python & Rust CLI
+        bad_slugs = ["../pwn", "default", ".hidden", "UpperCase", "a/b"]
+        py_slug_blocked = 0
+        rust_slug_blocked = 0
+        for slug in bad_slugs:
+            try:
+                validate_profile_name(slug)
+            except BrowserProfileError:
+                py_slug_blocked += 1
+            proc = subprocess.run(
+                [str(rust_mcp_bin), f"--profiles-dir={profiles_dir}", f"--profile={slug}", f"--moli={moli_bin}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            if proc.returncode == 2:
+                rust_slug_blocked += 1
+
+        # 2. Symlink refusal in Python & Rust
+        sym_dir = profiles_dir / "symprof"
+        sym_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside_victim, sym_dir / "profile.json")
+        py_sym_blocked = False
+        try:
+            load_profile("symprof", profiles_dir)
+        except BrowserProfileError:
+            py_sym_blocked = True
+        rust_sym_proc = subprocess.run(
+            [str(rust_mcp_bin), f"--profiles-dir={profiles_dir}", "--profile=symprof", f"--moli={moli_bin}"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        rust_sym_blocked = rust_sym_proc.returncode == 2
+
+        # 3. Permissions + ephemeral refusal + cross-profile cookie isolation
+        create_or_update_profile("vault-a", profiles_dir=profiles_dir, domains=["127.0.0.1"])
+        create_or_update_profile("scratch", profiles_dir=profiles_dir, ephemeral=True)
+        perms_ok = (
+            stat.S_IMODE(os.lstat(profile_config_path("vault-a", profiles_dir)).st_mode) == 0o600
+            and stat.S_IMODE(os.lstat(profiles_dir / "vault-a").st_mode) == 0o700
+        )
+
+        eph_err = io.StringIO()
+        with redirect_stderr(eph_err):
+            eph_rc = sessfork_cli.main(
+                ["example.com", "--vault", "scratch", "--state-file", str(root_state), "--target", "none"]
+            )
+        ephemeral_blocked = eph_rc == 1 and not profile_state_path("scratch", profiles_dir).exists()
+
+        # Seed default state vs vault-a state with distinct sentinel cookies.
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "def_tok",
+                        "value": "DEFAULT_ONLY_COOKIE_D12",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": False,
+                        "secure": False,
+                        "sameSite": "Lax",
+                    }
+                ],
+                "origins": [],
+            },
+            state_path=root_state,
+        )
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "vault_tok",
+                        "value": "VAULT_A_ONLY_COOKIE_D12",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": False,
+                        "secure": False,
+                        "sameSite": "Lax",
+                    }
+                ],
+                "origins": [],
+            },
+            state_path=profile_state_path("vault-a", profiles_dir),
+            mirror_path=out_dir / ".sessfork-profile-vault-a.json",
+        )
+
+        client = MCPStdioClient(
+            str(rust_mcp_bin),
+            [
+                f"--moli={moli_bin}",
+                f"--storage-state={root_state}",
+                f"--output-dir={out_dir}",
+                f"--profiles-dir={profiles_dir}",
+            ],
+            {},
+        )
+        try:
+            client.initialize()
+            client.call_tool("browser_navigate", {"url": f"http://127.0.0.1:{port}/", "snapshot": False})
+            def_body = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.body.innerText"})
+            )
+            client.call_tool("browser_tabs", {"action": "new", "profile": "vault-a"})
+            client.call_tool("browser_navigate", {"url": f"http://127.0.0.1:{port}/", "snapshot": False})
+            vault_body = _extract_mcp_text(
+                client.call_tool("browser_evaluate", {"expression": "document.body.innerText"})
+            )
+            isolated_ok = (
+                "DEFAULT_ONLY_COOKIE_D12" in def_body
+                and "VAULT_A_ONLY_COOKIE_D12" not in def_body
+                and "VAULT_A_ONLY_COOKIE_D12" in vault_body
+                and "DEFAULT_ONLY_COOKIE_D12" not in vault_body
+            )
+            client.call_tool("browser_close", {})
+        finally:
+            client.close()
+            srv.shutdown()
+            srv.server_close()
+
+        runner.record(
+            domain,
+            "profile_slug_traversal_symlink_and_ephemeral_isolation",
+            py_slug_blocked == len(bad_slugs)
+            and rust_slug_blocked == len(bad_slugs)
+            and py_sym_blocked
+            and rust_sym_blocked
+            and perms_ok
+            and ephemeral_blocked
+            and isolated_ok,
+            f"slug_py={py_slug_blocked}/{len(bad_slugs)}, slug_rs={rust_slug_blocked}/{len(bad_slugs)}, "
+            f"sym_py={py_sym_blocked}, sym_rs={rust_sym_blocked}, perms={perms_ok}, eph={ephemeral_blocked}, iso={isolated_ok}",
+        )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -1221,6 +1631,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d8_python_public_suffix_guards(runner)
     verify_d9_frames_batch_and_trusted_click(runner, rust_mcp_bin, moli_bin)
     verify_d10_file_upload_sandbox(runner, rust_mcp_bin, moli_bin)
+    verify_d11_proxy_and_leak_guard(runner, rust_mcp_bin, moli_bin)
+    verify_d12_profile_vault_foundation(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

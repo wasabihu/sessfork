@@ -55,14 +55,15 @@ pub fn tools_manifest() -> Value {
         },
         {
             "name": "browser_tabs",
-            "description": "List, create (optionally in a named isolatedContext sandbox), select, or close tabs.",
+            "description": "List, create (optionally in a named isolatedContext sandbox or pre-registered local profile), select, or close tabs.",
             "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "new", "select", "close"] },
                     "index": { "type": "integer", "description": "0-based tab index for select/close" },
-                    "isolatedContext": { "type": "string", "description": "Named isolated cookie/storage context for action='new'" }
+                    "isolatedContext": { "type": "string", "description": "Named isolated cookie/storage context for action='new'" },
+                    "profile": { "type": "string", "description": "Pre-registered local sessfork profile name for action='new' (applies its configured proxy, timezone/locale, and isolated state; arbitrary proxyServer URLs are disallowed)" }
                 },
                 "required": ["action"]
             }
@@ -392,6 +393,15 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             browser.tool_snapshot(max_chars, compact, diff, scope_modal)
         }
         "browser_tabs" => {
+            if args.get("proxy").is_some()
+                || args.get("proxyServer").is_some()
+                || args.get("proxyBypassList").is_some()
+            {
+                return Err(
+                    "Direct proxy parameters are disabled in MCP tools to prevent proxy-exfiltration attacks; configure a local named profile via 'sessfork profile create' and pass 'profile'."
+                        .to_string(),
+                );
+            }
             let action = args
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -401,7 +411,8 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
             let iso = args.get("isolatedContext").and_then(|v| v.as_str());
-            browser.tool_tabs(action, index, iso)
+            let profile = args.get("profile").and_then(|v| v.as_str());
+            browser.tool_tabs(action, index, iso, profile)
         }
         "browser_set_storage_state" => {
             let filename = args
@@ -562,6 +573,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -663,6 +677,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -789,6 +806,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -884,6 +904,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -928,6 +951,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: Some(nested_out_file.clone()),
             output_dir: out_dir.clone(),
+            profiles_dir: out_dir.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: vec![root_dir.clone()],
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -1095,6 +1121,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: allowed_dir.clone(),
+            profiles_dir: allowed_dir.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -1135,6 +1164,9 @@ mod tests {
             cdp_url: None,
             initial_storage_state: None,
             output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
             enable_layout: false,
@@ -1152,5 +1184,88 @@ mod tests {
             &mut mgr,
         );
         assert!(mgr.next_idle_deadline().is_none());
+    }
+
+    #[test]
+    fn browser_tabs_blocks_direct_proxy_params_and_invalid_profile_slugs() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("/nonexistent/path/to/moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_block"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: None,
+        });
+
+        for (req_id, bad_arg) in [
+            (
+                10,
+                json!({"action": "new", "proxyServer": "http://evil.example:8080"}),
+            ),
+            (
+                11,
+                json!({"action": "new", "proxy": "socks5://evil.example:1080"}),
+            ),
+            (
+                12,
+                json!({"action": "new", "proxyBypassList": "localhost"}),
+            ),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": { "name": "browser_tabs", "arguments": bad_arg }
+                }),
+                &mut mgr,
+            )
+            .expect("error response");
+            assert_eq!(resp.pointer("/result/isError"), Some(&json!(true)));
+            let msg = resp
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                msg.contains("Direct proxy parameters are disabled"),
+                "unexpected msg: {}",
+                msg
+            );
+        }
+
+        // Invalid profile slugs must fail closed BEFORE spawning moli.
+        for bad_slug in ["../escape", "default", ".hidden", "Upper"] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 20,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_tabs",
+                        "arguments": { "action": "new", "profile": bad_slug }
+                    }
+                }),
+                &mut mgr,
+            )
+            .expect("error response");
+            assert_eq!(resp.pointer("/result/isError"), Some(&json!(true)));
+            let msg = resp
+                .pointer("/result/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            assert!(
+                msg.contains("Invalid profile name"),
+                "expected slug error for '{}', got: {}",
+                bad_slug,
+                msg
+            );
+        }
     }
 }

@@ -26,6 +26,17 @@ from sessfork.mcp_setup import (
     target_mcp_config_paths,
 )
 from sessfork.moli_bridge import run_managed_moli_mcp
+from sessfork.profiles import (
+    VALID_PROFILE_ENGINES,
+    create_or_update_profile,
+    default_profiles_dir,
+    delete_profile,
+    list_profiles,
+    load_profile,
+    profile_hot_reload_mirror_path,
+    profile_state_path,
+    redact_profile_record,
+)
 from sessfork.state import (
     DEFAULT_STATE_PATH,
     clear_state,
@@ -101,6 +112,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=DEFAULT_STATE_PATH,
         help=f"Playwright storageState output path (default: {DEFAULT_STATE_PATH})",
+    )
+    parser.add_argument(
+        "--vault",
+        default=None,
+        help=(
+            "Target named sessfork profile vault under ~/.sessfork/profiles/<name>/ "
+            "(create with `sessfork profile create <name>`; distinct from source Chrome -p/--profile)"
+        ),
     )
     parser.add_argument(
         "-t",
@@ -218,10 +237,267 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_profile_cli(profile_argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sessfork profile",
+        description="Manage named sessfork profile vaults (isolated state, proxy, timezone, locale, ephemeral).",
+    )
+    sub = parser.add_subparsers(dest="profile_action")
+
+    def _add_common(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "-s",
+            "--state-file",
+            type=Path,
+            default=DEFAULT_STATE_PATH,
+            help=f"Root state path used to locate profiles/ (default: {DEFAULT_STATE_PATH})",
+        )
+        p.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            help="Emit machine-readable redacted JSON (never includes proxy passwords or cookies)",
+        )
+
+    p_create = sub.add_parser("create", help="Create or update a named profile vault")
+    p_create.add_argument("name", help="Profile slug (lowercase letters, digits, '-' and '_')")
+    p_create.add_argument("--domains", nargs="*", default=[], help="Default domain allowlist (comma or space separated)")
+    p_create.add_argument("--proxy", default=None, help="Per-context proxy URL (http/https/socks5/socks5h/socks4/socks4a)")
+    p_create.add_argument("--proxy-bypass", default=None, help="Comma-separated proxy bypass hosts/CIDRs")
+    p_create.add_argument(
+        "--no-require-proxy",
+        action="store_true",
+        help="Disable fail-closed TCP reachability check before context creation",
+    )
+    p_create.add_argument("--preflight-url", default=None, help="Optional http(s):// preflight verification URL")
+    p_create.add_argument("--expected-country", default=None, help="Expected 2-letter ISO-3166 exit country (requires --preflight-url)")
+    p_create.add_argument("--timezone", default=None, help="IANA timezone override (e.g. America/New_York)")
+    p_create.add_argument("--locale", default=None, help="Browser locale override (e.g. en-US)")
+    p_create.add_argument("--accept-language", default=None, help="HTTP Accept-Language header override")
+    p_create.add_argument("--engine", choices=sorted(VALID_PROFILE_ENGINES), default=None, help="Preferred engine (moli or chrome)")
+    p_create.add_argument("--ephemeral", action="store_true", help="Memory-only profile (never persists state.json to disk)")
+    _add_common(p_create)
+
+    p_list = sub.add_parser("list", help="List named profile vaults (redacted)")
+    _add_common(p_list)
+
+    p_show = sub.add_parser("show", help="Show redacted metadata for a single profile vault")
+    p_show.add_argument("name", help="Profile slug")
+    _add_common(p_show)
+
+    p_delete = sub.add_parser("delete", help="Delete a named profile vault and its hot-reload mirror")
+    p_delete.add_argument("name", help="Profile slug")
+    _add_common(p_delete)
+
+    p_fork = sub.add_parser("fork", help="Fork browser cookies & LocalStorage into a named profile vault")
+    p_fork.add_argument("name", help="Target profile slug")
+    p_fork.add_argument("domains", nargs="*", help="Domains to fork (defaults to profile's configured domains)")
+    p_fork.add_argument("-b", "--browser", choices=sorted(BROWSER_KEYRING_MAP.keys()), default="chrome")
+    p_fork.add_argument("-p", "--profile", default=None, help="Source Chrome profile folder name")
+    p_fork.add_argument("--db-path", type=Path, default=None)
+    p_fork.add_argument("--leveldb-path", type=Path, default=None)
+    p_fork.add_argument("--no-cookies", action="store_true")
+    p_fork.add_argument("--no-local-storage", action="store_true")
+    p_fork.add_argument("--replace", action="store_true")
+    p_fork.add_argument("--cache-key", action="store_true")
+    p_fork.add_argument("--refresh-key", action="store_true")
+    _add_common(p_fork)
+
+    p_refresh = sub.add_parser("refresh", help="Re-fork saved domains for a named profile vault")
+    p_refresh.add_argument("name", help="Target profile slug")
+    p_refresh.add_argument("domains", nargs="*", help="Optional extra domains to include")
+    p_refresh.add_argument("-b", "--browser", choices=sorted(BROWSER_KEYRING_MAP.keys()), default="chrome")
+    p_refresh.add_argument("-p", "--profile", default=None, help="Source Chrome profile folder name")
+    p_refresh.add_argument("--db-path", type=Path, default=None)
+    p_refresh.add_argument("--leveldb-path", type=Path, default=None)
+    p_refresh.add_argument("--no-cookies", action="store_true")
+    p_refresh.add_argument("--no-local-storage", action="store_true")
+    p_refresh.add_argument("--cache-key", action="store_true")
+    p_refresh.add_argument("--refresh-key", action="store_true")
+    _add_common(p_refresh)
+
+    p_clear = sub.add_parser("clear", help="Clear cached cookies & origins for a named profile vault")
+    p_clear.add_argument("name", help="Target profile slug")
+    p_clear.add_argument("domains", nargs="*", help="Optional domains to clear (omit to clear all)")
+    _add_common(p_clear)
+
+    args = parser.parse_args(profile_argv)
+    if not args.profile_action:
+        parser.print_help()
+        return 0
+
+    as_json = bool(getattr(args, "as_json", False))
+    profiles_dir = default_profiles_dir(args.state_file.expanduser())
+
+    try:
+        if args.profile_action == "create":
+            saved_cfg, summary = create_or_update_profile(
+                args.name,
+                profiles_dir=profiles_dir,
+                domains=args.domains,
+                proxy=args.proxy,
+                proxy_bypass_list=args.proxy_bypass,
+                require_proxy=not args.no_require_proxy,
+                preflight_url=args.preflight_url,
+                expected_country=args.expected_country,
+                timezone_id=args.timezone,
+                locale=args.locale,
+                accept_language=args.accept_language,
+                engine=args.engine,
+                ephemeral=args.ephemeral,
+            )
+            payload = {"ok": True, "action": "profile_create", "config_file": str(saved_cfg), "profile": summary}
+            details = []
+            if summary["proxy_redacted"]:
+                details.append(f"proxy={summary['proxy_redacted']}")
+            if summary["timezone"]:
+                details.append(f"tz={summary['timezone']}")
+            if summary["locale"]:
+                details.append(f"locale={summary['locale']}")
+            if summary["ephemeral"]:
+                details.append("ephemeral")
+            suffix = f" ({', '.join(details)})" if details else ""
+            _emit(payload, as_json, f"Saved profile '{summary['name']}' -> {saved_cfg}{suffix}")
+            return 0
+
+        if args.profile_action == "list":
+            items = list_profiles(profiles_dir)
+            payload = {"ok": True, "action": "profile_list", "profiles_dir": str(profiles_dir), "profiles": items}
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            elif not items:
+                print(f"No named profiles found in {profiles_dir} (run `sessfork profile create <name>`).")
+            else:
+                print(f"Named profiles ({len(items)}) in {profiles_dir}:")
+                for it in items:
+                    tags = []
+                    if it["proxy_redacted"]:
+                        tags.append(f"proxy={it['proxy_redacted']}")
+                    if it["timezone"]:
+                        tags.append(f"tz={it['timezone']}")
+                    if it["locale"]:
+                        tags.append(f"locale={it['locale']}")
+                    if it["ephemeral"]:
+                        tags.append("ephemeral")
+                    else:
+                        tags.append(f"{it['cookie_count']} cookies, {it['origin_count']} origins")
+                    print(f"  - {it['name']}: {', '.join(tags)}")
+            return 0
+
+        if args.profile_action == "show":
+            cfg = load_profile(args.name, profiles_dir)
+            summary = redact_profile_record(cfg, profiles_dir)
+            payload = {"ok": True, "action": "profile_show", "profile": summary}
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(f"Profile: {summary['name']}")
+                if summary["domains"]:
+                    print(f"  Domains: {', '.join(summary['domains'])}")
+                if summary["proxy_redacted"]:
+                    auth_tag = " (auth configured, redacted)" if summary["has_proxy_auth"] else ""
+                    print(f"  Proxy: {summary['proxy_redacted']}{auth_tag} (require_proxy={summary['require_proxy']})")
+                if summary["timezone"]:
+                    print(f"  Timezone: {summary['timezone']}")
+                if summary["locale"]:
+                    print(f"  Locale: {summary['locale']}")
+                print(f"  Ephemeral: {summary['ephemeral']}")
+                if not summary["ephemeral"]:
+                    print(f"  State: {summary['cookie_count']} cookies, {summary['origin_count']} origins ({summary['state_file']})")
+            return 0
+
+        if args.profile_action == "delete":
+            existed = delete_profile(args.name, profiles_dir)
+            if not existed:
+                raise BrowserProfileError(f"Profile '{args.name}' not found")
+            payload = {"ok": True, "action": "profile_delete", "name": args.name}
+            _emit(payload, as_json, f"Deleted profile '{args.name}'.")
+            return 0
+
+        if args.profile_action in ("fork", "refresh", "clear"):
+            forwarded: List[str] = [
+                "--vault",
+                args.name,
+                "--state-file",
+                str(args.state_file),
+                "--target",
+                "none",
+            ]
+            if as_json:
+                forwarded.append("--json")
+            if args.profile_action == "clear":
+                forwarded.append("--clear")
+                forwarded.extend(args.domains)
+                return main(forwarded)
+
+            forwarded.extend(["--browser", args.browser])
+            if args.profile is not None:
+                forwarded.extend(["--profile", args.profile])
+            if args.db_path is not None:
+                forwarded.extend(["--db-path", str(args.db_path)])
+            if args.leveldb_path is not None:
+                forwarded.extend(["--leveldb-path", str(args.leveldb_path)])
+            if args.no_cookies:
+                forwarded.append("--no-cookies")
+            if args.no_local_storage:
+                forwarded.append("--no-local-storage")
+            if args.cache_key:
+                forwarded.append("--cache-key")
+            if args.refresh_key:
+                forwarded.append("--refresh-key")
+            if args.profile_action == "refresh":
+                forwarded.append("--refresh")
+                forwarded.extend(args.domains)
+            else:
+                if args.replace:
+                    forwarded.append("--replace")
+                target_domains = list(args.domains)
+                if not target_domains:
+                    cfg = load_profile(args.name, profiles_dir)
+                    target_domains = list(cfg.get("domains") or [])
+                if not target_domains:
+                    raise BrowserProfileError(
+                        f"No domains specified and profile '{args.name}' has no default domains configured"
+                    )
+                forwarded.extend(target_domains)
+            return main(forwarded)
+    except (CryptoError, BrowserProfileError, LevelDBFormatError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "profile":
+        return _run_profile_cli(raw_argv[1:])
+
     parser = build_parser()
-    args = parser.parse_args(argv)
-    state_path: Path = args.state_file.expanduser()
+    args = parser.parse_args(raw_argv)
+    root_state_path: Path = args.state_file.expanduser()
+    state_path: Path = root_state_path
+    mirror_path: Optional[Path] = None
+    vault_name: Optional[str] = None
+    vault_cfg: Optional[dict] = None
+    vault_profiles_dir: Optional[Path] = None
+
+    if args.vault is not None:
+        try:
+            vault_profiles_dir = default_profiles_dir(root_state_path)
+            vault_cfg = load_profile(args.vault, vault_profiles_dir)
+            vault_name = str(vault_cfg["name"])
+            state_path = profile_state_path(vault_name, vault_profiles_dir)
+            mirror_path = profile_hot_reload_mirror_path(vault_name, vault_profiles_dir)
+        except (BrowserProfileError, OSError) as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"sessfork error: {exc}", file=sys.stderr)
+            return 1
 
     if args.mcp_bridge == "moli":
         try:
@@ -247,9 +523,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.clear:
         try:
+            if vault_cfg is not None and vault_cfg.get("ephemeral"):
+                raise BrowserProfileError(
+                    f"Profile '{vault_name}' is ephemeral and does not store persistent state on disk"
+                )
             rem_c, left_c, rem_o, left_o = clear_state(
                 args.domains if args.domains else None,
                 state_path=state_path,
+                mirror_path=mirror_path,
             )
             payload = {
                 "action": "clear",
@@ -259,6 +540,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "remaining_origins": left_o,
                 "state_file": str(state_path),
             }
+            if vault_name is not None:
+                payload["vault"] = vault_name
             msg = (
                 f"Cleared {rem_c} cookie(s) and {rem_o} LocalStorage origin(s); "
                 f"{left_c} cookie(s) and {left_o} origin(s) remaining in {state_path}"
@@ -292,6 +575,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.status:
         try:
             info = summarize_state(state_path)
+            if mirror_path is not None:
+                info["hot_reload_path"] = str(mirror_path)
+            if vault_cfg is not None:
+                info["vault"] = redact_profile_record(vault_cfg, vault_profiles_dir)
             config_paths = target_mcp_config_paths(args.target)
             wired = [str(p) for p in config_paths if p.is_file()]
             info["wired_mcp_configs"] = wired
@@ -369,6 +656,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             did_work = True
 
         if has_fork_request:
+            if vault_cfg is not None and vault_cfg.get("ephemeral"):
+                raise BrowserProfileError(
+                    f"Profile '{vault_name}' is ephemeral and cannot persist forked state on disk"
+                )
             cookies, origins, profile_label = extract_browser_session(
                 domains=domains,
                 browser=args.browser,
@@ -387,8 +678,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 refreshed_domains=domains,
                 state_path=state_path,
                 replace_all=args.replace,
+                mirror_path=mirror_path,
             )
-            if args.target != "none":
+            if args.target != "none" and vault_name is None:
                 more_mcp = ensure_mcp_configured(
                     [args.target],
                     state_path=saved_path,
@@ -429,11 +721,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "forked_local_storage_keys": up_ls_keys,
             "total_cached_origins": tot_origins,
             "state_file": str(saved_path),
-            "hot_reload_state_file": str(hot_reload_state_path(saved_path)),
+            "hot_reload_state_file": str(mirror_path or hot_reload_state_path(saved_path)),
             "mcp_server": MCP_SERVER_NAME,
             "updated_mcp_configs": [str(p) for p in updated_mcp],
             "installed_skills": [str(p) for p in installed_skills],
         }
+        if vault_name is not None:
+            result["vault"] = vault_name
         if shell_info is not None:
             result["playwright_headless_shell"] = shell_info["playwright_headless_shell"]
             result["cdp_mcp_configs"] = shell_info["cdp_mcp_configs"]

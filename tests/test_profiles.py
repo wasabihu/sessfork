@@ -1,0 +1,243 @@
+"""Unit tests for named Profile Vaults (`profiles.py`) and CLI `profile` / `--vault` flows."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from sessfork import cli
+from sessfork.chrome import BrowserProfileError
+from sessfork.profiles import (
+    create_or_update_profile,
+    delete_profile,
+    list_profiles,
+    load_profile,
+    profile_config_path,
+    profile_hot_reload_mirror_path,
+    profile_state_path,
+    redact_proxy_url,
+    validate_country_code,
+    validate_preflight_url,
+    validate_profile_name,
+    validate_proxy_url,
+)
+from sessfork.state import upsert_session_state
+
+
+class ProfileVaultTests(unittest.TestCase):
+    def test_slug_validation_fail_closed(self) -> None:
+        for good in ("a", "us-qa", "work_01", "team-eu-2"):
+            self.assertEqual(validate_profile_name(good), good)
+        for bad in (
+            "",
+            "default",
+            "../pwn",
+            "..\\pwn",
+            ".hidden",
+            "-lead",
+            "_lead",
+            "UpperCase",
+            "with space",
+            "a/b",
+            "a.b",
+            "a" * 49,
+        ):
+            with self.assertRaises(BrowserProfileError, msg=f"slug should fail: {bad!r}"):
+                validate_profile_name(bad)
+
+    def test_proxy_validation_and_zero_credential_redaction(self) -> None:
+        self.assertEqual(
+            redact_proxy_url("socks5h://alice:SUPER_SECRET_PW@127.0.0.1:1080"),
+            "socks5h://127.0.0.1:1080",
+        )
+        self.assertEqual(redact_proxy_url("http://[::1]:7890"), "http://[::1]:7890")
+        self.assertEqual(validate_country_code("us"), "US")
+        self.assertEqual(validate_preflight_url("https://example.com/trace"), "https://example.com/trace")
+
+        for bad_proxy in (
+            "",
+            "127.0.0.1:7890",
+            "ftp://127.0.0.1:21",
+            "file:///etc/passwd",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:8080\r\nX: 1",
+            "http://user:TOP_SECRET_ERR@127.0.0.1:0",
+        ):
+            with self.assertRaises(BrowserProfileError) as ctx:
+                validate_proxy_url(bad_proxy)
+            self.assertNotIn("TOP_SECRET_ERR", str(ctx.exception))
+
+        with self.assertRaises(BrowserProfileError):
+            validate_preflight_url("https://user:pass@example.com/trace")
+        with self.assertRaises(BrowserProfileError):
+            validate_country_code("USA")
+
+    def test_profile_crud_permissions_and_cli_redaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_prof_") as tmp:
+            root_state = Path(tmp) / "state.json"
+            profiles_dir = Path(tmp) / "profiles"
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "create",
+                        "us-qa",
+                        "--domains",
+                        "example.com,app.example.com",
+                        "--proxy",
+                        "socks5h://u1:CLI_PROXY_SECRET_42@127.0.0.1:1080",
+                        "--timezone",
+                        "America/New_York",
+                        "--locale",
+                        "en-US",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            raw_stdout = out.getvalue()
+            self.assertNotIn("CLI_PROXY_SECRET_42", raw_stdout)
+            created = json.loads(raw_stdout)
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["profile"]["proxy_redacted"], "socks5h://127.0.0.1:1080")
+            self.assertTrue(created["profile"]["has_proxy_auth"])
+
+            cfg_path = profile_config_path("us-qa", profiles_dir)
+            self.assertEqual(stat.S_IMODE(os.lstat(profiles_dir).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(cfg_path.parent).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(cfg_path).st_mode), 0o600)
+
+            # Seed state into named vault and verify show/list/status never leak secrets.
+            st_path = profile_state_path("us-qa", profiles_dir)
+            mirror_path = profile_hot_reload_mirror_path("us-qa", profiles_dir)
+            upsert_session_state(
+                new_cookies=[
+                    {
+                        "name": "sid",
+                        "value": "COOKIE_SECRET_99",
+                        "domain": ".example.com",
+                        "path": "/",
+                        "expires": -1,
+                        "httpOnly": True,
+                        "secure": True,
+                        "sameSite": "Lax",
+                    }
+                ],
+                new_origins=[],
+                refreshed_domains=["example.com"],
+                state_path=st_path,
+                mirror_path=mirror_path,
+            )
+            self.assertTrue(mirror_path.is_file())
+            self.assertEqual(stat.S_IMODE(os.lstat(st_path).st_mode), 0o600)
+
+            for sub_argv in (
+                ["profile", "list", "--state-file", str(root_state), "--json"],
+                ["profile", "show", "us-qa", "--state-file", str(root_state), "--json"],
+                ["--vault", "us-qa", "--status", "--state-file", str(root_state), "--json"],
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(sub_argv)
+                self.assertEqual(rc, 0)
+                text = buf.getvalue()
+                self.assertNotIn("CLI_PROXY_SECRET_42", text)
+                self.assertNotIn("COOKIE_SECRET_99", text)
+
+            # Fork via `sessfork profile fork` using mocked extraction verifies `--vault` wiring.
+            fake_cookies = [
+                {
+                    "name": "auth",
+                    "value": "FORKED_SECRET_77",
+                    "domain": ".example.com",
+                    "path": "/",
+                    "expires": -1,
+                    "httpOnly": True,
+                    "secure": True,
+                    "sameSite": "Lax",
+                }
+            ]
+            with mock.patch("sessfork.cli.extract_browser_session", return_value=(fake_cookies, [], "Default")):
+                fork_out = io.StringIO()
+                with redirect_stdout(fork_out):
+                    rc = cli.main(
+                        [
+                            "profile",
+                            "fork",
+                            "us-qa",
+                            "--state-file",
+                            str(root_state),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                fork_json = json.loads(fork_out.getvalue())
+                self.assertEqual(fork_json["vault"], "us-qa")
+                self.assertEqual(fork_json["forked_cookies"], 1)
+                self.assertNotIn("FORKED_SECRET_77", fork_out.getvalue())
+
+            # Delete cleans up both profile dir and hot-reload mirror.
+            self.assertTrue(delete_profile("us-qa", profiles_dir))
+            self.assertFalse(cfg_path.parent.exists())
+            self.assertFalse(mirror_path.exists())
+            self.assertEqual(list_profiles(profiles_dir), [])
+
+    def test_ephemeral_profile_refuses_disk_persistence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_eph_") as tmp:
+            root_state = Path(tmp) / "state.json"
+            profiles_dir = Path(tmp) / "profiles"
+            create_or_update_profile("scratch", profiles_dir=profiles_dir, ephemeral=True)
+
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = cli.main(
+                    [
+                        "example.com",
+                        "--vault",
+                        "scratch",
+                        "--state-file",
+                        str(root_state),
+                        "--target",
+                        "none",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("ephemeral", err.getvalue().lower())
+            self.assertFalse(profile_state_path("scratch", profiles_dir).exists())
+
+    def test_symlink_refusal_for_profile_config_and_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_sym_") as tmp:
+            tmp_p = Path(tmp)
+            profiles_dir = tmp_p / "profiles"
+            outside = tmp_p / "outside.json"
+            outside.write_text('{"name":"evil"}', encoding="utf-8")
+
+            p1 = profiles_dir / "evil"
+            p1.mkdir(parents=True, exist_ok=True)
+            os.symlink(outside, p1 / "profile.json")
+            with self.assertRaises(BrowserProfileError):
+                load_profile("evil", profiles_dir)
+
+            p2 = profiles_dir / "badstate"
+            p2.mkdir(parents=True, exist_ok=True)
+            (p2 / "profile.json").write_text('{"name":"badstate"}', encoding="utf-8")
+            os.symlink(outside, p2 / "state.json")
+            with self.assertRaises(BrowserProfileError):
+                profile_state_path("badstate", profiles_dir)
+
+
+if __name__ == "__main__":
+    unittest.main()
