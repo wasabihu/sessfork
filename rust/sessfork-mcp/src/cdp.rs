@@ -2,7 +2,7 @@ use crate::downloads::MAX_TRACKED_DOWNLOADS;
 use crate::markdown::truncate_chars;
 use crate::network::{
     extract_safe_response_headers, headers_contain_auth, redact_text, redact_url, sanitize_inline,
-    NetworkEntry, MAX_NETWORK_ENTRIES_PER_SESSION,
+    sanitize_inline_cow, NetworkEntry, MAX_NETWORK_ENTRIES_PER_SESSION,
 };
 use crate::webmcp::WebMcpTool;
 #[cfg(windows)]
@@ -87,11 +87,29 @@ pub enum WebMcpResponseWait {
     Closed,
 }
 
+const MAX_PENDING_AUTH_IDS: usize = 64;
+
 #[derive(Default)]
 struct NetworkSessionState {
     next_seq: u64,
     entries: HashMap<Arc<str>, NetworkEntry>,
     order: VecDeque<Arc<str>>,
+    pending_auth_ids: VecDeque<Arc<str>>,
+}
+
+impl NetworkSessionState {
+    fn take_pending_auth(&mut self, request_id: &str) -> bool {
+        if let Some(pos) = self
+            .pending_auth_ids
+            .iter()
+            .position(|id| id.as_ref() == request_id)
+        {
+            self.pending_auth_ids.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct NetworkResponseUpdate<'a> {
@@ -702,14 +720,15 @@ impl SharedState {
         } else {
             sanitize_inline(resource_type, 32)
         };
-        let req_key: Arc<str> = Arc::from(sanitize_inline(request_id, 128));
+        let clean_id = sanitize_inline_cow(request_id, 128);
         if let Ok(mut map) = self.network_logs.lock() {
             let st = if let Some(existing) = map.get_mut(session_id) {
                 existing
             } else {
                 map.entry(session_id.to_string()).or_default()
             };
-            if let Some(entry) = st.entries.get_mut(&req_key) {
+            let early_auth = st.take_pending_auth(clean_id.as_ref());
+            if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !method.is_empty() {
                     entry.method = clean_method;
                 }
@@ -719,7 +738,7 @@ impl SharedState {
                 if !resource_type.is_empty() {
                     entry.resource_type = clean_type;
                 }
-                entry.request_had_auth |= had_auth;
+                entry.request_had_auth |= had_auth || early_auth;
             } else {
                 while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
                     if let Some(old) = st.order.pop_front() {
@@ -728,6 +747,7 @@ impl SharedState {
                 }
                 st.next_seq = st.next_seq.saturating_add(1);
                 let seq = st.next_seq;
+                let req_key: Arc<str> = Arc::from(clean_id.as_ref());
                 st.order.push_back(Arc::clone(&req_key));
                 st.entries.insert(
                     Arc::clone(&req_key),
@@ -742,7 +762,7 @@ impl SharedState {
                         failed: false,
                         error_text: None,
                         encoded_data_length: None,
-                        request_had_auth: had_auth,
+                        request_had_auth: had_auth || early_auth,
                         safe_response_headers: Vec::new(),
                     },
                 );
@@ -754,12 +774,24 @@ impl SharedState {
         if session_id.is_empty() || request_id.is_empty() {
             return;
         }
-        let clean_id = sanitize_inline(request_id, 128);
+        let clean_id = sanitize_inline_cow(request_id, 128);
         if let Ok(mut map) = self.network_logs.lock() {
-            if let Some(st) = map.get_mut(session_id) {
-                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
-                    entry.request_had_auth = true;
+            let st = if let Some(existing) = map.get_mut(session_id) {
+                existing
+            } else {
+                map.entry(session_id.to_string()).or_default()
+            };
+            if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
+                entry.request_had_auth = true;
+            } else if !st
+                .pending_auth_ids
+                .iter()
+                .any(|id| id.as_ref() == clean_id.as_ref())
+            {
+                while st.pending_auth_ids.len() >= MAX_PENDING_AUTH_IDS {
+                    st.pending_auth_ids.pop_front();
                 }
+                st.pending_auth_ids.push_back(Arc::from(clean_id.as_ref()));
             }
         }
     }
@@ -771,14 +803,15 @@ impl SharedState {
         let redacted_url = redact_url(update.raw_url);
         let clean_type = sanitize_inline(update.resource_type, 32);
         let clean_mime = sanitize_inline(update.mime_type, 128);
-        let req_key: Arc<str> = Arc::from(sanitize_inline(update.request_id, 128));
+        let clean_id = sanitize_inline_cow(update.request_id, 128);
         if let Ok(mut map) = self.network_logs.lock() {
             let st = if let Some(existing) = map.get_mut(session_id) {
                 existing
             } else {
                 map.entry(session_id.to_string()).or_default()
             };
-            if let Some(entry) = st.entries.get_mut(&req_key) {
+            let early_auth = st.take_pending_auth(clean_id.as_ref());
+            if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !redacted_url.is_empty() {
                     entry.url = redacted_url;
                 }
@@ -794,6 +827,7 @@ impl SharedState {
                 if !update.safe_headers.is_empty() {
                     entry.safe_response_headers = update.safe_headers;
                 }
+                entry.request_had_auth |= early_auth;
             } else {
                 while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
                     if let Some(old) = st.order.pop_front() {
@@ -802,6 +836,7 @@ impl SharedState {
                 }
                 st.next_seq = st.next_seq.saturating_add(1);
                 let seq = st.next_seq;
+                let req_key: Arc<str> = Arc::from(clean_id.as_ref());
                 st.order.push_back(Arc::clone(&req_key));
                 st.entries.insert(
                     Arc::clone(&req_key),
@@ -820,7 +855,7 @@ impl SharedState {
                         failed: false,
                         error_text: None,
                         encoded_data_length: None,
-                        request_had_auth: false,
+                        request_had_auth: early_auth,
                         safe_response_headers: update.safe_headers,
                     },
                 );
@@ -837,10 +872,10 @@ impl SharedState {
         if session_id.is_empty() || request_id.is_empty() {
             return;
         }
-        let clean_id = sanitize_inline(request_id, 128);
+        let clean_id = sanitize_inline_cow(request_id, 128);
         if let Ok(mut map) = self.network_logs.lock() {
             if let Some(st) = map.get_mut(session_id) {
-                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
+                if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                     if encoded_data_length.is_some() {
                         entry.encoded_data_length = encoded_data_length;
                     }
@@ -853,11 +888,11 @@ impl SharedState {
         if session_id.is_empty() || request_id.is_empty() {
             return;
         }
-        let clean_id = sanitize_inline(request_id, 128);
+        let clean_id = sanitize_inline_cow(request_id, 128);
         let clean_err = redact_text(raw_error, 256);
         if let Ok(mut map) = self.network_logs.lock() {
             if let Some(st) = map.get_mut(session_id) {
-                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
+                if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                     entry.failed = true;
                     if !clean_err.is_empty() {
                         entry.error_text = Some(clean_err);
@@ -888,6 +923,7 @@ impl SharedState {
             let count = st.entries.len();
             st.entries.clear();
             st.order.clear();
+            st.pending_auth_ids.clear();
             count
         } else {
             0
@@ -2456,6 +2492,34 @@ mod tests {
             ringed.first().map(|e| e.request_id.as_ref()),
             Some("ring-25")
         );
+
+        // Out-of-order ExtraInfo arriving BEFORE requestWillBeSent on a brand-new session
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSentExtraInfo",
+                "sessionId": "NET_EARLY_AUTH",
+                "params": {
+                    "requestId": "early-1",
+                    "headers": { "Cookie": "sid=never_echo" }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET_EARLY_AUTH",
+                "params": {
+                    "requestId": "early-1",
+                    "type": "XHR",
+                    "request": { "method": "GET", "url": "https://api.example.com/me", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        let early = shared.get_network_entries("NET_EARLY_AUTH");
+        assert_eq!(early.len(), 1);
+        assert!(early[0].request_had_auth);
     }
 
     #[test]

@@ -336,7 +336,7 @@ pub fn tools_manifest() -> Value {
                     "requestId": { "type": "string", "description": "Optional request handle (e.g. 'r1') from list output to inspect its JSON structural shape and login-wall/WAF diagnosis without echoing raw values" },
                     "maxEntries": { "type": "integer", "description": "Max list entries to return (1..200, default: 40)" },
                     "maxShapeBytes": { "type": "integer", "description": "Byte budget for JSON shape output when requestId is set (256..8192, default: 2048)" },
-                    "clear": { "type": "boolean", "description": "Clear the current tab's captured network buffer (default: false)" }
+                    "clear": { "type": "boolean", "description": "Clear the current tab's in-memory network observation buffer after returning (does not modify page or site state; default: false)" }
                 }
             }
         }),

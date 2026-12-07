@@ -1326,10 +1326,16 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertTrue(is_err, bad_req)
                 self.assertIn("not found", bad_req)
 
-                # 3. Clear buffer works cleanly
-                is_err, cleared = client.call_tool("browser_network", {"clear": True})
-                self.assertFalse(is_err, cleared)
-                self.assertIn("Cleared ", cleared)
+                # 3. Zero-match filter + clear=True still clears buffer cleanly
+                is_err, empty_clear = client.call_tool(
+                    "browser_network",
+                    {"filter": "NONEXISTENT_FILTER_XYZ", "clear": True},
+                )
+                self.assertFalse(is_err, empty_clear)
+                self.assertIn("no matching requests", empty_clear)
+                is_err, after_empty_clear = client.call_tool("browser_network", {})
+                self.assertFalse(is_err, after_empty_clear)
+                self.assertIn("(no network requests captured for current tab)", after_empty_clear)
 
                 # 4. browser_batch emits WRITE_STATE_UNKNOWN guard when failure happens after a mutating step
                 is_err, batch_err = client.call_tool(

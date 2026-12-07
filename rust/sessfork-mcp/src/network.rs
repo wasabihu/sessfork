@@ -1,4 +1,5 @@
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub const MAX_NETWORK_ENTRIES_PER_SESSION: usize = 200;
@@ -108,6 +109,22 @@ pub fn sanitize_inline(raw: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+/// Zero-allocation variant of `sanitize_inline` for already-clean short identifiers on hot paths.
+pub fn sanitize_inline_cow(raw: &str, max_chars: usize) -> Cow<'_, str> {
+    if max_chars == 0 {
+        return Cow::Borrowed("");
+    }
+    let is_clean = raw
+        .chars()
+        .enumerate()
+        .all(|(idx, ch)| idx < max_chars && !matches!(ch, '\r' | '\n' | '\t') && !ch.is_control());
+    if is_clean {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(sanitize_inline(raw, max_chars))
+    }
 }
 
 /// Parse short request handle like `"r12"` or `"R12"` into its numeric sequence id without allocating.
@@ -232,6 +249,8 @@ fn is_sensitive_query_key(key: &str) -> bool {
         }
     }
     const SUBSTR_KEYS: &[&[u8]] = &[
+        b"code_verifier",
+        b"verifier",
         b"token",
         b"secret",
         b"password",
@@ -406,35 +425,28 @@ fn redact_url_inner(raw: &str, depth: usize) -> String {
             }
             first = false;
             if let Some((k, v)) = seg.split_once('=') {
+                let has_encoded_url = contains_ascii_ignore_case(v, b"%3f")
+                    || contains_ascii_ignore_case(v, b"%3d")
+                    || contains_ascii_ignore_case(v, b"%23");
+                let has_raw_nested = v.contains("://")
+                    || (v.starts_with('/') && v.contains('?'))
+                    || (is_redirect_query_key(k) && v.contains('?'));
                 if is_sensitive_query_key(k) || looks_like_secret_value(v) {
                     out.push_str(k);
                     out.push_str("=[REDACTED]");
-                } else if depth < 2
-                    && (v.contains("://")
-                        || (v.starts_with('/') && v.contains('?'))
-                        || (is_redirect_query_key(k)
-                            && (v.contains('?')
-                                || contains_ascii_ignore_case(v, b"%3f")
-                                || contains_ascii_ignore_case(v, b"%3d")
-                                || contains_ascii_ignore_case(v, b"%23"))))
-                {
-                    out.push_str(k);
-                    out.push('=');
-                    if contains_ascii_ignore_case(v, b"%3f")
-                        || contains_ascii_ignore_case(v, b"%3d")
-                        || contains_ascii_ignore_case(v, b"%23")
-                    {
-                        // Percent-encoded nested URLs/queries are redacted fail-closed so hidden
-                        // `%3Faccess_token%3D...` or `%23token%3D...` never leaks through.
-                        out.push_str("[REDACTED_URL]");
-                    } else {
-                        out.push_str(&redact_url_inner(v, depth + 1));
-                    }
-                } else if contains_ascii_ignore_case(v, b"%3f")
-                    || contains_ascii_ignore_case(v, b"%3d")
-                {
+                } else if has_encoded_url {
+                    // Percent-encoded nested URLs/queries are redacted fail-closed so hidden
+                    // `%3Faccess_token%3D...` or `%23token%3D...` never leaks through.
                     out.push_str(k);
                     out.push_str("=[REDACTED_URL]");
+                } else if has_raw_nested {
+                    out.push_str(k);
+                    out.push('=');
+                    if depth < 2 {
+                        out.push_str(&redact_url_inner(v, depth + 1));
+                    } else {
+                        out.push_str("[REDACTED_URL]");
+                    }
                 } else {
                     let char_len = v.chars().count();
                     if char_len > MAX_URL_QUERY_VALUE_CHARS {
@@ -482,8 +494,49 @@ fn is_token_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'&')
 }
 
-/// Redact Bearer/Basic tokens (including multi-space & quoted forms), JWTs, known API secret
-/// prefixes, and inline `key=value` sensitive pairs in arbitrary diagnostic strings.
+/// Consume a possibly quoted (or `\"` / `\'` escaped-quoted) secret token value and return the
+/// index immediately following the token and its closing quote.
+fn consume_redacted_token(bytes: &[u8], mut j: usize) -> usize {
+    let (quote, escaped_quote) = if bytes.get(j..j + 2) == Some(b"\\\"") {
+        j += 2;
+        (Some(b'"'), true)
+    } else if bytes.get(j..j + 2) == Some(b"\\'") {
+        j += 2;
+        (Some(b'\''), true)
+    } else if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+        let q = bytes[j];
+        j += 1;
+        (Some(q), false)
+    } else {
+        (None, false)
+    };
+
+    while j < bytes.len() {
+        if escaped_quote {
+            if let Some(q) = quote {
+                if bytes.get(j) == Some(&b'\\') && bytes.get(j + 1) == Some(&q) {
+                    j += 2;
+                    break;
+                }
+            }
+        }
+        if is_token_delim(bytes[j]) {
+            if !escaped_quote {
+                if let Some(q) = quote {
+                    if bytes[j] == q {
+                        j += 1;
+                    }
+                }
+            }
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+/// Redact Bearer/Basic tokens (including multi-space, quoted, & escaped-quote forms), JWTs, known
+/// API secret prefixes, and inline `key=value` sensitive pairs in arbitrary diagnostic strings.
 /// Uses zero-alloc byte prefix matching so multi-byte UTF-8 inputs stay strictly O(N).
 pub fn redact_text(input: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_chars.saturating_add(32)));
@@ -492,7 +545,7 @@ pub fn redact_text(input: &str, max_chars: usize) -> String {
     while i < bytes.len() {
         let rest = &input[i..];
 
-        // 1. Bearer / Basic auth headers (handles multiple spaces/tabs and optional quotes)
+        // 1. Bearer / Basic auth headers (handles multiple spaces/tabs and quoted/escaped-quote tokens)
         let auth_scheme = if bytes.get(i..i + 7).is_some_and(|p| {
             p.eq_ignore_ascii_case(b"bearer ") || p.eq_ignore_ascii_case(b"bearer\t")
         }) {
@@ -510,21 +563,7 @@ pub fn redact_text(input: &str, max_chars: usize) -> String {
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
-            let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
-                let q = bytes[i];
-                i += 1;
-                Some(q)
-            } else {
-                None
-            };
-            while i < bytes.len() && !is_token_delim(bytes[i]) {
-                i += 1;
-            }
-            if let Some(q) = quote {
-                if i < bytes.len() && bytes[i] == q {
-                    i += 1;
-                }
-            }
+            i = consume_redacted_token(bytes, i);
             continue;
         }
 
@@ -558,6 +597,7 @@ pub fn redact_text(input: &str, max_chars: usize) -> String {
             i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
         if !prev_is_ident && bytes[i].is_ascii_alphabetic() {
             const INLINE_KEYS: &[&[u8]] = &[
+                b"code_verifier",
                 b"access_token",
                 b"refresh_token",
                 b"api_key",
@@ -587,21 +627,7 @@ pub fn redact_text(input: &str, max_chars: usize) -> String {
                     out.push(bytes[j] as char);
                     j += 1;
                 }
-                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
-                    let q = bytes[j];
-                    j += 1;
-                    Some(q)
-                } else {
-                    None
-                };
-                while j < bytes.len() && !is_token_delim(bytes[j]) {
-                    j += 1;
-                }
-                if let Some(q) = quote {
-                    if j < bytes.len() && bytes[j] == q {
-                        j += 1;
-                    }
-                }
+                j = consume_redacted_token(bytes, j);
                 out.push_str("[REDACTED]");
                 i = j;
                 continue;
@@ -803,11 +829,18 @@ pub fn infer_json_shape(value: &Value, opts: ShapeOptions) -> ShapeResult {
                     }
                     // serde_json::Map uses BTreeMap by default (no preserve_order), so iteration
                     // is already deterministic lexicographic order without an extra sort allocation.
+                    let mut seen_redacted_key = false;
                     for (k, child) in map {
                         if self.truncated {
                             return;
                         }
                         let safe_k = sanitize_shape_key(k);
+                        if safe_k == "[REDACTED_KEY]" {
+                            if seen_redacted_key {
+                                continue;
+                            }
+                            seen_redacted_key = true;
+                        }
                         let child_path = if is_safe_js_ident(&safe_k) {
                             format!("{}.{}", path, safe_k)
                         } else {
@@ -918,6 +951,14 @@ mod tests {
         assert!(!clean_redir.contains("LEAKME"));
         assert!(clean_redir.contains("next=[REDACTED_URL]"));
 
+        // Depth < 2 recursive redaction + Depth >= 2 fail-closed + PKCE code_verifier.
+        let deep_redir = "https://auth.example.com/login?next=https://a.example/cb?return=https://b.example/final?goto=https://c.example/end?access_token=DEEP_LEAK_99&code_verifier=pkce_raw_secret";
+        let clean_deep = redact_url(deep_redir);
+        assert!(!clean_deep.contains("DEEP_LEAK_99"));
+        assert!(!clean_deep.contains("pkce_raw_secret"));
+        assert!(clean_deep.contains("code_verifier=[REDACTED]"));
+        assert!(clean_deep.contains("goto=[REDACTED_URL]"));
+
         // Negative control: benign SPA hash route & query params remain intact.
         let benign = "https://app.example.com/items?sort=desc&page=3#/overview";
         assert_eq!(redact_url(benign), benign);
@@ -946,6 +987,17 @@ mod tests {
         assert!(clean.contains("Basic [REDACTED]"));
         assert!(clean.contains("[REDACTED_JWT]"));
         assert!(clean.contains("access_token=[REDACTED]"));
+
+        // Escaped quotes (JSON/CDP errors) & PKCE code_verifier are also redacted cleanly.
+        let escaped = r#"err: Bearer \"escaped_secret_1\" & Bearer \'escaped_secret_2\' & token=\"escaped_tok_3\" & code_verifier=pkce_secret_xyz"#;
+        let clean_esc = redact_text(escaped, 500);
+        assert!(!clean_esc.contains("escaped_secret_1"));
+        assert!(!clean_esc.contains("escaped_secret_2"));
+        assert!(!clean_esc.contains("escaped_tok_3"));
+        assert!(!clean_esc.contains("pkce_secret_xyz"));
+        assert!(clean_esc.contains("Bearer [REDACTED]"));
+        assert!(clean_esc.contains("token=[REDACTED]"));
+        assert!(clean_esc.contains("code_verifier=[REDACTED]"));
 
         // Large CJK string completes instantaneously in O(N) without UTF-8 boundary issues.
         let cjk_big = "中文诊断信息测试".repeat(2_000);
@@ -1042,6 +1094,30 @@ mod tests {
             tight.entries.last().map(|(k, _)| k.as_str()),
             Some("(truncated)")
         );
+
+        // Many redacted email keys at the same level deduplicate so tailField is not starved.
+        let mut users = serde_json::Map::new();
+        for idx in 0..50 {
+            users.insert(
+                format!("u{:02}@example.com", idx),
+                json!({ "role": "admin" }),
+            );
+        }
+        let multi_redacted = json!({
+            "users": users,
+            "tailField": 123
+        });
+        let dedup_shape = infer_json_shape(&multi_redacted, ShapeOptions::default());
+        assert!(!dedup_shape.truncated);
+        let dedup_rendered = format_shape_lines(&dedup_shape);
+        assert!(dedup_rendered.contains("$.tailField: number"));
+        assert!(!dedup_rendered.contains("@example.com"));
+        assert_eq!(
+            dedup_rendered.matches("[\"[REDACTED_KEY]\"]").count(),
+            2,
+            "should sample only one redacted key object + its child field: {}",
+            dedup_rendered
+        );
     }
 
     #[test]
@@ -1129,5 +1205,13 @@ mod tests {
         assert_eq!(parse_network_handle_seq("req-1"), None);
         assert!(is_obviously_binary_mime("image/png"));
         assert!(!is_obviously_binary_mime("application/json"));
+        assert!(matches!(
+            sanitize_inline_cow("1000.42", 128),
+            Cow::Borrowed("1000.42")
+        ));
+        assert!(matches!(
+            sanitize_inline_cow("line1\nline2", 128),
+            Cow::Owned(ref s) if s == "line1 line2"
+        ));
     }
 }

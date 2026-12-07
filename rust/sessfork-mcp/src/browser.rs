@@ -5319,6 +5319,9 @@ impl BrowserManager {
         }
 
         if entries.is_empty() {
+            if clear {
+                let _ = self.cdp()?.clear_network_entries(&sid);
+            }
             return Ok("(no network requests captured for current tab)".to_string());
         }
 
@@ -5364,6 +5367,9 @@ impl BrowserManager {
         ));
         if shown.is_empty() {
             out.push_str("(no matching requests; pass includeStatic=true or broaden filter)\n");
+            if clear {
+                let _ = self.cdp()?.clear_network_entries(&sid);
+            }
             return Ok(out);
         }
         for e in shown {
