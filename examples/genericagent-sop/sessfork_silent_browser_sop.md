@@ -99,7 +99,7 @@ python3 sessfork_mcp_client.py --cdp-url http://127.0.0.1:9222 --url https://exa
 }
 ```
 
-可用核心能力（`v0.5.0` 共 24 个工具，全部自带标准 MCP `annotations`，已通过 `29/29` 对抗安全测试 `scripts/security_verify.py`）：
+可用核心能力（`v0.5.0` 共 26 个工具，全部自带标准 MCP `annotations`，已通过 `29/29` 对抗安全测试 `scripts/security_verify.py`）：
 - **零布局蒸馏 & 差分**：`browser_navigate`、`browser_snapshot`、`browser_click`（支持 `trusted: true` 四点均值真鼠标点击）、`browser_type`（支持 `submit: true` 保留 SPA `preventDefault`）、`browser_press_key`、`browser_wait_for`、`browser_extract_markdown`；
 - **多步白名单批处理**：`browser_batch`（单轮最多 12 步，零密码明文回显，页面跳转立即 `STOPPED_NAVIGATED` 中止防误点）；
 - **安全跨域 `iframe`**：`browser_frames` + `browser_evaluate(frameId, expectedOrigin)`（同源默认隔离世界、跨域需显式双绑定校验、自动阻断 `data:` 与 sandboxed opaque origin）；

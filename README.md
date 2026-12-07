@@ -21,8 +21,9 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.5.0` · Semantic Search, Tables, Native Downloads & Zero-Echo Cascading Form Handoff (`~1.4 MiB` pure Rust MCP, `24` tools, `29/29` security checks):**
+> **New in `v0.5.0` · Semantic Search, Tables, Native Downloads, Turn Compression & Redacted Network (`~1.6 MiB` pure Rust MCP, `26` tools, `29/29` security checks):**
 > - **Semantic Lookup, Markdown Tables & Native Downloads (`13.3×` faster):** `browser_find`, `browser_extract_table` (`[Label ref=tN]`), `mainOnly` Markdown, `--compact --diff` defaults (`-87.6%` peak context on authenticated dashboard CSV exports), and native CDP archival for HTTP / `blob:` / `data:` downloads (`browser_wait_for(download=true)`).
+> - **Turn Compression, Parallel `browser_scout` (`5.55×` faster) & Redacted `browser_network`:** Single-turn `browser_navigate(waitForAnyText+extract)`, runtime AX-tree `{role, text, nth}` + `allowNavigation` `browser_batch` macros, `std::thread::scope` parallel `browser_scout` (`Page.createIsolatedWorld` + RAII cleanup, `mailto:` + visible CAPTCHA triage), self-healing `combobox` error hints, redacted `browser_network` JSON shape inspection (`2 KB` budget, zero raw secret echo), and `[WRITE_STATE_UNKNOWN]` batch safety guards.
 > - **Zero-Echo Cascading Form Fill + Prefilled Human `browser_handoff` (`4.1×` faster, `-58%` output tokens):** `browser_inspect_forms` + `browser_fill_form(valueFromFile=..., waitAfterMs=...)` (with automatic `750ms` conditional-mount polling & secret redaction) + `browser_handoff(action="start", fields=..., uploads=..., replaceExisting=true)` that opens an isolated desktop window scrolled to Submit and **never** auto-clicks Submit.
 > - **Named Profile Vaults + Local `serve-api` (`v0.4.x`):** `sessfork profile create` + per-context proxies/emulation, `sessfork-mcp serve-api` (`127.0.0.1`, `0600` Bearer token, `409` lease lock), and fail-closed `--upload-root` / sensitive-path guards.
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
@@ -198,7 +199,7 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 > **Why `--engine dual` is the sweet spot:** Pure Rust `sessfork-moli` delivers **`9.72×`–`10.78×` smaller RAM**, **`1.94×`–`14.8×` faster execution**, and **`1.7 MB` idle** with zero Node.js, while Chrome stays completely unloaded (`0 MB`) until a WebGL or strict anti-bot portal triggers fallback.
 
 ```bash
-# Install prebuilt ~1.4 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
+# Install prebuilt ~1.6 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
