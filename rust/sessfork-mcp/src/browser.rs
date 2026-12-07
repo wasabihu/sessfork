@@ -1,6 +1,7 @@
 use crate::ax::{
     compute_snapshot_diff, find_in_ax_tree, format_ax_tree_with_options, format_snapshot_diff,
-    AxFindQuery, AxSnapshot, RefRegistry, SnapshotEntry, SnapshotOptions,
+    resolve_ax_target_backend_id, AxFindQuery, AxSnapshot, RefRegistry, SnapshotEntry,
+    SnapshotOptions,
 };
 use crate::cdp::{CdpPipeClient, WebMcpInvokeWait, WebMcpResponseWait};
 use crate::downloads::{ensure_downloads_incoming_dir, finalize_incoming_download};
@@ -60,6 +61,7 @@ const DEFAULT_BATCH_TEXT_WAIT_SECS: f64 = 5.0;
 const MAX_BATCH_WALL_TIMEOUT: Duration = Duration::from_secs(25);
 const TRUSTED_CLICK_HOVER_DELAY: Duration = Duration::from_millis(40);
 pub const MAX_UPLOAD_FILES: usize = 20;
+pub const MAX_SCOUT_URLS: usize = 8;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
 
@@ -153,32 +155,309 @@ pub fn compute_quad_center(quad: &[f64]) -> Result<(f64, f64), String> {
     Ok((cx, cy))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationWaitUntil {
+    Load,
+    DomContentLoaded,
+}
+
+impl NavigationWaitUntil {
+    pub fn parse(raw: Option<&str>, default_val: Self) -> Result<Self, String> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(default_val);
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "load" => Ok(Self::Load),
+            "domcontentloaded" | "dom" => Ok(Self::DomContentLoaded),
+            other => Err(format!(
+                "Unsupported waitUntil '{}' (allowed: load, domcontentloaded)",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigateExtractMode {
+    None,
+    Markdown,
+    Forms,
+    Table,
+}
+
+impl NavigateExtractMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::None);
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "markdown" | "md" => Ok(Self::Markdown),
+            "forms" | "form" => Ok(Self::Forms),
+            "table" | "tables" => Ok(Self::Table),
+            other => Err(format!(
+                "Unsupported extract '{}' (allowed: markdown, forms, table)",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NavigateCallOptions {
+    pub include_snapshot: bool,
+    pub max_chars: usize,
+    pub compact: Option<bool>,
+    pub scope_modal: Option<bool>,
+    pub include_chrome: Option<bool>,
+    pub wait_until: NavigationWaitUntil,
+    pub timeout_ms: u64,
+    pub wait_for_text: Option<String>,
+    pub wait_for_text_gone: Option<String>,
+    pub wait_for_any_text: Vec<String>,
+    pub wait_timeout_secs: f64,
+    pub extract: NavigateExtractMode,
+}
+
+impl Default for NavigateCallOptions {
+    fn default() -> Self {
+        Self {
+            include_snapshot: true,
+            max_chars: DEFAULT_MAX_SNAPSHOT_CHARS,
+            compact: None,
+            scope_modal: None,
+            include_chrome: None,
+            wait_until: NavigationWaitUntil::Load,
+            timeout_ms: 20_000,
+            wait_for_text: None,
+            wait_for_text_gone: None,
+            wait_for_any_text: Vec::new(),
+            wait_timeout_secs: 10.0,
+            extract: NavigateExtractMode::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScoutExtractMode {
+    Forms,
+    Markdown,
+    Summary,
+}
+
+impl ScoutExtractMode {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Forms);
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "forms" | "form" => Ok(Self::Forms),
+            "markdown" | "md" => Ok(Self::Markdown),
+            "summary" => Ok(Self::Summary),
+            other => Err(format!(
+                "Unsupported scout extract '{}' (allowed: forms, markdown, summary)",
+                other
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScoutCallOptions {
+    pub urls: Vec<String>,
+    pub timeout_ms: u64,
+    pub wait_until: NavigationWaitUntil,
+    pub extract: ScoutExtractMode,
+    pub max_chars_per_url: usize,
+    pub isolated_context: Option<String>,
+}
+
+pub fn parse_scout_options(args: &Value) -> Result<ScoutCallOptions, String> {
+    if args.get("proxy").is_some()
+        || args.get("proxyServer").is_some()
+        || args.get("proxyBypassList").is_some()
+    {
+        return Err(
+            "Direct proxy parameters are disabled in MCP tools to prevent proxy-exfiltration attacks"
+                .to_string(),
+        );
+    }
+    let Some(arr) = args.get("urls").and_then(|v| v.as_array()) else {
+        return Err("Missing required non-empty array parameter 'urls'".to_string());
+    };
+    if arr.is_empty() {
+        return Err("Parameter 'urls' must be a non-empty array of http(s):// URLs".to_string());
+    }
+    if arr.len() > MAX_SCOUT_URLS {
+        return Err(format!(
+            "Parameter 'urls' accepts at most {} URLs per scout call (got {})",
+            MAX_SCOUT_URLS,
+            arr.len()
+        ));
+    }
+    let mut urls = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(format!("urls[{}] must be a string", idx));
+        };
+        let trimmed = raw.trim();
+        if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+            return Err(format!(
+                "Blocked URL '{}' at urls[{}]: only http:// and https:// are permitted",
+                trimmed, idx
+            ));
+        }
+        urls.push(trimmed.to_string());
+    }
+    let timeout_ms = args
+        .get("timeoutMs")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(1_000, 25_000))
+        .unwrap_or(8_000);
+    let wait_until = NavigationWaitUntil::parse(
+        args.get("waitUntil").and_then(|v| v.as_str()),
+        NavigationWaitUntil::DomContentLoaded,
+    )?;
+    let extract = ScoutExtractMode::parse(args.get("extract").and_then(|v| v.as_str()))?;
+    let max_chars_per_url = args
+        .get("maxCharsPerUrl")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.clamp(500, 16_000) as usize)
+        .unwrap_or(3_000);
+    let isolated_context = args
+        .get("isolatedContext")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    Ok(ScoutCallOptions {
+        urls,
+        timeout_ms,
+        wait_until,
+        extract,
+        max_chars_per_url,
+        isolated_context,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchTarget {
+    pub ref_id: Option<String>,
+    pub selector: Option<String>,
+    pub role: Option<String>,
+    pub text: Option<String>,
+    pub nth: usize,
+}
+
+impl BatchTarget {
+    fn parse(
+        obj: &serde_json::Map<String, Value>,
+        step_no: usize,
+        action_name: &str,
+    ) -> Result<Self, String> {
+        let ref_id = obj
+            .get("ref")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let selector = obj
+            .get("selector")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let role = obj
+            .get("role")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let text = obj
+            .get("targetText")
+            .or_else(|| {
+                if action_name != "type" {
+                    obj.get("text")
+                } else {
+                    None
+                }
+            })
+            .or_else(|| obj.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let nth = match obj.get("nth") {
+            None | Some(Value::Null) => 0,
+            Some(v) => {
+                let Some(n) = v.as_u64() else {
+                    return Err(format!(
+                        "Batch step {} ('{}') 'nth' must be a non-negative integer",
+                        step_no, action_name
+                    ));
+                };
+                n.min(50) as usize
+            }
+        };
+        if ref_id.is_none() && selector.is_none() && role.is_none() && text.is_none() {
+            return Err(format!(
+                "Batch step {} ('{}') requires 'ref', 'selector', 'role', or 'text'/'name'",
+                step_no, action_name
+            ));
+        }
+        Ok(Self {
+            ref_id,
+            selector,
+            role,
+            text,
+            nth,
+        })
+    }
+
+    pub fn display_label(&self) -> String {
+        if let Some(ref r) = self.ref_id {
+            return r.clone();
+        }
+        if let Some(ref s) = self.selector {
+            return s.clone();
+        }
+        match (&self.role, &self.text, self.nth) {
+            (Some(r), Some(t), 0) => format!("{}:\"{}\"", r, t),
+            (Some(r), Some(t), n) => format!("{}:\"{}\"[{}]", r, t, n),
+            (Some(r), None, 0) => r.clone(),
+            (Some(r), None, n) => format!("{}[{}]", r, n),
+            (None, Some(t), 0) => format!("\"{}\"", t),
+            (None, Some(t), n) => format!("\"{}\"[{}]", t, n),
+            (None, None, _) => "target".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BatchStep {
     Click {
-        ref_id: Option<String>,
-        selector: Option<String>,
+        target: BatchTarget,
+        allow_navigation: bool,
     },
     Type {
-        ref_id: Option<String>,
-        selector: Option<String>,
+        target: BatchTarget,
         text: String,
         clear: bool,
         submit: bool,
+        allow_navigation: bool,
     },
     Select {
-        ref_id: Option<String>,
-        selector: Option<String>,
+        target: BatchTarget,
         value: Option<String>,
         option_label: Option<String>,
     },
     Check {
-        ref_id: Option<String>,
-        selector: Option<String>,
+        target: BatchTarget,
         checked: bool,
     },
     PressKey {
         key: String,
+        allow_navigation: bool,
     },
     WaitFor {
         text: Option<String>,
@@ -222,45 +501,18 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
             .unwrap_or("");
         match action {
             "click" => {
-                let ref_id = obj
-                    .get("ref")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let selector = obj
-                    .get("selector")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if ref_id.is_none() && selector.is_none() {
-                    return Err(format!(
-                        "Batch step {} ('click') requires 'ref' or 'selector'",
-                        step_no
-                    ));
-                }
-                out.push(BatchStep::Click { ref_id, selector });
+                let target = BatchTarget::parse(obj, step_no, "click")?;
+                let allow_navigation = obj
+                    .get("allowNavigation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                out.push(BatchStep::Click {
+                    target,
+                    allow_navigation,
+                });
             }
             "type" => {
-                let ref_id = obj
-                    .get("ref")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let selector = obj
-                    .get("selector")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if ref_id.is_none() && selector.is_none() {
-                    return Err(format!(
-                        "Batch step {} ('type') requires 'ref' or 'selector'",
-                        step_no
-                    ));
-                }
+                let target = BatchTarget::parse(obj, step_no, "type")?;
                 let Some(text) = obj.get("text").and_then(|v| v.as_str()) else {
                     return Err(format!(
                         "Batch step {} ('type') requires string 'text'",
@@ -269,39 +521,30 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                 };
                 let clear = obj.get("clear").and_then(|v| v.as_bool()).unwrap_or(true);
                 let submit = obj.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
-                if submit && idx + 1 < arr.len() {
+                let allow_mid_submit = obj
+                    .get("allowMidSubmit")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let allow_navigation = obj
+                    .get("allowNavigation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if submit && !allow_mid_submit && idx + 1 < arr.len() {
                     return Err(format!(
-                        "Batch step {} ('type'): submit=true is only allowed on the final batch step",
+                        "Batch step {} ('type'): submit=true is only allowed on the final batch step (unless allowMidSubmit=true is explicitly set)",
                         step_no
                     ));
                 }
                 out.push(BatchStep::Type {
-                    ref_id,
-                    selector,
+                    target,
                     text: text.to_string(),
                     clear,
                     submit,
+                    allow_navigation,
                 });
             }
             "select" => {
-                let ref_id = obj
-                    .get("ref")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let selector = obj
-                    .get("selector")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if ref_id.is_none() && selector.is_none() {
-                    return Err(format!(
-                        "Batch step {} ('select') requires 'ref' or 'selector'",
-                        step_no
-                    ));
-                }
+                let target = BatchTarget::parse(obj, step_no, "select")?;
                 let value = obj
                     .get("value")
                     .and_then(|v| v.as_str())
@@ -320,37 +563,15 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                     ));
                 }
                 out.push(BatchStep::Select {
-                    ref_id,
-                    selector,
+                    target,
                     value,
                     option_label,
                 });
             }
             "check" => {
-                let ref_id = obj
-                    .get("ref")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let selector = obj
-                    .get("selector")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                if ref_id.is_none() && selector.is_none() {
-                    return Err(format!(
-                        "Batch step {} ('check') requires 'ref' or 'selector'",
-                        step_no
-                    ));
-                }
+                let target = BatchTarget::parse(obj, step_no, "check")?;
                 let checked = obj.get("checked").and_then(|v| v.as_bool()).unwrap_or(true);
-                out.push(BatchStep::Check {
-                    ref_id,
-                    selector,
-                    checked,
-                });
+                out.push(BatchStep::Check { target, checked });
             }
             "press_key" => {
                 let key = obj
@@ -364,8 +585,13 @@ pub fn parse_batch_steps(steps_val: &Value) -> Result<Vec<BatchStep>, String> {
                             step_no
                         )
                     })?;
+                let allow_navigation = obj
+                    .get("allowNavigation")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 out.push(BatchStep::PressKey {
                     key: key.to_string(),
+                    allow_navigation,
                 });
             }
             "wait_for" => {
@@ -1460,16 +1686,12 @@ impl BrowserManager {
         Ok(idx)
     }
 
-    fn query_frame_tree(
-        &self,
+    fn query_frame_tree_on_cdp(
+        cdp: &CdpPipeClient,
         sid: &str,
+        timeout: Duration,
     ) -> Result<(FrameOriginInfo, HashMap<String, FrameOriginInfo>), String> {
-        let resp = self.cdp()?.call(
-            "Page.getFrameTree",
-            json!({}),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
+        let resp = cdp.call("Page.getFrameTree", json!({}), Some(sid), timeout)?;
         let mut map = HashMap::new();
         let top = resp
             .get("frameTree")
@@ -1478,23 +1700,24 @@ impl BrowserManager {
         Ok((top, map))
     }
 
-    fn eval_in_isolated_world_strict(
-        &self,
+    fn eval_in_isolated_world_on_cdp(
+        cdp: &CdpPipeClient,
         sid: &str,
         frame_id: &str,
         expression: &str,
+        timeout: Duration,
     ) -> Result<Value, String> {
         if frame_id.is_empty() {
             return Err("Missing frameId for isolated world execution".to_string());
         }
-        let world = self.cdp()?.call(
+        let world = cdp.call(
             "Page.createIsolatedWorld",
             json!({
                 "frameId": frame_id,
                 "worldName": ISOLATED_WORLD_NAME,
             }),
             Some(sid),
-            DEFAULT_CDP_TIMEOUT,
+            timeout,
         )?;
         let ctx_id = world
             .get("executionContextId")
@@ -1505,7 +1728,7 @@ impl BrowserManager {
                     frame_id
                 )
             })?;
-        self.cdp()?.call(
+        cdp.call(
             "Runtime.evaluate",
             json!({
                 "expression": expression,
@@ -1513,6 +1736,28 @@ impl BrowserManager {
                 "returnByValue": true,
             }),
             Some(sid),
+            timeout,
+        )
+    }
+
+    fn query_frame_tree(
+        &self,
+        sid: &str,
+    ) -> Result<(FrameOriginInfo, HashMap<String, FrameOriginInfo>), String> {
+        Self::query_frame_tree_on_cdp(self.cdp()?, sid, DEFAULT_CDP_TIMEOUT)
+    }
+
+    fn eval_in_isolated_world_strict(
+        &self,
+        sid: &str,
+        frame_id: &str,
+        expression: &str,
+    ) -> Result<Value, String> {
+        Self::eval_in_isolated_world_on_cdp(
+            self.cdp()?,
+            sid,
+            frame_id,
+            expression,
             DEFAULT_CDP_TIMEOUT,
         )
     }
@@ -2290,6 +2535,50 @@ impl BrowserManager {
         )
     }
 
+    fn resolve_batch_target_object_id(
+        &self,
+        sid: &str,
+        target: &BatchTarget,
+    ) -> Result<String, String> {
+        if target.ref_id.is_some() || target.selector.is_some() {
+            return self.resolve_target_object_id(
+                sid,
+                target.ref_id.as_deref(),
+                target.selector.as_deref(),
+            );
+        }
+        let cdp = self.cdp()?;
+        let ax = cdp.call(
+            "Accessibility.getFullAXTree",
+            json!({}),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        let nodes = ax
+            .get("nodes")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let bid = resolve_ax_target_backend_id(
+            nodes,
+            target.role.as_deref(),
+            target.text.as_deref(),
+            target.nth,
+        )
+        .ok_or_else(|| format!("No visible element matched {}", target.display_label()))?;
+        let resolved = cdp.call(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": bid }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        resolved
+            .pointer("/object/objectId")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .ok_or_else(|| format!("Failed to resolve DOM node for {}", target.display_label()))
+    }
+
     fn export_portable_selector_from_current_tab(&self, sid: &str, ref_id: &str) -> Option<String> {
         let tab = self.tabs.get(self.current_tab)?;
         if let Some(mapped) = tab.selector_ref_map.get(ref_id) {
@@ -2442,6 +2731,22 @@ impl BrowserManager {
         scope_modal: Option<bool>,
         include_chrome: Option<bool>,
     ) -> Result<String, String> {
+        let opts = NavigateCallOptions {
+            include_snapshot,
+            max_chars,
+            compact,
+            scope_modal,
+            include_chrome,
+            ..NavigateCallOptions::default()
+        };
+        self.tool_navigate_with_options(url, &opts)
+    }
+
+    pub fn tool_navigate_with_options(
+        &mut self,
+        url: &str,
+        nav_opts: &NavigateCallOptions,
+    ) -> Result<String, String> {
         let trimmed = url.trim();
         let allowed_scheme = trimmed.starts_with("http://")
             || trimmed.starts_with("https://")
@@ -2455,22 +2760,94 @@ impl BrowserManager {
         self.ensure_started()?;
         let reload_note = self.maybe_auto_reload_default_state();
         let sid = self.current_session_id()?;
-        let prev_seq = self.cdp()?.current_load_seq(&sid);
+        let prev_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let prev_load_seq = self.cdp()?.current_load_seq(&sid);
+        let prev_dom_seq = self.cdp()?.current_dom_seq(&sid);
+        let nav_timeout = Duration::from_millis(nav_opts.timeout_ms.clamp(1_000, 30_000));
 
-        let nav_res = self.cdp()?.call(
+        let mut subresource_timeout_note = false;
+        match self.cdp()?.call(
             "Page.navigate",
             json!({ "url": trimmed }),
             Some(&sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        if let Some(err_text) = nav_res.get("errorText").and_then(|v| v.as_str()) {
-            if !err_text.is_empty() {
-                return Err(format!("Navigation failed: {}", err_text));
+            nav_timeout,
+        ) {
+            Ok(nav_res) => {
+                if let Some(err_text) = nav_res.get("errorText").and_then(|v| v.as_str()) {
+                    if !err_text.is_empty() {
+                        return Err(format!("Navigation failed: {}", err_text));
+                    }
+                }
+            }
+            Err(err) => {
+                let dom_advanced = nav_opts.wait_until == NavigationWaitUntil::DomContentLoaded
+                    && err.contains("timed out")
+                    && self.cdp()?.current_dom_seq(&sid) > prev_dom_seq;
+                let landed_valid_http = dom_advanced
+                    && self.query_frame_tree(&sid).is_ok_and(|(top, _)| {
+                        (top.url.starts_with("http://") || top.url.starts_with("https://"))
+                            && top.url != prev_url
+                    });
+                if landed_valid_http {
+                    subresource_timeout_note = true;
+                } else {
+                    return Err(err);
+                }
             }
         }
-        let _ = self
-            .cdp()?
-            .wait_for_load_advance(&sid, prev_seq, DEFAULT_LOAD_TIMEOUT);
+
+        let load_wait = nav_timeout.min(DEFAULT_LOAD_TIMEOUT);
+        if !subresource_timeout_note {
+            match nav_opts.wait_until {
+                NavigationWaitUntil::DomContentLoaded => {
+                    let _ = self
+                        .cdp()?
+                        .wait_for_dom_advance(&sid, prev_dom_seq, load_wait);
+                }
+                NavigationWaitUntil::Load => {
+                    let _ = self
+                        .cdp()?
+                        .wait_for_load_advance(&sid, prev_load_seq, load_wait);
+                }
+            }
+        }
+
+        let has_wait_cond = nav_opts
+            .wait_for_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || nav_opts
+                .wait_for_text_gone
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || nav_opts
+                .wait_for_any_text
+                .iter()
+                .any(|s| !s.trim().is_empty());
+        let wait_note = if has_wait_cond {
+            let safe_wt = if nav_opts.wait_timeout_secs.is_finite() {
+                nav_opts.wait_timeout_secs.clamp(0.5, 25.0)
+            } else {
+                10.0
+            };
+            let w_dur = Duration::from_secs_f64(safe_wt);
+            match self.poll_wait_condition(
+                &sid,
+                nav_opts.wait_for_text.as_deref(),
+                nav_opts.wait_for_text_gone.as_deref(),
+                &nav_opts.wait_for_any_text,
+                w_dur,
+            ) {
+                Ok(msg) => Some(msg),
+                Err(warn_msg) => Some(format!("WARN: {}", warn_msg)),
+            }
+        } else {
+            None
+        };
 
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             tab.ref_map.clear();
@@ -2478,10 +2855,34 @@ impl BrowserManager {
             tab.last_snapshot = None;
             tab.ref_registry.reset();
         }
-        let opts = self.resolve_snapshot_options_with_chrome(compact, scope_modal, include_chrome);
-        let mut out =
-            self.format_page_response(include_snapshot, max_chars, true, opts, false, true)?;
+        // Skip readyState=='complete' 2.5s settle when caller explicitly opted into DomContentLoaded.
+        let settle = !has_wait_cond && nav_opts.wait_until == NavigationWaitUntil::Load;
+        let has_extract = nav_opts.extract != NavigateExtractMode::None;
+        let snap_budget = if has_extract && nav_opts.include_snapshot {
+            (nav_opts.max_chars / 2).max(512)
+        } else {
+            nav_opts.max_chars
+        };
+        let extract_budget = if has_extract && nav_opts.include_snapshot {
+            nav_opts.max_chars.saturating_sub(snap_budget).max(512)
+        } else {
+            nav_opts.max_chars
+        };
+        let opts = self.resolve_snapshot_options_with_chrome(
+            nav_opts.compact,
+            nav_opts.scope_modal,
+            nav_opts.include_chrome,
+        );
+        let mut out = self.format_page_response(
+            nav_opts.include_snapshot,
+            snap_budget,
+            settle,
+            opts,
+            false,
+            true,
+        )?;
 
+        let mut extra_headers = String::new();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let landed_url = self
                 .tabs
@@ -2502,11 +2903,55 @@ impl BrowserManager {
                         .to_string(),
                 );
             }
-            let auth_line = format!("- Auth Hint: {}\n", hint_parts.join("; "));
+            if subresource_timeout_note {
+                hint_parts.push("DOMContentLoaded ready (slow subresources skipped)".to_string());
+            }
+            extra_headers.push_str(&format!("- Auth Hint: {}\n", hint_parts.join("; ")));
+        }
+        if let Some(wn) = wait_note {
+            extra_headers.push_str(&format!("- Wait Hint: {}\n", wn));
+        }
+        if !extra_headers.is_empty() {
             if let Some(pos) = out.find("\n\n") {
-                out.insert_str(pos + 1, &auth_line);
+                out.insert_str(pos + 1, &extra_headers);
             } else {
-                out.push_str(&auth_line);
+                out.push_str(&extra_headers);
+            }
+        }
+
+        match nav_opts.extract {
+            NavigateExtractMode::None => {}
+            NavigateExtractMode::Markdown => {
+                match self.tool_extract_markdown(None, extract_budget, true) {
+                    Ok(md_resp) => {
+                        if let Some(pos) = md_resp.find("\n### Markdown\n") {
+                            out.push_str(&md_resp[pos..]);
+                        } else {
+                            out.push('\n');
+                            out.push_str(&md_resp);
+                        }
+                    }
+                    Err(e) => out.push_str(&format!("\n- Extract Hint: WARN ({})\n", e)),
+                }
+            }
+            NavigateExtractMode::Forms => match self.tool_inspect_forms(None) {
+                Ok(forms_resp) => {
+                    out.push('\n');
+                    out.push_str(&truncate_chars(&forms_resp, extract_budget));
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                Err(e) => out.push_str(&format!("\n- Extract Hint: WARN ({})\n", e)),
+            },
+            NavigateExtractMode::Table => {
+                match self.tool_extract_table(None, 0, None, 30, extract_budget) {
+                    Ok(tbl_resp) => {
+                        out.push('\n');
+                        out.push_str(&tbl_resp);
+                    }
+                    Err(e) => out.push_str(&format!("\n- Extract Hint: WARN ({})\n", e)),
+                }
             }
         }
         Ok(out)
@@ -2534,6 +2979,10 @@ impl BrowserManager {
         selector: Option<&str>,
     ) -> Result<Option<String>, String> {
         let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
+        self.execute_click_object(sid, &obj_id)
+    }
+
+    fn execute_click_object(&self, sid: &str, obj_id: &str) -> Result<Option<String>, String> {
         let click_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
             json!({
@@ -2753,7 +3202,17 @@ impl BrowserManager {
         submit: bool,
     ) -> Result<Option<String>, String> {
         let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
+        self.execute_type_object(sid, &obj_id, text, clear, submit)
+    }
 
+    fn execute_type_object(
+        &self,
+        sid: &str,
+        obj_id: &str,
+        text: &str,
+        clear: bool,
+        submit: bool,
+    ) -> Result<Option<String>, String> {
         // React/Vue-compatible native value setter + input/change event dispatch.
         let func = r#"function(val, doClear, doSubmit) {
             if (
@@ -3353,16 +3812,19 @@ impl BrowserManager {
 
             let prev_seq = self.cdp()?.current_load_seq(&sid);
             match step {
-                BatchStep::Click { ref_id, selector } => {
-                    let target = ref_id
-                        .as_deref()
-                        .or(selector.as_deref())
-                        .unwrap_or("target");
-                    match self.execute_click_once(&sid, ref_id.as_deref(), selector.as_deref()) {
+                BatchStep::Click {
+                    target,
+                    allow_navigation,
+                } => {
+                    let target_lbl = target.display_label();
+                    let click_attempt = self
+                        .resolve_batch_target_object_id(&sid, target)
+                        .and_then(|obj_id| self.execute_click_object(&sid, &obj_id));
+                    match click_attempt {
                         Ok(Some(reason)) => {
                             logs.push(format!(
                                 "step {}: click({}) -> BLOCKED ({})",
-                                step_no, target, reason
+                                step_no, target_lbl, reason
                             ));
                             blocked_reason = Some(reason);
                             if !is_last {
@@ -3385,13 +3847,23 @@ impl BrowserManager {
                                 .unwrap_or_else(|_| last_step_url.clone());
                             let navigated = step_reloaded || cur_url != last_step_url;
                             last_step_url = cur_url;
+                            if navigated {
+                                self.on_batch_step_navigated(
+                                    &sid,
+                                    prev_seq,
+                                    step_reloaded,
+                                    *allow_navigation,
+                                    &last_step_url,
+                                    batch_start,
+                                );
+                            }
                             logs.push(format!(
                                 "step {}: click({}) -> OK{}",
                                 step_no,
-                                target,
+                                target_lbl,
                                 if navigated { " (navigated)" } else { "" }
                             ));
-                            if navigated && !is_last {
+                            if navigated && !is_last && !*allow_navigation {
                                 stopped_early = Some(format!(
                                     "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped to prevent blind clicks)",
                                     step_no,
@@ -3408,36 +3880,31 @@ impl BrowserManager {
                             };
                             return Err(format!(
                                 "{}Batch step {} click({}) failed: {}",
-                                prefix, step_no, target, err
+                                prefix, step_no, target_lbl, err
                             ));
                         }
                     }
                 }
                 BatchStep::Type {
-                    ref_id,
-                    selector,
+                    target,
                     text,
                     clear,
                     submit,
+                    allow_navigation,
                 } => {
-                    let target = ref_id
-                        .as_deref()
-                        .or(selector.as_deref())
-                        .unwrap_or("target");
+                    let target_lbl = target.display_label();
                     let char_len = text.chars().count();
-                    match self.execute_type_once(
-                        &sid,
-                        ref_id.as_deref(),
-                        selector.as_deref(),
-                        text,
-                        *clear,
-                        *submit,
-                    ) {
+                    let type_attempt =
+                        self.resolve_batch_target_object_id(&sid, target)
+                            .and_then(|obj_id| {
+                                self.execute_type_object(&sid, &obj_id, text, *clear, *submit)
+                            });
+                    match type_attempt {
                         Ok(Some(reason)) => {
                             // Zero-echo: never include typed plaintext in receipts/logs.
                             logs.push(format!(
                                 "step {}: type({}, {} chars) -> BLOCKED ({})",
-                                step_no, target, char_len, reason
+                                step_no, target_lbl, char_len, reason
                             ));
                             blocked_reason = Some(reason);
                             if !is_last {
@@ -3450,6 +3917,7 @@ impl BrowserManager {
                             break;
                         }
                         Ok(None) => {
+                            let mut navigated = false;
                             if *submit {
                                 let (step_settle, step_reloaded) = self.wait_after_interaction(
                                     &sid,
@@ -3459,14 +3927,39 @@ impl BrowserManager {
                                 );
                                 should_settle |= step_settle;
                                 page_reloaded |= step_reloaded;
+                                let cur_url = self
+                                    .query_frame_tree(&sid)
+                                    .map(|(top, _)| top.url)
+                                    .unwrap_or_else(|_| last_step_url.clone());
+                                navigated = step_reloaded || cur_url != last_step_url;
+                                last_step_url = cur_url;
+                                if navigated {
+                                    self.on_batch_step_navigated(
+                                        &sid,
+                                        prev_seq,
+                                        step_reloaded,
+                                        *allow_navigation,
+                                        &last_step_url,
+                                        batch_start,
+                                    );
+                                }
                             }
                             logs.push(format!(
-                                "step {}: type({}, {} chars{}) -> OK",
+                                "step {}: type({}, {} chars{}) -> OK{}",
                                 step_no,
-                                target,
+                                target_lbl,
                                 char_len,
-                                if *submit { ", submit=true" } else { "" }
+                                if *submit { ", submit=true" } else { "" },
+                                if navigated { " (navigated)" } else { "" }
                             ));
+                            if navigated && !is_last && !*allow_navigation {
+                                stopped_early = Some(format!(
+                                    "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                                break;
+                            }
                         }
                         Err(err) => {
                             let prefix = if logs.is_empty() {
@@ -3476,80 +3969,95 @@ impl BrowserManager {
                             };
                             return Err(format!(
                                 "{}Batch step {} type({}, {} chars) failed: {}",
-                                prefix, step_no, target, char_len, err
+                                prefix, step_no, target_lbl, char_len, err
                             ));
                         }
                     }
                 }
                 BatchStep::Select {
-                    ref_id,
-                    selector,
+                    target,
                     value,
                     option_label,
                 } => {
-                    let target = ref_id
-                        .as_deref()
-                        .or(selector.as_deref())
-                        .unwrap_or("target");
+                    let target_lbl = target.display_label();
                     let spec = json!({
                         "mode": "select",
                         "value": value,
                         "optionLabel": option_label,
                     });
-                    match self.execute_single_form_field(
-                        &sid,
-                        ref_id.as_deref(),
-                        selector.as_deref(),
-                        None,
-                        &spec,
-                        true,
-                    ) {
+                    let exec_res = if target.ref_id.is_some() || target.selector.is_some() {
+                        self.execute_single_form_field(
+                            &sid,
+                            target.ref_id.as_deref(),
+                            target.selector.as_deref(),
+                            None,
+                            &spec,
+                            true,
+                        )
+                    } else {
+                        self.resolve_batch_target_object_id(&sid, target)
+                            .and_then(|obj_id| {
+                                self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                            })
+                    };
+                    match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                            logs.push(format!("step {}: select({}) -> OK", step_no, target));
+                            logs.push(format!("step {}: select({}) -> OK", step_no, target_lbl));
                         }
                         Ok(res) => {
                             let err_msg = res
                                 .get("error")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("select failed");
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
                             return Err(format!(
-                                "Batch step {} select({}) failed: {}",
-                                step_no, target, err_msg
+                                "{}Batch step {} select({}) failed: {}",
+                                prefix, step_no, target_lbl, err_msg
                             ));
                         }
                         Err(err) => {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
                             return Err(format!(
-                                "Batch step {} select({}) failed: {}",
-                                step_no, target, err
+                                "{}Batch step {} select({}) failed: {}",
+                                prefix, step_no, target_lbl, err
                             ));
                         }
                     }
                 }
-                BatchStep::Check {
-                    ref_id,
-                    selector,
-                    checked,
-                } => {
-                    let target = ref_id
-                        .as_deref()
-                        .or(selector.as_deref())
-                        .unwrap_or("target");
+                BatchStep::Check { target, checked } => {
+                    let target_lbl = target.display_label();
                     let spec = json!({
                         "mode": "checkbox",
                         "checked": checked,
                     });
-                    match self.execute_single_form_field(
-                        &sid,
-                        ref_id.as_deref(),
-                        selector.as_deref(),
-                        None,
-                        &spec,
-                        true,
-                    ) {
+                    let exec_res = if target.ref_id.is_some() || target.selector.is_some() {
+                        self.execute_single_form_field(
+                            &sid,
+                            target.ref_id.as_deref(),
+                            target.selector.as_deref(),
+                            None,
+                            &spec,
+                            true,
+                        )
+                    } else {
+                        self.resolve_batch_target_object_id(&sid, target)
+                            .and_then(|obj_id| {
+                                self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                            })
+                    };
+                    match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                             logs.push(format!(
                                 "step {}: check({}, {}) -> OK",
-                                step_no, target, checked
+                                step_no, target_lbl, checked
                             ));
                         }
                         Ok(res) => {
@@ -3557,20 +4065,33 @@ impl BrowserManager {
                                 .get("error")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("check failed");
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
                             return Err(format!(
-                                "Batch step {} check({}) failed: {}",
-                                step_no, target, err_msg
+                                "{}Batch step {} check({}) failed: {}",
+                                prefix, step_no, target_lbl, err_msg
                             ));
                         }
                         Err(err) => {
+                            let prefix = if logs.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Completed before failure: [{}]. ", logs.join("; "))
+                            };
                             return Err(format!(
-                                "Batch step {} check({}) failed: {}",
-                                step_no, target, err
+                                "{}Batch step {} check({}) failed: {}",
+                                prefix, step_no, target_lbl, err
                             ));
                         }
                     }
                 }
-                BatchStep::PressKey { key } => {
+                BatchStep::PressKey {
+                    key,
+                    allow_navigation,
+                } => {
                     for event_type in ["keyDown", "keyUp"] {
                         if let Err(err) = self.cdp()?.call(
                             "Input.dispatchKeyEvent",
@@ -3604,13 +4125,23 @@ impl BrowserManager {
                         .unwrap_or_else(|_| last_step_url.clone());
                     let navigated = step_reloaded || cur_url != last_step_url;
                     last_step_url = cur_url;
+                    if navigated {
+                        self.on_batch_step_navigated(
+                            &sid,
+                            prev_seq,
+                            step_reloaded,
+                            *allow_navigation,
+                            &last_step_url,
+                            batch_start,
+                        );
+                    }
                     logs.push(format!(
                         "step {}: press_key({}) -> OK{}",
                         step_no,
                         key,
                         if navigated { " (navigated)" } else { "" }
                     ));
-                    if navigated && !is_last {
+                    if navigated && !is_last && !*allow_navigation {
                         stopped_early = Some(format!(
                             "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
                             step_no,
@@ -3782,6 +4313,68 @@ impl BrowserManager {
         )
     }
 
+    fn on_batch_step_navigated(
+        &mut self,
+        sid: &str,
+        prev_seq: u64,
+        step_reloaded: bool,
+        allow_navigation: bool,
+        new_url: &str,
+        batch_start: Instant,
+    ) {
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.url = new_url.to_string();
+            tab.ref_map.clear();
+            tab.selector_ref_map.clear();
+            tab.last_snapshot = None;
+            tab.ref_registry.reset();
+        }
+        // Only wait for a full document load if readyState != 'complete' (avoids hanging 8s on SPA pushState!).
+        if allow_navigation && !step_reloaded {
+            let still_loading = self
+                .sync_current_page_meta()
+                .map(|(_, _, rs)| rs != "complete")
+                .unwrap_or(false);
+            if still_loading {
+                let rem = MAX_BATCH_WALL_TIMEOUT
+                    .saturating_sub(batch_start.elapsed())
+                    .min(Duration::from_secs(8));
+                if !rem.is_zero() {
+                    if let Ok(c) = self.cdp() {
+                        let _ = c.wait_for_load_advance(sid, prev_seq, rem);
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_form_spec_on_object(
+        &self,
+        sid: &str,
+        obj_id: &str,
+        spec: &Value,
+    ) -> Result<Value, String> {
+        let call_res = self.cdp()?.call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": obj_id,
+                "functionDeclaration": single_field_fill_function_decl(),
+                "arguments": [{ "value": spec }],
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        if let Some(exc) = call_res.get("exceptionDetails") {
+            return Err(format!("Form control JavaScript exception: {}", exc));
+        }
+        call_res
+            .pointer("/result/value")
+            .cloned()
+            .ok_or_else(|| "form control returned no receipt".to_string())
+    }
+
     fn poll_wait_condition(
         &self,
         sid: &str,
@@ -3803,17 +4396,56 @@ impl BrowserManager {
         let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
         let expr = format!(
             r#"(() => {{
-  const bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const isNodeVisible = (node) => {{
+    let cur = node;
+    while (cur && cur.nodeType === 1) {{
+      if (cur.hidden) return false;
+      if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return false;
+      const st = cur.style;
+      if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      const cl = cur.classList;
+      if (cl && (cl.contains("ant-select-dropdown-hidden") || cl.contains("hidden"))) return false;
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }}
+    return true;
+  }};
+  const visibleText = (document.body && document.body.innerText) ? document.body.innerText : "";
+  const ariaParts = [];
+  if (document.body) {{
+    const ariaNodes = document.body.querySelectorAll('[aria-label]');
+    for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
+      const el = ariaNodes[i];
+      if (!isNodeVisible(el)) continue;
+      const al = el.getAttribute("aria-label");
+      if (al) ariaParts.push(al);
+    }}
+  }}
+  const bodyText = ariaParts.length ? (visibleText + "\n" + ariaParts.join("\n")) : visibleText;
   const needle = {needle_js};
   const gone = {gone_js};
   const branches = {branches_js};
-  if (needle && bodyText.includes(needle)) return {{ done: true, reason: "Found text '" + needle + "'." }};
-  if (gone && !bodyText.includes(gone)) return {{ done: true, reason: "Text disappeared: '" + gone + "'." }};
-  if (branches.length) {{
+  const hasPos = Boolean(needle || branches.length);
+  let posReason = null;
+  if (needle && bodyText.includes(needle)) {{
+    posReason = "Found text '" + needle + "'.";
+  }} else if (branches.length) {{
     for (const b of branches) {{
-      if (bodyText.includes(b)) return {{ done: true, reason: "Matched text: '" + b + "'." }};
+      if (bodyText.includes(b)) {{
+        posReason = "Matched text: '" + b + "'.";
+        break;
+      }}
     }}
   }}
+  const goneOk = gone ? (!bodyText.includes(gone)) : true;
+  if (gone && hasPos) {{
+    if (goneOk && posReason) {{
+      return {{ done: true, reason: "Text disappeared: '" + gone + "'; " + posReason }};
+    }}
+    return {{ done: false }};
+  }}
+  if (posReason) return {{ done: true, reason: posReason }};
+  if (gone && goneOk) return {{ done: true, reason: "Text disappeared: '" + gone + "'." }};
   return {{ done: false }};
 }})()"#,
             needle_js = needle_js,
@@ -3950,6 +4582,7 @@ impl BrowserManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn tool_wait_for(
         &mut self,
         text: Option<&str>,
@@ -3957,9 +4590,16 @@ impl BrowserManager {
         any_text: &[String],
         download: bool,
         seconds: Option<f64>,
+        include_snapshot: bool,
+        max_chars: usize,
     ) -> Result<String, String> {
+        if let Some(sec) = seconds {
+            if !sec.is_finite() || sec < 0.0 {
+                return Err("Parameter 'time' must be a finite non-negative number".to_string());
+            }
+        }
         self.ensure_started()?;
-        if download {
+        let mut msg = if download {
             let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
             let files = self.wait_for_downloads_impl(Duration::from_secs_f64(wait_secs))?;
             let mut out = String::from("Waited for completed download:\n");
@@ -3970,31 +4610,490 @@ impl BrowserManager {
                     bytes
                 ));
             }
-            return Ok(out);
+            out
+        } else {
+            let has_cond = text.is_some_and(|s| !s.trim().is_empty())
+                || text_gone.is_some_and(|s| !s.trim().is_empty())
+                || any_text.iter().any(|s| !s.trim().is_empty());
+            if has_cond {
+                let sid = self.current_session_id()?;
+                let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
+                self.poll_wait_condition(
+                    &sid,
+                    text,
+                    text_gone,
+                    any_text,
+                    Duration::from_secs_f64(wait_secs),
+                )?
+            } else if let Some(sec) = seconds {
+                let bounded = sec.clamp(0.0, 30.0);
+                thread::sleep(Duration::from_secs_f64(bounded));
+                format!("Waited {:.2}s.", bounded)
+            } else {
+                return Err(
+                    "browser_wait_for requires 'text', 'textGone', 'anyText', 'download', or 'time'"
+                        .to_string(),
+                );
+            }
+        };
+        if include_snapshot {
+            let snap = self.tool_snapshot(max_chars, None, Some(false), None, None)?;
+            if !msg.ends_with('\n') {
+                msg.push_str("\n\n");
+            } else {
+                msg.push('\n');
+            }
+            msg.push_str(&snap);
         }
-        let has_cond = text.is_some_and(|s| !s.trim().is_empty())
-            || text_gone.is_some_and(|s| !s.trim().is_empty())
-            || any_text.iter().any(|s| !s.trim().is_empty());
-        if has_cond {
-            let sid = self.current_session_id()?;
-            let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
-            return self.poll_wait_condition(
-                &sid,
-                text,
-                text_gone,
-                any_text,
-                Duration::from_secs_f64(wait_secs),
-            );
+        Ok(msg)
+    }
+
+    pub fn tool_scout(&mut self, opts: &ScoutCallOptions) -> Result<String, String> {
+        // Build extractor JS upfront BEFORE allocating any CDP context/targets.
+        let forms_expr = build_inspect_forms_expression(None)?;
+        let md_expr = build_markdown_extract_expression(None, true)?;
+
+        self.ensure_started()?;
+        let _ = self.maybe_auto_reload_default_state();
+        let ctx_name = opts
+            .isolated_context
+            .as_deref()
+            .unwrap_or("default")
+            .to_string();
+        let (ctx_id, created_new_ctx) = self.ensure_context_with_profile(&ctx_name, None)?;
+        let init_script = self
+            .contexts
+            .get(&ctx_name)
+            .and_then(|c| c.init_script_source.clone());
+        let ctx_env = self.contexts.get(&ctx_name).map(|c| c.env.clone());
+
+        struct ScoutCleanupGuard<'a> {
+            cdp: &'a CdpPipeClient,
+            targets: Vec<(String, String)>,
+            dispose_ctx_id: Option<String>,
         }
-        if let Some(sec) = seconds {
-            let bounded = sec.clamp(0.0, 30.0);
-            thread::sleep(Duration::from_secs_f64(bounded));
-            return Ok(format!("Waited {:.2}s.", bounded));
+        impl Drop for ScoutCleanupGuard<'_> {
+            fn drop(&mut self) {
+                for (tid, sid) in &self.targets {
+                    let _ = self.cdp.call(
+                        "Target.closeTarget",
+                        json!({ "targetId": tid }),
+                        None,
+                        Duration::from_secs(5),
+                    );
+                    self.cdp.clear_session_state(sid);
+                }
+                if let Some(ref cid) = self.dispose_ctx_id {
+                    let _ = self.cdp.call(
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": cid }),
+                        None,
+                        Duration::from_secs(5),
+                    );
+                }
+            }
         }
-        Err(
-            "browser_wait_for requires 'text', 'textGone', 'anyText', 'download', or 'time'"
-                .to_string(),
-        )
+
+        let dispose_ephemeral_ctx = created_new_ctx && ctx_name != "default";
+        // Apply context emulation on BrowserManager before borrowing `self.cdp()` immutably for RAII guard.
+        let mut raw_targets: Vec<(String, String)> = Vec::with_capacity(opts.urls.len());
+        let setup_res: Result<(), String> = (|| {
+            for _ in &opts.urls {
+                let create_res = self.cdp()?.call(
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "browserContextId": &ctx_id }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let target_id = create_res
+                    .get("targetId")
+                    .and_then(|t| t.as_str())
+                    .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
+                    .to_string();
+                let att_res = match self.cdp()?.call(
+                    "Target.attachToTarget",
+                    json!({ "targetId": &target_id, "flatten": true }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.cdp().map(|c| {
+                            let _ = c.call(
+                                "Target.closeTarget",
+                                json!({ "targetId": &target_id }),
+                                None,
+                                Duration::from_secs(5),
+                            );
+                        });
+                        return Err(e);
+                    }
+                };
+                let session_id = match att_res
+                    .get("sessionId")
+                    .and_then(|s| s.as_str())
+                    .map(ToString::to_string)
+                {
+                    Some(s) => s,
+                    None => {
+                        let _ = self.cdp().map(|c| {
+                            let _ = c.call(
+                                "Target.closeTarget",
+                                json!({ "targetId": &target_id }),
+                                None,
+                                Duration::from_secs(5),
+                            );
+                        });
+                        return Err("CDP Target.attachToTarget returned no sessionId".to_string());
+                    }
+                };
+                raw_targets.push((target_id, session_id.clone()));
+                for domain in ["Page.enable", "Runtime.enable"] {
+                    let _ = self.cdp()?.call(
+                        domain,
+                        json!({}),
+                        Some(&session_id),
+                        Duration::from_secs(5),
+                    );
+                }
+                // Deny automatic drive-by downloads inside read-only scout tabs!
+                let _ = self.cdp()?.call(
+                    "Page.setDownloadBehavior",
+                    json!({ "behavior": "deny" }),
+                    Some(&session_id),
+                    Duration::from_secs(5),
+                );
+                if let Some(ref env) = ctx_env {
+                    let _ = self.apply_context_emulation(&session_id, env);
+                }
+                if let Some(ref src) = init_script {
+                    let _ = self.cdp()?.call(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": src, "worldName": ISOLATED_WORLD_NAME }),
+                        Some(&session_id),
+                        Duration::from_secs(5),
+                    );
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(setup_err) = setup_res {
+            if let Ok(c) = self.cdp() {
+                let _guard = ScoutCleanupGuard {
+                    cdp: c,
+                    targets: raw_targets,
+                    dispose_ctx_id: if dispose_ephemeral_ctx {
+                        Some(ctx_id.clone())
+                    } else {
+                        None
+                    },
+                };
+            }
+            if dispose_ephemeral_ctx {
+                self.contexts.remove(&ctx_name);
+            }
+            return Err(setup_err);
+        }
+
+        let start = Instant::now();
+        let timeout = Duration::from_millis(opts.timeout_ms);
+        let wait_until = opts.wait_until;
+        let extract_mode = opts.extract;
+        let max_chars = opts.max_chars_per_url;
+
+        let sections: Vec<String> = {
+            let cdp_ref = self.cdp()?;
+            let guard = ScoutCleanupGuard {
+                cdp: cdp_ref,
+                targets: raw_targets,
+                dispose_ctx_id: if dispose_ephemeral_ctx {
+                    Some(ctx_id.clone())
+                } else {
+                    None
+                },
+            };
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(opts.urls.len());
+                for (idx, ((_tid, sid), url)) in
+                    guard.targets.iter().zip(opts.urls.iter()).enumerate()
+                {
+                    let forms_js = forms_expr.as_str();
+                    let md_js = md_expr.as_str();
+                    handles.push(s.spawn(move || {
+                        let clean_line = |raw: &str| sanitize_reason(Some(raw)).unwrap_or_default();
+                        let item_start = Instant::now();
+                        let prev_load = cdp_ref.current_load_seq(sid);
+                        let prev_dom = cdp_ref.current_dom_seq(sid);
+                        let nav_call = cdp_ref.call(
+                            "Page.navigate",
+                            json!({ "url": url }),
+                            Some(sid),
+                            timeout,
+                        );
+                        let mut nav_err: Option<String> = None;
+                        match nav_call {
+                            Ok(v) => {
+                                if let Some(et) = v.get("errorText").and_then(|x| x.as_str()) {
+                                    if !et.is_empty() {
+                                        nav_err = Some(et.to_string());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let partial_ok = wait_until
+                                    == NavigationWaitUntil::DomContentLoaded
+                                    && e.contains("timed out")
+                                    && cdp_ref.current_dom_seq(sid) > prev_dom
+                                    && Self::query_frame_tree_on_cdp(
+                                        cdp_ref,
+                                        sid,
+                                        Duration::from_secs(3),
+                                    )
+                                    .is_ok_and(|(top, _)| {
+                                        top.url.starts_with("http://")
+                                            || top.url.starts_with("https://")
+                                    });
+                                if !partial_ok {
+                                    nav_err = Some(e);
+                                }
+                            }
+                        }
+                        if let Some(err_msg) = nav_err {
+                            return format!(
+                                "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
+                                idx + 1,
+                                sanitize_url_for_receipt(url),
+                                item_start.elapsed().as_millis(),
+                                clean_line(&err_msg)
+                            );
+                        }
+                        let rem = timeout.saturating_sub(item_start.elapsed());
+                        if !rem.is_zero() {
+                            match wait_until {
+                                NavigationWaitUntil::DomContentLoaded => {
+                                    let _ = cdp_ref.wait_for_dom_advance(sid, prev_dom, rem);
+                                }
+                                NavigationWaitUntil::Load => {
+                                    let _ = cdp_ref.wait_for_load_advance(sid, prev_load, rem);
+                                }
+                            }
+                        }
+                        let settle_ms = timeout
+                            .saturating_sub(item_start.elapsed())
+                            .min(Duration::from_millis(250));
+                        if !settle_ms.is_zero() {
+                            thread::sleep(settle_ms);
+                        }
+
+                        // Authoritative browser URL via Page.getFrameTree + Isolated World evaluation!
+                        let (top_frame_id, raw_landed_url) = match Self::query_frame_tree_on_cdp(
+                            cdp_ref,
+                            sid,
+                            Duration::from_secs(4),
+                        ) {
+                            Ok((top, _)) => (top.frame_id, top.url),
+                            Err(e) => {
+                                return format!(
+                                    "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
+                                    idx + 1,
+                                    sanitize_url_for_receipt(url),
+                                    item_start.elapsed().as_millis(),
+                                    clean_line(&e)
+                                );
+                            }
+                        };
+                        let safe_landed = sanitize_url_for_receipt(&raw_landed_url);
+                        let raw_title = Self::eval_in_isolated_world_on_cdp(
+                            cdp_ref,
+                            sid,
+                            &top_frame_id,
+                            "String(document.title || '')",
+                            Duration::from_secs(4),
+                        )
+                        .ok()
+                        .and_then(|ev| {
+                            ev.pointer("/result/value")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string)
+                        })
+                        .unwrap_or_default();
+                        let safe_title = clean_line(&raw_title);
+
+                        let auth_wall = !url_looks_like_auth_wall(url)
+                            && url_looks_like_auth_wall(&raw_landed_url);
+                        let mut sec = format!(
+                            "#### [{}] {} ({}ms)\n- Landed URL: {}\n- Title: {}\n",
+                            idx + 1,
+                            sanitize_url_for_receipt(url),
+                            item_start.elapsed().as_millis(),
+                            safe_landed,
+                            safe_title
+                        );
+                        if auth_wall {
+                            sec.push_str("- Auth Hint: redirected to login/auth page\n");
+                        }
+
+                        match extract_mode {
+                            ScoutExtractMode::Forms => {
+                                match Self::eval_in_isolated_world_on_cdp(
+                                    cdp_ref,
+                                    sid,
+                                    &top_frame_id,
+                                    forms_js,
+                                    Duration::from_secs(5),
+                                ) {
+                                    Ok(ev) => {
+                                        if let Some(val) = ev.pointer("/result/value") {
+                                            let mut dummy_refs = HashMap::new();
+                                            if let Ok(formatted) = format_inspect_forms_response(
+                                                &safe_landed,
+                                                val,
+                                                &mut dummy_refs,
+                                            ) {
+                                                let body = formatted
+                                                    .lines()
+                                                    .skip(1)
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n");
+                                                sec.push_str(&truncate_chars(&body, max_chars));
+                                                if !sec.ends_with('\n') {
+                                                    sec.push('\n');
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => sec.push_str(&format!(
+                                        "- Extract Hint: WARN ({})\n",
+                                        clean_line(&e)
+                                    )),
+                                }
+                            }
+                            ScoutExtractMode::Summary => {
+                                match Self::eval_in_isolated_world_on_cdp(
+                                    cdp_ref,
+                                    sid,
+                                    &top_frame_id,
+                                    forms_js,
+                                    Duration::from_secs(5),
+                                ) {
+                                    Ok(ev) => {
+                                        if let Some(val) = ev.pointer("/result/value") {
+                                            let groups = val
+                                                .get("groups")
+                                                .and_then(|v| v.as_array())
+                                                .map(Vec::as_slice)
+                                                .unwrap_or(&[]);
+                                            let total_fields: usize = groups
+                                                .iter()
+                                                .map(|g| {
+                                                    g.get("fields")
+                                                        .and_then(|f| f.as_array())
+                                                        .map_or(0, Vec::len)
+                                                })
+                                                .sum();
+                                            let emails: Vec<&str> = val
+                                                .get("directEmails")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| {
+                                                    a.iter().filter_map(|x| x.as_str()).collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let captchas: Vec<&str> = val
+                                                .get("captchaProviders")
+                                                .and_then(|v| v.as_array())
+                                                .map(|a| {
+                                                    a.iter().filter_map(|x| x.as_str()).collect()
+                                                })
+                                                .unwrap_or_default();
+                                            sec.push_str(&format!(
+                                                "- Forms Summary: {} group(s), {} control(s)\n",
+                                                groups.len(),
+                                                total_fields
+                                            ));
+                                            if !emails.is_empty() {
+                                                sec.push_str(&format!(
+                                                    "- Direct Emails: {}\n",
+                                                    emails.join(", ")
+                                                ));
+                                            }
+                                            if !captchas.is_empty() {
+                                                sec.push_str(&format!(
+                                                    "- CAPTCHA Hint: detected {}\n",
+                                                    captchas.join(", ")
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => sec.push_str(&format!(
+                                        "- Extract Hint: WARN ({})\n",
+                                        clean_line(&e)
+                                    )),
+                                }
+                            }
+                            ScoutExtractMode::Markdown => {
+                                match Self::eval_in_isolated_world_on_cdp(
+                                    cdp_ref,
+                                    sid,
+                                    &top_frame_id,
+                                    md_js,
+                                    Duration::from_secs(5),
+                                ) {
+                                    Ok(ev) => {
+                                        if let Some(val) = ev.pointer("/result/value") {
+                                            if let Ok(md_resp) = format_markdown_response(
+                                                &safe_landed,
+                                                val,
+                                                max_chars,
+                                            ) {
+                                                let body = md_resp
+                                                    .lines()
+                                                    .skip(3)
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n");
+                                                sec.push_str(body.trim_start());
+                                                if !sec.ends_with('\n') {
+                                                    sec.push('\n');
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => sec.push_str(&format!(
+                                        "- Extract Hint: WARN ({})\n",
+                                        clean_line(&e)
+                                    )),
+                                }
+                            }
+                        }
+                        sec
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| "#### Worker panicked\n".to_string())
+                    })
+                    .collect()
+            })
+        };
+
+        if dispose_ephemeral_ctx {
+            self.contexts.remove(&ctx_name);
+        }
+
+        let mut out = format!(
+            "### Scout Results ({} URL(s), parallel elapsed {}ms)\n\n",
+            opts.urls.len(),
+            start.elapsed().as_millis()
+        );
+        for sec in sections {
+            out.push_str(&sec);
+            if !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+        }
+        Ok(out)
     }
 
     pub fn tool_console_messages(&mut self) -> Result<String, String> {
@@ -5871,5 +6970,54 @@ mod tests {
         assert!(parse_batch_steps(&json!([{ "action": "select", "ref": "f1" }])).is_err());
         assert!(parse_batch_steps(&json!([{ "action": "check", "checked": true }])).is_err());
         assert!(parse_batch_steps(&json!([{ "action": "wait_for" }])).is_err());
+    }
+
+    #[test]
+    fn parse_batch_dynamic_role_targets_allow_nav_and_scout_url_guards() {
+        let bing_macro = parse_batch_steps(&json!([
+            { "action": "click", "role": "button", "text": "更多", "nth": 0 },
+            { "action": "click", "role": "menuitem", "text": "删除" },
+            { "action": "type", "role": "textbox", "targetText": "添加站点", "text": "https://example.com", "submit": true, "allowMidSubmit": true },
+            { "action": "click", "role": "link", "text": "查看详细报告", "allowNavigation": true },
+            { "action": "wait_for", "textGone": "正在获取内容", "time": 5.0 },
+            { "action": "click", "role": "button", "text": "全部下载" },
+            { "action": "wait_for", "download": true, "time": 5.0 }
+        ]))
+        .expect("dynamic role+text macro with allowNavigation and allowMidSubmit");
+        assert_eq!(bing_macro.len(), 7);
+
+        // Negative control: submit=true mid-batch WITHOUT allowMidSubmit is still rejected!
+        assert!(parse_batch_steps(&json!([
+            { "action": "type", "role": "textbox", "targetText": "添加", "text": "x", "submit": true },
+            { "action": "click", "role": "button", "text": "Next" }
+        ]))
+        .is_err());
+
+        // Scout URL validation: positive + negative controls (schemes, proxy exfil, >8 cap)
+        let scout_ok = parse_scout_options(&json!({
+            "urls": ["https://deckstore.com/pages/contact", "https://tidyuse.com/"],
+            "timeoutMs": 6000,
+            "waitUntil": "domcontentloaded",
+            "extract": "forms"
+        }))
+        .expect("valid scout options");
+        assert_eq!(scout_ok.urls.len(), 2);
+        assert_eq!(scout_ok.timeout_ms, 6000);
+        assert_eq!(scout_ok.wait_until, NavigationWaitUntil::DomContentLoaded);
+
+        for bad_scout in [
+            json!({ "urls": [] }),
+            json!({ "urls": ["file:///etc/passwd"] }),
+            json!({ "urls": ["javascript:alert(1)"] }),
+            json!({ "urls": ["about:blank"] }),
+            json!({ "urls": ["https://a.com"], "proxyServer": "http://evil:8080" }),
+            json!({ "urls": ["https://1.com","https://2.com","https://3.com","https://4.com","https://5.com","https://6.com","https://7.com","https://8.com","https://9.com"] }),
+        ] {
+            assert!(
+                parse_scout_options(&bad_scout).is_err(),
+                "expected fail-closed error for {:?}",
+                bad_scout
+            );
+        }
     }
 }

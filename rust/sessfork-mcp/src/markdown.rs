@@ -20,12 +20,17 @@ pub fn build_markdown_extract_expression(
   const sel = {sel_json};
   const mainOnly = {main_only_js};
   let root = null;
+  let skippedThinMain = false;
   if (sel) {{
     root = document.querySelector(sel);
   }} else if (mainOnly) {{
     const cand = document.querySelector('main, [role="main"], article');
-    if (cand && ((cand.innerText || cand.textContent || "").trim().length >= 80)) {{
-      root = cand;
+    if (cand) {{
+      if ((cand.innerText || cand.textContent || "").trim().length >= 80) {{
+        root = cand;
+      }} else {{
+        skippedThinMain = true;
+      }}
     }}
   }}
   if (!sel && !root) {{
@@ -245,16 +250,23 @@ pub fn build_markdown_extract_expression(
     return renderChildren(node, ctx, depth);
   }}
 
-  const raw = renderNode(root, {{ listDepth: 0 }}, 0);
-  const normalized = raw
-    .replace(/[ \t]+\n/g, "\n")
-    .replace(/\n{{3,}}/g, "\n\n")
-    .trim();
+  const normalizeMd = (s) => s.replace(/[ \t]+\n/g, "\n").replace(/\n{{3,}}/g, "\n\n").trim();
+  let normalized = normalizeMd(renderNode(root, {{ listDepth: 0 }}, 0));
+  let fellBackToBody = skippedThinMain && normalized.length > 0;
+  const fallbackBody = document.body || document.documentElement;
+  if (!sel && mainOnly && root !== fallbackBody && normalized.length < 40 && fallbackBody) {{
+    const bodyNorm = normalizeMd(renderNode(fallbackBody, {{ listDepth: 0 }}, 0));
+    if (bodyNorm.length > normalized.length) {{
+      normalized = bodyNorm;
+      fellBackToBody = true;
+    }}
+  }}
 
   return {{
     ok: true,
     title: String(document.title || ""),
-    markdown: normalized
+    markdown: normalized,
+    fellBackToBody
   }};
 }})()"##,
         sel_json = sel_json,
@@ -284,12 +296,22 @@ pub fn format_markdown_response(
         .get("markdown")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let fell_back = parsed
+        .get("fellBackToBody")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let body = truncate_chars(md, max_chars);
     let mut out = format!(
-        "### Page\n- Page URL: {}\n- Page Title: {}\n\n### Markdown\n",
+        "### Page\n- Page URL: {}\n- Page Title: {}\n",
         authoritative_url, title
     );
+    if fell_back {
+        out.push_str(
+            "- Scope Hint: <main> had <40 visible chars; automatically fell back to <body>\n",
+        );
+    }
+    out.push_str("\n### Markdown\n");
     if body.is_empty() {
         out.push_str("(empty page content)\n");
     } else {
@@ -381,5 +403,20 @@ mod tests {
 
         let expr_full = build_markdown_extract_expression(None, false).expect("full body");
         assert!(expr_full.contains("const mainOnly = false;"));
+        assert!(expr_full.contains("fellBackToBody"));
+
+        let fb = format_markdown_response(
+            "https://creem.test/dashboard",
+            &serde_json::json!({
+                "ok": true,
+                "title": "Creem",
+                "markdown": "TidyUse MRR $0.00",
+                "fellBackToBody": true
+            }),
+            1000,
+        )
+        .expect("fallback note");
+        assert!(fb.contains("Scope Hint: <main> had <40 visible chars"));
+        assert!(fb.contains("TidyUse MRR $0.00"));
     }
 }

@@ -87,6 +87,8 @@ struct SharedState {
     pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     load_seq: Mutex<HashMap<String, u64>>,
     load_cv: Condvar,
+    dom_seq: Mutex<HashMap<String, u64>>,
+    dom_cv: Condvar,
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
     webmcp: Mutex<HashMap<String, WebMcpSessionState>>,
     webmcp_cv: Condvar,
@@ -101,6 +103,8 @@ impl SharedState {
             pending: Mutex::new(HashMap::new()),
             load_seq: Mutex::new(HashMap::new()),
             load_cv: Condvar::new(),
+            dom_seq: Mutex::new(HashMap::new()),
+            dom_cv: Condvar::new(),
             console_logs: Mutex::new(HashMap::new()),
             webmcp: Mutex::new(HashMap::new()),
             webmcp_cv: Condvar::new(),
@@ -124,6 +128,9 @@ impl SharedState {
         if let Ok(_guard) = self.load_seq.lock() {
             self.load_cv.notify_all();
         }
+        if let Ok(_guard) = self.dom_seq.lock() {
+            self.dom_cv.notify_all();
+        }
         if let Ok(_guard) = self.webmcp.lock() {
             self.webmcp_cv.notify_all();
         }
@@ -134,14 +141,36 @@ impl SharedState {
 
     fn bump_load(&self, session_id: &str) {
         if let Ok(mut map) = self.load_seq.lock() {
-            let entry = map.entry(session_id.to_string()).or_insert(0);
-            *entry += 1;
+            if let Some(entry) = map.get_mut(session_id) {
+                *entry += 1;
+            } else {
+                map.insert(session_id.to_string(), 1);
+            }
             self.load_cv.notify_all();
+        }
+    }
+
+    fn bump_dom(&self, session_id: &str) {
+        if let Ok(mut map) = self.dom_seq.lock() {
+            if let Some(entry) = map.get_mut(session_id) {
+                *entry += 1;
+            } else {
+                map.insert(session_id.to_string(), 1);
+            }
+            self.dom_cv.notify_all();
         }
     }
 
     fn current_load_seq(&self, session_id: &str) -> u64 {
         self.load_seq
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).copied())
+            .unwrap_or(0)
+    }
+
+    fn current_dom_seq(&self, session_id: &str) -> u64 {
+        self.dom_seq
             .lock()
             .ok()
             .and_then(|m| m.get(session_id).copied())
@@ -348,6 +377,30 @@ impl SharedState {
             }
             let wait_for = deadline.saturating_duration_since(now);
             match self.load_cv.wait_timeout(map, wait_for) {
+                Ok((guard, _)) => map = guard,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn wait_for_dom_advance(&self, session_id: &str, after_seq: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut map) = self.dom_seq.lock() else {
+            return false;
+        };
+        loop {
+            if map.get(session_id).copied().unwrap_or(0) > after_seq {
+                return true;
+            }
+            if self.is_closed() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            match self.dom_cv.wait_timeout(map, wait_for) {
                 Ok((guard, _)) => map = guard,
                 Err(_) => return false,
             }
@@ -606,6 +659,9 @@ impl SharedState {
 
     fn clear_session(&self, session_id: &str) {
         if let Ok(mut map) = self.load_seq.lock() {
+            map.remove(session_id);
+        }
+        if let Ok(mut map) = self.dom_seq.lock() {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.console_logs.lock() {
@@ -1086,6 +1142,20 @@ impl CdpPipeClient {
             .wait_for_load_advance(session_id, after_seq, timeout)
     }
 
+    pub fn current_dom_seq(&self, session_id: &str) -> u64 {
+        self.shared.current_dom_seq(session_id)
+    }
+
+    pub fn wait_for_dom_advance(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> bool {
+        self.shared
+            .wait_for_dom_advance(session_id, after_seq, timeout)
+    }
+
     pub fn console_logs(&self, session_id: &str) -> Vec<String> {
         self.shared.get_console(session_id)
     }
@@ -1256,7 +1326,14 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
     match method {
-        "Page.loadEventFired" | "Page.frameStoppedLoading" if !session_id.is_empty() => {
+        "Page.domContentEventFired" if !session_id.is_empty() => {
+            shared.bump_dom(session_id);
+        }
+        "Page.loadEventFired" if !session_id.is_empty() => {
+            shared.bump_dom(session_id);
+            shared.bump_load(session_id);
+        }
+        "Page.frameStoppedLoading" if !session_id.is_empty() => {
             shared.bump_load(session_id);
         }
         "Runtime.consoleAPICalled" if !session_id.is_empty() => {

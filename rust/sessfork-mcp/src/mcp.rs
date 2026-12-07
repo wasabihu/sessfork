@@ -1,4 +1,7 @@
-use crate::browser::{parse_batch_steps, parse_upload_paths, BrowserManager};
+use crate::browser::{
+    parse_batch_steps, parse_scout_options, parse_upload_paths, BrowserManager,
+    NavigateCallOptions, NavigateExtractMode, NavigationWaitUntil,
+};
 use crate::forms::parse_form_fill_fields;
 use serde_json::{json, Value};
 
@@ -26,17 +29,24 @@ pub fn tools_manifest() -> Value {
     Value::Array(vec![
         json!({
             "name": "browser_navigate",
-            "description": "Navigate the current tab to a URL and return the page title, URL, and compact accessibility snapshot.",
+            "description": "Navigate the current tab to a URL, optionally waiting for DOMContentLoaded/SPA text conditions and extracting Markdown/forms/tables in one call.",
             "annotations": tool_annotations("Navigate to URL", false, false, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "url": { "type": "string", "description": "Target http(s):// URL" },
                     "snapshot": { "type": "boolean", "description": "Include accessibility snapshot (default: true)" },
-                    "maxChars": { "type": "integer", "description": "Max snapshot characters (default: 32000)" },
+                    "maxChars": { "type": "integer", "description": "Max snapshot/extracted characters (default: 32000)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" },
-                    "includeChrome": { "type": "boolean", "description": "Include full header/nav/footer/sidebar chrome in compact mode instead of collapsing landmarks" }
+                    "includeChrome": { "type": "boolean", "description": "Include full header/nav/footer/sidebar chrome in compact mode instead of collapsing landmarks" },
+                    "waitUntil": { "type": "string", "enum": ["load", "domcontentloaded"], "description": "Page readiness event to wait for (default: 'load'; use 'domcontentloaded' on slow ad/image-heavy sites)" },
+                    "timeoutMs": { "type": "integer", "description": "Navigation timeout in milliseconds (1000..30000, default: 20000)" },
+                    "waitForText": { "type": "string", "description": "Optional SPA text to wait for before taking snapshot" },
+                    "waitForTextGone": { "type": "string", "description": "Optional loading/skeleton text to wait to disappear before snapshot" },
+                    "waitForAnyText": { "type": "array", "items": { "type": "string" }, "description": "Optional race-wait text branches (e.g. bilingual labels + login indicators) before snapshot" },
+                    "waitTimeoutSecs": { "type": "number", "description": "Timeout in seconds for waitFor* condition (0.5..25, default: 10)" },
+                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"], "description": "Optionally extract clean Markdown, structured forms, or the first table in the same single turn" }
                 },
                 "required": ["url"]
             }
@@ -117,6 +127,27 @@ pub fn tools_manifest() -> Value {
                     "maxRows": { "type": "integer", "description": "Maximum rows to return (1..200, default: 50)" },
                     "maxChars": { "type": "integer", "description": "Max Markdown characters (default: 32000)" }
                 }
+            }
+        }),
+        json!({
+            "name": "browser_scout",
+            "description": "Open 1..8 http(s):// URLs concurrently across temporary tabs (with domcontentloaded + bounded timeoutMs) and return forms/mailto/CAPTCHA hints or clean Markdown in a single turn.",
+            "annotations": tool_annotations("Scout Multiple URLs", false, false, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "1..8 http(s):// URLs to scout concurrently"
+                    },
+                    "timeoutMs": { "type": "integer", "description": "Per-URL timeout in milliseconds (1000..25000, default: 8000)" },
+                    "waitUntil": { "type": "string", "enum": ["domcontentloaded", "load"], "description": "Readiness event per URL (default: 'domcontentloaded')" },
+                    "extract": { "type": "string", "enum": ["forms", "markdown", "summary"], "description": "What to extract from each page (default: 'forms' with Direct Emails & CAPTCHA Hint)" },
+                    "maxCharsPerUrl": { "type": "integer", "description": "Max output characters per URL (500..16000, default: 3000)" },
+                    "isolatedContext": { "type": "string", "description": "Optional context name (default: 'default')" }
+                },
+                "required": ["urls"]
             }
         }),
         json!({
@@ -229,14 +260,14 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Execute up to 12 whitelisted UI steps (click, type, press_key, wait_for) in one call with hard fail-fast on errors, disabled targets, or navigation, returning a single Action Receipt + Diff (typed text is never echoed).",
+            "description": "Execute up to 12 whitelisted UI steps (click, type, select, check, press_key, wait_for) in one call with runtime role+text target resolution, optional allowNavigation, and single Action Receipt + Diff (typed text is never echoed).",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered list of 1..12 steps. Allowed actions: click (ref|selector), type (ref|selector, text, clear?, submit? on final step only), select (ref|selector, value?|optionLabel?), check (ref|selector, checked?), press_key (key), wait_for (text?, textGone?, anyText?, time? <= 10s, total <= 15s).",
+                        "description": "Ordered list of 1..12 steps. Targets accept ref, selector, or runtime { role?, text?|targetText?|name?, nth? }. Actions: click (allowNavigation?), type (text, clear?, submit?, allowMidSubmit?, allowNavigation?), select (value?|optionLabel?), check (checked?), press_key (key, allowNavigation?), wait_for (text?, textGone?, anyText?, download?, time? <= 10s, total <= 15s).",
                         "items": { "type": "object" }
                     },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
@@ -282,7 +313,8 @@ pub fn tools_manifest() -> Value {
                         "description": "Wait until any branch string appears (race wait)"
                     },
                     "download": { "type": "boolean", "description": "Wait until a file download finishes saving into --output-dir/downloads" },
-                    "time": { "type": "number", "description": "Seconds to wait or condition timeout (max 30)" }
+                    "time": { "type": "number", "description": "Seconds to wait or condition timeout (max 30)" },
+                    "snapshot": { "type": "boolean", "description": "Include fresh compact accessibility snapshot with [ref=eN] handles after wait succeeds (default: false)" }
                 }
             }
         }),
@@ -496,14 +528,53 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             let include_chrome = args.get("includeChrome").and_then(|v| v.as_bool());
-            browser.tool_navigate(
-                url,
+            let wait_until = NavigationWaitUntil::parse(
+                args.get("waitUntil").and_then(|v| v.as_str()),
+                NavigationWaitUntil::Load,
+            )?;
+            let timeout_ms = args
+                .get("timeoutMs")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(1_000, 30_000))
+                .unwrap_or(20_000);
+            let wait_for_text = args
+                .get("waitForText")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let wait_for_text_gone = args
+                .get("waitForTextGone")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let wait_for_any_text: Vec<String> = args
+                .get("waitForAnyText")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let wait_timeout_secs = args
+                .get("waitTimeoutSecs")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(10.0);
+            let extract = NavigateExtractMode::parse(args.get("extract").and_then(|v| v.as_str()))?;
+            let nav_opts = NavigateCallOptions {
                 include_snapshot,
                 max_chars,
                 compact,
                 scope_modal,
                 include_chrome,
-            )
+                wait_until,
+                timeout_ms,
+                wait_for_text,
+                wait_for_text_gone,
+                wait_for_any_text,
+                wait_timeout_secs,
+                extract,
+            };
+            browser.tool_navigate_with_options(url, &nav_opts)
         }
         "browser_snapshot" => {
             let max_chars = args
@@ -576,6 +647,10 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .map(|v| v.clamp(512, 200_000) as usize)
                 .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
             browser.tool_extract_table(selector, table_index, filter_text, max_rows, max_chars)
+        }
+        "browser_scout" => {
+            let opts = parse_scout_options(args)?;
+            browser.tool_scout(&opts)
         }
         "browser_tabs" => {
             if args.get("proxy").is_some()
@@ -712,7 +787,19 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let time = args.get("time").and_then(|v| v.as_f64());
-            browser.tool_wait_for(text, text_gone, &any_text, download, time)
+            let include_snapshot = args
+                .get("snapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            browser.tool_wait_for(
+                text,
+                text_gone,
+                &any_text,
+                download,
+                time,
+                include_snapshot,
+                DEFAULT_MAX_SNAPSHOT_CHARS,
+            )
         }
         "browser_console_messages" => browser.tool_console_messages(),
         "browser_take_screenshot" => {
@@ -868,7 +955,8 @@ mod tests {
         assert!(names.contains(&"browser_batch"));
         assert!(names.contains(&"browser_file_upload"));
         assert!(names.contains(&"browser_handoff"));
-        assert_eq!(names.len(), 24);
+        assert!(names.contains(&"browser_scout"));
+        assert_eq!(names.len(), 25);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
@@ -1026,11 +1114,11 @@ mod tests {
                 json!({ "steps": [{ "action": "wait_for", "time": -1.0 }] }),
                 "finite non-negative",
             ),
-            // Missing required selector/ref or text.
+            // Missing required selector/ref/role/text or text.
             (
                 20,
                 json!({ "steps": [{ "action": "click" }] }),
-                "requires 'ref' or 'selector'",
+                "requires 'ref', 'selector', 'role', or 'text'/'name'",
             ),
             (
                 21,
@@ -1305,7 +1393,7 @@ mod tests {
     fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
         let manifest = tools_manifest();
         let tools = manifest.as_array().expect("tools manifest array");
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
 
         let expected_read_only = [
             "browser_snapshot",
@@ -1324,7 +1412,7 @@ mod tests {
             "browser_take_screenshot",
             "browser_close",
         ];
-        let expected_navigation = ["browser_navigate", "browser_navigate_back"];
+        let expected_navigation = ["browser_navigate", "browser_navigate_back", "browser_scout"];
         let expected_destructive_open = [
             "browser_click",
             "browser_type",
@@ -1673,7 +1761,7 @@ mod tests {
                 107,
                 "browser_batch",
                 json!({ "steps": [{ "action": "check" }] }),
-                "requires 'ref' or 'selector'",
+                "requires 'ref', 'selector', 'role', or 'text'/'name'",
             ),
             (
                 108,
@@ -1701,6 +1789,23 @@ mod tests {
                     "fields": [{ "selector": "#title", "value": "hello" }]
                 }),
                 "Missing required parameter 'handoffId'",
+            ),
+            (
+                111,
+                "browser_scout",
+                json!({
+                    "urls": ["https://example.com", "file:///etc/passwd"]
+                }),
+                "Blocked URL",
+            ),
+            (
+                112,
+                "browser_scout",
+                json!({
+                    "urls": ["https://example.com"],
+                    "proxyServer": "http://attacker.invalid:8080"
+                }),
+                "Direct proxy parameters are disabled",
             ),
         ] {
             let resp = handle_jsonrpc_message(

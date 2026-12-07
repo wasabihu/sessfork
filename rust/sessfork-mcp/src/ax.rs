@@ -1179,6 +1179,146 @@ pub fn find_in_ax_tree(
     }
 }
 
+/// Resolve a live AX node's `backendDOMNodeId` at runtime by optional ARIA `role`,
+/// optional accessible `text` (exact case-insensitive match preferred over substring),
+/// and 0-based `nth` match index in tree order. Used by `browser_batch` to click/type
+/// dynamically spawned menus, modals, or newly mounted controls without a round-trip.
+pub fn resolve_ax_target_backend_id(
+    nodes: &[Value],
+    role: Option<&str>,
+    text: Option<&str>,
+    nth: usize,
+) -> Option<i64> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let role_want = role.map(str::trim).filter(|s| !s.is_empty());
+    let text_want = text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    if role_want.is_none() && text_want.is_none() {
+        return None;
+    }
+
+    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(id) = node.get("nodeId").and_then(|v| v.as_str()) {
+            id_to_idx.insert(id, idx);
+        }
+    }
+
+    // Scope to topmost active modal dialog when present (prevents clicking obscured background buttons).
+    let detection = detect_topmost_modal(nodes, &id_to_idx);
+    let walk_root = match detection.modal {
+        Some(ref m) if m.interactive_count > 0 => m.root_idx,
+        _ => 0,
+    };
+
+    struct Cand {
+        backend_id: i64,
+        actionable: bool,
+        disabled: bool,
+        exact_text: bool,
+    }
+
+    let mut cands: Vec<Cand> = Vec::with_capacity(16);
+    let mut visited = vec![false; nodes.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    stack.push(walk_root);
+
+    while let Some(idx) = stack.pop() {
+        if idx >= nodes.len() || visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        let Some(node) = nodes.get(idx) else {
+            continue;
+        };
+        let props = parse_node_props(node);
+        if props.hidden {
+            continue;
+        }
+        let ignored = node
+            .get("ignored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let node_role = node
+            .pointer("/role/value")
+            .and_then(|v| v.as_str())
+            .unwrap_or("none");
+
+        if !ignored {
+            if let Some(bid) = node.get("backendDOMNodeId").and_then(|v| v.as_i64()) {
+                let role_ok = match role_want {
+                    Some(rw) => node_role.eq_ignore_ascii_case(rw),
+                    None => !matches!(
+                        node_role,
+                        "RootWebArea" | "document" | "WebArea" | "InlineTextBox" | "StaticText"
+                    ),
+                };
+                if role_ok {
+                    // Only allocate node name after role & backendDOMNodeId filter passes.
+                    let name = effective_node_name(node);
+                    let has_name = !name.is_empty();
+                    let (text_ok, exact_text) = match text_want {
+                        Some(ref tw) => {
+                            let low = name.to_lowercase();
+                            if low == *tw {
+                                (true, true)
+                            } else if low.contains(tw) {
+                                (true, false)
+                            } else {
+                                (false, false)
+                            }
+                        }
+                        None => (true, true),
+                    };
+                    if text_ok {
+                        let actionable = node_is_actionable(node, node_role, props, has_name);
+                        cands.push(Cand {
+                            backend_id: bid,
+                            actionable,
+                            disabled: props.disabled,
+                            exact_text,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
+            for cid in children.iter().rev() {
+                if let Some(cid_str) = cid.as_str() {
+                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
+                        stack.push(c_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Lock onto the highest non-empty priority tier and index `nth` strictly within that tier
+    // (never cross-fallback into substring or non-actionable tiers when `nth` is out of bounds).
+    let tiers: [fn(&Cand) -> bool; 5] = [
+        |c| c.actionable && !c.disabled && c.exact_text,
+        |c| c.actionable && !c.disabled,
+        |c| c.actionable && c.exact_text,
+        |c| c.actionable,
+        |_| true,
+    ];
+    for pred in tiers {
+        if cands.iter().any(pred) {
+            return cands
+                .iter()
+                .filter(|c| pred(c))
+                .nth(nth)
+                .map(|c| c.backend_id);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1932,5 +2072,85 @@ mod tests {
         );
         assert_eq!(res_latin.match_count, 1);
         assert!(res_latin.formatted.contains("Übersicht"));
+    }
+
+    #[test]
+    fn resolve_ax_target_prefers_exact_actionable_and_supports_nth_slot() {
+        let nodes = vec![
+            json!({"nodeId":"0","ignored":false,"role":{"value":"RootWebArea"},"childIds":["1","2","3","4","5"]}),
+            json!({"nodeId":"1","backendDOMNodeId":10,"ignored":false,"role":{"value":"StaticText"},"name":{"value":"删除"},"childIds":[]}),
+            json!({"nodeId":"2","backendDOMNodeId":20,"ignored":false,"role":{"value":"menuitem"},"name":{"value":"删除全部记录"},"childIds":[]}),
+            json!({"nodeId":"3","backendDOMNodeId":30,"ignored":false,"role":{"value":"menuitem"},"name":{"value":"删除"},"childIds":[]}),
+            json!({"nodeId":"4","backendDOMNodeId":40,"ignored":false,"role":{"value":"button"},"name":{"value":"更多"},"childIds":[]}),
+            json!({"nodeId":"5","backendDOMNodeId":50,"ignored":false,"role":{"value":"button"},"name":{"value":"更多"},"childIds":[]}),
+        ];
+        // Exact match ("删除" = 30) wins over substring ("删除全部记录" = 20) and StaticText (10).
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("menuitem"), Some("删除"), 0),
+            Some(30)
+        );
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, None, Some("删除"), 0),
+            Some(30)
+        );
+        // Substring fallback works when exact isn't requested.
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("menuitem"), Some("全部"), 0),
+            Some(20)
+        );
+        // nth selects second identical slot button ("更多").
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("button"), Some("更多"), 0),
+            Some(40)
+        );
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("button"), Some("更多"), 1),
+            Some(50)
+        );
+        // Negative controls: out-of-range nth or empty criteria returns None.
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("button"), Some("更多"), 2),
+            None
+        );
+        // Critical negative control: nth=1 on exact "删除" MUST NOT cross-fallback to "删除全部记录" (20)!
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("menuitem"), Some("删除"), 1),
+            None
+        );
+        assert_eq!(resolve_ax_target_backend_id(&nodes, None, None, 0), None);
+
+        // Active modal scopes away obscured background buttons + enabled beats disabled.
+        let modal_nodes = vec![
+            json!({"nodeId":"0","ignored":false,"role":{"value":"RootWebArea"},"childIds":["bg","dlg"]}),
+            json!({"nodeId":"bg","backendDOMNodeId":11,"ignored":false,"role":{"value":"button"},"name":{"value":"删除"},"childIds":[]}),
+            json!({
+                "nodeId":"dlg",
+                "ignored":false,
+                "role":{"value":"alertdialog"},
+                "name":{"value":"确认删除"},
+                "childIds":["d_dis","d_ok"]
+            }),
+            json!({
+                "nodeId":"d_dis",
+                "backendDOMNodeId":98,
+                "ignored":false,
+                "role":{"value":"button"},
+                "name":{"value":"删除"},
+                "properties":[{"name":"disabled","value":{"value":true}}],
+                "childIds":[]
+            }),
+            json!({
+                "nodeId":"d_ok",
+                "backendDOMNodeId":99,
+                "ignored":false,
+                "role":{"value":"button"},
+                "name":{"value":"删除"},
+                "childIds":[]
+            }),
+        ];
+        assert_eq!(
+            resolve_ax_target_backend_id(&modal_nodes, Some("button"), Some("删除"), 0),
+            Some(99)
+        );
     }
 }

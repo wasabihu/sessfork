@@ -853,7 +853,42 @@ pub fn build_inspect_forms_expression(selector: Option<&str>) -> Result<String, 
     groups.push({{ title: "Standalone Controls", action: "", fields: standalone }});
   }}
 
-  return {{ ok: true, groups }};
+  const directEmails = [];
+  const seenEmails = new Set();
+  const mailLinks = Array.from(root.querySelectorAll('a[href]'));
+  for (const a of mailLinks) {{
+    if (isHiddenEl(a)) continue;
+    const rawAttr = String(a.getAttribute("href") || "").trim();
+    if (!/^mailto:/i.test(rawAttr)) continue;
+    let rawAddr = rawAttr.replace(/^mailto:/i, "").split("?")[0];
+    try {{ rawAddr = decodeURIComponent(rawAddr); }} catch (_) {{}}
+    const addr = clean(rawAddr).toLowerCase();
+    if (addr && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr) && !seenEmails.has(addr)) {{
+      seenEmails.add(addr);
+      directEmails.push(addr.slice(0, 100));
+      if (directEmails.length >= 5) break;
+    }}
+  }}
+
+  const captchaProviders = [];
+  const rcFrames = Array.from(root.querySelectorAll('iframe[src*="recaptcha"], .g-recaptcha'));
+  const hasInteractiveRecaptcha = rcFrames.some((el) => {{
+    if (isHiddenEl(el) || (el.closest && el.closest(".grecaptcha-badge"))) return false;
+    const src = String((el.getAttribute && el.getAttribute("src")) || "");
+    const size = String((el.getAttribute && el.getAttribute("data-size")) || "");
+    return !src.includes("size=invisible") && size !== "invisible";
+  }});
+  if (hasInteractiveRecaptcha) {{
+    captchaProviders.push("reCAPTCHA");
+  }}
+  if (root.querySelector('iframe[src*="hcaptcha"], .h-captcha')) {{
+    captchaProviders.push("hCaptcha");
+  }}
+  if (root.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile')) {{
+    captchaProviders.push("Cloudflare Turnstile");
+  }}
+
+  return {{ ok: true, groups, directEmails, captchaProviders }};
 }})()"##,
         sel_json = sel_json
     ))
@@ -894,18 +929,56 @@ pub fn format_inspect_forms_response(
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let direct_emails: Vec<String> = parsed
+        .get("directEmails")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(escape_inline_quoted)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let captcha_providers: Vec<String> = parsed
+        .get("captchaProviders")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(escape_inline_quoted)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
-    if groups.is_empty() {
-        return Ok(format!(
-            "### Forms on {}\n(no visible forms or interactive controls found)\n",
-            url
+    let mut meta_lines = String::new();
+    if !direct_emails.is_empty() {
+        meta_lines.push_str(&format!("- Direct Emails: {}\n", direct_emails.join(", ")));
+    }
+    if !captcha_providers.is_empty() {
+        meta_lines.push_str(&format!(
+            "- CAPTCHA Hint: detected {} (do NOT bypass; prefer Direct Emails or browser_handoff)\n",
+            captcha_providers.join(", ")
         ));
     }
 
-    // Clear stale f* refs on fresh inspection while keeping table t* refs intact.
+    // Always clear stale f* refs on fresh inspection (even when groups is empty), keeping table t* refs intact.
     selector_ref_map.retain(|k, _| !k.starts_with('f'));
 
-    let mut out = format!("### Forms on {} ({} group(s))\n", url, groups.len());
+    if groups.is_empty() {
+        return Ok(format!(
+            "### Forms on {}\n{}(no visible forms or interactive controls found)\n",
+            url, meta_lines
+        ));
+    }
+
+    let mut out = format!(
+        "### Forms on {} ({} group(s))\n{}",
+        url,
+        groups.len(),
+        meta_lines
+    );
     let mut next_idx = 1usize;
     let mut truncated = false;
 
@@ -1032,8 +1105,17 @@ pub fn single_field_fill_function_decl() -> &'static str {
   const clean = (s) => String(s || "").replace(/[\uE000-\uF8FF]/g, " ").replace(/\s+/g, " ").trim();
   const isVisible = (node) => {
     if (!node || node.nodeType !== 1) return false;
-    const st = node.style;
-    if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+    let cur = node;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden) return false;
+      if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return false;
+      const st = cur.style;
+      if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      const cl = cur.classList;
+      if (cl && (cl.contains("ant-select-dropdown-hidden") || cl.contains("hidden"))) return false;
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }
     return true;
   };
   const buildUniqueOwnerSelector = (el) => {
@@ -1263,23 +1345,43 @@ pub fn single_field_fill_function_decl() -> &'static str {
       if (inputEl && filterText) {
         setNativeVal(inputEl, filterText);
       }
-      let picked = false;
-      for (let attempt = 0; attempt < 16; attempt++) {
-        await sleep(50);
-        const candidates = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] li, [role="menuitem"], .el-select-dropdown__item, .ant-select-item-option')).filter(isVisible);
-        if (!candidates.length) continue;
-        const exact = candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase() === wantText);
-        const partial = exact || candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase().includes(wantText));
-        if (partial) {
-          partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
-          partial.click();
-          picked = true;
-          await sleep(40);
-          break;
+      let picked = await (async () => {
+        const seenLabels = [];
+        const seenSet = new Set();
+        for (let attempt = 0; attempt < 16; attempt++) {
+          await sleep(50);
+          const candidates = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] li, [role="menuitem"], .el-select-dropdown__item, .ant-select-item-option')).filter(isVisible);
+          if (!candidates.length) continue;
+          for (const c of candidates) {
+            if (seenLabels.length >= 25) break;
+            const lbl = clean(c.innerText || c.textContent).slice(0, 60);
+            if (lbl && !seenSet.has(lbl)) {
+              seenSet.add(lbl);
+              seenLabels.push(lbl);
+            }
+          }
+          const exact = candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase() === wantText);
+          const partial = exact || candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase().includes(wantText));
+          if (partial) {
+            partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
+            partial.click();
+            await sleep(40);
+            return { ok: true, available: seenLabels };
+          }
         }
-      }
-      if (!picked) {
-        return { applyError: "No combobox option matched within 800ms" };
+        return { ok: false, available: seenLabels };
+      })();
+      if (!picked.ok) {
+        const activeTarget = document.activeElement || this;
+        const escInit = { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true };
+        try {
+          activeTarget.dispatchEvent(new KeyboardEvent("keydown", escInit));
+          activeTarget.dispatchEvent(new KeyboardEvent("keyup", escInit));
+        } catch (_) {}
+        const hint = picked.available.length
+          ? ("; available options: [" + picked.available.join(" | ") + "]")
+          : "";
+        return { applyError: "No combobox option matched within 800ms" + hint };
       }
       return;
     }
@@ -1798,5 +1900,36 @@ mod tests {
             let err = parse_form_fill_fields(&bad).expect_err("must reject invalid waitAfterMs");
             assert!(err.contains("waitAfterMs"), "unexpected error: {}", err);
         }
+    }
+
+    #[test]
+    fn inspect_forms_surfaces_direct_emails_captcha_hints_and_combobox_self_heal_js() {
+        let payload = json!({
+            "ok": true,
+            "directEmails": ["info@deckstore.com", "sales@example.org"],
+            "captchaProviders": ["hCaptcha", "Cloudflare Turnstile"],
+            "groups": []
+        });
+        let mut map = HashMap::new();
+        map.insert("f1".to_string(), "#stale-form-input".to_string());
+        map.insert("t1".to_string(), "#keep-table-ref".to_string());
+        let out = format_inspect_forms_response(
+            "https://deckstore.com/pages/contact",
+            &payload,
+            &mut map,
+        )
+        .expect("empty groups with hints");
+        assert!(
+            !map.contains_key("f1"),
+            "stale f* ref must be cleared even when groups is empty"
+        );
+        assert_eq!(map.get("t1").map(String::as_str), Some("#keep-table-ref"));
+        assert!(out.contains("- Direct Emails: info@deckstore.com, sales@example.org"));
+        assert!(out.contains("- CAPTCHA Hint: detected hCaptcha, Cloudflare Turnstile"));
+        assert!(out.contains("do NOT bypass"));
+
+        let fill_js = single_field_fill_function_decl();
+        assert!(fill_js.contains("available options: ["));
+        assert!(fill_js.contains("Escape"));
     }
 }
