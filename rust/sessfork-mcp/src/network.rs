@@ -1,0 +1,1133 @@
+use serde_json::Value;
+use std::sync::Arc;
+
+pub const MAX_NETWORK_ENTRIES_PER_SESSION: usize = 200;
+pub const DEFAULT_SHAPE_MAX_DEPTH: usize = 6;
+pub const DEFAULT_SHAPE_MAX_BYTES: usize = 2_048;
+pub const DEFAULT_SHAPE_SAMPLE_STRING_LEN: usize = 80;
+pub const MAX_NETWORK_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_NETWORK_TOTAL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
+const MAX_URL_QUERY_VALUE_CHARS: usize = 128;
+const MAX_SHAPE_KEY_CHARS: usize = 64;
+const SHAPE_TRUNCATION_SENTINEL_RESERVE: usize = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkEntry {
+    pub seq: u64,
+    pub request_id: Arc<str>,
+    pub method: String,
+    /// Always stored post-redaction (`redact_url`) and single-line sanitized.
+    pub url: String,
+    pub resource_type: String,
+    pub status: Option<u16>,
+    pub mime_type: String,
+    pub failed: bool,
+    /// Always stored post-redaction (`redact_text`) and single-line sanitized.
+    pub error_text: Option<String>,
+    pub encoded_data_length: Option<u64>,
+    pub request_had_auth: bool,
+    /// Strict deduplicated allowlist of non-sensitive response metadata headers (<= 9 entries).
+    pub safe_response_headers: Vec<(String, String)>,
+}
+
+impl NetworkEntry {
+    pub fn handle(&self) -> String {
+        format!("r{}", self.seq)
+    }
+
+    pub fn login_wall_hint(&self) -> Option<&'static str> {
+        detect_login_wall(self.status, &self.mime_type, &self.resource_type, None)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShapeOptions {
+    pub max_depth: usize,
+    pub max_bytes: usize,
+    pub sample_string_len: usize,
+}
+
+impl Default for ShapeOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: DEFAULT_SHAPE_MAX_DEPTH,
+            max_bytes: DEFAULT_SHAPE_MAX_BYTES,
+            sample_string_len: DEFAULT_SHAPE_SAMPLE_STRING_LEN,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShapeResult {
+    pub entries: Vec<(String, String)>,
+    pub truncated: bool,
+    pub used_bytes: usize,
+}
+
+/// Zero-allocation ASCII case-insensitive substring check.
+fn contains_ascii_ignore_case(haystack: &str, needle_lower_ascii: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower_ascii.len();
+    if n == 0 || h.len() < n {
+        return false;
+    }
+    h.windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle_lower_ascii))
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check on a byte slice.
+fn starts_with_ascii_ignore_case(haystack: &str, prefix_ascii: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix_ascii.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_ascii))
+}
+
+/// Single-line, UTF-8-safe truncation that replaces `\r`/`\n`/`\t` with spaces and never injects
+/// multiline Markdown banners into list items or headers.
+pub fn sanitize_inline(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_add(4)));
+    let mut truncated = false;
+    for (count, ch) in raw.chars().enumerate() {
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        let clean = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        };
+        out.push(clean);
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Parse short request handle like `"r12"` or `"R12"` into its numeric sequence id without allocating.
+pub fn parse_network_handle_seq(key: &str) -> Option<u64> {
+    let trimmed = key.trim();
+    let rest = trimmed
+        .strip_prefix('r')
+        .or_else(|| trimmed.strip_prefix('R'))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<u64>().ok()
+}
+
+/// Skip expensive `Network.getResponseBody` CDP transfers for clearly binary media/font responses.
+pub fn is_obviously_binary_mime(mime_type: &str) -> bool {
+    let trimmed = mime_type.trim();
+    starts_with_ascii_ignore_case(trimmed, b"image/")
+        || starts_with_ascii_ignore_case(trimmed, b"video/")
+        || starts_with_ascii_ignore_case(trimmed, b"audio/")
+        || starts_with_ascii_ignore_case(trimmed, b"font/")
+        || starts_with_ascii_ignore_case(trimmed, b"application/octet-stream")
+        || starts_with_ascii_ignore_case(trimmed, b"application/pdf")
+        || starts_with_ascii_ignore_case(trimmed, b"application/zip")
+        || starts_with_ascii_ignore_case(trimmed, b"application/wasm")
+}
+
+/// Strict allowlist for response header values that are safe to surface as metadata.
+/// Zero-alloc filtering on non-matching headers, deduplicated by lowercase header name (<= 9 items).
+pub fn extract_safe_response_headers(
+    headers_obj: &serde_json::Map<String, Value>,
+) -> Vec<(String, String)> {
+    const SAFE_HEADERS: &[&str] = &[
+        "cache-control",
+        "content-encoding",
+        "content-length",
+        "content-type",
+        "location",
+        "retry-after",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+    ];
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (k, v) in headers_obj {
+        let trimmed_k = k.trim();
+        let Some(&canonical) = SAFE_HEADERS
+            .iter()
+            .find(|&&allowed| trimmed_k.eq_ignore_ascii_case(allowed))
+        else {
+            continue;
+        };
+        let Some(raw_val) = v.as_str() else {
+            continue;
+        };
+        let sanitized = if canonical == "location" {
+            redact_url(raw_val)
+        } else {
+            redact_text(raw_val, 160)
+        };
+        if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == canonical) {
+            existing.1 = sanitized;
+        } else {
+            out.push((canonical.to_string(), sanitized));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Detect whether any request header carries authentication / session material without allocating
+/// or storing any header values.
+pub fn headers_contain_auth(headers_obj: &serde_json::Map<String, Value>) -> bool {
+    const AUTH_NEEDLES: &[&[u8]] = &[
+        b"auth",
+        b"cookie",
+        b"token",
+        b"csrf",
+        b"xsrf",
+        b"api-key",
+        b"apikey",
+        b"api_key",
+        b"session",
+        b"secret",
+        b"signature",
+    ];
+    headers_obj.keys().any(|k| {
+        let trimmed = k.trim();
+        AUTH_NEEDLES
+            .iter()
+            .any(|needle| contains_ascii_ignore_case(trimmed, needle))
+    })
+}
+
+fn is_sensitive_query_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const EXACT_KEYS: &[&str] = &[
+        "key",
+        "sig",
+        "sign",
+        "sid",
+        "skey",
+        "code",
+        "nonce",
+        "pin",
+        "pass_ticket",
+        "awsaccesskeyid",
+    ];
+    if EXACT_KEYS
+        .iter()
+        .any(|exact| trimmed.eq_ignore_ascii_case(exact))
+    {
+        return true;
+    }
+    if trimmed.len() > 4 {
+        let tail4 = &trimmed.as_bytes()[trimmed.len() - 4..];
+        if tail4.eq_ignore_ascii_case(b"_key") || tail4.eq_ignore_ascii_case(b"-key") {
+            return true;
+        }
+    }
+    const SUBSTR_KEYS: &[&[u8]] = &[
+        b"token",
+        b"secret",
+        b"password",
+        b"passwd",
+        b"pwd",
+        b"auth",
+        b"cookie",
+        b"session",
+        b"csrf",
+        b"xsrf",
+        b"jwt",
+        b"cred",
+        b"ticket",
+        b"apikey",
+        b"api_key",
+        b"api-key",
+        b"signature",
+        b"oauth",
+        b"bearer",
+        b"otp",
+        b"private_key",
+    ];
+    SUBSTR_KEYS
+        .iter()
+        .any(|needle| contains_ascii_ignore_case(trimmed, needle))
+}
+
+fn is_redirect_query_key(key: &str) -> bool {
+    const REDIRECT_KEYS: &[&str] = &[
+        "next",
+        "redirect",
+        "redirect_uri",
+        "redirect_url",
+        "return",
+        "return_to",
+        "return_url",
+        "callback",
+        "continue",
+        "url",
+        "target",
+        "goto",
+        "dest",
+        "forward",
+    ];
+    let trimmed = key.trim();
+    REDIRECT_KEYS
+        .iter()
+        .any(|k| trimmed.eq_ignore_ascii_case(k))
+}
+
+fn is_jwt_like(s: &str) -> bool {
+    if s.len() < 30 || !s.starts_with("eyJ") {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let (Some(p1), Some(p2), Some(p3), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    p1.len() >= 10
+        && p2.len() >= 10
+        && p3.len() >= 8
+        && [p1, p2, p3].iter().all(|p| {
+            p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+        })
+}
+
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "pk_live_",
+    "sk_live_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "xoxs-",
+    "AIza",
+    "AKIA",
+    "ASIA",
+];
+
+fn looks_like_secret_value(v: &str) -> bool {
+    let trimmed = v.trim();
+    if is_jwt_like(trimmed) {
+        return true;
+    }
+    if starts_with_ascii_ignore_case(trimmed, b"bearer ")
+        || starts_with_ascii_ignore_case(trimmed, b"bearer%20")
+        || starts_with_ascii_ignore_case(trimmed, b"bearer+")
+        || starts_with_ascii_ignore_case(trimmed, b"basic ")
+        || starts_with_ascii_ignore_case(trimmed, b"basic%20")
+        || starts_with_ascii_ignore_case(trimmed, b"basic+")
+    {
+        return true;
+    }
+    SECRET_PREFIXES
+        .iter()
+        .any(|p| trimmed.starts_with(p) && trimmed.len() >= p.len() + 6)
+}
+
+fn redact_url_inner(raw: &str, depth: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if starts_with_ascii_ignore_case(trimmed, b"data:") {
+        let meta = trimmed
+            .split_once(',')
+            .map(|(head, _)| sanitize_inline(head, 48))
+            .unwrap_or_else(|| "data:".to_string());
+        return format!("{},[REDACTED]", meta);
+    }
+    if starts_with_ascii_ignore_case(trimmed, b"javascript:") {
+        return "javascript:[REDACTED]".to_string();
+    }
+
+    let (before_frag, fragment_opt) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+
+    let (base_raw, query_opt) = match before_frag.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (before_frag, None),
+    };
+
+    // Strip userinfo (`scheme://user:pass@host/...` -> `scheme://[REDACTED]@host/...`)
+    // and redact path segments that carry JWTs or known secret key prefixes.
+    let mut out = String::with_capacity(trimmed.len().min(540));
+    let path_start = if let Some(scheme_pos) = base_raw.find("://") {
+        let after_scheme = &base_raw[scheme_pos + 3..];
+        let auth_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_end];
+        out.push_str(&base_raw[..scheme_pos + 3]);
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        scheme_pos + 3 + auth_end
+    } else {
+        0
+    };
+
+    let path_part = &base_raw[path_start..];
+    if !path_part.is_empty() {
+        for (idx, seg) in path_part.split('/').enumerate() {
+            if idx > 0 {
+                out.push('/');
+            }
+            if !seg.is_empty() && looks_like_secret_value(seg) {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(seg);
+            }
+        }
+    }
+
+    if let Some(query) = query_opt {
+        out.push('?');
+        let mut first = true;
+        for seg in query.split('&') {
+            if !first {
+                out.push('&');
+            }
+            first = false;
+            if let Some((k, v)) = seg.split_once('=') {
+                if is_sensitive_query_key(k) || looks_like_secret_value(v) {
+                    out.push_str(k);
+                    out.push_str("=[REDACTED]");
+                } else if depth < 2
+                    && (v.contains("://")
+                        || (v.starts_with('/') && v.contains('?'))
+                        || (is_redirect_query_key(k)
+                            && (v.contains('?')
+                                || contains_ascii_ignore_case(v, b"%3f")
+                                || contains_ascii_ignore_case(v, b"%3d")
+                                || contains_ascii_ignore_case(v, b"%23"))))
+                {
+                    out.push_str(k);
+                    out.push('=');
+                    if contains_ascii_ignore_case(v, b"%3f")
+                        || contains_ascii_ignore_case(v, b"%3d")
+                        || contains_ascii_ignore_case(v, b"%23")
+                    {
+                        // Percent-encoded nested URLs/queries are redacted fail-closed so hidden
+                        // `%3Faccess_token%3D...` or `%23token%3D...` never leaks through.
+                        out.push_str("[REDACTED_URL]");
+                    } else {
+                        out.push_str(&redact_url_inner(v, depth + 1));
+                    }
+                } else if contains_ascii_ignore_case(v, b"%3f")
+                    || contains_ascii_ignore_case(v, b"%3d")
+                {
+                    out.push_str(k);
+                    out.push_str("=[REDACTED_URL]");
+                } else {
+                    let char_len = v.chars().count();
+                    if char_len > MAX_URL_QUERY_VALUE_CHARS {
+                        out.push_str(k);
+                        out.push_str(&format!("=[TRUNCATED len={}]", char_len));
+                    } else {
+                        out.push_str(seg);
+                    }
+                }
+            } else if looks_like_secret_value(seg) || seg.chars().count() > 64 {
+                out.push_str("[REDACTED]");
+            } else {
+                out.push_str(seg);
+            }
+        }
+    }
+
+    if let Some(frag) = fragment_opt {
+        let sensitive_frag = frag.contains('=')
+            || looks_like_secret_value(frag)
+            || contains_ascii_ignore_case(frag, b"token")
+            || contains_ascii_ignore_case(frag, b"secret")
+            || contains_ascii_ignore_case(frag, b"auth")
+            || contains_ascii_ignore_case(frag, b"code")
+            || contains_ascii_ignore_case(frag, b"key")
+            || contains_ascii_ignore_case(frag, b"session");
+        out.push('#');
+        if sensitive_frag {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(&sanitize_inline(frag, 64));
+        }
+    }
+
+    sanitize_inline(&out, 512)
+}
+
+/// Sanitize a URL so userinfo, path secrets, sensitive query params, nested redirect URLs,
+/// JWTs, OAuth fragments, and data URIs never leak credentials into logs or MCP responses.
+pub fn redact_url(raw: &str) -> String {
+    redact_url_inner(raw, 0)
+}
+
+fn is_token_delim(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'&')
+}
+
+/// Redact Bearer/Basic tokens (including multi-space & quoted forms), JWTs, known API secret
+/// prefixes, and inline `key=value` sensitive pairs in arbitrary diagnostic strings.
+/// Uses zero-alloc byte prefix matching so multi-byte UTF-8 inputs stay strictly O(N).
+pub fn redact_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars.saturating_add(32)));
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &input[i..];
+
+        // 1. Bearer / Basic auth headers (handles multiple spaces/tabs and optional quotes)
+        let auth_scheme = if bytes.get(i..i + 7).is_some_and(|p| {
+            p.eq_ignore_ascii_case(b"bearer ") || p.eq_ignore_ascii_case(b"bearer\t")
+        }) {
+            Some(("Bearer [REDACTED]", 7usize))
+        } else if bytes.get(i..i + 6).is_some_and(|p| {
+            p.eq_ignore_ascii_case(b"basic ") || p.eq_ignore_ascii_case(b"basic\t")
+        }) {
+            Some(("Basic [REDACTED]", 6usize))
+        } else {
+            None
+        };
+        if let Some((replacement, skip)) = auth_scheme {
+            out.push_str(replacement);
+            i += skip;
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            let quote = if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                Some(q)
+            } else {
+                None
+            };
+            while i < bytes.len() && !is_token_delim(bytes[i]) {
+                i += 1;
+            }
+            if let Some(q) = quote {
+                if i < bytes.len() && bytes[i] == q {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // 2. 3-segment JWT (`eyJ...`)
+        if rest.starts_with("eyJ") {
+            let token_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
+                .count();
+            if let Some(candidate) = rest.get(..token_len) {
+                if is_jwt_like(candidate) {
+                    out.push_str("[REDACTED_JWT]");
+                    i += token_len;
+                    continue;
+                }
+            }
+        }
+
+        // 3. Known API key / token prefixes (`sk-`, `ghp_`, `AKIA`, `AIza`, ...)
+        if let Some(prefix) = SECRET_PREFIXES.iter().find(|p| rest.starts_with(**p)) {
+            let tok_len = rest.bytes().take_while(|b| !is_token_delim(*b)).count();
+            if tok_len >= prefix.len() + 6 {
+                out.push_str("[REDACTED]");
+                i += tok_len;
+                continue;
+            }
+        }
+
+        // 4. Inline `sensitive_key=value` / `sensitive_key: value` pairs (e.g. embedded URLs/logs)
+        let prev_is_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        if !prev_is_ident && bytes[i].is_ascii_alphabetic() {
+            const INLINE_KEYS: &[&[u8]] = &[
+                b"access_token",
+                b"refresh_token",
+                b"api_key",
+                b"apikey",
+                b"api-key",
+                b"session_id",
+                b"password",
+                b"passwd",
+                b"secret",
+                b"token",
+                b"cookie",
+            ];
+            if let Some(matched_key) = INLINE_KEYS.iter().find(|k| {
+                bytes
+                    .get(i..i + k.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(k))
+                    && bytes
+                        .get(i + k.len())
+                        .is_some_and(|b| matches!(b, b'=' | b':'))
+            }) {
+                let sep_pos = i + matched_key.len();
+                let sep = bytes[sep_pos] as char;
+                out.push_str(&input[i..sep_pos]);
+                out.push(sep);
+                let mut j = sep_pos + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    out.push(bytes[j] as char);
+                    j += 1;
+                }
+                let quote = if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                    let q = bytes[j];
+                    j += 1;
+                    Some(q)
+                } else {
+                    None
+                };
+                while j < bytes.len() && !is_token_delim(bytes[j]) {
+                    j += 1;
+                }
+                if let Some(q) = quote {
+                    if j < bytes.len() && bytes[j] == q {
+                        j += 1;
+                    }
+                }
+                out.push_str("[REDACTED]");
+                i = j;
+                continue;
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    sanitize_inline(&out, max_chars)
+}
+
+/// Detect auth/WAF/rate-limit or HTML-instead-of-JSON login walls (zero-alloc on large bodies).
+pub fn detect_login_wall(
+    status: Option<u16>,
+    mime_type: &str,
+    resource_type: &str,
+    body_opt: Option<&str>,
+) -> Option<&'static str> {
+    match status {
+        Some(401) => return Some("AUTH_REQUIRED (HTTP 401)"),
+        Some(403) => return Some("FORBIDDEN_OR_WAF (HTTP 403)"),
+        Some(429) => return Some("RATE_LIMITED (HTTP 429)"),
+        _ => {}
+    }
+
+    let is_api_resource =
+        resource_type.eq_ignore_ascii_case("xhr") || resource_type.eq_ignore_ascii_case("fetch");
+    let mime_is_html = contains_ascii_ignore_case(mime_type, b"text/html");
+    let mime_is_json = contains_ascii_ignore_case(mime_type, b"json");
+    let body_is_html = body_opt.is_some_and(|b| {
+        let trimmed = b.trim_start();
+        starts_with_ascii_ignore_case(trimmed, b"<!doctype html")
+            || starts_with_ascii_ignore_case(trimmed, b"<html")
+    });
+
+    if is_api_resource && (mime_is_html || body_is_html) {
+        return Some("LOGIN_WALL_HTML (HTML returned for XHR/Fetch API request)");
+    }
+    if mime_is_json && body_is_html {
+        return Some("LOGIN_WALL_HTML (HTML body returned with JSON Content-Type)");
+    }
+    None
+}
+
+/// Filter out noisy static assets (images, fonts, CSS, media, sourcemaps) by default.
+pub fn is_static_resource(resource_type: &str, redacted_url: &str) -> bool {
+    const STATIC_TYPES: &[&str] = &[
+        "image",
+        "media",
+        "font",
+        "stylesheet",
+        "manifest",
+        "preflight",
+        "ping",
+        "cspviolationreport",
+    ];
+    if STATIC_TYPES
+        .iter()
+        .any(|t| resource_type.eq_ignore_ascii_case(t))
+    {
+        return true;
+    }
+    let without_query = redacted_url
+        .split_once('?')
+        .map_or(redacted_url, |(p, _)| p);
+    let path_only = without_query
+        .split_once('#')
+        .map_or(without_query, |(p, _)| p);
+    const STATIC_EXTS: &[&[u8]] = &[
+        b".png", b".jpg", b".jpeg", b".gif", b".svg", b".webp", b".avif", b".ico", b".bmp",
+        b".woff", b".woff2", b".ttf", b".otf", b".eot", b".css", b".map", b".mp4", b".webm",
+        b".mp3", b".wav", b".ogg",
+    ];
+    let pb = path_only.as_bytes();
+    STATIC_EXTS
+        .iter()
+        .any(|ext| pb.len() >= ext.len() && pb[pb.len() - ext.len()..].eq_ignore_ascii_case(ext))
+}
+
+fn is_safe_js_ident(key: &str) -> bool {
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+fn sanitize_shape_key(key: &str) -> String {
+    if looks_like_secret_value(key) || key.contains('@') {
+        return "[REDACTED_KEY]".to_string();
+    }
+    let clean = sanitize_inline(key, MAX_SHAPE_KEY_CHARS);
+    if looks_like_secret_value(&clean) {
+        "[REDACTED_KEY]".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Infer a compact, byte-budgeted structural shape map (`path -> type`) from any JSON Value.
+///
+/// Security guarantee: string values are NEVER emitted — only `"string"` or `"string(len=N)"`,
+/// and secret/email-like object keys are replaced with `[REDACTED_KEY]`.
+pub fn infer_json_shape(value: &Value, opts: ShapeOptions) -> ShapeResult {
+    let max_bytes = opts.max_bytes.clamp(128, 32_768);
+    let max_depth = opts.max_depth.clamp(1, 16);
+    let sample_string_len = opts.sample_string_len;
+    let soft_budget = max_bytes.saturating_sub(SHAPE_TRUNCATION_SENTINEL_RESERVE);
+
+    struct State {
+        entries: Vec<(String, String)>,
+        used_bytes: usize,
+        truncated: bool,
+        max_bytes: usize,
+        soft_budget: usize,
+        max_depth: usize,
+        sample_string_len: usize,
+    }
+
+    impl State {
+        fn add(&mut self, path: String, desc: String) -> bool {
+            if self.truncated {
+                return false;
+            }
+            let line_bytes = path.len() + desc.len() + 3;
+            if self.used_bytes + line_bytes > self.soft_budget {
+                let sentinel_path = "(truncated)".to_string();
+                let sentinel_desc = format!("reached {}B budget", self.max_bytes);
+                self.used_bytes += sentinel_path.len() + sentinel_desc.len() + 3;
+                self.entries.push((sentinel_path, sentinel_desc));
+                self.truncated = true;
+                return false;
+            }
+            self.used_bytes += line_bytes;
+            self.entries.push((path, desc));
+            true
+        }
+
+        fn walk(&mut self, node: &Value, path: &str, depth: usize) {
+            if self.truncated {
+                return;
+            }
+            match node {
+                Value::Null => {
+                    self.add(path.to_string(), "null".to_string());
+                }
+                Value::Bool(_) => {
+                    self.add(path.to_string(), "boolean".to_string());
+                }
+                Value::Number(_) => {
+                    self.add(path.to_string(), "number".to_string());
+                }
+                Value::String(s) => {
+                    let len = s.chars().count();
+                    let desc = if len > self.sample_string_len {
+                        format!("string(len={})", len)
+                    } else {
+                        "string".to_string()
+                    };
+                    self.add(path.to_string(), desc);
+                }
+                Value::Array(arr) => {
+                    if arr.is_empty() {
+                        self.add(path.to_string(), "array(0)".to_string());
+                        return;
+                    }
+                    let desc = format!("array({})", arr.len());
+                    if depth >= self.max_depth {
+                        self.add(path.to_string(), desc);
+                        return;
+                    }
+                    if !self.add(path.to_string(), desc) {
+                        return;
+                    }
+                    if let Some(first) = arr.first() {
+                        let child_path = format!("{}[0]", path);
+                        self.walk(first, &child_path, depth + 1);
+                    }
+                }
+                Value::Object(map) => {
+                    if map.is_empty() {
+                        self.add(path.to_string(), "object(empty)".to_string());
+                        return;
+                    }
+                    if depth >= self.max_depth {
+                        self.add(path.to_string(), format!("object(keys={})", map.len()));
+                        return;
+                    }
+                    if !self.add(path.to_string(), "object".to_string()) {
+                        return;
+                    }
+                    // serde_json::Map uses BTreeMap by default (no preserve_order), so iteration
+                    // is already deterministic lexicographic order without an extra sort allocation.
+                    for (k, child) in map {
+                        if self.truncated {
+                            return;
+                        }
+                        let safe_k = sanitize_shape_key(k);
+                        let child_path = if is_safe_js_ident(&safe_k) {
+                            format!("{}.{}", path, safe_k)
+                        } else {
+                            let escaped = serde_json::to_string(&safe_k)
+                                .unwrap_or_else(|_| format!("{:?}", safe_k));
+                            format!("{}[{}]", path, escaped)
+                        };
+                        self.walk(child, &child_path, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut state = State {
+        entries: Vec::new(),
+        used_bytes: 0,
+        truncated: false,
+        max_bytes,
+        soft_budget,
+        max_depth,
+        sample_string_len,
+    };
+    state.walk(value, "$", 0);
+    ShapeResult {
+        entries: state.entries,
+        truncated: state.truncated,
+        used_bytes: state.used_bytes,
+    }
+}
+
+pub fn format_shape_lines(shape: &ShapeResult) -> String {
+    let mut out = String::with_capacity(shape.used_bytes.saturating_add(16));
+    for (path, desc) in &shape.entries {
+        out.push_str(path);
+        out.push_str(": ");
+        out.push_str(desc);
+        out.push('\n');
+    }
+    out.trim_end().to_string()
+}
+
+/// Format a `browser_batch` failure message with an explicit write-safety non-replay warning
+/// whenever any mutating step was already dispatched (prevents accidental double-submit / double-post).
+pub fn format_batch_failure(
+    logs: &[String],
+    mutated_dispatched: usize,
+    step_no: usize,
+    detail: &str,
+) -> String {
+    let prefix = if logs.is_empty() {
+        String::new()
+    } else {
+        format!("Completed before failure: [{}]. ", logs.join("; "))
+    };
+    let write_guard = if mutated_dispatched > 0 {
+        format!(
+            " [WRITE_STATE_UNKNOWN: {} mutating step(s) were already dispatched; inspect page state via browser_snapshot before retrying — do NOT blindly replay write steps.]",
+            mutated_dispatched
+        )
+    } else {
+        String::new()
+    };
+    format!("{}Batch step {} {}{}", prefix, step_no, detail, write_guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn redact_url_strips_userinfo_path_secrets_nested_redirects_jwts_and_long_values() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let long_opaque = "Z".repeat(220);
+        let raw = format!(
+            "https://alice:s3cr3t@api.example.com/v1/verify/{}/sk_live_abcdefgh1234?page=2&access_token=tok_abc123&q={}&next=https://app.example.com/cb?code=OAUTH_SECRET_1&opaque={}#access_token=frag_secret",
+            jwt, jwt, long_opaque
+        );
+        let clean = redact_url(&raw);
+        assert!(
+            !clean.contains('\n'),
+            "URL must stay single-line: {}",
+            clean
+        );
+        assert!(!clean.contains("alice"));
+        assert!(!clean.contains("s3cr3t"));
+        assert!(!clean.contains("tok_abc123"));
+        assert!(!clean.contains("frag_secret"));
+        assert!(!clean.contains("eyJhbGci"));
+        assert!(!clean.contains("sk_live_abcdefgh1234"));
+        assert!(!clean.contains("OAUTH_SECRET_1"));
+        assert!(!clean.contains("ZZZZZZZZZZZZ"));
+        assert!(
+            clean.contains("https://[REDACTED]@api.example.com/v1/verify/[REDACTED]/[REDACTED]?")
+        );
+        assert!(clean.contains("page=2"));
+        assert!(clean.contains("access_token=[REDACTED]"));
+        assert!(clean.contains("q=[REDACTED]"));
+        assert!(clean.contains("code=[REDACTED]"));
+        assert!(clean.contains("opaque=[TRUNCATED len=220]"));
+        assert!(clean.ends_with("#[REDACTED]"));
+
+        // Percent-encoded redirect URL fails closed.
+        let encoded_redir =
+            "https://auth.example.com/login?next=https%3A%2F%2Fapp%2Fcb%3Faccess_token%3DLEAKME";
+        let clean_redir = redact_url(encoded_redir);
+        assert!(!clean_redir.contains("LEAKME"));
+        assert!(clean_redir.contains("next=[REDACTED_URL]"));
+
+        // Negative control: benign SPA hash route & query params remain intact.
+        let benign = "https://app.example.com/items?sort=desc&page=3#/overview";
+        assert_eq!(redact_url(benign), benign);
+
+        // Data URI redaction preserves MIME head only without multiline markers.
+        let clean_data = redact_url("data:text/plain;base64,SGVsbG8=");
+        assert_eq!(clean_data, "data:text/plain;base64,[REDACTED]");
+        assert!(!clean_data.contains('\n'));
+    }
+
+    #[test]
+    fn redact_text_handles_multispace_quoted_bearer_secret_prefixes_inline_keys_and_cjk() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let raw = format!(
+            "错误：Bearer   \"quoted_tok_1\" & basic  dXNlcjpwYXNz & ghp_1234567890abcdef & {} & access_token=inline_sec_9\n第二行",
+            jwt
+        );
+        let clean = redact_text(&raw, 500);
+        assert!(!clean.contains('\n'), "must stay single-line: {}", clean);
+        assert!(!clean.contains("quoted_tok_1"));
+        assert!(!clean.contains("dXNlcjpwYXNz"));
+        assert!(!clean.contains("ghp_1234567890abcdef"));
+        assert!(!clean.contains("eyJhbGci"));
+        assert!(!clean.contains("inline_sec_9"));
+        assert!(clean.contains("Bearer [REDACTED]"));
+        assert!(clean.contains("Basic [REDACTED]"));
+        assert!(clean.contains("[REDACTED_JWT]"));
+        assert!(clean.contains("access_token=[REDACTED]"));
+
+        // Large CJK string completes instantaneously in O(N) without UTF-8 boundary issues.
+        let cjk_big = "中文诊断信息测试".repeat(2_000);
+        let cjk_clean = redact_text(&cjk_big, 60);
+        assert!(cjk_clean.ends_with("..."));
+        assert!(!cjk_clean.contains('\n'));
+        assert!(cjk_clean.chars().count() <= 63);
+    }
+
+    #[test]
+    fn safe_response_headers_allowlists_dedups_and_redacts_nested_location() {
+        let raw = json!({
+            "Set-Cookie": "sid=secret_cookie; HttpOnly",
+            "Authorization": "Bearer secret_val",
+            "X-Custom-Secret": "do-not-leak",
+            "Content-Type": "application/json; charset=utf-8",
+            "content-type": "application/json; charset=utf-8",
+            "X-RateLimit-Remaining": "42",
+            "Location": "https://login.example.com/auth?next=https://app.example.com/?access_token=nested_tok&code=secret_oauth_code"
+        });
+        let map = raw.as_object().expect("json map");
+        let safe = extract_safe_response_headers(map);
+        assert_eq!(
+            safe.len(),
+            3,
+            "duplicate case-variant headers must deduplicate"
+        );
+        let joined: String = safe
+            .iter()
+            .map(|(k, v)| format!("{}: {}", k, v))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("content-type: application/json; charset=utf-8"));
+        assert!(joined.contains("x-ratelimit-remaining: 42"));
+        assert!(!joined.contains("secret_cookie"));
+        assert!(!joined.contains("secret_val"));
+        assert!(!joined.contains("do-not-leak"));
+        assert!(!joined.contains("secret_oauth_code"));
+        assert!(!joined.contains("nested_tok"));
+    }
+
+    #[test]
+    fn infer_json_shape_redacts_secret_and_email_keys_and_respects_hard_byte_budget() {
+        let jwt_key = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let payload = json!({
+            "ok": true,
+            "sessions": {
+                jwt_key: { "active": true },
+                "alice@private.example": { "role": "admin" }
+            },
+            "data": {
+                "email": "private-user@example.com",
+                "sessionToken": "secret_value_that_must_never_appear_in_shape_output_123456789012345678901234567890",
+                "items": [
+                    { "id": 101, "title": "Hello", "meta-tag": null },
+                    { "id": 102, "title": "World", "meta-tag": "ignored" }
+                ],
+                "emptyList": [],
+                "emptyObj": {}
+            }
+        });
+        let shape = infer_json_shape(&payload, ShapeOptions::default());
+        assert!(!shape.truncated);
+        let rendered = format_shape_lines(&shape);
+        assert!(rendered.contains("$.ok: boolean"));
+        assert!(rendered.contains("$.data.email: string"));
+        assert!(rendered.contains("$.data.sessionToken: string(len=82)"));
+        assert!(rendered.contains("$.data.items: array(2)"));
+        assert!(rendered.contains("$.data.items[0].id: number"));
+        assert!(rendered.contains("$.data.items[0][\"meta-tag\"]: null"));
+        assert!(rendered.contains("$.sessions[\"[REDACTED_KEY]\"]: object"));
+        // Strict zero-secret guarantee: no raw string values OR secret/email keys leak.
+        assert!(!rendered.contains("private-user@example.com"));
+        assert!(!rendered.contains("secret_value_that_must_never_appear"));
+        assert!(!rendered.contains("eyJhbGci"));
+        assert!(!rendered.contains("alice@private.example"));
+
+        // Strict byte budget including truncation sentinel.
+        let mut big = serde_json::Map::new();
+        for idx in 0..200 {
+            big.insert(format!("field_{:03}", idx), json!(idx));
+        }
+        let tight = infer_json_shape(
+            &Value::Object(big),
+            ShapeOptions {
+                max_depth: 6,
+                max_bytes: 256,
+                sample_string_len: 80,
+            },
+        );
+        assert!(tight.truncated);
+        assert!(format_shape_lines(&tight).len() <= 256);
+        assert_eq!(
+            tight.entries.last().map(|(k, _)| k.as_str()),
+            Some("(truncated)")
+        );
+    }
+
+    #[test]
+    fn detect_login_wall_flags_auth_waf_html_and_handles_cjk_json_zero_alloc() {
+        assert!(
+            detect_login_wall(Some(401), "application/json", "Fetch", None)
+                .unwrap_or("")
+                .contains("AUTH_REQUIRED")
+        );
+        assert!(detect_login_wall(Some(403), "text/html", "XHR", None)
+            .unwrap_or("")
+            .contains("FORBIDDEN_OR_WAF"));
+        assert!(
+            detect_login_wall(Some(429), "application/json", "Fetch", None)
+                .unwrap_or("")
+                .contains("RATE_LIMITED")
+        );
+        assert!(detect_login_wall(
+            Some(200),
+            "text/html; charset=utf-8",
+            "XHR",
+            Some("<!DOCTYPE html><html><body>Sign in</body></html>")
+        )
+        .unwrap_or("")
+        .contains("LOGIN_WALL_HTML"));
+        // Negative control: CJK JSON body and normal HTML Document are NOT flagged.
+        let cjk_json = format!("{{\"标题\":\"{}\"}}", "测试内容".repeat(100));
+        assert_eq!(
+            detect_login_wall(Some(200), "application/json", "Fetch", Some(&cjk_json)),
+            None
+        );
+        assert_eq!(
+            detect_login_wall(
+                Some(200),
+                "text/html",
+                "Document",
+                Some("<!DOCTYPE html><html></html>")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn format_batch_failure_adds_non_replay_guard_only_when_writes_dispatched() {
+        let ro_msg = format_batch_failure(&[], 0, 1, "click(e1) failed: element not found");
+        assert!(!ro_msg.contains("WRITE_STATE_UNKNOWN"));
+        assert_eq!(ro_msg, "Batch step 1 click(e1) failed: element not found");
+
+        let rw_msg = format_batch_failure(
+            &["step 1: click(e1) -> OK".to_string()],
+            1,
+            2,
+            "wait_for timed out",
+        );
+        assert!(rw_msg.contains("Completed before failure: [step 1: click(e1) -> OK]."));
+        assert!(rw_msg.contains("WRITE_STATE_UNKNOWN: 1 mutating step(s) were already dispatched"));
+        assert!(rw_msg.contains("do NOT blindly replay write steps"));
+    }
+
+    #[test]
+    fn static_resource_filter_and_handle_parser_behave_accurately() {
+        assert!(is_static_resource("Image", "https://cdn.example.com/a.png"));
+        assert!(is_static_resource(
+            "Stylesheet",
+            "https://cdn.example.com/app.css"
+        ));
+        assert!(is_static_resource(
+            "Other",
+            "https://cdn.example.com/font.WOFF2?v=1"
+        ));
+        assert!(!is_static_resource(
+            "Fetch",
+            "https://api.example.com/v1/posts"
+        ));
+        assert!(!is_static_resource(
+            "XHR",
+            "https://api.example.com/graphql"
+        ));
+        assert!(!is_static_resource(
+            "Document",
+            "https://example.com/dashboard"
+        ));
+        assert_eq!(parse_network_handle_seq("r42"), Some(42));
+        assert_eq!(parse_network_handle_seq("R7"), Some(7));
+        assert_eq!(parse_network_handle_seq("req-1"), None);
+        assert!(is_obviously_binary_mime("image/png"));
+        assert!(!is_obviously_binary_mime("application/json"));
+    }
+}

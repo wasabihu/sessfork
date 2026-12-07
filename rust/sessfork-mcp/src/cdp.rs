@@ -1,5 +1,9 @@
 use crate::downloads::MAX_TRACKED_DOWNLOADS;
 use crate::markdown::truncate_chars;
+use crate::network::{
+    extract_safe_response_headers, headers_contain_auth, redact_text, redact_url, sanitize_inline,
+    NetworkEntry, MAX_NETWORK_ENTRIES_PER_SESSION,
+};
 use crate::webmcp::WebMcpTool;
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
@@ -83,6 +87,22 @@ pub enum WebMcpResponseWait {
     Closed,
 }
 
+#[derive(Default)]
+struct NetworkSessionState {
+    next_seq: u64,
+    entries: HashMap<Arc<str>, NetworkEntry>,
+    order: VecDeque<Arc<str>>,
+}
+
+struct NetworkResponseUpdate<'a> {
+    request_id: &'a str,
+    raw_url: &'a str,
+    resource_type: &'a str,
+    status: Option<u16>,
+    mime_type: &'a str,
+    safe_headers: Vec<(String, String)>,
+}
+
 struct SharedState {
     pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
     load_seq: Mutex<HashMap<String, u64>>,
@@ -90,6 +110,7 @@ struct SharedState {
     dom_seq: Mutex<HashMap<String, u64>>,
     dom_cv: Condvar,
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
+    network_logs: Mutex<HashMap<String, NetworkSessionState>>,
     webmcp: Mutex<HashMap<String, WebMcpSessionState>>,
     webmcp_cv: Condvar,
     downloads: Mutex<DownloadTracker>,
@@ -106,6 +127,7 @@ impl SharedState {
             dom_seq: Mutex::new(HashMap::new()),
             dom_cv: Condvar::new(),
             console_logs: Mutex::new(HashMap::new()),
+            network_logs: Mutex::new(HashMap::new()),
             webmcp: Mutex::new(HashMap::new()),
             webmcp_cv: Condvar::new(),
             downloads: Mutex::new(DownloadTracker::default()),
@@ -657,6 +679,221 @@ impl SharedState {
         }
     }
 
+    fn record_network_request(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        method: &str,
+        raw_url: &str,
+        resource_type: &str,
+        had_auth: bool,
+    ) {
+        if session_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let redacted_url = redact_url(raw_url);
+        let clean_method = if method.is_empty() {
+            "GET".to_string()
+        } else {
+            sanitize_inline(method, 16).to_ascii_uppercase()
+        };
+        let clean_type = if resource_type.is_empty() {
+            "Other".to_string()
+        } else {
+            sanitize_inline(resource_type, 32)
+        };
+        let req_key: Arc<str> = Arc::from(sanitize_inline(request_id, 128));
+        if let Ok(mut map) = self.network_logs.lock() {
+            let st = if let Some(existing) = map.get_mut(session_id) {
+                existing
+            } else {
+                map.entry(session_id.to_string()).or_default()
+            };
+            if let Some(entry) = st.entries.get_mut(&req_key) {
+                if !method.is_empty() {
+                    entry.method = clean_method;
+                }
+                if !redacted_url.is_empty() {
+                    entry.url = redacted_url;
+                }
+                if !resource_type.is_empty() {
+                    entry.resource_type = clean_type;
+                }
+                entry.request_had_auth |= had_auth;
+            } else {
+                while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
+                    if let Some(old) = st.order.pop_front() {
+                        st.entries.remove(&old);
+                    }
+                }
+                st.next_seq = st.next_seq.saturating_add(1);
+                let seq = st.next_seq;
+                st.order.push_back(Arc::clone(&req_key));
+                st.entries.insert(
+                    Arc::clone(&req_key),
+                    NetworkEntry {
+                        seq,
+                        request_id: req_key,
+                        method: clean_method,
+                        url: redacted_url,
+                        resource_type: clean_type,
+                        status: None,
+                        mime_type: String::new(),
+                        failed: false,
+                        error_text: None,
+                        encoded_data_length: None,
+                        request_had_auth: had_auth,
+                        safe_response_headers: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn mark_network_request_auth(&self, session_id: &str, request_id: &str) {
+        if session_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let clean_id = sanitize_inline(request_id, 128);
+        if let Ok(mut map) = self.network_logs.lock() {
+            if let Some(st) = map.get_mut(session_id) {
+                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
+                    entry.request_had_auth = true;
+                }
+            }
+        }
+    }
+
+    fn record_network_response(&self, session_id: &str, update: NetworkResponseUpdate<'_>) {
+        if session_id.is_empty() || update.request_id.is_empty() {
+            return;
+        }
+        let redacted_url = redact_url(update.raw_url);
+        let clean_type = sanitize_inline(update.resource_type, 32);
+        let clean_mime = sanitize_inline(update.mime_type, 128);
+        let req_key: Arc<str> = Arc::from(sanitize_inline(update.request_id, 128));
+        if let Ok(mut map) = self.network_logs.lock() {
+            let st = if let Some(existing) = map.get_mut(session_id) {
+                existing
+            } else {
+                map.entry(session_id.to_string()).or_default()
+            };
+            if let Some(entry) = st.entries.get_mut(&req_key) {
+                if !redacted_url.is_empty() {
+                    entry.url = redacted_url;
+                }
+                if !clean_type.is_empty() {
+                    entry.resource_type = clean_type;
+                }
+                if update.status.is_some() {
+                    entry.status = update.status;
+                }
+                if !clean_mime.is_empty() {
+                    entry.mime_type = clean_mime;
+                }
+                if !update.safe_headers.is_empty() {
+                    entry.safe_response_headers = update.safe_headers;
+                }
+            } else {
+                while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
+                    if let Some(old) = st.order.pop_front() {
+                        st.entries.remove(&old);
+                    }
+                }
+                st.next_seq = st.next_seq.saturating_add(1);
+                let seq = st.next_seq;
+                st.order.push_back(Arc::clone(&req_key));
+                st.entries.insert(
+                    Arc::clone(&req_key),
+                    NetworkEntry {
+                        seq,
+                        request_id: req_key,
+                        method: "GET".to_string(),
+                        url: redacted_url,
+                        resource_type: if clean_type.is_empty() {
+                            "Other".to_string()
+                        } else {
+                            clean_type
+                        },
+                        status: update.status,
+                        mime_type: clean_mime,
+                        failed: false,
+                        error_text: None,
+                        encoded_data_length: None,
+                        request_had_auth: false,
+                        safe_response_headers: update.safe_headers,
+                    },
+                );
+            }
+        }
+    }
+
+    fn record_network_finished(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        encoded_data_length: Option<u64>,
+    ) {
+        if session_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let clean_id = sanitize_inline(request_id, 128);
+        if let Ok(mut map) = self.network_logs.lock() {
+            if let Some(st) = map.get_mut(session_id) {
+                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
+                    if encoded_data_length.is_some() {
+                        entry.encoded_data_length = encoded_data_length;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_network_failed(&self, session_id: &str, request_id: &str, raw_error: &str) {
+        if session_id.is_empty() || request_id.is_empty() {
+            return;
+        }
+        let clean_id = sanitize_inline(request_id, 128);
+        let clean_err = redact_text(raw_error, 256);
+        if let Ok(mut map) = self.network_logs.lock() {
+            if let Some(st) = map.get_mut(session_id) {
+                if let Some(entry) = st.entries.get_mut(clean_id.as_str()) {
+                    entry.failed = true;
+                    if !clean_err.is_empty() {
+                        entry.error_text = Some(clean_err);
+                    }
+                }
+            }
+        }
+    }
+
+    fn get_network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
+        let Ok(map) = self.network_logs.lock() else {
+            return Vec::new();
+        };
+        let Some(st) = map.get(session_id) else {
+            return Vec::new();
+        };
+        st.order
+            .iter()
+            .filter_map(|id| st.entries.get(id).cloned())
+            .collect()
+    }
+
+    fn clear_network_entries(&self, session_id: &str) -> usize {
+        let Ok(mut map) = self.network_logs.lock() else {
+            return 0;
+        };
+        if let Some(st) = map.get_mut(session_id) {
+            let count = st.entries.len();
+            st.entries.clear();
+            st.order.clear();
+            count
+        } else {
+            0
+        }
+    }
+
     fn clear_session(&self, session_id: &str) {
         if let Ok(mut map) = self.load_seq.lock() {
             map.remove(session_id);
@@ -665,6 +902,9 @@ impl SharedState {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.console_logs.lock() {
+            map.remove(session_id);
+        }
+        if let Ok(mut map) = self.network_logs.lock() {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.webmcp.lock() {
@@ -1160,6 +1400,14 @@ impl CdpPipeClient {
         self.shared.get_console(session_id)
     }
 
+    pub fn network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
+        self.shared.get_network_entries(session_id)
+    }
+
+    pub fn clear_network_entries(&self, session_id: &str) -> usize {
+        self.shared.clear_network_entries(session_id)
+    }
+
     pub fn is_closed(&self) -> bool {
         self.shared.is_closed()
     }
@@ -1461,6 +1709,116 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from);
             shared.record_download_progress(session_id, guid, state, received, total, fp);
+        }
+        "Network.requestWillBeSent" if !session_id.is_empty() => {
+            let request_id = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !request_id.is_empty() {
+                let method = msg
+                    .pointer("/params/request/method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET");
+                let raw_url = msg
+                    .pointer("/params/request/url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let resource_type = msg
+                    .pointer("/params/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Other");
+                let had_auth = msg
+                    .pointer("/params/request/headers")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(headers_contain_auth);
+                shared.record_network_request(
+                    session_id,
+                    request_id,
+                    method,
+                    raw_url,
+                    resource_type,
+                    had_auth,
+                );
+            }
+        }
+        "Network.requestWillBeSentExtraInfo" if !session_id.is_empty() => {
+            let request_id = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !request_id.is_empty() {
+                let had_auth = msg
+                    .pointer("/params/headers")
+                    .and_then(|v| v.as_object())
+                    .is_some_and(headers_contain_auth);
+                if had_auth {
+                    shared.mark_network_request_auth(session_id, request_id);
+                }
+            }
+        }
+        "Network.responseReceived" if !session_id.is_empty() => {
+            let request_id = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !request_id.is_empty() {
+                let raw_url = msg
+                    .pointer("/params/response/url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let resource_type = msg
+                    .pointer("/params/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let status = msg
+                    .pointer("/params/response/status")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok());
+                let mime_type = msg
+                    .pointer("/params/response/mimeType")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let safe_headers = msg
+                    .pointer("/params/response/headers")
+                    .and_then(|v| v.as_object())
+                    .map(extract_safe_response_headers)
+                    .unwrap_or_default();
+                shared.record_network_response(
+                    session_id,
+                    NetworkResponseUpdate {
+                        request_id,
+                        raw_url,
+                        resource_type,
+                        status,
+                        mime_type,
+                        safe_headers,
+                    },
+                );
+            }
+        }
+        "Network.loadingFinished" if !session_id.is_empty() => {
+            let request_id = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let encoded = msg
+                .pointer("/params/encodedDataLength")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64);
+            shared.record_network_finished(session_id, request_id, encoded);
+        }
+        "Network.loadingFailed" if !session_id.is_empty() => {
+            let request_id = msg
+                .pointer("/params/requestId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let err_text = msg
+                .pointer("/params/errorText")
+                .and_then(|v| v.as_str())
+                .unwrap_or("request failed");
+            shared.record_network_failed(session_id, request_id, err_text);
         }
         _ => {}
     }
@@ -1905,6 +2263,199 @@ mod tests {
         handle.join().expect("reader thread join");
         let logs = shared.get_console("S1");
         assert_eq!(logs, vec!["[log] split_ok", "[log] after_giant_ok"]);
+    }
+
+    #[test]
+    fn network_events_record_redacted_entries_and_clear_with_session() {
+        let shared = Arc::new(SharedState::new());
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET1",
+                "params": {
+                    "requestId": "req-1",
+                    "type": "Fetch",
+                    "request": {
+                        "method": "post",
+                        "url": "https://user:pw@api.example.com/v1/feed?api_key=sec123&page=1",
+                        "headers": {
+                            "Authorization": "Bearer super_secret_token",
+                            "Accept": "application/json"
+                        }
+                    }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.responseReceived",
+                "sessionId": "NET1",
+                "params": {
+                    "requestId": "req-1",
+                    "type": "Fetch",
+                    "response": {
+                        "url": "https://api.example.com/v1/feed?api_key=sec123&page=1",
+                        "status": 200,
+                        "mimeType": "text/html",
+                        "headers": {
+                            "Set-Cookie": "sid=topsecret; HttpOnly",
+                            "Content-Type": "text/html; charset=utf-8",
+                            "X-RateLimit-Remaining": "9"
+                        }
+                    }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.loadingFinished",
+                "sessionId": "NET1",
+                "params": {
+                    "requestId": "req-1",
+                    "encodedDataLength": 4096.0
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET1",
+                "params": {
+                    "requestId": "req-2",
+                    "type": "XHR",
+                    "request": {
+                        "method": "GET",
+                        "url": "https://api.example.com/v1/fail",
+                        "headers": {}
+                    }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.loadingFailed",
+                "sessionId": "NET1",
+                "params": {
+                    "requestId": "req-2",
+                    "errorText": "net::ERR_ABORTED Bearer leaking_token_xyz"
+                }
+            }),
+            &shared,
+        );
+
+        let entries = shared.get_network_entries("NET1");
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first.handle(), "r1");
+        assert_eq!(first.method, "POST");
+        assert_eq!(first.status, Some(200));
+        assert_eq!(first.encoded_data_length, Some(4096));
+        assert!(first.request_had_auth);
+        assert!(first.url.contains("api_key=[REDACTED]"));
+        assert!(!first.url.contains("sec123"));
+        assert!(!first.url.contains("user:pw"));
+        assert!(first.login_wall_hint().is_some());
+        assert!(first
+            .safe_response_headers
+            .iter()
+            .all(|(k, v)| k != "set-cookie" && !v.contains("topsecret")));
+        assert!(first
+            .safe_response_headers
+            .iter()
+            .any(|(k, v)| k == "x-ratelimit-remaining" && v == "9"));
+
+        let second = &entries[1];
+        assert!(second.failed);
+        let err = second.error_text.as_deref().unwrap_or("");
+        assert!(err.contains("Bearer [REDACTED]"));
+        assert!(!err.contains("leaking_token_xyz"));
+
+        assert_eq!(shared.clear_network_entries("NET1"), 2);
+        assert!(shared.get_network_entries("NET1").is_empty());
+
+        shared.clear_session("NET1");
+        assert!(shared.get_network_entries("NET1").is_empty());
+
+        // Redirect reuse of same requestId + ExtraInfo auth flag + out-of-order response + ring cap
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET2",
+                "params": {
+                    "requestId": "redir-1",
+                    "type": "Document",
+                    "request": { "method": "GET", "url": "https://example.com/start", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSentExtraInfo",
+                "sessionId": "NET2",
+                "params": {
+                    "requestId": "redir-1",
+                    "headers": { "Cookie": "sid=never_echo" }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET2",
+                "params": {
+                    "requestId": "redir-1",
+                    "type": "Document",
+                    "request": { "method": "GET", "url": "https://example.com/final?token=hide", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.responseReceived",
+                "sessionId": "NET2",
+                "params": {
+                    "requestId": "out-of-order",
+                    "type": "XHR",
+                    "response": { "url": "https://api.example.com/late", "status": 401, "mimeType": "application/json", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        let net2 = shared.get_network_entries("NET2");
+        assert_eq!(net2.len(), 2);
+        assert!(net2[0].request_had_auth);
+        assert_eq!(net2[0].url, "https://example.com/final?token=[REDACTED]");
+        assert_eq!(net2[1].status, Some(401));
+        assert!(net2[1].login_wall_hint().is_some());
+
+        // Ring buffer stays strictly <= MAX_NETWORK_ENTRIES_PER_SESSION
+        for idx in 0..(MAX_NETWORK_ENTRIES_PER_SESSION + 25) {
+            dispatch_cdp_message(
+                json!({
+                    "method": "Network.requestWillBeSent",
+                    "sessionId": "NET_RING",
+                    "params": {
+                        "requestId": format!("ring-{}", idx),
+                        "type": "Fetch",
+                        "request": { "method": "GET", "url": format!("https://example.com/{}", idx), "headers": {} }
+                    }
+                }),
+                &shared,
+            );
+        }
+        let ringed = shared.get_network_entries("NET_RING");
+        assert_eq!(ringed.len(), MAX_NETWORK_ENTRIES_PER_SESSION);
+        assert_eq!(
+            ringed.first().map(|e| e.request_id.as_ref()),
+            Some("ring-25")
+        );
     }
 
     #[test]

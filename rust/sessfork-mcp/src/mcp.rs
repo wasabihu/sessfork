@@ -325,6 +325,22 @@ pub fn tools_manifest() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "browser_network",
+            "description": "Inspect redacted network requests captured on the current tab (hides static assets by default; never echoes cookies, auth headers, query tokens, or raw response strings) and inspect any JSON response's 2KB-budgeted structural shape + login-wall/WAF diagnosis via requestId.",
+            "annotations": tool_annotations("Inspect Redacted Network & JSON Shapes", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "includeStatic": { "type": "boolean", "description": "Include static assets like images, CSS, fonts, media (default: false)" },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter against redacted URL, method, type, MIME, or status" },
+                    "requestId": { "type": "string", "description": "Optional request handle (e.g. 'r1') from list output to inspect its JSON structural shape and login-wall/WAF diagnosis without echoing raw values" },
+                    "maxEntries": { "type": "integer", "description": "Max list entries to return (1..200, default: 40)" },
+                    "maxShapeBytes": { "type": "integer", "description": "Byte budget for JSON shape output when requestId is set (256..8192, default: 2048)" },
+                    "clear": { "type": "boolean", "description": "Clear the current tab's captured network buffer (default: false)" }
+                }
+            }
+        }),
+        json!({
             "name": "browser_take_screenshot",
             "description": "Capture a PNG screenshot into --output-dir (requires --layout).",
             "annotations": tool_annotations("Capture PNG Screenshot", false, false, true, false),
@@ -802,6 +818,33 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             )
         }
         "browser_console_messages" => browser.tool_console_messages(),
+        "browser_network" => {
+            let include_static = args
+                .get("includeStatic")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let filter = args.get("filter").and_then(|v| v.as_str());
+            let request_id = args.get("requestId").and_then(|v| v.as_str());
+            let max_entries = args
+                .get("maxEntries")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(1, 200) as usize)
+                .unwrap_or(40);
+            let max_shape_bytes = args
+                .get("maxShapeBytes")
+                .and_then(|v| v.as_u64())
+                .map(|v| v.clamp(256, 8_192) as usize)
+                .unwrap_or(crate::network::DEFAULT_SHAPE_MAX_BYTES);
+            let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+            browser.tool_network(
+                include_static,
+                filter,
+                request_id,
+                max_entries,
+                max_shape_bytes,
+                clear,
+            )
+        }
         "browser_take_screenshot" => {
             let filename = args.get("filename").and_then(|v| v.as_str());
             browser.tool_take_screenshot(filename)
@@ -956,11 +999,28 @@ mod tests {
         assert!(names.contains(&"browser_file_upload"));
         assert!(names.contains(&"browser_handoff"));
         assert!(names.contains(&"browser_scout"));
-        assert_eq!(names.len(), 25);
+        assert!(names.contains(&"browser_network"));
+        assert_eq!(names.len(), 26);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
         assert!(!names.contains(&"browser_localstorage_get"));
+        let net_tool = tools
+            .iter()
+            .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("browser_network"))
+            .expect("browser_network schema");
+        assert!(net_tool
+            .pointer("/inputSchema/properties/requestId")
+            .is_some());
+        assert!(net_tool
+            .pointer("/inputSchema/properties/maxShapeBytes")
+            .is_some());
+        assert!(net_tool
+            .pointer("/inputSchema/properties/includeStatic")
+            .is_some());
+        assert!(net_tool
+            .pointer("/inputSchema/properties/rawBody")
+            .is_none());
 
         let fill_tool = tools
             .iter()
@@ -1393,7 +1453,7 @@ mod tests {
     fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
         let manifest = tools_manifest();
         let tools = manifest.as_array().expect("tools manifest array");
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
 
         let expected_read_only = [
             "browser_snapshot",
@@ -1403,6 +1463,7 @@ mod tests {
             "browser_frames",
             "browser_wait_for",
             "browser_console_messages",
+            "browser_network",
             "browser_extract_markdown",
             "browser_webmcp_list",
         ];

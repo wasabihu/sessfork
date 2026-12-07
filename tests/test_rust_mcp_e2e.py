@@ -186,6 +186,62 @@ function remountSelf() {{
     '<button id="remount-btn-2" type="button" onclick="document.title=\\'REMOUNT_CLICK_OK\\'">RemountMe</button>';
 }}
 </script></body></html>"""
+        elif parsed.path == "/api/net-items":
+            payload = json.dumps(
+                {
+                    "ok": True,
+                    "sessionSecret": "E2E_RAW_SECRET_NEVER_ECHO_999",
+                    "items": [
+                        {"id": 101, "title": "First Item"},
+                        {"id": 102, "title": "Second Item"},
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Set-Cookie", "sid=E2E_COOKIE_SECRET_DO_NOT_LEAK; HttpOnly")
+            self.send_header("X-RateLimit-Remaining", "17")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        elif parsed.path == "/api/net-wall":
+            payload = b"<!DOCTYPE html><html><body>Please Sign In</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        elif parsed.path == "/asset.png":
+            # 1x1 transparent PNG
+            payload = (
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+                b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+                b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        elif parsed.path == "/net-test":
+            html = """<!doctype html><html><head><title>NetPage</title></head><body>
+<h1>Network Capture Test</h1>
+<div id="net-status">LOADING</div>
+<img src="/asset.png" alt="dot" />
+<button id="net-btn" type="button" onclick="document.title='BTN_CLICKED'">ClickMe</button>
+<script>
+Promise.all([
+  fetch('/api/net-items?access_token=E2E_QUERY_SECRET_777&page=1').then(r => r.json()),
+  fetch('/api/net-wall').then(r => r.text()),
+  fetch('/asset.png').then(r => r.arrayBuffer())
+]).then(() => {
+  document.title = 'NET_READY_OK';
+  document.getElementById('net-status').textContent = 'NET_READY_OK';
+});
+</script></body></html>"""
         elif parsed.path == "/evil_proto":
             html = """<!doctype html><html><head><title>UntrustedSite</title></head><body>
 <h1>Untrusted Attacker Page</h1>
@@ -1210,6 +1266,102 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                     except subprocess.TimeoutExpired:
                         ext_moli.kill()
                         ext_moli.wait(timeout=2)
+
+    def test_08_browser_network_redaction_json_shape_and_batch_write_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sessfork_e2e_net_") as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir(mode=0o700)
+            client = _MCPClient(RUST_MCP_BIN, [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}"])
+            try:
+                client.initialize()
+                is_err, nav = client.call_tool(
+                    "browser_navigate",
+                    {"url": f"{self.origin}/net-test", "waitForText": "NET_READY_OK", "waitTimeoutSecs": 6},
+                )
+                self.assertFalse(is_err, nav)
+                self.assertNotIn("WARN:", nav)
+
+                # 1. List mode hides static PNG by default, redacts query token, flags HTML login wall
+                is_err, net_list = client.call_tool("browser_network", {})
+                self.assertFalse(is_err, net_list)
+                self.assertIn("access_token=[REDACTED]", net_list)
+                self.assertNotIn("E2E_QUERY_SECRET_777", net_list)
+                self.assertNotIn("E2E_COOKIE_SECRET_DO_NOT_LEAK", net_list)
+                self.assertIn("LOGIN_WALL_HTML", net_list)
+                self.assertNotIn("/asset.png", net_list)
+
+                # 1b. includeStatic=True reveals /asset.png (and binary MIME skips raw body dump);
+                #     filter narrows to /api/net-wall
+                self.assertIn("1 static hidden", net_list)
+                is_err, with_static = client.call_tool("browser_network", {"includeStatic": True})
+                self.assertFalse(is_err, with_static)
+                self.assertIn("/asset.png", with_static)
+                m_png = re.search(r"\[(r\d+)\]\s+GET\s+200.*?/asset\.png", with_static)
+                self.assertIsNotNone(m_png, f"Missing /asset.png handle in:\n{with_static}")
+                is_err, png_det = client.call_tool("browser_network", {"requestId": m_png.group(1)})
+                self.assertFalse(is_err, png_det)
+                self.assertIn("skipped binary MIME", png_det)
+                is_err, filtered = client.call_tool("browser_network", {"filter": "net-wall"})
+                self.assertFalse(is_err, filtered)
+                self.assertIn("/api/net-wall", filtered)
+                self.assertNotIn("/api/net-items", filtered)
+
+                # 2. Detail mode inspects 2KB-budgeted JSON Shape with zero raw secret echo
+                m_items = re.search(r"\[(r\d+)\]\s+GET\s+200.*?/api/net-items", net_list)
+                self.assertIsNotNone(m_items, f"Missing /api/net-items handle in:\n{net_list}")
+                is_err, shape_out = client.call_tool(
+                    "browser_network",
+                    {"requestId": m_items.group(1), "maxShapeBytes": 1024},
+                )
+                self.assertFalse(is_err, shape_out)
+                self.assertIn("$.items: array(2)", shape_out)
+                self.assertIn("$.items[0].id: number", shape_out)
+                self.assertIn("$.sessionSecret: string", shape_out)
+                self.assertIn("x-ratelimit-remaining=17", shape_out)
+                self.assertNotIn("E2E_RAW_SECRET_NEVER_ECHO_999", shape_out)
+                self.assertNotIn("E2E_COOKIE_SECRET_DO_NOT_LEAK", shape_out)
+
+                # 2b. Missing requestId returns clean error
+                is_err, bad_req = client.call_tool("browser_network", {"requestId": "r99999"})
+                self.assertTrue(is_err, bad_req)
+                self.assertIn("not found", bad_req)
+
+                # 3. Clear buffer works cleanly
+                is_err, cleared = client.call_tool("browser_network", {"clear": True})
+                self.assertFalse(is_err, cleared)
+                self.assertIn("Cleared ", cleared)
+
+                # 4. browser_batch emits WRITE_STATE_UNKNOWN guard when failure happens after a mutating step
+                is_err, batch_err = client.call_tool(
+                    "browser_batch",
+                    {
+                        "steps": [
+                            {"action": "click", "selector": "#net-btn"},
+                            {"action": "wait_for", "text": "TEXT_THAT_NEVER_APPEARS", "time": 0.4},
+                        ]
+                    },
+                )
+                self.assertTrue(is_err, batch_err)
+                self.assertIn("WRITE_STATE_UNKNOWN: 1 mutating step(s)", batch_err)
+                self.assertIn("do NOT blindly replay write steps", batch_err)
+
+                # Negative controls: pure wait_for failure OR missing select target before dispatch
+                # must NOT falsely emit WRITE_STATE_UNKNOWN
+                is_err, ro_batch_err = client.call_tool(
+                    "browser_batch",
+                    {"steps": [{"action": "wait_for", "text": "TEXT_THAT_NEVER_APPEARS", "time": 0.3}]},
+                )
+                self.assertTrue(is_err, ro_batch_err)
+                self.assertNotIn("WRITE_STATE_UNKNOWN", ro_batch_err)
+
+                is_err, miss_sel_err = client.call_tool(
+                    "browser_batch",
+                    {"steps": [{"action": "select", "selector": "#nonexistent-select", "value": "x"}]},
+                )
+                self.assertTrue(is_err, miss_sel_err)
+                self.assertNotIn("WRITE_STATE_UNKNOWN", miss_sel_err)
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":

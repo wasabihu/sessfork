@@ -8,6 +8,7 @@ mod handoff;
 mod markdown;
 mod mcp;
 mod native_host;
+mod network;
 mod profile;
 mod proxy;
 mod storage;

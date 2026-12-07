@@ -25,6 +25,11 @@ use crate::native_host::{
     default_home_dir, host_matches_domain, load_existing_state_strict, origin_host,
     save_state_and_mirror, StateLockGuard,
 };
+use crate::network::{
+    detect_login_wall, format_batch_failure, format_shape_lines, infer_json_shape,
+    is_obviously_binary_mime, is_static_resource, parse_network_handle_seq, redact_text,
+    ShapeOptions, MAX_NETWORK_BODY_BYTES, MAX_NETWORK_TOTAL_BUFFER_BYTES,
+};
 use crate::profile::{
     load_named_profile, profile_hot_reload_mirror_path, GeoCoords, LoadedProfile,
 };
@@ -1600,6 +1605,26 @@ impl BrowserManager {
             let _ = self
                 .cdp()?
                 .call(domain, json!({}), Some(&session_id), DEFAULT_CDP_TIMEOUT);
+        }
+        if self
+            .cdp()?
+            .call(
+                "Network.enable",
+                json!({
+                    "maxTotalBufferSize": MAX_NETWORK_TOTAL_BUFFER_BYTES,
+                    "maxResourceBufferSize": MAX_NETWORK_BODY_BYTES,
+                }),
+                Some(&session_id),
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .is_err()
+        {
+            let _ = self.cdp()?.call(
+                "Network.enable",
+                json!({}),
+                Some(&session_id),
+                DEFAULT_CDP_TIMEOUT,
+            );
         }
         let webmcp_error = self
             .cdp()?
@@ -3792,6 +3817,7 @@ impl BrowserManager {
         let batch_start = Instant::now();
         let batch_dl_seq = self.cdp()?.current_download_seq();
         let mut logs: Vec<String> = Vec::with_capacity(steps.len());
+        let mut mutated_dispatched: usize = 0;
         let mut blocked_reason: Option<String> = None;
         let mut should_settle = false;
         let mut page_reloaded = false;
@@ -3810,16 +3836,30 @@ impl BrowserManager {
                 break;
             }
 
-            let prev_seq = self.cdp()?.current_load_seq(&sid);
+            let prev_seq = self
+                .cdp()
+                .map_err(|err| {
+                    format_batch_failure(
+                        &logs,
+                        mutated_dispatched,
+                        step_no,
+                        &format!("CDP connection unavailable: {}", err),
+                    )
+                })?
+                .current_load_seq(&sid);
             match step {
                 BatchStep::Click {
                     target,
                     allow_navigation,
                 } => {
                     let target_lbl = target.display_label();
-                    let click_attempt = self
-                        .resolve_batch_target_object_id(&sid, target)
-                        .and_then(|obj_id| self.execute_click_object(&sid, &obj_id));
+                    let mut step_dispatched = false;
+                    let click_attempt =
+                        self.resolve_batch_target_object_id(&sid, target)
+                            .and_then(|obj_id| {
+                                step_dispatched = true;
+                                self.execute_click_object(&sid, &obj_id)
+                            });
                     match click_attempt {
                         Ok(Some(reason)) => {
                             logs.push(format!(
@@ -3837,6 +3877,7 @@ impl BrowserManager {
                             break;
                         }
                         Ok(None) => {
+                            mutated_dispatched += 1;
                             let (step_settle, step_reloaded) =
                                 self.wait_after_interaction(&sid, &last_step_url, prev_seq, 200);
                             should_settle |= step_settle;
@@ -3873,14 +3914,11 @@ impl BrowserManager {
                             }
                         }
                         Err(err) => {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} click({}) failed: {}",
-                                prefix, step_no, target_lbl, err
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(step_dispatched),
+                                step_no,
+                                &format!("click({}) failed: {}", target_lbl, err),
                             ));
                         }
                     }
@@ -3894,9 +3932,11 @@ impl BrowserManager {
                 } => {
                     let target_lbl = target.display_label();
                     let char_len = text.chars().count();
+                    let mut step_dispatched = false;
                     let type_attempt =
                         self.resolve_batch_target_object_id(&sid, target)
                             .and_then(|obj_id| {
+                                step_dispatched = true;
                                 self.execute_type_object(&sid, &obj_id, text, *clear, *submit)
                             });
                     match type_attempt {
@@ -3917,6 +3957,7 @@ impl BrowserManager {
                             break;
                         }
                         Ok(None) => {
+                            mutated_dispatched += 1;
                             let mut navigated = false;
                             if *submit {
                                 let (step_settle, step_reloaded) = self.wait_after_interaction(
@@ -3962,14 +4003,14 @@ impl BrowserManager {
                             }
                         }
                         Err(err) => {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} type({}, {} chars) failed: {}",
-                                prefix, step_no, target_lbl, char_len, err
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(step_dispatched),
+                                step_no,
+                                &format!(
+                                    "type({}, {} chars) failed: {}",
+                                    target_lbl, char_len, err
+                                ),
                             ));
                         }
                     }
@@ -3985,23 +4026,24 @@ impl BrowserManager {
                         "value": value,
                         "optionLabel": option_label,
                     });
-                    let exec_res = if target.ref_id.is_some() || target.selector.is_some() {
-                        self.execute_single_form_field(
+                    let mut step_dispatched = false;
+                    let resolved_obj = if target.ref_id.is_some() || target.selector.is_some() {
+                        self.resolve_form_target_object_id(
                             &sid,
                             target.ref_id.as_deref(),
                             target.selector.as_deref(),
-                            None,
-                            &spec,
                             true,
                         )
                     } else {
                         self.resolve_batch_target_object_id(&sid, target)
-                            .and_then(|obj_id| {
-                                self.execute_form_spec_on_object(&sid, &obj_id, &spec)
-                            })
                     };
+                    let exec_res = resolved_obj.and_then(|obj_id| {
+                        step_dispatched = true;
+                        self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                    });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            mutated_dispatched += 1;
                             logs.push(format!("step {}: select({}) -> OK", step_no, target_lbl));
                         }
                         Ok(res) => {
@@ -4009,25 +4051,23 @@ impl BrowserManager {
                                 .get("error")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("select failed");
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} select({}) failed: {}",
-                                prefix, step_no, target_lbl, err_msg
+                            let retried = res
+                                .get("retried")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(retried),
+                                step_no,
+                                &format!("select({}) failed: {}", target_lbl, err_msg),
                             ));
                         }
                         Err(err) => {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} select({}) failed: {}",
-                                prefix, step_no, target_lbl, err
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(step_dispatched),
+                                step_no,
+                                &format!("select({}) failed: {}", target_lbl, err),
                             ));
                         }
                     }
@@ -4038,23 +4078,24 @@ impl BrowserManager {
                         "mode": "checkbox",
                         "checked": checked,
                     });
-                    let exec_res = if target.ref_id.is_some() || target.selector.is_some() {
-                        self.execute_single_form_field(
+                    let mut step_dispatched = false;
+                    let resolved_obj = if target.ref_id.is_some() || target.selector.is_some() {
+                        self.resolve_form_target_object_id(
                             &sid,
                             target.ref_id.as_deref(),
                             target.selector.as_deref(),
-                            None,
-                            &spec,
                             true,
                         )
                     } else {
                         self.resolve_batch_target_object_id(&sid, target)
-                            .and_then(|obj_id| {
-                                self.execute_form_spec_on_object(&sid, &obj_id, &spec)
-                            })
                     };
+                    let exec_res = resolved_obj.and_then(|obj_id| {
+                        step_dispatched = true;
+                        self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                    });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            mutated_dispatched += 1;
                             logs.push(format!(
                                 "step {}: check({}, {}) -> OK",
                                 step_no, target_lbl, checked
@@ -4065,25 +4106,23 @@ impl BrowserManager {
                                 .get("error")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("check failed");
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} check({}) failed: {}",
-                                prefix, step_no, target_lbl, err_msg
+                            let retried = res
+                                .get("retried")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(retried),
+                                step_no,
+                                &format!("check({}) failed: {}", target_lbl, err_msg),
                             ));
                         }
                         Err(err) => {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} check({}) failed: {}",
-                                prefix, step_no, target_lbl, err
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + usize::from(step_dispatched),
+                                step_no,
+                                &format!("check({}) failed: {}", target_lbl, err),
                             ));
                         }
                     }
@@ -4092,24 +4131,30 @@ impl BrowserManager {
                     key,
                     allow_navigation,
                 } => {
+                    let cdp = self.cdp().map_err(|err| {
+                        format_batch_failure(
+                            &logs,
+                            mutated_dispatched,
+                            step_no,
+                            &format!("press_key({}) failed: {}", key, err),
+                        )
+                    })?;
                     for event_type in ["keyDown", "keyUp"] {
-                        if let Err(err) = self.cdp()?.call(
+                        if let Err(err) = cdp.call(
                             "Input.dispatchKeyEvent",
                             json!({ "type": event_type, "key": key }),
                             Some(&sid),
                             DEFAULT_CDP_TIMEOUT,
                         ) {
-                            let prefix = if logs.is_empty() {
-                                String::new()
-                            } else {
-                                format!("Completed before failure: [{}]. ", logs.join("; "))
-                            };
-                            return Err(format!(
-                                "{}Batch step {} press_key({}) failed: {}",
-                                prefix, step_no, key, err
+                            return Err(format_batch_failure(
+                                &logs,
+                                mutated_dispatched + 1,
+                                step_no,
+                                &format!("press_key({}) failed: {}", key, err),
                             ));
                         }
                     }
+                    mutated_dispatched += 1;
                     let wait_ms = if matches!(key.as_str(), "Enter" | "Return") {
                         250
                     } else {
@@ -4175,14 +4220,11 @@ impl BrowserManager {
                                 ));
                             }
                             Err(err_msg) => {
-                                let prefix = if logs.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("Completed before failure: [{}]. ", logs.join("; "))
-                                };
-                                return Err(format!(
-                                    "{}Batch step {} {}",
-                                    prefix, step_no, err_msg
+                                return Err(format_batch_failure(
+                                    &logs,
+                                    mutated_dispatched,
+                                    step_no,
+                                    &err_msg,
                                 ));
                             }
                         }
@@ -4202,14 +4244,11 @@ impl BrowserManager {
                                 logs.push(format!("step {}: wait_for -> {}", step_no, msg));
                             }
                             Err(err_msg) => {
-                                let prefix = if logs.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!("Completed before failure: [{}]. ", logs.join("; "))
-                                };
-                                return Err(format!(
-                                    "{}Batch step {} {}",
-                                    prefix, step_no, err_msg
+                                return Err(format_batch_failure(
+                                    &logs,
+                                    mutated_dispatched,
+                                    step_no,
+                                    &err_msg,
                                 ));
                             }
                         }
@@ -4232,16 +4271,25 @@ impl BrowserManager {
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         let label = format!("browser_batch({}/{})", logs.len(), steps.len());
-        let mut resp = self.format_action_response(
-            &label,
-            &initial_url,
-            blocked_reason.as_deref(),
-            DEFAULT_MAX_SNAPSHOT_CHARS,
-            should_settle,
-            page_reloaded,
-            opts,
-            diff_mode,
-        )?;
+        let mut resp = self
+            .format_action_response(
+                &label,
+                &initial_url,
+                blocked_reason.as_deref(),
+                DEFAULT_MAX_SNAPSHOT_CHARS,
+                should_settle,
+                page_reloaded,
+                opts,
+                diff_mode,
+            )
+            .map_err(|err| {
+                format_batch_failure(
+                    &logs,
+                    mutated_dispatched,
+                    steps.len(),
+                    &format!("post-batch snapshot failed: {}", err),
+                )
+            })?;
         let mut batch_section = String::from("\n### Batch\n");
         for line in &logs {
             batch_section.push_str("- ");
@@ -5107,6 +5155,263 @@ impl BrowserManager {
         }
     }
 
+    pub fn tool_network(
+        &mut self,
+        include_static: bool,
+        filter: Option<&str>,
+        request_id: Option<&str>,
+        max_entries: usize,
+        max_shape_bytes: usize,
+        clear: bool,
+    ) -> Result<String, String> {
+        self.ensure_started()?;
+        let sid = self.current_session_id()?;
+        let req_key = request_id.map(str::trim).filter(|s| !s.is_empty());
+        let filter_trimmed = filter.map(str::trim).filter(|s| !s.is_empty());
+
+        if clear && req_key.is_none() && filter_trimmed.is_none() {
+            let cleared = self.cdp()?.clear_network_entries(&sid);
+            return Ok(format!(
+                "Cleared {} captured network entry(s) for current tab.",
+                cleared
+            ));
+        }
+
+        let entries = self.cdp()?.network_entries(&sid);
+        if let Some(key) = req_key {
+            let parsed_seq = parse_network_handle_seq(key);
+            let Some(entry) = entries
+                .iter()
+                .find(|e| parsed_seq.is_some_and(|s| e.seq == s) || e.request_id.as_ref() == key)
+            else {
+                return Err(format!(
+                    "Network request '{}' not found in current tab buffer ({} captured). Call browser_network without requestId first to list handles (e.g. r1, r2).",
+                    key,
+                    entries.len()
+                ));
+            };
+
+            let mut out = String::new();
+            out.push_str(&format!("### Network Request [{}]\n", entry.handle()));
+            out.push_str(&format!("- Method: {}\n", entry.method));
+            out.push_str(&format!("- URL: {}\n", entry.url));
+            out.push_str(&format!("- Type: {}\n", entry.resource_type));
+            if let Some(code) = entry.status {
+                out.push_str(&format!("- Status: {}\n", code));
+            } else if entry.failed {
+                out.push_str("- Status: FAILED\n");
+            } else {
+                out.push_str("- Status: pending\n");
+            }
+            if !entry.mime_type.is_empty() {
+                out.push_str(&format!("- MIME: {}\n", entry.mime_type));
+            }
+            if let Some(sz) = entry.encoded_data_length {
+                out.push_str(&format!("- Encoded Size: {} bytes\n", sz));
+            }
+            out.push_str(&format!(
+                "- Request Auth Header Present: {}\n",
+                if entry.request_had_auth { "yes" } else { "no" }
+            ));
+            if let Some(ref err_txt) = entry.error_text {
+                out.push_str(&format!("- Error: {}\n", err_txt));
+            }
+            if !entry.safe_response_headers.is_empty() {
+                let hdrs: Vec<String> = entry
+                    .safe_response_headers
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                out.push_str(&format!("- Safe Response Headers: {}\n", hdrs.join("; ")));
+            }
+
+            if is_obviously_binary_mime(&entry.mime_type) {
+                if let Some(diag) = entry.login_wall_hint() {
+                    out.push_str(&format!("- Diagnosis: {}\n", diag));
+                }
+                out.push_str(&format!(
+                    "- Body Shape: skipped binary MIME '{}' (raw bytes omitted)\n",
+                    entry.mime_type
+                ));
+            } else if entry
+                .encoded_data_length
+                .is_some_and(|n| n > (MAX_NETWORK_BODY_BYTES as u64).saturating_mul(2))
+            {
+                if let Some(diag) = entry.login_wall_hint() {
+                    out.push_str(&format!("- Diagnosis: {}\n", diag));
+                }
+                out.push_str(&format!(
+                    "- Body Shape: skipped oversized transfer ({} bytes > {}B cap; raw payload omitted)\n",
+                    entry.encoded_data_length.unwrap_or(0),
+                    MAX_NETWORK_BODY_BYTES
+                ));
+            } else {
+                let body_res = self.cdp()?.call(
+                    "Network.getResponseBody",
+                    json!({ "requestId": entry.request_id.as_ref() }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                );
+                match body_res {
+                    Ok(res) => {
+                        let is_b64 = res
+                            .get("base64Encoded")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let body = res.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        if let Some(diag) = detect_login_wall(
+                            entry.status,
+                            &entry.mime_type,
+                            &entry.resource_type,
+                            if is_b64 { None } else { Some(body) },
+                        ) {
+                            out.push_str(&format!("- Diagnosis: {}\n", diag));
+                        }
+                        if is_b64 {
+                            out.push_str(&format!(
+                                "- Body Shape: binary/base64 payload ({} encoded bytes; raw bytes omitted)\n",
+                                body.len()
+                            ));
+                        } else if body.len() > MAX_NETWORK_BODY_BYTES {
+                            out.push_str(&format!(
+                                "- Body Shape: oversized payload ({} bytes > {}B cap; raw payload omitted)\n",
+                                body.len(),
+                                MAX_NETWORK_BODY_BYTES
+                            ));
+                        } else if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+                            let shape = infer_json_shape(
+                                &parsed,
+                                ShapeOptions {
+                                    max_bytes: max_shape_bytes,
+                                    ..ShapeOptions::default()
+                                },
+                            );
+                            out.push_str(&format!(
+                                "\n### JSON Shape ({}B body, zero raw values, budget <= {}B{})\n```text\n{}\n```",
+                                body.len(),
+                                max_shape_bytes,
+                                if shape.truncated { ", truncated" } else { "" },
+                                format_shape_lines(&shape)
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "- Body Shape: non-JSON payload ({} bytes; raw text omitted to prevent credential/PII echo)\n",
+                                body.len()
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(diag) = entry.login_wall_hint() {
+                            out.push_str(&format!("- Diagnosis: {}\n", diag));
+                        }
+                        out.push_str(&format!(
+                            "- Body Shape: unavailable ({})\n",
+                            redact_text(&err, 200)
+                        ));
+                    }
+                }
+            }
+
+            if clear {
+                let _ = self.cdp()?.clear_network_entries(&sid);
+            }
+            return Ok(truncate_chars(&out, DEFAULT_MAX_SNAPSHOT_CHARS));
+        }
+
+        if entries.is_empty() {
+            return Ok("(no network requests captured for current tab)".to_string());
+        }
+
+        let needle_low = filter_trimmed.map(|s| s.to_ascii_lowercase());
+        let mut hidden_static = 0usize;
+        let mut matched: Vec<&crate::network::NetworkEntry> = Vec::new();
+        for e in &entries {
+            if !include_static && is_static_resource(&e.resource_type, &e.url) {
+                hidden_static += 1;
+                continue;
+            }
+            if let Some(ref q) = needle_low {
+                let status_str = e.status.map(|c| c.to_string()).unwrap_or_else(|| {
+                    if e.failed {
+                        "failed".to_string()
+                    } else {
+                        "pending".to_string()
+                    }
+                });
+                let hit = e.url.to_ascii_lowercase().contains(q)
+                    || e.method.to_ascii_lowercase().contains(q)
+                    || e.resource_type.to_ascii_lowercase().contains(q)
+                    || e.mime_type.to_ascii_lowercase().contains(q)
+                    || status_str.contains(q);
+                if !hit {
+                    continue;
+                }
+            }
+            matched.push(e);
+        }
+
+        let total_matched = matched.len();
+        let start = total_matched.saturating_sub(max_entries);
+        let shown = &matched[start..];
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "### Network Requests (showing {}/{} matched, {} total captured, {} static hidden)\n",
+            shown.len(),
+            total_matched,
+            entries.len(),
+            hidden_static
+        ));
+        if shown.is_empty() {
+            out.push_str("(no matching requests; pass includeStatic=true or broaden filter)\n");
+            return Ok(out);
+        }
+        for e in shown {
+            let status_str = match e.status {
+                Some(code) => code.to_string(),
+                None if e.failed => "ERR".to_string(),
+                None => "...".to_string(),
+            };
+            let mime = if e.mime_type.is_empty() {
+                "-"
+            } else {
+                e.mime_type.as_str()
+            };
+            let size_str = e
+                .encoded_data_length
+                .map(|n| format!(" ({}B)", n))
+                .unwrap_or_default();
+            let auth_tag = if e.request_had_auth { " [AUTH]" } else { "" };
+            let wall_tag = e
+                .login_wall_hint()
+                .map(|h| format!(" [{}]", h))
+                .unwrap_or_default();
+            let err_tag = e
+                .error_text
+                .as_deref()
+                .map(|m| format!(" [err: {}]", m))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "- [{}] {} {} {} {} {}{}{}{}{}\n",
+                e.handle(),
+                e.method,
+                status_str,
+                e.resource_type,
+                mime,
+                e.url,
+                size_str,
+                auth_tag,
+                wall_tag,
+                err_tag
+            ));
+        }
+        out.push_str("Tip: call browser_network(requestId=\"rN\") to inspect a JSON response's 2KB-budgeted structural shape (zero raw secret values).");
+        if clear {
+            let _ = self.cdp()?.clear_network_entries(&sid);
+        }
+        Ok(truncate_chars(&out, DEFAULT_MAX_SNAPSHOT_CHARS))
+    }
+
     pub fn tool_take_screenshot(&mut self, filename: Option<&str>) -> Result<String, String> {
         self.ensure_started()?;
         if !self.cfg.enable_layout && self.cfg.cdp_url.is_none() {
@@ -5234,6 +5539,42 @@ impl BrowserManager {
         } else {
             let mut tmp = HashMap::new();
             format_inspect_forms_response(&url, val, &mut tmp)
+        }
+    }
+
+    fn resolve_form_target_object_id(
+        &self,
+        sid: &str,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        allow_mount_wait: bool,
+    ) -> Result<String, String> {
+        let cdp = self.cdp()?;
+        let tab = self.tabs.get(self.current_tab);
+        let ref_map = tab.map(|t| &t.ref_map);
+        let selector_ref_map = tab.map(|t| &t.selector_ref_map);
+        match Self::resolve_target_on_cdp(cdp, sid, ref_map, selector_ref_map, ref_id, selector) {
+            Ok(id) => Ok(id),
+            Err(first_err) if allow_mount_wait && selector.is_some() && ref_id.is_none() => {
+                let deadline = Instant::now() + Duration::from_millis(750);
+                let mut last_err = first_err;
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(60));
+                    match Self::resolve_target_on_cdp(
+                        cdp,
+                        sid,
+                        ref_map,
+                        selector_ref_map,
+                        None,
+                        selector,
+                    ) {
+                        Ok(id) => return Ok(id),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            }
+            Err(e) => Err(e),
         }
     }
 
