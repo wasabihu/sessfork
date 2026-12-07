@@ -2,7 +2,7 @@ use crate::browser::{
     parse_batch_steps, parse_scout_options, parse_upload_paths, BrowserManager,
     NavigateCallOptions, NavigateExtractMode, NavigationWaitUntil,
 };
-use crate::forms::parse_form_fill_fields;
+use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
 use serde_json::{json, Value};
 
 const SERVER_NAME: &str = "sessfork-mcp";
@@ -98,7 +98,7 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_fill_form",
-            "description": "Atomically fill 1..40 form fields (text, select, checkbox/radio with hidden <label> fallback, richtext/CodeMirror/contenteditable, async searchable combobox), optionally reading values directly from --upload-root files (valueFromFile + jsonPointer/markdownSection), with 50ms read-back verification + 1 retry and zero plaintext echo. Never auto-clicks submit unless submit=true.",
+            "description": "Atomically fill 1..40 form fields (text, select, checkbox/radio with hidden <label> fallback, richtext/CodeMirror/contenteditable, async searchable combobox) and/or attach --upload-root validated files via optional 'uploads', dispatching blur/focusout validation events, optionally reading values from --upload-root files (valueFromFile + jsonPointer/markdownSection), with 50ms read-back verification + 1 retry and zero plaintext echo. Never auto-clicks submit unless submit=true.",
             "annotations": tool_annotations("Fill Structured Form", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -108,10 +108,14 @@ pub fn tools_manifest() -> Value {
                         "description": "Ordered list of 1..40 field specs: { ref|selector|label, mode?: auto|text|select|checkbox|radio|richtext|combobox, value?, checked?, optionLabel?, valueFromFile?, jsonPointer?, markdownSection?, clear?, waitAfterMs? }",
                         "items": { "type": "object" }
                     },
+                    "uploads": {
+                        "type": "array",
+                        "description": "Optional 1..10 file uploads [{ ref?, selector?, paths: [...] }] validated against --upload-root and attached atomically after 'fields' before post-fill validation/submit",
+                        "items": { "type": "object" }
+                    },
                     "submit": { "type": "boolean", "description": "Click the form's submit button after filling (default: false)" },
                     "scrollToSubmit": { "type": "boolean", "description": "Scroll submit button into view for human review when submit=false (default: true)" }
-                },
-                "required": ["fields"]
+                }
             }
         }),
         json!({
@@ -634,10 +638,12 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             browser.tool_inspect_forms(selector)
         }
         "browser_fill_form" => {
-            let fields_val = args
-                .get("fields")
-                .ok_or_else(|| "Missing required parameter 'fields'".to_string())?;
-            let fields = parse_form_fill_fields(fields_val)?;
+            let uploads = parse_handoff_uploads(args.get("uploads"))?;
+            let fields = match args.get("fields") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) if arr.is_empty() && !uploads.is_empty() => Vec::new(),
+                Some(v) => parse_form_fill_fields(v)?,
+            };
             let submit = args
                 .get("submit")
                 .and_then(|v| v.as_bool())
@@ -646,7 +652,7 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .get("scrollToSubmit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            browser.tool_fill_form(&fields, submit, scroll_to_submit)
+            browser.tool_fill_form(&fields, &uploads, submit, scroll_to_submit)
         }
         "browser_extract_table" => {
             let selector = args.get("selector").and_then(|v| v.as_str());
@@ -1035,6 +1041,12 @@ mod tests {
             "missing waitAfterMs hint in {}",
             fill_fields_desc
         );
+        assert!(
+            fill_tool
+                .pointer("/inputSchema/properties/uploads")
+                .is_some(),
+            "browser_fill_form must expose optional 'uploads' parameter"
+        );
 
         let ho_tool = tools
             .iter()
@@ -1333,7 +1345,7 @@ mod tests {
 
     #[test]
     fn browser_file_upload_fails_closed_when_disabled_or_outside_roots() {
-        let mut mgr_disabled = BrowserManager::new(BrowserConfig {
+        let mut mgr_disabled = BrowserManager::new(crate::browser::BrowserConfig {
             moli_bin: Some(PathBuf::from("moli")),
             cdp_url: None,
             initial_storage_state: None,
@@ -1385,7 +1397,7 @@ mod tests {
         let _ = std::fs::write(&outside_file, "secret");
         let _ = std::fs::write(&nested_out_file, "secret");
 
-        let mut mgr_scoped = BrowserManager::new(BrowserConfig {
+        let mut mgr_scoped = BrowserManager::new(crate::browser::BrowserConfig {
             moli_bin: Some(PathBuf::from("moli")),
             cdp_url: None,
             initial_storage_state: Some(nested_out_file.clone()),
@@ -1898,5 +1910,128 @@ mod tests {
                 msg
             );
         }
+    }
+
+    #[test]
+    fn browser_fill_form_enforces_upload_root_fail_closed_before_browser_launch() {
+        let out_dir = std::env::temp_dir().join("sessfork_mcp_fill_out_test");
+        let root_dir = std::env::temp_dir().join("sessfork_mcp_fill_root_test");
+        let outside_dir = std::env::temp_dir().join("sessfork_mcp_fill_outside_test");
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&out_dir).expect("out dir");
+        std::fs::create_dir_all(&root_dir).expect("root dir");
+        std::fs::create_dir_all(&outside_dir).expect("outside dir");
+        let outside_file = outside_dir.join("leak.txt");
+        std::fs::write(&outside_file, b"secret").expect("write outside");
+
+        let mut mgr_disabled = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("/nonexistent-moli-bin")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: out_dir.clone(),
+            profiles_dir: out_dir.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
+        });
+
+        let disabled_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_fill_form",
+                    "arguments": {
+                        "fields": [],
+                        "uploads": [{ "selector": "#fi", "paths": [outside_file.display().to_string()] }]
+                    }
+                }
+            }),
+            &mut mgr_disabled,
+        )
+        .expect("disabled upload response");
+        assert_eq!(disabled_resp["result"]["isError"], true);
+        assert!(disabled_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("File upload is disabled"));
+
+        let empty_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_fill_form",
+                    "arguments": { "fields": [] }
+                }
+            }),
+            &mut mgr_disabled,
+        )
+        .expect("empty fill_form response");
+        assert_eq!(empty_resp["result"]["isError"], true);
+        assert!(empty_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("non-empty JSON array"));
+
+        let mut mgr_scoped = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("/nonexistent-moli-bin")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: out_dir.clone(),
+            profiles_dir: out_dir.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![root_dir.clone()],
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
+        });
+        let escape_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_fill_form",
+                    "arguments": {
+                        "fields": [],
+                        "uploads": [{ "selector": "#fi", "paths": [outside_file.display().to_string()] }]
+                    }
+                }
+            }),
+            &mut mgr_scoped,
+        )
+        .expect("outside upload_root response");
+        assert_eq!(escape_resp["result"]["isError"], true);
+        assert!(escape_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("outside allowed --upload-root"));
+
+        let _ = std::fs::remove_dir_all(&out_dir);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

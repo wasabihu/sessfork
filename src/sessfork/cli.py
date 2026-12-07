@@ -195,6 +195,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Install headless MCP config and global SKILL.md for one-sentence agent usage",
     )
     parser.add_argument(
+        "--upload-root",
+        action="append",
+        dest="upload_roots",
+        metavar="DIR",
+        help="Repeatable allowlisted directory for sessfork-moli file uploads/valueFromFile (merged with existing roots by default)",
+    )
+    parser.add_argument(
+        "--replace-upload-roots",
+        action="store_true",
+        help="Replace existing --upload-root entries in MCP configs instead of merging them",
+    )
+    parser.add_argument(
+        "--max-upload-mb",
+        type=int,
+        default=None,
+        metavar="MB",
+        help="Max single-file size in MiB (1..10240) configured on sessfork-moli",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Inspect currently forked domains, LocalStorage origins, and MCP status",
@@ -461,7 +480,7 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                     )
                 forwarded.extend(target_domains)
             return main(forwarded)
-    except (CryptoError, BrowserProfileError, LevelDBFormatError, OSError) as exc:
+    except (CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
         if as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:
@@ -552,7 +571,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 msg += f"; purged {purged} cached Safe Storage key(s)"
             _emit(payload, args.as_json, msg)
             return 0
-        except (CryptoError, BrowserProfileError, LevelDBFormatError, OSError) as exc:
+        except (CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
             if args.as_json:
                 print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             else:
@@ -645,12 +664,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     installed_skills: List[Path] = []
 
     try:
-        if args.setup or ((args.cdp_endpoint is not None or effective_engine is not None) and not has_fork_request):
+        has_upload_setup_flag = bool(
+            args.upload_roots or args.replace_upload_roots or args.max_upload_mb is not None
+        )
+        req_upload_roots = [Path(p) for p in args.upload_roots] if args.upload_roots else None
+        if args.setup or (
+            (args.cdp_endpoint is not None or effective_engine is not None or has_upload_setup_flag)
+            and not has_fork_request
+        ):
             updated_mcp = ensure_mcp_configured(
                 [args.target],
                 state_path=state_path,
                 cdp_endpoint=args.cdp_endpoint,
                 engine=effective_engine,
+                upload_roots=req_upload_roots,
+                max_upload_mb=args.max_upload_mb,
+                replace_upload_roots=args.replace_upload_roots,
             )
             installed_skills = install_agent_skills()
             did_work = True
@@ -686,6 +715,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     state_path=saved_path,
                     cdp_endpoint=args.cdp_endpoint,
                     engine=effective_engine,
+                    upload_roots=req_upload_roots,
+                    max_upload_mb=args.max_upload_mb,
+                    replace_upload_roots=args.replace_upload_roots,
                 )
                 for p in more_mcp:
                     if p not in updated_mcp:
@@ -698,7 +730,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             saved_path = state_path
             up_cookies = tot_cookies = up_ls_keys = tot_origins = 0
             profile_label = ""
-    except (CryptoError, BrowserProfileError, LevelDBFormatError, OSError) as exc:
+    except (CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
         if args.as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         else:

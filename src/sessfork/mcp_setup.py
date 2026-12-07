@@ -497,6 +497,89 @@ def _is_native_rust_mcp_entry(entry: Dict[str, Any]) -> bool:
     return Path(cmd).name in ("sessfork-mcp", "sessfork-mcp.exe")
 
 
+def _extract_existing_moli_upload_opts(cfg_path: Path) -> Tuple[List[Path], Optional[int]]:
+    """Read existing `--upload-root` dirs and `--max-upload-mb` from `sessfork-moli` (or native `sessfork-browser`)."""
+    doc = _load_mcp_doc(cfg_path)
+    if doc is None:
+        return [], None
+    servers = _get_servers_dict(doc, cfg_path)
+    if servers is None:
+        return [], None
+
+    candidate: Optional[Dict[str, Any]] = None
+    moli_entry = servers.get(MCP_MOLI_SERVER_NAME)
+    if isinstance(moli_entry, dict):
+        candidate = moli_entry
+    else:
+        primary_entry = servers.get(MCP_SERVER_NAME)
+        if isinstance(primary_entry, dict) and _is_native_rust_mcp_entry(primary_entry):
+            candidate = primary_entry
+
+    if candidate is None:
+        return [], None
+
+    _, args = _extract_entry_command_and_args(candidate)
+    roots: List[Path] = []
+    seen: set[Path] = set()
+    max_mb: Optional[int] = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        raw_root: Optional[str] = None
+        if a.startswith("--upload-root="):
+            raw_root = a.split("=", 1)[1].strip()
+        elif a == "--upload-root" and i + 1 < len(args):
+            raw_root = args[i + 1].strip()
+            i += 1
+        elif a.startswith("--max-upload-mb="):
+            raw_mb = a.split("=", 1)[1].strip()
+            if raw_mb.isdigit():
+                val = int(raw_mb)
+                if 1 <= val <= 10240:
+                    max_mb = val
+        elif a == "--max-upload-mb" and i + 1 < len(args):
+            raw_mb = args[i + 1].strip()
+            i += 1
+            if raw_mb.isdigit():
+                val = int(raw_mb)
+                if 1 <= val <= 10240:
+                    max_mb = val
+        if raw_root and "\x00" not in raw_root:
+            resolved = Path(raw_root).expanduser().resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                roots.append(resolved)
+        i += 1
+    return roots, max_mb
+
+
+def _merge_upload_roots(
+    existing: Sequence[Path],
+    added: Optional[Sequence[Path]],
+    replace: bool,
+) -> List[Path]:
+    """Validate and merge `--upload-root` directories without losing existing entries unless `replace=True`."""
+    validated_added: List[Path] = []
+    if added is not None:
+        if isinstance(added, (str, bytes, os.PathLike)):
+            raise ValueError("upload_roots must be a sequence of directory paths, not a single string/path")
+        for root in added:
+            raw_root = str(root).strip()
+            if not raw_root or "\x00" in raw_root:
+                raise ValueError("upload_roots entries must be non-empty paths without NUL bytes")
+            validated_added.append(Path(raw_root).expanduser().resolve())
+
+    merged: List[Path] = []
+    seen: set[Path] = set()
+    sources = validated_added if replace else [*existing, *validated_added]
+    for p in sources:
+        resolved = p.expanduser().resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            merged.append(resolved)
+    return merged
+
+
 def _detect_existing_config_mode(cfg_path: Path) -> Tuple[Optional[str], Optional[str]]:
     """Return `(engine_mode, custom_cdp_endpoint)` from an existing MCP config file."""
     doc = _load_mcp_doc(cfg_path)
@@ -762,6 +845,9 @@ def ensure_mcp_configured(
     sessfork_cmd: Optional[str] = None,
     moli_bin: Optional[Path] = None,
     preserve_existing_cdp: bool = True,
+    upload_roots: Optional[Sequence[Path]] = None,
+    max_upload_mb: Optional[int] = None,
+    replace_upload_roots: bool = False,
 ) -> List[Path]:
     """Idempotently register `sessfork-browser` (and `sessfork-moli` in `dual` mode)."""
     if engine is not None and engine not in VALID_ENGINES:
@@ -770,6 +856,12 @@ def ensure_mcp_configured(
         )
     if engine is not None and cdp_endpoint is not None:
         raise BrowserProfileError("Cannot combine --engine and --cdp-endpoint in the same command.")
+    if max_upload_mb is not None and (
+        isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240)
+    ):
+        raise ValueError("max_upload_mb must be an integer between 1 and 10240")
+    if upload_roots is not None:
+        _merge_upload_roots([], upload_roots, True)
 
     # Validate explicit or env CDP endpoint before touching any files
     if cdp_endpoint is not None:
@@ -802,6 +894,8 @@ def ensure_mcp_configured(
     def _build_updates_for_mode(
         mode: str,
         custom_cdp: Optional[str] = None,
+        eff_upload_roots: Optional[Sequence[Path]] = None,
+        eff_max_upload_mb: Optional[int] = None,
     ) -> Dict[str, Optional[Dict[str, Any]]]:
         if mode == "moli":
             moli_entry = build_managed_moli_mcp_entry(
@@ -810,6 +904,8 @@ def ensure_mcp_configured(
                 npx_cmd=npx_cmd,
                 moli_bin=moli_bin,
                 home=home,
+                upload_roots=eff_upload_roots,
+                max_upload_mb=eff_max_upload_mb,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -824,6 +920,8 @@ def ensure_mcp_configured(
                 npx_cmd=npx_cmd,
                 moli_bin=moli_bin,
                 home=home,
+                upload_roots=eff_upload_roots,
+                max_upload_mb=eff_max_upload_mb,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:
@@ -841,15 +939,15 @@ def ensure_mcp_configured(
         return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: None}
 
     has_env_cdp = bool(os.environ.get(CDP_ENDPOINT_ENV, "").strip())
-    explicit_updates: Optional[Dict[str, Optional[Dict[str, Any]]]] = None
+    explicit_mode: Optional[Tuple[str, Optional[str]]] = None
     if engine is not None:
-        explicit_updates = _build_updates_for_mode(engine)
+        explicit_mode = (engine, None)
     elif cdp_endpoint is not None:
         norm_ep = normalize_cdp_endpoint(cdp_endpoint)
-        explicit_updates = _build_updates_for_mode("cdp" if norm_ep else "chrome", norm_ep)
+        explicit_mode = ("cdp" if norm_ep else "chrome", norm_ep)
     elif has_env_cdp:
         norm_ep = normalize_cdp_endpoint(os.environ.get(CDP_ENDPOINT_ENV, ""))
-        explicit_updates = _build_updates_for_mode("cdp" if norm_ep else "chrome", norm_ep)
+        explicit_mode = ("cdp" if norm_ep else "chrome", norm_ep)
 
     updated_files: List[Path] = []
     seen: set[Path] = set()
@@ -860,12 +958,26 @@ def ensure_mcp_configured(
             if cfg_path in seen:
                 continue
             seen.add(cfg_path)
-            if explicit_updates is not None:
-                updates = explicit_updates
+            existing_roots, existing_max_mb = _extract_existing_moli_upload_opts(cfg_path)
+            eff_roots = _merge_upload_roots(existing_roots, upload_roots, replace_upload_roots)
+            eff_max_mb = max_upload_mb if max_upload_mb is not None else existing_max_mb
+            roots_arg = eff_roots if eff_roots else None
+
+            if explicit_mode is not None:
+                updates = _build_updates_for_mode(
+                    explicit_mode[0],
+                    explicit_mode[1],
+                    eff_upload_roots=roots_arg,
+                    eff_max_upload_mb=eff_max_mb,
+                )
             elif preserve_existing_cdp:
                 existing_mode, existing_cdp = _detect_existing_config_mode(cfg_path)
                 if existing_mode in ("moli", "dual") and find_moli_binary(moli_bin) is not None:
-                    updates = _build_updates_for_mode(existing_mode)
+                    updates = _build_updates_for_mode(
+                        existing_mode,
+                        eff_upload_roots=roots_arg,
+                        eff_max_upload_mb=eff_max_mb,
+                    )
                 elif existing_mode == "cdp" and existing_cdp:
                     updates = _build_updates_for_mode("cdp", existing_cdp)
                 elif (
@@ -875,7 +987,11 @@ def ensure_mcp_configured(
                 ):
                     # When native Rust `sessfork-mcp` + `moli` are both installed on a fresh
                     # client, default directly to Dual (Rust Moli primary + lazy 0 MB Chrome fallback).
-                    updates = _build_updates_for_mode("dual")
+                    updates = _build_updates_for_mode(
+                        "dual",
+                        eff_upload_roots=roots_arg,
+                        eff_max_upload_mb=eff_max_mb,
+                    )
                 else:
                     updates = _build_updates_for_mode("chrome")
             else:

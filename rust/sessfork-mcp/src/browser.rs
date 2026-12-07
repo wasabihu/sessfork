@@ -9,9 +9,9 @@ use crate::forms::{
     build_find_control_by_label_expression, build_inspect_forms_expression,
     build_post_fill_check_expression, build_submit_form_expression, contains_dangerous_html,
     extract_json_pointer, extract_markdown_section, format_fill_receipt,
-    format_inspect_forms_response, parse_form_fill_fields, parse_handoff_uploads,
-    single_field_fill_function_decl, unique_selector_for_object_js, FormFieldMode, FormFillField,
-    ResolvedFormField,
+    format_fill_receipt_with_uploads, format_inspect_forms_response, parse_form_fill_fields,
+    parse_handoff_uploads, single_field_fill_function_decl, unique_selector_for_object_js,
+    FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField,
 };
 use crate::handoff::{
     collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains,
@@ -5760,13 +5760,42 @@ impl BrowserManager {
     pub fn tool_fill_form(
         &mut self,
         fields: &[FormFillField],
+        uploads: &[HandoffUploadSpec],
         submit: bool,
         scroll_to_submit: bool,
     ) -> Result<String, String> {
-        if fields.is_empty() {
+        if fields.is_empty() && uploads.is_empty() {
             return Err("Parameter 'fields' must be a non-empty array".to_string());
         }
-        let resolved_fields = self.resolve_form_fields_from_config(fields)?;
+        let resolved_fields = if fields.is_empty() {
+            Vec::new()
+        } else {
+            self.resolve_form_fields_from_config(fields)?
+        };
+
+        struct PreparedFillUpload {
+            display_target: String,
+            ref_id: Option<String>,
+            selector: Option<String>,
+            canon: Vec<String>,
+            names: Vec<String>,
+        }
+        let mut prepared_uploads: Vec<PreparedFillUpload> = Vec::with_capacity(uploads.len());
+        for u in uploads {
+            let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
+            let display_target = u
+                .ref_id
+                .clone()
+                .or_else(|| u.selector.clone())
+                .unwrap_or_else(|| "input[type='file']".to_string());
+            prepared_uploads.push(PreparedFillUpload {
+                display_target,
+                ref_id: u.ref_id.clone(),
+                selector: u.selector.clone(),
+                canon,
+                names,
+            });
+        }
 
         self.ensure_started()?;
         let sid = self.current_session_id()?;
@@ -5796,6 +5825,39 @@ impl BrowserManager {
             if rf.wait_after_ms > 0 {
                 thread::sleep(Duration::from_millis(rf.wait_after_ms));
             }
+        }
+
+        let mut upload_results: Vec<(String, Result<String, String>)> =
+            Vec::with_capacity(prepared_uploads.len());
+        for item in &prepared_uploads {
+            let target_ref = item.ref_id.as_deref();
+            let target_sel = item.selector.as_deref().or_else(|| {
+                if target_ref.is_none() {
+                    Some("input[type='file']")
+                } else {
+                    None
+                }
+            });
+            let res = match self.resolve_target_object_id(&sid, target_ref, target_sel) {
+                Ok(obj_id) => {
+                    Self::set_file_input_on_cdp(self.cdp()?, &sid, &obj_id, &item.canon).map(
+                        |verified_raw| {
+                            if verified_raw.is_empty() {
+                                format!("{} file(s): {}", item.names.len(), item.names.join(", "))
+                            } else {
+                                format!(
+                                    "{} file(s): {} (verified: {})",
+                                    item.names.len(),
+                                    item.names.join(", "),
+                                    verified_raw
+                                )
+                            }
+                        },
+                    )
+                }
+                Err(e) => Err(e),
+            };
+            upload_results.push((item.display_target.clone(), res));
         }
 
         let scope_form_selector = results.iter().rev().find_map(|(_, res)| {
@@ -5845,8 +5907,9 @@ impl BrowserManager {
             }
         }
 
-        Ok(format_fill_receipt(
+        Ok(format_fill_receipt_with_uploads(
             &results,
+            &upload_results,
             &post_check,
             actually_submitted,
         ))

@@ -2273,6 +2273,142 @@ class SessforkTestSuite(unittest.TestCase):
             self.assertIn(f'$PinnedDefaultVersion = "v{py_ver}"', ps1_text)
             self.assertNotIn("-ExecutionPolicy ByPass -File $MoliInstaller", ps1_text)
 
+    def test_ensure_mcp_configured_preserves_and_merges_upload_roots(self) -> None:
+        from sessfork.cli import main
+        from sessfork.mcp_setup import ensure_mcp_configured
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            sandbox_home = tmp_dir / "home"
+            sandbox_home.mkdir()
+            fake_bin_dir = tmp_dir / "bin"
+            fake_bin_dir.mkdir()
+            fake_moli = fake_bin_dir / "moli"
+            fake_rust = sandbox_home / ".local" / "bin" / "sessfork-mcp"
+            fake_rust.parent.mkdir(parents=True)
+            fake_moli.write_text("#!/bin/sh\necho moli 1.1.29\n", encoding="utf-8")
+            fake_rust.write_text("#!/bin/sh\necho sessfork-mcp 0.5.1\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            fake_rust.chmod(0o755)
+
+            dir_a = tmp_dir / "upload_a"
+            dir_b = tmp_dir / "upload_b"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            state_path = sandbox_home / ".sessfork" / "state.json"
+
+            # 1. Seed config with dir_a and max_upload_mb=50
+            cfg_paths = ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                engine="dual",
+                upload_roots=[dir_a],
+                max_upload_mb=50,
+            )
+            self.assertEqual(len(cfg_paths), 1)
+            cfg_path = cfg_paths[0]
+            moli_args = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertIn(f"--upload-root={dir_a.resolve()}", moli_args)
+            self.assertIn("--max-upload-mb=50", moli_args)
+
+            # 2. Re-running setup/fork without upload_roots (even with explicit engine="dual") must preserve dir_a & limit
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                engine="dual",
+            )
+            moli_args_after = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertIn(f"--upload-root={dir_a.resolve()}", moli_args_after)
+            self.assertIn("--max-upload-mb=50", moli_args_after)
+
+            # 3. Adding dir_b merges & deduplicates without dropping dir_a
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                upload_roots=[dir_b, dir_a],
+            )
+            moli_args_merged = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            upload_flags = [a for a in moli_args_merged if a.startswith("--upload-root=")]
+            self.assertEqual(
+                upload_flags,
+                [f"--upload-root={dir_a.resolve()}", f"--upload-root={dir_b.resolve()}"],
+            )
+
+            # 4. replace_upload_roots=True replaces with [dir_b], and with None clears all
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                upload_roots=[dir_b],
+                replace_upload_roots=True,
+            )
+            moli_args_rep = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertEqual(
+                [a for a in moli_args_rep if a.startswith("--upload-root=")],
+                [f"--upload-root={dir_b.resolve()}"],
+            )
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                replace_upload_roots=True,
+            )
+            moli_args_clr = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertEqual([a for a in moli_args_clr if a.startswith("--upload-root=")], [])
+
+            # 5. CLI end-to-end under isolated HOME & real_user_home
+            with (
+                mock.patch("sessfork.mcp_setup.real_user_home", return_value=sandbox_home),
+                mock.patch("sessfork.mcp_setup.find_moli_binary", return_value=fake_moli),
+                mock.patch("sessfork.mcp_setup.find_rust_mcp_binary", return_value=fake_rust),
+                mock.patch("sessfork.mcp_setup.find_playwright_headless_shell", return_value=None),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(sandbox_home),
+                        "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+                        "SESSFORK_MOLI_PATH": str(fake_moli),
+                    },
+                ),
+            ):
+                rc = main([
+                    "--setup",
+                    "--target", "antigravity",
+                    "--state-file", str(state_path),
+                    "--upload-root", str(dir_a),
+                    "--max-upload-mb", "32",
+                ])
+                self.assertEqual(rc, 0)
+                cli_args = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+                self.assertIn(f"--upload-root={dir_a.resolve()}", cli_args)
+                self.assertIn("--max-upload-mb=32", cli_args)
+
+                bad_rc = main([
+                    "--setup",
+                    "--target", "antigravity",
+                    "--state-file", str(state_path),
+                    "--max-upload-mb", "0",
+                ])
+                self.assertEqual(bad_rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

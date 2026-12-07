@@ -1205,6 +1205,21 @@ pub fn single_field_fill_function_decl() -> &'static str {
     return el.closest ? el.closest("label") : null;
   };
 
+  const dispatchBlur = (el) => {
+    if (!el) return;
+    try {
+      if (typeof el.blur === "function" && document.activeElement === el) {
+        el.blur();
+      }
+    } catch (_) {}
+    el.dispatchEvent(new Event("blur", { bubbles: true }));
+    try {
+      el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    } catch (_) {
+      el.dispatchEvent(new Event("focusout", { bubbles: true }));
+    }
+  };
+
   const applyOnce = async () => {
     if (typeof this.scrollIntoView === "function") {
       try { this.scrollIntoView({ block: "center" }); } catch (_) {}
@@ -1245,7 +1260,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
       this.focus && this.focus();
       matched.selected = true;
       setNativeVal(this, matched.value);
-      this.dispatchEvent(new Event("blur", { bubbles: true }));
+      dispatchBlur(this);
       return;
     }
 
@@ -1333,6 +1348,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
       }
       this.dispatchEvent(new Event("input", { bubbles: true }));
       this.dispatchEvent(new Event("change", { bubbles: true }));
+      dispatchBlur(this);
       return;
     }
 
@@ -1366,6 +1382,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
             partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
             partial.click();
             await sleep(40);
+            dispatchBlur(inputEl || this);
             return { ok: true, available: seenLabels };
           }
         }
@@ -1391,7 +1408,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
     const nextVal = spec.clear === false ? ((this.value || "") + rawVal) : rawVal;
     this.focus && this.focus();
     setNativeVal(this, nextVal);
-    this.dispatchEvent(new Event("blur", { bubbles: true }));
+    dispatchBlur(this);
   };
 
   const verifyOnce = () => {
@@ -1629,6 +1646,15 @@ pub fn format_fill_receipt(
     post_check: &Value,
     submitted: bool,
 ) -> String {
+    format_fill_receipt_with_uploads(results, &[], post_check, submitted)
+}
+
+pub fn format_fill_receipt_with_uploads(
+    results: &[(String, Value)],
+    upload_results: &[(String, Result<String, String>)],
+    post_check: &Value,
+    submitted: bool,
+) -> String {
     let mut ok_count = 0usize;
     let mut retried_count = 0usize;
     let mut failed_count = 0usize;
@@ -1672,9 +1698,28 @@ pub fn format_fill_receipt(
         failed_count,
         submitted
     );
+    if !upload_results.is_empty() {
+        let u_ok = upload_results.iter().filter(|(_, r)| r.is_ok()).count();
+        let u_fail = upload_results.len() - u_ok;
+        out.push_str(&format!(
+            "- Uploads: {}/{} attached ({} failed)\n",
+            u_ok,
+            upload_results.len(),
+            u_fail
+        ));
+    }
     for l in lines {
         out.push_str(&l);
         out.push('\n');
+    }
+    if !upload_results.is_empty() {
+        out.push_str("\n### File Uploads\n");
+        for (target, res) in upload_results {
+            match res {
+                Ok(detail) => out.push_str(&format!("- {}: OK ({})\n", target, detail)),
+                Err(err) => out.push_str(&format!("- {}: FAILED ({})\n", target, err)),
+            }
+        }
     }
 
     let invalid_fields = post_check
@@ -1931,5 +1976,36 @@ mod tests {
         let fill_js = single_field_fill_function_decl();
         assert!(fill_js.contains("available options: ["));
         assert!(fill_js.contains("Escape"));
+        assert!(fill_js.contains("dispatchBlur"));
+        assert!(fill_js.contains("focusout"));
+    }
+
+    #[test]
+    fn fill_receipt_with_uploads_formats_summary_and_never_leaks_paths() {
+        let res = vec![(
+            "f1".to_string(),
+            json!({"ok": true, "verified": true, "retried": false, "actualLen": 12, "mode": "text"}),
+        )];
+        let uploads = vec![
+            (
+                "#icp_file".to_string(),
+                Ok("1 file(s): icp.png (verified: icp.png (2048 bytes))".to_string()),
+            ),
+            (
+                "#home_file".to_string(),
+                Err("Element not found".to_string()),
+            ),
+        ];
+        let post = json!({
+            "invalidFields": [],
+            "visibleErrors": [],
+            "submitButtonFound": false
+        });
+        let receipt = format_fill_receipt_with_uploads(&res, &uploads, &post, false);
+        assert!(receipt.contains("- Uploads: 1/2 attached (1 failed)"));
+        assert!(receipt.contains("### File Uploads"));
+        assert!(receipt.contains("- #icp_file: OK (1 file(s): icp.png (verified: icp.png (2048 bytes)))"));
+        assert!(receipt.contains("- #home_file: FAILED (Element not found)"));
+        assert!(!receipt.contains("/Users/"));
     }
 }
