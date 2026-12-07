@@ -53,7 +53,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --rust-mcp-only
 ```
 
 **Windows (PowerShell — 1 command, zero Python / zero Node.js; auto-installs `moli.exe`, registers fixed extension ID, wires AI clients):**
@@ -134,7 +134,7 @@ Want your Moli MCP agent to browse **authenticated** sites (GitHub, Linear, Noti
 
 ```bash
 # Install full sessfork + sessfork-mcp together, then enable Dual mode (Rust Moli primary + lazy 0 MB Chrome fallback)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --with-rust-mcp
 sessfork --engine dual
 sessfork github.com linear.app
 ```

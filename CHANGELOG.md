@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-07
+
+### Fixed
+- **Windows `x86_64-pc-windows-msvc` `std::thread::scope` Build Fix (`rust/sessfork-mcp/src/ws_cdp.rs`)**: Implemented `unsafe impl Sync for Win32JobGuard` (with verified safety invariant: `handle` is private and only closed in `Drop::drop(&mut self)` after all shared borrows end) so concurrent `browser_scout` can share `&CdpPipeClient` across `std::thread::scope` threads on Windows without `E0277` (`*mut c_void` not `Sync`).
+
 ## [0.5.0] - 2026-12-07
 
 Semantic page lookup, structured Markdown table extraction, zero-echo cascading form filling (`valueFromFile`), native CDP download archival, prefilled human-in-the-loop `browser_handoff`, parallel isolated-world `browser_scout`, and redacted `browser_network` JSON shape diagnostics — cutting real-world authenticated dashboard export time by **`13.3×`**, 14-field cascading form prefill active time by **`4.1×`** (`-58%` output tokens), and 4-site external scouting from **7 turns / `39s` to 1 turn / `7.03s`** (`5.55×`).

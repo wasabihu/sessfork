@@ -21,13 +21,13 @@
 `sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
 
 > [!TIP]
-> **`v0.5.0` 新特性 · 语义查找、结构化表格、原生下载、长任务提速与脱敏网络结构探测（`~1.6 MiB` 纯 Rust MCP，26 工具，29/29 对抗安全全绿）：**
+> **`v0.5.1` 新特性 · 语义查找、结构化表格、原生下载、长任务提速与脱敏网络结构探测（`~1.6 MiB` 纯 Rust MCP，26 工具，29/29 对抗安全全绿）：**
 > - **语义检索 + Markdown 表格 + 原生下载归档（实测提速 `13.3×`）：** 新增 `browser_find`、`browser_extract_table`（行内 `[Label ref=tN]` 动作句柄）、`mainOnly` 正文提取、默认开启 `--compact --diff`（仪表盘查询与双 CSV 导出峰值上下文降 **`-87.6%`**），以及对 HTTP 附件、`blob:`、`data:` 导出的原生 CDP 原子落盘（`browser_wait_for(download=true)`）。
 > - **长任务轮次压缩 + 并发 `browser_scout`（`5.55×`）+ 脱敏 `browser_network`：** `browser_navigate` 支持单轮复合等待与就地 `extract`，`browser_batch` 支持运行时 `{role, text, nth}` 动态寻址、`allowNavigation` 与写中断 `[WRITE_STATE_UNKNOWN]` 防重放，纯标准库并发 `browser_scout` 在隔离世界中 `1` 轮探查 `1..8` 个页面并析出 `mailto:`/可见验证码，外加 `combobox` 错配自愈枚举与 2KB 预算零回显 `browser_network` 响应结构诊断。
 > - **零回显级联填表 + 预填桌面人工接管 `browser_handoff`（提速 `4.1×`、输出省 `58%`）：** `browser_inspect_forms` 识别控件 → `browser_fill_form` 支持 `--upload-root` 受控 `valueFromFile`、`waitAfterMs` 与 `750ms` 条件挂载自动轮询 → `browser_handoff(action="start", fields=..., uploads=..., replaceExisting=true)` 直接拉起预填妥并滚至提交按钮的独立桌面窗，**严守永不自动点提交**。
 > - **隔离 Profile Vault + 本地 `serve-api`（`v0.4.x`）：** 支持 `sessfork profile create` 分身金库与 Per-Context 代理/指纹、`sessfork-mcp serve-api` 进程池与 `--upload-root` / 敏感路径双检防漏。
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
-> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
+> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
 > ![sessfork v0.3.2 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
 >
@@ -44,13 +44,13 @@
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，自动注册 `sessfork-browser` 无头 MCP 服务并安装全局 Agent `SKILL.md`：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash
 ```
 
 如果你想顺手把常用网站登录态也一起同步好，直接把域名接在后面即可：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *(提示：每次提取 Cookie 时，macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可。如果目标网站只用 LocalStorage JWT 登录，加 `--no-cookies` 可做到全程零弹窗。想免弹窗可参考 FAQ 里的 `--cache-key`（需自行权衡）。)*
@@ -199,7 +199,7 @@ asyncio.run(main())
 brew install wasabihu/tap/sessfork-mcp
 
 # 或通过带 SHA-256 校验的安装脚本下载（免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.88；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -212,9 +212,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## 隔离 Profile Vault、`serve-api`、语义表单与人工接管（`v0.5.0`）
+## 隔离 Profile Vault、`serve-api`、语义表单与人工接管（`v0.5.1`）
 
-除了单人日常无抢焦点分叉之外，`v0.5.0` 还将全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、原生下载捕获与多环境金库、`serve-api` 及预填人工复核窗口整合为一站式后台工作台：
+除了单人日常无抢焦点分叉之外，`v0.5.1` 还将全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、原生下载捕获与多环境金库、`serve-api` 及预填人工复核窗口整合为一站式后台工作台：
 
 ### 1. 命名 Profile Vault + Per-Context 代理与启动前防漏熔断
 

@@ -31,6 +31,13 @@ pub(crate) struct Win32JobGuard {
 unsafe impl Send for Win32JobGuard {}
 
 #[cfg(windows)]
+// SAFETY: `Win32JobGuard` exposes no `&self` methods (`handle` is private and only
+// closed in `Drop::drop(&mut self)` after all shared borrows end), so sharing
+// `&Win32JobGuard` across threads (e.g. `std::thread::scope` borrowing `&CdpPipeClient`)
+// cannot race on `handle`.
+unsafe impl Sync for Win32JobGuard {}
+
+#[cfg(windows)]
 impl Win32JobGuard {
     /// Create an anonymous Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
     /// and assign `child` to it so the Windows kernel terminates `child` (and any grandchildren)
