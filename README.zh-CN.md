@@ -1,5 +1,3 @@
-<div align="center">
-
 # sessfork
 
 **一键把本地 Chrome 登录态（Cookies + LocalStorage）无锁分叉到 AI 后台无头浏览器 —— 零窗口抢焦点、零运行时依赖。**
@@ -16,8 +14,6 @@
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
 [English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计报告](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/)
-
-</div>
 
 ![sessfork 使用前后对比示意图](docs/assets/hero-zh.svg)
 
