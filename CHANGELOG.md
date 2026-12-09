@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-09
+
+### Fixed
+- **Windows `x86_64-pc-windows-msvc` Clippy `-D warnings` Fix (`rust/sessfork-mcp/src/trace.rs`)**: Explicitly consumed the newly created `.metadata_never_index` `File` handle under `#[cfg(not(unix))]` in `ensure_private_dir_with_noindex` so `cargo clippy --all-targets -- -D warnings` compiles cleanly on Windows MSVC.
+
 ## [0.6.0] - 2026-12-09
 
 Configurable 128-step RAM flight recorder (`browser_trace`), same-origin site memory, opt-in `--guard-destructive` pre-execution fence, `browser_handoff(carryDomState=true)` automatic dirty DOM & upload carryover, and `34/34` adversarial security checks (`D1..D14`).

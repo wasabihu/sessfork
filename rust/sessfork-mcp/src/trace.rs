@@ -207,6 +207,8 @@ pub fn ensure_private_dir_with_noindex(dir: &Path) -> Result<(), String> {
             Ok(f) => {
                 #[cfg(unix)]
                 let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                #[cfg(not(unix))]
+                let _ = f;
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => {

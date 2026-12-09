@@ -11,7 +11,7 @@
       "displayName": "sessfork",
       "source": "./",
       "description": "Fork live Chrome auth sessions into isolated profile vaults with per-context proxies, serve-api, and 2-phase human handoff via a ~1.9 MiB zero-Tokio Rust CDP MCP server.",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "author": {
         "name": "Wasabi",
         "url": "https://github.com/wasabihu"

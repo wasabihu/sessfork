@@ -79,5 +79,5 @@
 
   <rect x="560" y="344" width="438" height="38" rx="3" fill="#070A0D" stroke="#263241" stroke-width="1"/>
   <path d="M576 363 L581 368 L590 358" fill="none" stroke="#00F08A" stroke-width="2" stroke-linecap="square"/>
-  <text x="602" y="367" fill="#CBD5E1" font-family="'PingFang SC', -apple-system, sans-serif" font-size="13">严格域名白名单 · 0600 原子权限 · v0.6.0</text>
+  <text x="602" y="367" fill="#CBD5E1" font-family="'PingFang SC', -apple-system, sans-serif" font-size="13">严格域名白名单 · 0600 原子权限 · v0.6.1</text>
 </svg>

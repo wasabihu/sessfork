@@ -611,7 +611,7 @@
       white-space: pre;
     }
 
-    /* v0.6.0 Capabilities 2x2 Hairline Matrix */
+    /* v0.6.1 Capabilities 2x2 Hairline Matrix */
     .matrix-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1255,7 +1255,7 @@
             <button type="button" class="seg-btn" role="tab" data-os="brew" aria-selected="false">Homebrew</button>
             <button type="button" class="seg-btn" role="tab" data-os="rust" aria-selected="false">Rust MCP Only</button>
           </div>
-          <span class="telemetry-hint mono" id="install-meta">v0.6.0 · SHA-256 verified</span>
+          <span class="telemetry-hint mono" id="install-meta">v0.6.1 · SHA-256 verified</span>
         </div>
         <div class="install-cmd-row">
           <code class="install-code"><span class="prompt-sigil" id="install-sigil">$</span><span id="install-cmd-text"></span></code>
@@ -1333,7 +1333,7 @@
       </div>
     </section>
 
-    <!-- v0.6.0 Capabilities -->
+    <!-- v0.6.1 Capabilities -->
     <section class="band" id="capabilities">
       <div class="band-head">
         <div>
@@ -1495,7 +1495,7 @@
   </main>
 
   <footer>
-    <span>sessfork · MIT License · v0.6.0 · Pure Python &gt;= 3.9 + Rust CDP MCP</span>
+    <span>sessfork · MIT License · v0.6.1 · Pure Python &gt;= 3.9 + Rust CDP MCP</span>
     <div class="footer-links">
       <a href="https://github.com/wasabihu/sessfork" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="https://github.com/wasabihu/sessfork/blob/main/README.md" target="_blank" rel="noopener noreferrer">README (EN)</a>
@@ -1512,9 +1512,9 @@
       const INSTALL_COMMANDS = {
         unix: {
           sigil: "$",
-          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash",
-          metaZh: "v0.6.0 · 自动探测 8 款 AI 客户端",
-          metaEn: "v0.6.0 · Auto-wires 8 AI clients"
+          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash",
+          metaZh: "v0.6.1 · 自动探测 8 款 AI 客户端",
+          metaEn: "v0.6.1 · Auto-wires 8 AI clients"
         },
         win: {
           sigil: ">",
@@ -1530,7 +1530,7 @@
         },
         rust: {
           sigil: "$",
-          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- --rust-mcp-only",
+          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --rust-mcp-only",
           metaZh: "SHA-256 校验 · 27 工具 · 无 Python 依赖",
           metaEn: "SHA-256 verified · 27 tools · No Python needed"
         }
@@ -1607,7 +1607,7 @@
           enGuarantee: "Invariant: zero TCP exposure, zero orphans on SIGKILL, --engine dual lazy Chrome fallback",
           trace: [
             "[5/5] spawn_headless_pipe(engine='dual')",
-            "  mcp_bin : sessfork-mcp v0.6.0 (1.9 MiB static binary, 27 tools)",
+            "  mcp_bin : sessfork-mcp v0.6.1 (1.9 MiB static binary, 27 tools)",
             "  ipc     : pipe FD 3 (write) / FD 4 (read) -> moli serve --headless",
             "  init    : 4.6 ms cold start | 1.7 MiB idle RSS | 0 open TCP ports",
             "  chrome  : unloaded (0 MB) until WebGL / strict anti-bot fallback"
@@ -1708,8 +1708,8 @@
           ]
         },
         auth: {
-          envZh: "6 路轻量鉴权页 + v0.6.0 工具链任务实测",
-          envEn: "6x Lightweight Auth Workload + v0.6.0 Pipeline Gains",
+          envZh: "6 路轻量鉴权页 + v0.6.1 工具链任务实测",
+          envEn: "6x Lightweight Auth Workload + v0.6.1 Pipeline Gains",
           bars: [
             {
               zhTitle: "6 路轻量鉴权页总耗时",
@@ -1867,7 +1867,7 @@
           agentHijackText: "AI 直接挂载主浏览器 GUI，可见你打开的全部私密标签页与完整会话。",
           pipeTitle: "五步无锁分叉流水线剖析",
           pipeSub: "点击任一阶段，查看 sessfork 如何以零依赖标准库和纯 Rust CDP 管道完成最小权限隔离。",
-          capTitle: "v0.6.0 系统级核心能力",
+          capTitle: "v0.6.1 系统级核心能力",
           capSub: "面向长任务、高并发与复杂表单的工程化武器库，27 个原生 Rust 工具开箱即用。",
           benchTitle: "三方同场基准遥测（Apple Silicon 实测）",
           benchSub: "1.9 MiB 纯 Rust 原生 MCP 直走匿名管道，彻底剥离 Node.js 壳层与 npx 冷启动开销。",
@@ -1918,7 +1918,7 @@
           agentHijackText: "Agent shares your live GUI process and gains visibility into every open private tab.",
           pipeTitle: "Lock-Free 5-Stage Fork Pipeline",
           pipeSub: "Inspect how sessfork bridges Chromium storage and pure Rust CDP pipes with zero runtime dependencies.",
-          capTitle: "v0.6.0 Systems Capabilities",
+          capTitle: "v0.6.1 Systems Capabilities",
           capSub: "Production primitives for turn compression, parallel scouting, isolated vaults, 128-step tracing, and human-gated forms across 27 Rust tools.",
           benchTitle: "3-Way Head-to-Head Telemetry (Apple Silicon)",
           benchSub: "The 1.9 MiB Rust MCP server speaks native CDP over OS FD 3/4 pipes, eliminating Node.js wrappers and npx cold-start tax.",
@@ -2170,7 +2170,7 @@
         const suffix = flags.length ? " " + flags.join(" ") : "";
 
         const cli = "sessfork " + doms.join(" ") + suffix;
-        const uvx = "uvx --from git+https://github.com/wasabihu/sessfork.git@v0.6.0 sessfork " + doms.join(" ") + suffix;
+        const uvx = "uvx --from git+https://github.com/wasabihu/sessfork.git@v0.6.1 sessfork " + doms.join(" ") + suffix;
         const vaultName = vaultClean || "work-qa";
         const vaultCmd = [
           `sessfork profile create ${vaultName} --domains ${doms.join(",")} --timezone America/New_York --locale en-US`,
@@ -2211,7 +2211,7 @@
         }
         if (state.wbOutTab === "uvx") {
           return {
-            prose: state.lang === "zh" ? "无需全局安装，使用 uvx 临时运行指定版本：" : "Zero-install execution pinned to v0.6.0 via uvx:",
+            prose: state.lang === "zh" ? "无需全局安装，使用 uvx 临时运行指定版本：" : "Zero-install execution pinned to v0.6.1 via uvx:",
             pre: uvx,
             hint: state.lang === "zh" ? "适合临时在干净环境中验证单个站点。" : "Ideal for ephemeral verification without modifying global binaries.",
             copyValue: uvx
