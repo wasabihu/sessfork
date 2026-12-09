@@ -2236,6 +2236,23 @@ impl BrowserManager {
         )
     }
 
+    fn is_isolated_world_unsupported_error(err: &str) -> bool {
+        if err.starts_with("Failed to create isolated execution world") {
+            return true;
+        }
+        if !err.starts_with("CDP Page.createIsolatedWorld error:") {
+            return false;
+        }
+        let low = err.to_ascii_lowercase();
+        (low.contains("page.createisolatedworld")
+            && (low.contains("not found") || low.contains("wasn't found")))
+            || low.contains("method not found")
+            || low.contains("unknown method")
+            || low.contains("not supported")
+            || low.contains("unsupported")
+            || low.contains("not implemented")
+    }
+
     fn eval_in_isolated_world(
         &self,
         sid: &str,
@@ -2243,14 +2260,16 @@ impl BrowserManager {
         expression: &str,
     ) -> Result<Value, String> {
         if !frame_id.is_empty() {
-            if let Ok(val) = Self::eval_in_isolated_world_on_cdp(
+            match Self::eval_in_isolated_world_on_cdp(
                 self.cdp()?,
                 sid,
                 frame_id,
                 expression,
                 DEFAULT_CDP_TIMEOUT,
             ) {
-                return Ok(val);
+                Ok(val) => return Ok(val),
+                Err(err) if Self::is_isolated_world_unsupported_error(&err) => {}
+                Err(err) => return Err(err),
             }
         }
         self.cdp()?.call(
@@ -8409,7 +8428,7 @@ impl BrowserManager {
     }
 
     fn extract_dual_anchor_before_call(
-        &mut self,
+        &self,
         tool_name: &str,
         args: &Value,
     ) -> Option<TargetAnchor> {
@@ -8463,7 +8482,6 @@ impl BrowserManager {
         let mut resolved_sel: Option<String> = explicit_sel.map(ToString::to_string);
 
         if let Some(r) = ref_id {
-            let sid_opt = self.tabs.get(self.current_tab).map(|t| t.session_id.clone());
             if let Some(tab) = self.tabs.get(self.current_tab) {
                 if resolved_role.is_none() || resolved_name.is_none() {
                     if let Some(ref snap) = tab.last_snapshot {
@@ -8485,19 +8503,6 @@ impl BrowserManager {
                 }
                 if resolved_sel.is_none() {
                     resolved_sel = tab.selector_ref_map.get(r).cloned();
-                }
-            }
-            if resolved_sel.is_none() {
-                if let Some(ref sid) = sid_opt {
-                    if let Some(computed_sel) =
-                        self.export_portable_selector_from_current_tab(sid, r)
-                    {
-                        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
-                            tab.selector_ref_map
-                                .insert(r.to_string(), computed_sel.clone());
-                        }
-                        resolved_sel = Some(computed_sel);
-                    }
                 }
             }
         }
@@ -8527,8 +8532,7 @@ impl BrowserManager {
             .map(|t| t.session_id.clone());
         let net_seq_before = session_id
             .as_deref()
-            .and_then(|sid| self.cdp.as_ref().map(|c| c.network_entries(sid)))
-            .and_then(|entries| entries.last().map(|e| e.seq))
+            .and_then(|sid| self.cdp.as_ref().map(|c| c.last_network_seq(sid)))
             .unwrap_or(0);
         let anchor = self.extract_dual_anchor_before_call(tool_name, args);
         PreToolTraceSnapshot {
@@ -8594,10 +8598,7 @@ impl BrowserManager {
         let sid_for_net = cur_sid.or(snap.session_id);
         if same_session {
             if let (Some(ref cdp), Some(ref sid)) = (&self.cdp, &sid_for_net) {
-                for e in cdp.network_entries(sid) {
-                    if e.seq <= snap.net_seq_before {
-                        continue;
-                    }
+                for e in cdp.network_entries_since(sid, snap.net_seq_before) {
                     if matches!(e.status, Some(401 | 403)) {
                         http_401_403_hits = http_401_403_hits.saturating_add(1);
                     } else if e.status == Some(429) {
@@ -9543,5 +9544,35 @@ mod tests {
                 .unwrap(),
             "#id-card"
         );
+    }
+
+    #[test]
+    fn isolated_world_unsupported_fallback_only_matches_missing_method_errors() {
+        assert!(BrowserManager::is_isolated_world_unsupported_error(
+            "Failed to create isolated execution world for frame 'F1'"
+        ));
+        assert!(BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Page.createIsolatedWorld error: 'Page.createIsolatedWorld' wasn't found"
+        ));
+        assert!(BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Page.createIsolatedWorld error: Method not implemented"
+        ));
+
+        // Runtime errors, timeouts, missing frames, and mid-flight destroyed contexts MUST NOT fall back to main world.
+        assert!(!BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Page.createIsolatedWorld error: No frame for given id found"
+        ));
+        assert!(!BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Page.createIsolatedWorld timed out after 10000ms"
+        ));
+        assert!(!BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Runtime.evaluate timed out after 10000ms"
+        ));
+        assert!(!BrowserManager::is_isolated_world_unsupported_error(
+            "CDP Runtime.evaluate error: Execution context was destroyed."
+        ));
+        assert!(!BrowserManager::is_isolated_world_unsupported_error(
+            "CDP transport is closed"
+        ));
     }
 }

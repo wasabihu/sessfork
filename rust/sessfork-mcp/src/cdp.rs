@@ -1166,6 +1166,14 @@ impl SharedState {
             .unwrap_or(false)
     }
 
+    fn last_network_seq(&self, session_id: &str) -> u64 {
+        self.network_logs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|st| st.next_seq))
+            .unwrap_or(0)
+    }
+
     fn get_network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
         let Ok(map) = self.network_logs.lock() else {
             return Vec::new();
@@ -1176,6 +1184,21 @@ impl SharedState {
         st.order
             .iter()
             .filter_map(|id| st.entries.get(id).cloned())
+            .collect()
+    }
+
+    fn get_network_entries_since(&self, session_id: &str, after_seq: u64) -> Vec<NetworkEntry> {
+        let Ok(map) = self.network_logs.lock() else {
+            return Vec::new();
+        };
+        let Some(st) = map.get(session_id) else {
+            return Vec::new();
+        };
+        st.order
+            .iter()
+            .filter_map(|id| st.entries.get(id))
+            .filter(|e| e.seq > after_seq)
+            .cloned()
             .collect()
     }
 
@@ -1932,8 +1955,16 @@ impl CdpPipeClient {
         self.shared.get_console(session_id)
     }
 
+    pub fn last_network_seq(&self, session_id: &str) -> u64 {
+        self.shared.last_network_seq(session_id)
+    }
+
     pub fn network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
         self.shared.get_network_entries(session_id)
+    }
+
+    pub fn network_entries_since(&self, session_id: &str, after_seq: u64) -> Vec<NetworkEntry> {
+        self.shared.get_network_entries_since(session_id, after_seq)
     }
 
     pub fn clear_network_entries(&self, session_id: &str) -> usize {
@@ -3153,6 +3184,51 @@ mod tests {
         let early = shared.get_network_entries("NET_EARLY_AUTH");
         assert_eq!(early.len(), 1);
         assert!(early[0].request_had_auth);
+
+        // Incremental sequence queries return only entries newer than after_seq and stay monotonic across clear.
+        assert_eq!(shared.last_network_seq("MISSING_SESSION"), 0);
+        let baseline_seq = shared.last_network_seq("NET_EARLY_AUTH");
+        assert_eq!(baseline_seq, 1);
+        assert!(shared
+            .get_network_entries_since("NET_EARLY_AUTH", baseline_seq)
+            .is_empty());
+
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET_EARLY_AUTH",
+                "params": {
+                    "requestId": "early-2",
+                    "type": "XHR",
+                    "request": { "method": "POST", "url": "https://api.example.com/save", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        let since_first = shared.get_network_entries_since("NET_EARLY_AUTH", baseline_seq);
+        assert_eq!(since_first.len(), 1);
+        assert_eq!(since_first[0].request_id.as_ref(), "early-2");
+        assert!(shared.last_network_seq("NET_EARLY_AUTH") > baseline_seq);
+
+        let cleared_cnt = shared.clear_network_entries("NET_EARLY_AUTH");
+        assert_eq!(cleared_cnt, 2);
+        let seq_after_clear = shared.last_network_seq("NET_EARLY_AUTH");
+        assert_eq!(seq_after_clear, 2);
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": "NET_EARLY_AUTH",
+                "params": {
+                    "requestId": "after-clear-3",
+                    "type": "XHR",
+                    "request": { "method": "GET", "url": "https://api.example.com/status", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        let since_clear = shared.get_network_entries_since("NET_EARLY_AUTH", seq_after_clear);
+        assert_eq!(since_clear.len(), 1);
+        assert_eq!(since_clear[0].seq, 3);
     }
 
     #[test]

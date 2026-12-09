@@ -454,8 +454,73 @@ pub fn scrub_urls_and_secrets_in_line(raw: &str, max_chars: usize) -> String {
     redact_text(&rebuilt, max_chars)
 }
 
-/// Scrub `value="..."` from AX diff lines so typed form values never enter memory/disk traces.
-pub fn redact_ax_diff_line(line: &str) -> String {
+fn replace_first_quoted_string_with_redacted(line: &str) -> String {
+    let Some(open_idx) = line.find('"') else {
+        return line.to_string();
+    };
+    let mut out = String::with_capacity(line.len().min(160));
+    out.push_str(&line[..open_idx + 1]);
+    out.push_str("[REDACTED]");
+    let after = &line[open_idx + 1..];
+    let mut consumed = 0usize;
+    let mut closed = false;
+    let mut chars = after.chars();
+    while let Some(ch) = chars.next() {
+        consumed += ch.len_utf8();
+        if ch == '\\' {
+            if let Some(esc) = chars.next() {
+                consumed += esc.len_utf8();
+            }
+            continue;
+        }
+        if ch == '"' {
+            out.push('"');
+            closed = true;
+            break;
+        }
+    }
+    if !closed {
+        out.push('"');
+    }
+    out.push_str(&after[consumed..]);
+    out
+}
+
+fn ax_diff_should_redact_quoted_text(tool_name: &str, line: &str, had_value_attr: bool) -> bool {
+    if !matches!(
+        tool_name,
+        "browser_type" | "browser_fill_form" | "browser_press_key" | "browser_batch"
+    ) {
+        return false;
+    }
+    let body = line
+        .trim_start()
+        .trim_start_matches(['+', '-'])
+        .trim_start();
+    if body.starts_with("text: \"") {
+        return true;
+    }
+    let role = body.split_whitespace().next().unwrap_or("");
+    if matches!(
+        role,
+        "StaticText"
+            | "InlineTextBox"
+            | "paragraph"
+            | "generic"
+            | "blockquote"
+            | "listitem"
+            | "heading"
+            | "code"
+            | "pre"
+    ) {
+        return true;
+    }
+    !had_value_attr && matches!(role, "textbox" | "searchbox" | "combobox" | "spinbutton")
+}
+
+/// Scrub `value="..."` (and typed rich-text/contenteditable text on input tools) from AX diff lines.
+pub fn redact_ax_diff_line_for_tool(tool_name: &str, line: &str) -> String {
+    let had_value_attr = line.contains(" value=\"");
     let mut out = String::with_capacity(line.len().min(160));
     let mut rest = line;
     while let Some(pos) = rest.find(" value=\"") {
@@ -479,6 +544,9 @@ pub fn redact_ax_diff_line(line: &str) -> String {
         rest = &after[consumed..];
     }
     out.push_str(rest);
+    if ax_diff_should_redact_quoted_text(tool_name, &out, had_value_attr) {
+        out = replace_first_quoted_string_with_redacted(&out);
+    }
     scrub_urls_and_secrets_in_line(&out, 140)
 }
 
@@ -860,7 +928,7 @@ pub fn summarize_tool_output(
                     if (line.starts_with("+ ") || line.starts_with("- "))
                         && diff_lines.len() < MAX_AX_DIFF_LINES
                     {
-                        diff_lines.push(redact_ax_diff_line(line));
+                        diff_lines.push(redact_ax_diff_line_for_tool(tool_name, line));
                     }
                 }
             }
@@ -1060,7 +1128,8 @@ impl TraceRecorder {
     fn open_new_trace_file(&self) -> Result<(PathBuf, File), String> {
         let traces_dir = self.traces_dir();
         ensure_private_dir_with_noindex(&traces_dir)?;
-        prune_old_trace_files(&traces_dir)?;
+        let active_paths: Vec<&Path> = self.streams.values().map(|s| s.path.as_path()).collect();
+        prune_old_trace_files(&traces_dir, &active_paths)?;
 
         let ts = now_unix_secs();
         let pid = std::process::id();
@@ -1319,7 +1388,7 @@ impl Drop for TraceRecorder {
     }
 }
 
-fn prune_old_trace_files(traces_dir: &Path) -> Result<(), String> {
+fn prune_old_trace_files(traces_dir: &Path, active_paths: &[&Path]) -> Result<(), String> {
     let entries = match fs::read_dir(traces_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -1335,6 +1404,9 @@ fn prune_old_trace_files(traces_dir: &Path) -> Result<(), String> {
     let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
+        if active_paths.contains(&path.as_path()) {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -2040,6 +2112,32 @@ mod tests {
         assert_eq!(diffs.len(), 1);
         assert!(!diffs[0].contains("RAW_AX_VAL"));
         assert!(diffs[0].contains("value=\"[REDACTED]\""));
+        assert!(diffs[0].contains("\"Note\""));
+
+        let (_, _, rich_diffs) = summarize_tool_output(
+            "browser_type",
+            &Ok(
+                "### Page\n\n### Receipt\nOK\n\n### Diff\n```diff\n+   text: \"TYPED_RICHTEXT_SECRET\"\n+ StaticText \"TYPED_STATIC_SECRET\"\n+ paragraph \"TYPED_PARA_SECRET\"\n+ textbox \"TYPED_CONTENTEDITABLE_SECRET\" [focused]\n+ button \"Keep Button Label\" [ref=e9]\n```\n"
+                    .to_string(),
+            ),
+        );
+        assert_eq!(rich_diffs.len(), 5);
+        for secret in [
+            "TYPED_RICHTEXT_SECRET",
+            "TYPED_STATIC_SECRET",
+            "TYPED_PARA_SECRET",
+            "TYPED_CONTENTEDITABLE_SECRET",
+        ] {
+            assert!(
+                !rich_diffs.iter().any(|d| d.contains(secret)),
+                "typed AX diff leaked '{}': {:?}",
+                secret,
+                rich_diffs
+            );
+        }
+        assert!(rich_diffs[0].contains("\"[REDACTED]\""));
+        assert!(rich_diffs[3].contains("[focused]"));
+        assert!(rich_diffs[4].contains("Keep Button Label"));
 
         let (eval_out, eval_rcpt, _) = summarize_tool_output(
             "browser_evaluate",
@@ -2411,6 +2509,77 @@ mod tests {
         rec.purge_ephemeral_rings();
         assert_eq!(rec.buffered_len("eph_only"), 0);
         assert_eq!(rec.buffered_len("reused_ctx"), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn active_trace_stream_survives_trace_file_rotation() {
+        let root = temp_root("active_stream_rotation");
+        let mut rec = TraceRecorder::new(root.clone());
+        let app_url = ["https:", "", "stream.example.com", "edit"].join("/");
+
+        rec.record_step(
+            "stream_ctx",
+            false,
+            "browser_click",
+            5,
+            &app_url,
+            &app_url,
+            None,
+            &json!({ "selector": "#start" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        let start_msg = rec.start_stream("stream_ctx", false).expect("start stream");
+        let stream_path = start_msg
+            .split("-> ")
+            .last()
+            .expect("stream path")
+            .trim()
+            .to_string();
+        assert!(Path::new(&stream_path).is_file());
+
+        // Trigger more than MAX_TRACE_FILES (32) rotations via another context.
+        for idx in 0..=MAX_TRACE_FILES + 4 {
+            rec.record_step(
+                "other_ctx",
+                false,
+                "browser_click",
+                idx as u64,
+                &app_url,
+                &app_url,
+                None,
+                &json!({ "selector": "#step" }),
+                &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+                Vec::new(),
+            );
+            rec.save_ring_to_disk("other_ctx", false)
+                .expect("save rotation");
+        }
+
+        // Active stream file MUST still exist and accept subsequent steps.
+        assert!(
+            Path::new(&stream_path).is_file(),
+            "active stream file '{}' was unlinked during rotation",
+            stream_path
+        );
+        rec.record_step(
+            "stream_ctx",
+            false,
+            "browser_click",
+            9,
+            &app_url,
+            &app_url,
+            None,
+            &json!({ "selector": "#after" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        let stop_msg = rec.stop_stream("stream_ctx");
+        assert!(stop_msg.contains("2 step(s)"), "got: {}", stop_msg);
+        let content = fs::read_to_string(&stream_path).expect("read stream");
+        assert_eq!(content.lines().count(), 2);
 
         let _ = fs::remove_dir_all(&root);
     }
