@@ -46,7 +46,7 @@ def find_sessfork_mcp(explicit: str | None = None) -> str:
             return str(cand)
     raise FileNotFoundError(
         "sessfork-mcp not found on PATH or ~/.local/bin. "
-        "Install with: curl -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --rust-mcp-only"
+        "Install with: curl -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- --rust-mcp-only"
     )
 
 
@@ -96,7 +96,7 @@ class SessforkMcpClient:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "genericagent-sessfork-helper", "version": "0.5.1"},
+                "clientInfo": {"name": "genericagent-sessfork-helper", "version": "0.6.0"},
             },
         )
         self.notify("notifications/initialized", {})

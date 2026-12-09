@@ -611,7 +611,7 @@
       white-space: pre;
     }
 
-    /* v0.5.1 Capabilities 2x2 Hairline Matrix */
+    /* v0.6.0 Capabilities 2x2 Hairline Matrix */
     .matrix-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1255,7 +1255,7 @@
             <button type="button" class="seg-btn" role="tab" data-os="brew" aria-selected="false">Homebrew</button>
             <button type="button" class="seg-btn" role="tab" data-os="rust" aria-selected="false">Rust MCP Only</button>
           </div>
-          <span class="telemetry-hint mono" id="install-meta">v0.5.1 · SHA-256 verified</span>
+          <span class="telemetry-hint mono" id="install-meta">v0.6.0 · SHA-256 verified</span>
         </div>
         <div class="install-cmd-row">
           <code class="install-code"><span class="prompt-sigil" id="install-sigil">$</span><span id="install-cmd-text"></span></code>
@@ -1333,7 +1333,7 @@
       </div>
     </section>
 
-    <!-- v0.5.1 Capabilities -->
+    <!-- v0.6.0 Capabilities -->
     <section class="band" id="capabilities">
       <div class="band-head">
         <div>
@@ -1495,7 +1495,7 @@
   </main>
 
   <footer>
-    <span>sessfork · MIT License · v0.5.1 · Pure Python &gt;= 3.9 + Rust CDP MCP</span>
+    <span>sessfork · MIT License · v0.6.0 · Pure Python &gt;= 3.9 + Rust CDP MCP</span>
     <div class="footer-links">
       <a href="https://github.com/wasabihu/sessfork" target="_blank" rel="noopener noreferrer">GitHub</a>
       <a href="https://github.com/wasabihu/sessfork/blob/main/README.md" target="_blank" rel="noopener noreferrer">README (EN)</a>
@@ -1512,9 +1512,9 @@
       const INSTALL_COMMANDS = {
         unix: {
           sigil: "$",
-          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash",
-          metaZh: "v0.5.1 · 自动探测 8 款 AI 客户端",
-          metaEn: "v0.5.1 · Auto-wires 8 AI clients"
+          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash",
+          metaZh: "v0.6.0 · 自动探测 8 款 AI 客户端",
+          metaEn: "v0.6.0 · Auto-wires 8 AI clients"
         },
         win: {
           sigil: ">",
@@ -1525,14 +1525,14 @@
         brew: {
           sigil: "$",
           cmd: "brew install wasabihu/tap/sessfork-mcp",
-          metaZh: "~1.6 MiB 纯 Rust 原生二进制 · macOS & Linux",
-          metaEn: "~1.6 MiB pure Rust binary · macOS & Linux"
+          metaZh: "~1.9 MiB 纯 Rust 原生二进制 · macOS & Linux",
+          metaEn: "~1.9 MiB pure Rust binary · macOS & Linux"
         },
         rust: {
           sigil: "$",
-          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --rust-mcp-only",
-          metaZh: "SHA-256 校验 · 26 工具 · 无 Python 依赖",
-          metaEn: "SHA-256 verified · 26 tools · No Python needed"
+          cmd: "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- --rust-mcp-only",
+          metaZh: "SHA-256 校验 · 27 工具 · 无 Python 依赖",
+          metaEn: "SHA-256 verified · 27 tools · No Python needed"
         }
       };
 
@@ -1601,13 +1601,13 @@
         {
           zhHeading: "纯 Rust sessfork-mcp 直连 FD 3/4 匿名管道驱动无头浏览器",
           enHeading: "Pure Rust sessfork-mcp drives headless Moli over OS FD 3/4 pipe",
-          zhDesc: "1.6 MiB 纯 Rust 原生 MCP 服务器直接通过 moli serve --remote-debugging-pipe 建链（零 Node.js、零开放 TCP 端口），4.6 ms 冷启动并在主进程退出时由内核立即回收全部子进程。",
-          enDesc: "The ~1.6 MiB Rust MCP binary speaks native CDP over moli serve --remote-debugging-pipe (zero Node.js, zero TCP ports), cold-starting in 4.6 ms with kernel-enforced zero-orphan teardown.",
+          zhDesc: "1.9 MiB 纯 Rust 原生 MCP 服务器直接通过 moli serve --remote-debugging-pipe 建链（零 Node.js、零开放 TCP 端口），4.6 ms 冷启动并在主进程退出时由内核立即回收全部子进程。",
+          enDesc: "The ~1.9 MiB Rust MCP binary speaks native CDP over moli serve --remote-debugging-pipe (zero Node.js, zero TCP ports), cold-starting in 4.6 ms with kernel-enforced zero-orphan teardown.",
           zhGuarantee: "不变量: 零 TCP 端口暴露、SIGKILL 零孤儿、遇强反爬可由 --engine dual 惰性切换 Chrome",
           enGuarantee: "Invariant: zero TCP exposure, zero orphans on SIGKILL, --engine dual lazy Chrome fallback",
           trace: [
             "[5/5] spawn_headless_pipe(engine='dual')",
-            "  mcp_bin : sessfork-mcp v0.5.1 (1.6 MiB static binary, 26 tools)",
+            "  mcp_bin : sessfork-mcp v0.6.0 (1.9 MiB static binary, 27 tools)",
             "  ipc     : pipe FD 3 (write) / FD 4 (read) -> moli serve --headless",
             "  init    : 4.6 ms cold start | 1.7 MiB idle RSS | 0 open TCP ports",
             "  chrome  : unloaded (0 MB) until WebGL / strict anti-bot fallback"
@@ -1644,13 +1644,13 @@
           api: "sessfork profile create · sessfork-mcp serve-api · open_profile_session()"
         },
         {
-          zhTitle: "零回显级联填表与预填桌面人工接管",
-          enTitle: "Zero-Echo Form Fill & Prefilled Human Handoff",
-          zhMetric: "4.1x 提速 · 输出 Token -58% · 永不自动点提交",
-          enMetric: "4.1x faster · -58% output tokens · never auto-submits",
-          zhDesc: "从受控文件直接填充敏感表单且不回显原文；遇到 2FA、SSO 或终审提交时拉起预填完毕并滚动至提交按钮的独立桌面窗，交由真人最终确认。",
-          enDesc: "Fill multi-step forms from allowlisted local files without echoing secrets, and open a prefilled isolated desktop window scrolled to Submit for human 2FA or final sign-off.",
-          api: "browser_inspect_forms · browser_fill_form(valueFromFile=...) · browser_handoff"
+          zhTitle: "128 步黑匣子、高危护栏与预填人工接管",
+          enTitle: "128-Step Flight Recorder, Destructive Guard & Handoff",
+          zhMetric: "0 磁盘黑匣子 · --guard-destructive · carryDomState",
+          enMetric: "0-disk trace · --guard-destructive · carryDomState",
+          zhDesc: "128 步可配内存黑匣子记录脱敏回执与同源站点提示；可选高危护栏拦截误删除/提交；人工接管自动带入未脱敏脏表单与同源附件，交由真人最终确认。",
+          enDesc: "Configurable 128-step RAM trace with same-origin hints, opt-in --guard-destructive safety fence, and automatic dirty DOM & upload carryover into desktop handoff windows.",
+          api: "browser_trace(--trace-steps) · --guard-destructive · browser_handoff(carryDomState)"
         }
       ];
 
@@ -1708,8 +1708,8 @@
           ]
         },
         auth: {
-          envZh: "6 路轻量鉴权页 + v0.5.1 工具链任务实测",
-          envEn: "6x Lightweight Auth Workload + v0.5.1 Pipeline Gains",
+          envZh: "6 路轻量鉴权页 + v0.6.0 工具链任务实测",
+          envEn: "6x Lightweight Auth Workload + v0.6.0 Pipeline Gains",
           bars: [
             {
               zhTitle: "6 路轻量鉴权页总耗时",
@@ -1867,10 +1867,10 @@
           agentHijackText: "AI 直接挂载主浏览器 GUI，可见你打开的全部私密标签页与完整会话。",
           pipeTitle: "五步无锁分叉流水线剖析",
           pipeSub: "点击任一阶段，查看 sessfork 如何以零依赖标准库和纯 Rust CDP 管道完成最小权限隔离。",
-          capTitle: "v0.5.1 系统级核心能力",
-          capSub: "面向长任务、高并发与复杂表单的工程化武器库，26 个原生 Rust 工具开箱即用。",
+          capTitle: "v0.6.0 系统级核心能力",
+          capSub: "面向长任务、高并发与复杂表单的工程化武器库，27 个原生 Rust 工具开箱即用。",
           benchTitle: "三方同场基准遥测（Apple Silicon 实测）",
-          benchSub: "1.6 MiB 纯 Rust 原生 MCP 直走匿名管道，彻底剥离 Node.js 壳层与 npx 冷启动开销。",
+          benchSub: "1.9 MiB 纯 Rust 原生 MCP 直走匿名管道，彻底剥离 Node.js 壳层与 npx 冷启动开销。",
           benchReportBtn: "完整压测报告",
           tabHeavy: "12 路重型 DOM",
           tabCold: "冷启动与热重载",
@@ -1918,10 +1918,10 @@
           agentHijackText: "Agent shares your live GUI process and gains visibility into every open private tab.",
           pipeTitle: "Lock-Free 5-Stage Fork Pipeline",
           pipeSub: "Inspect how sessfork bridges Chromium storage and pure Rust CDP pipes with zero runtime dependencies.",
-          capTitle: "v0.5.1 Systems Capabilities",
-          capSub: "Production primitives for turn compression, parallel scouting, isolated vaults, and human-gated forms across 26 Rust tools.",
+          capTitle: "v0.6.0 Systems Capabilities",
+          capSub: "Production primitives for turn compression, parallel scouting, isolated vaults, 128-step tracing, and human-gated forms across 27 Rust tools.",
           benchTitle: "3-Way Head-to-Head Telemetry (Apple Silicon)",
-          benchSub: "The 1.6 MiB Rust MCP server speaks native CDP over OS FD 3/4 pipes, eliminating Node.js wrappers and npx cold-start tax.",
+          benchSub: "The 1.9 MiB Rust MCP server speaks native CDP over OS FD 3/4 pipes, eliminating Node.js wrappers and npx cold-start tax.",
           benchReportBtn: "Full Benchmarks",
           tabHeavy: "12x Heavy DOM",
           tabCold: "Cold Start & Reload",
@@ -2170,7 +2170,7 @@
         const suffix = flags.length ? " " + flags.join(" ") : "";
 
         const cli = "sessfork " + doms.join(" ") + suffix;
-        const uvx = "uvx --from git+https://github.com/wasabihu/sessfork.git@v0.5.1 sessfork " + doms.join(" ") + suffix;
+        const uvx = "uvx --from git+https://github.com/wasabihu/sessfork.git@v0.6.0 sessfork " + doms.join(" ") + suffix;
         const vaultName = vaultClean || "work-qa";
         const vaultCmd = [
           `sessfork profile create ${vaultName} --domains ${doms.join(",")} --timezone America/New_York --locale en-US`,
@@ -2211,7 +2211,7 @@
         }
         if (state.wbOutTab === "uvx") {
           return {
-            prose: state.lang === "zh" ? "无需全局安装，使用 uvx 临时运行指定版本：" : "Zero-install execution pinned to v0.5.1 via uvx:",
+            prose: state.lang === "zh" ? "无需全局安装，使用 uvx 临时运行指定版本：" : "Zero-install execution pinned to v0.6.0 via uvx:",
             pre: uvx,
             hint: state.lang === "zh" ? "适合临时在干净环境中验证单个站点。" : "Ideal for ephemeral verification without modifying global binaries.",
             copyValue: uvx

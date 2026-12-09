@@ -22,13 +22,15 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.5.1` · Semantic Search, Tables, Native Downloads, Turn Compression & Redacted Network (`~1.6 MiB` pure Rust MCP, `26` tools, `29/29` security checks):**
+> **New in `v0.6.0` · 128-Step Flight Recorder, `--guard-destructive`, `carryDomState` & Same-Origin Site Memory (`~1.9 MiB` pure Rust MCP, `27` tools, `34/34` security checks):**
+> - **Configurable 128-Step Flight Recorder + Site Memory (`browser_trace`):** Buffered strictly in RAM (`--trace-steps 1..1024`, zero default disk writes) with strict arg/AX-diff/receipt redaction, same-origin `~/.sessfork/sites/{host}.json` hints, on-demand `0600` `.jsonl` save/stream, and `--ephemeral` zero-disk purge.
+> - **Opt-In `--guard-destructive` + `browser_handoff(carryDomState=true)`:** Gates high-risk clicks/submits/`browser_evaluate`/`browser_webmcp_call` unless `confirmDestructive=true`, and automatically carries non-secret dirty DOM inputs + origin-bound staged uploads into prefilled human handoff windows (still **never** auto-submitting).
 > - **Semantic Lookup, Markdown Tables & Native Downloads (`13.3×` faster):** `browser_find`, `browser_extract_table` (`[Label ref=tN]`), `mainOnly` Markdown, `--compact --diff` defaults (`-87.6%` peak context on authenticated dashboard CSV exports), and native CDP archival for HTTP / `blob:` / `data:` downloads (`browser_wait_for(download=true)`).
 > - **Turn Compression, Parallel `browser_scout` (`5.55×` faster) & Redacted `browser_network`:** Single-turn `browser_navigate(waitForAnyText+extract)`, runtime AX-tree `{role, text, nth}` + `allowNavigation` `browser_batch` macros, `std::thread::scope` parallel `browser_scout` (`Page.createIsolatedWorld` + RAII cleanup, `mailto:` + visible CAPTCHA triage), self-healing `combobox` error hints, redacted `browser_network` JSON shape inspection (`2 KB` budget, zero raw secret echo), and `[WRITE_STATE_UNKNOWN]` batch safety guards.
-> - **Zero-Echo Cascading Form Fill + Prefilled Human `browser_handoff` (`4.1×` faster, `-58%` output tokens):** `browser_inspect_forms` + `browser_fill_form(valueFromFile=..., waitAfterMs=...)` (with automatic `750ms` conditional-mount polling & secret redaction) + `browser_handoff(action="start", fields=..., uploads=..., replaceExisting=true)` that opens an isolated desktop window scrolled to Submit and **never** auto-clicks Submit.
+> - **Zero-Echo Cascading Form Fill + Prefilled Human `browser_handoff` (`4.1×` faster, `-58%` output tokens):** `browser_inspect_forms` + `browser_fill_form(valueFromFile=..., waitAfterMs=...)` (with automatic `750ms` conditional-mount polling & secret redaction) + `browser_handoff(action="start", fields=..., uploads=..., carryDomState=true, replaceExisting=true)` opening an isolated desktop window scrolled to Submit.
 > - **Named Profile Vaults + Local `serve-api` (`v0.4.x`):** `sessfork profile create` + per-context proxies/emulation, `sessfork-mcp serve-api` (`127.0.0.1`, `0600` Bearer token, `409` lease lock), and fail-closed `--upload-root` / sensitive-path guards.
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
+> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
 > ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
 >
@@ -47,13 +49,13 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash
 ```
 
 Want to fork your first domains in the very same command? Pass them right after `--`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
@@ -200,11 +202,11 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 > **Why `--engine dual` is the sweet spot:** Pure Rust `sessfork-moli` delivers **`9.72×`–`10.78×` smaller RAM**, **`1.94×`–`14.8×` faster execution**, and **`1.7 MB` idle** with zero Node.js, while Chrome stays completely unloaded (`0 MB`) until a WebGL or strict anti-bot portal triggers fallback.
 
 ```bash
-# Install prebuilt ~1.6 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
+# Install prebuilt ~1.9 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.5.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.0/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.88; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -217,9 +219,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## Isolated Profile Vaults, `serve-api`, Semantic Forms & Human Handoff (`v0.5.1`)
+## Isolated Profile Vaults, `serve-api`, Semantic Forms, Flight Recorder & Human Handoff (`v0.6.0`)
 
-Beyond zero-focus single-profile forking, `v0.5.1` combines semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, multi-profile vaults, programmatic CDP pools, and prefilled human review windows:
+Beyond zero-focus single-profile forking, `v0.6.0` combines semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, a configurable 128-step RAM flight recorder (`browser_trace`), opt-in `--guard-destructive`, multi-profile vaults, programmatic CDP pools, and `carryDomState` prefilled human review windows:
 
 ### 1. Named Profile Vaults + Per-Context Proxy & Preflight Leak Guard
 
@@ -259,8 +261,18 @@ with open_profile_session("us-qa") as sess:
 ### 3. 2-Phase Non-Blocking Human Takeover (`browser_handoff`)
 
 When a headless tab hits 2FA, SSO approval, or a human check:
-1. Call `browser_handoff(action="start", reason="Complete 2FA")` — returns `< 2s` after opening an isolated `0700` `--user-data-dir` desktop window on the exact page URL (your main Chrome profile is never touched).
+1. Call `browser_handoff(action="start", reason="Complete 2FA", carryDomState=true)` — returns `< 2s` after opening an isolated `0700` `--user-data-dir` desktop window on the exact page URL with non-secret dirty DOM inputs & origin-bound staged uploads prefilled (your main Chrome profile is never touched).
 2. Let the user complete verification, then call `browser_handoff(action="complete", handoffId="ho_...", persist=true)` — merges **only** cookies & `localStorage` belonging to `{start_host, end_host} ∪ allowDomains` back into headless Moli with zero secret echo, closes the temporary window, and wipes the temp directory. Pass `--no-handoff` on headless CI servers to disable cleanly.
+
+### 4. Flight Recorder (`browser_trace`), Same-Origin Memory & `--guard-destructive`
+
+```bash
+# Keep 128 steps in RAM (customizable 1..=1024) + gate destructive actions unless confirmed
+sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
+```
+
+- **`browser_trace`**: Buffers structured step telemetry in RAM with zero default disk writes; call `action="summary"` for recent redacted steps, incremental network alerts, and same-origin `~/.sessfork/sites/{host}.json` hints, or `action="save"` / `"start"` / `"stop"` for on-demand `0600` `.jsonl` files (`--ephemeral` profiles stay RAM-only and purge on close/idle).
+- **`--guard-destructive`**: Prompts fail-closed unless `confirmDestructive=true` is passed for destructive clicks, `submit=true` form submissions, `<script>`/navigation escapes in `browser_evaluate`, and unconfirmed `browser_webmcp_call` writes.
 
 ---
 

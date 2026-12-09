@@ -2,6 +2,28 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-09
+
+Configurable 128-step RAM flight recorder (`browser_trace`), same-origin site memory, opt-in `--guard-destructive` pre-execution fence, `browser_handoff(carryDomState=true)` automatic dirty DOM & upload carryover, and `34/34` adversarial security checks (`D1..D14`).
+
+### Added
+- **Configurable 128-Step Flight Recorder & Same-Origin Site Memory (`browser_trace`, `rust/sessfork-mcp/src/{trace.rs, browser.rs, mcp.rs, main.rs}`)**:
+  - Registered MCP tool #27 `browser_trace` (`readOnlyHint: true` for `summary`, `openWorldHint: false`; actions `summary` / `save` / `start` / `stop` / `clear`) backed by an in-RAM per-context ring buffer (**128 steps by default**, configurable `1..=1024` via `--trace-steps <N>` or `SESSFORK_TRACE_STEPS`), with **zero default disk writes**.
+  - On-demand `save` and live `start`/`stop` streaming write redacted `0600` `.jsonl` files under `~/.sessfork/traces/` using strict allowlist argument redaction, structural non-echoing receipts (`OK (N chars)` for eval/extract tools), scrubbed `ax_diff` lines (including typed `contenteditable` / rich-text nodes on input tools), zero-CDP in-memory pre-tool dual anchors, incremental `network_entries_since` HTTP `401`/`403`/`429` / `LOGIN_WALL_HTML` alerts, and active-stream-safe log rotation.
+  - Added same-origin `~/.sessfork/sites/{host}.json` (`0600`, `O_NOFOLLOW`, bounded reads, atomic flock updates) storing non-sensitive navigation/form hints automatically surfaced in `browser_trace(action="summary")`.
+  - Enforced `--ephemeral` zero-disk invariants: ephemeral contexts never flush traces or site memory to disk and purge in-RAM rings on `browser_close`, tab closure, and idle reaping.
+- **Opt-In Destructive Action Fence (`--guard-destructive` / `SESSFORK_GUARD_DESTRUCTIVE`, `rust/sessfork-mcp/src/{guard.rs, browser.rs, main.rs}`, `src/sessfork/mcp_setup.py`)**:
+  - Added `--guard-destructive` / `--no-guard-destructive` CLI flags (with full preservation of unmanaged flags and custom `env` blocks in `sessfork --setup` / `--refresh`).
+  - Gates high-risk clicks (including CJK inter-character space normalization such as `"删 除"` / `"确 定"`), `submit=true` form fills, `Enter` form submits, unconfirmed `browser_webmcp_call` mutations, and `<script>` DOM injection or navigation escapes inside `browser_evaluate` unless explicit `confirmDestructive=true` is passed.
+- **Dirty DOM & Staged Upload Carryover (`browser_handoff(carryDomState=true)`, `rust/sessfork-mcp/src/{guard.rs, browser.rs, mcp.rs}`)**:
+  - Added `carryDomState: true` to `browser_handoff(action="start" | "fill")`, automatically extracting non-secret dirty form values (blocking password/OTP/CVV/PIN/API-key fields via boundary-safe matching) and origin-bound staged uploads into the isolated desktop review window after verifying `top.origin` matches, while keeping `submitted=false` hardcoded and failing closed on unmapped upload refs.
+
+### Security / Fixed
+- **Strict Isolated-World Execution & Mid-Flight Retry Safety (`rust/sessfork-mcp/src/browser.rs`)**:
+  - Split missing-context errors before execution (safe to recreate isolated world and retry once) from in-flight `"Execution context was destroyed."` errors (invalidates cache and returns `Err` without re-executing mutating scripts), and tightened `eval_in_isolated_world` so main-world fallback only occurs when the attached CDP endpoint does not implement `Page.createIsolatedWorld`.
+- **Expanded `34/34` Adversarial Security Verification (`scripts/security_verify.py`)**:
+  - Added `D14.1..D14.5` verifying flight recorder secret redaction, `--ephemeral` zero-disk isolation, symlink `O_NOFOLLOW` resistance, `--guard-destructive` fail-closed fences, and `carryDomState` secret exclusion (`136/136` active Rust unit tests + `74/74` Python/E2E tests + `34/34` security checks).
+
 ## [0.5.1] - 2026-12-07
 
 ### Fixed
