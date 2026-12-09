@@ -50,12 +50,18 @@ use crate::storage::{
     read_form_value_file, validate_allowed_path, validate_upload_path, OriginState, StorageState,
 };
 use crate::table::{build_extract_table_expression, format_extract_table_response};
-use crate::trace::{
-    parse_role_and_name_from_ax_key, record_site_interaction_quirks, record_site_navigation,
-    resolve_sessfork_root, TargetAnchor, TraceAction, TraceRecorder,
-};
 #[cfg(test)]
 use crate::trace::DEFAULT_TRACE_RING_STEPS;
+use crate::trace::{
+    anchor_looks_sensitive, clear_site_memory, delete_site_playbook, format_site_hint_line,
+    load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
+    record_combobox_alias, record_playbook_outcome, record_site_captcha,
+    record_site_interaction_quirks, record_site_navigation, record_site_wait_success,
+    remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path, sanitize_site_token,
+    update_site_memory, upsert_site_playbook, validate_param_key, validate_playbook_id,
+    validate_site_host, KnownCaptcha, PlaybookStepTemplate, SitePlaybook, SiteWaitPreset,
+    TargetAnchor, TraceAction, TraceRecorder,
+};
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -234,6 +240,8 @@ pub struct NavigateCallOptions {
     pub scope_modal: Option<bool>,
     pub include_chrome: Option<bool>,
     pub wait_until: NavigationWaitUntil,
+    pub wait_until_explicit: bool,
+    pub use_site_hints: bool,
     pub timeout_ms: u64,
     pub wait_for_text: Option<String>,
     pub wait_for_text_gone: Option<String>,
@@ -251,6 +259,8 @@ impl Default for NavigateCallOptions {
             scope_modal: None,
             include_chrome: None,
             wait_until: NavigationWaitUntil::Load,
+            wait_until_explicit: false,
+            use_site_hints: true,
             timeout_ms: 20_000,
             wait_for_text: None,
             wait_for_text_gone: None,
@@ -259,6 +269,95 @@ impl Default for NavigateCallOptions {
             extract: NavigateExtractMode::None,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct SavePlaybookSpec {
+    pub id: String,
+    pub name: String,
+    pub param_keys_by_index: HashMap<usize, String>,
+    pub ordered_param_keys: Vec<String>,
+}
+
+pub fn parse_save_playbook_spec(raw: &Value) -> Result<SavePlaybookSpec, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err(
+            "Parameter 'savePlaybook' must be a JSON object { id, name, paramKeys? }".to_string(),
+        );
+    };
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "savePlaybook requires string 'id'".to_string())?;
+    let id = validate_playbook_id(raw_id)?;
+    let raw_name = obj.get("name").and_then(Value::as_str).unwrap_or(&id);
+    let name = sanitize_site_token(raw_name, 64)
+        .ok_or_else(|| "savePlaybook 'name' must be non-empty".to_string())?;
+    if looks_like_secret_or_pii(&name) {
+        return Err("savePlaybook 'name' must not contain secrets or PII".to_string());
+    }
+    let mut param_keys_by_index = HashMap::new();
+    let mut ordered_param_keys = Vec::new();
+    match obj.get("paramKeys") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    "savePlaybook 'paramKeys' entries must be strings".to_string()
+                })?;
+                ordered_param_keys.push(validate_param_key(s)?);
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                let idx: usize = k.parse().map_err(|_| {
+                    format!("savePlaybook.paramKeys object keys must be 0-based step indices (got '{}')", k)
+                })?;
+                let pkey = v
+                    .as_str()
+                    .ok_or_else(|| "savePlaybook.paramKeys values must be strings".to_string())?;
+                param_keys_by_index.insert(idx, validate_param_key(pkey)?);
+            }
+        }
+        Some(_) => {
+            return Err(
+                "savePlaybook 'paramKeys' must be an array of parameter names or index map"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(SavePlaybookSpec {
+        id,
+        name,
+        param_keys_by_index,
+        ordered_param_keys,
+    })
+}
+
+pub fn parse_batch_params(raw: Option<&Value>) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(out);
+    };
+    let Some(obj) = val.as_object() else {
+        return Err("Parameter 'params' must be a JSON object".to_string());
+    };
+    for (k, v) in obj {
+        let key = validate_param_key(k)?;
+        let s = match v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => {
+                return Err(format!(
+                    "Playbook param '{}' must be a string, number, or boolean",
+                    key
+                ));
+            }
+        };
+        out.insert(key, s);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1087,6 +1186,8 @@ struct TabState {
     fresh_meta: Option<((u64, u64), String, String, String)>,
     webmcp_error: Option<String>,
     staged_uploads: Vec<StagedUpload>,
+    last_hinted_host: Option<String>,
+    pending_combobox_mismatch: Option<(String, String, String)>,
 }
 
 pub struct BrowserConfig {
@@ -1140,6 +1241,7 @@ struct FormBatchOutcome {
     results: Vec<(String, Value)>,
     inline_post_check: Option<Value>,
     need_fresh_post_check: bool,
+    tried_aliases: Vec<Option<String>>,
 }
 
 impl BrowserManager {
@@ -1438,10 +1540,7 @@ impl BrowserManager {
     fn build_context_emulation_calls(&self, env: &ContextEnv) -> Vec<(&'static str, Value)> {
         let mut calls = Vec::new();
         if let Some(ref tz) = env.timezone {
-            calls.push((
-                "Emulation.setTimezoneOverride",
-                json!({ "timezoneId": tz }),
-            ));
+            calls.push(("Emulation.setTimezoneOverride", json!({ "timezoneId": tz })));
         }
         if let Some(ref loc) = env.locale {
             calls.push(("Emulation.setLocaleOverride", json!({ "locale": loc })));
@@ -1730,10 +1829,7 @@ impl BrowserManager {
             init_tags.push(TabInitOp::GuardFence);
         }
 
-        let init_results = match self
-            .cdp()?
-            .call_pipelined(&init_calls, DEFAULT_CDP_TIMEOUT)
-        {
+        let init_results = match self.cdp()?.call_pipelined(&init_calls, DEFAULT_CDP_TIMEOUT) {
             Ok(r) => r,
             Err(err) => {
                 let _ = self.cdp().map(|c| {
@@ -1830,6 +1926,8 @@ impl BrowserManager {
             fresh_meta: None,
             webmcp_error,
             staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
         });
         let idx = self.tabs.len() - 1;
         self.current_tab = idx;
@@ -2170,10 +2268,7 @@ impl BrowserManager {
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
             })
-            .or_else(|| {
-                ref_id
-                    .and_then(|r| self.export_portable_selector_from_current_tab(sid, r))
-            })
+            .or_else(|| ref_id.and_then(|r| self.export_portable_selector_from_current_tab(sid, r)))
             .unwrap_or_else(|| "input[type='file']".to_string());
 
         let origin = self
@@ -2670,11 +2765,7 @@ impl BrowserManager {
                         }),
                         Some(sid.as_str()),
                     ),
-                    (
-                        "Accessibility.getFullAXTree",
-                        json!({}),
-                        Some(sid.as_str()),
-                    ),
+                    ("Accessibility.getFullAXTree", json!({}), Some(sid.as_str())),
                 ];
                 let mut res_iter = self
                     .cdp()?
@@ -3250,17 +3341,60 @@ impl BrowserManager {
         )
     }
 
+    fn maybe_site_hint_for_current_tab(&mut self, force: bool) -> Option<String> {
+        let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
+        if ctx_ephemeral {
+            return None;
+        }
+        let url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return None;
+        }
+        let host = validate_site_host(&url).ok()?;
+        if !force
+            && self
+                .tabs
+                .get(self.current_tab)
+                .and_then(|t| t.last_hinted_host.as_deref())
+                == Some(host.as_str())
+        {
+            return None;
+        }
+        let mem = load_site_memory(self.trace_recorder.sessfork_root(), &host)
+            .ok()
+            .flatten()?;
+        let line = format_site_hint_line(&mem)?;
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.last_hinted_host = Some(host);
+        }
+        Some(line)
+    }
+
     fn resolve_batch_target_object_id(
         &self,
         sid: &str,
         target: &BatchTarget,
     ) -> Result<String, String> {
-        if target.ref_id.is_some() || target.selector.is_some() {
+        if target.ref_id.is_some() {
             return self.resolve_target_object_id(
                 sid,
                 target.ref_id.as_deref(),
                 target.selector.as_deref(),
             );
+        }
+        if let Some(ref sel) = target.selector {
+            match self.resolve_target_object_id(sid, None, Some(sel.as_str())) {
+                Ok(oid) => return Ok(oid),
+                Err(sel_err) => {
+                    if target.role.is_none() && target.text.is_none() {
+                        return Err(sel_err);
+                    }
+                }
+            }
         }
         let cdp = self.cdp()?;
         let ax = cdp.call(
@@ -3380,7 +3514,12 @@ impl BrowserManager {
                     ));
                 }
                 self.current_tab = idx;
-                Ok(self.format_open_tabs())
+                let mut out = self.format_open_tabs();
+                if let Some(hint) = self.maybe_site_hint_for_current_tab(false) {
+                    out.push_str(&hint);
+                    out.push('\n');
+                }
+                Ok(out)
             }
             "close" => {
                 let idx = index.unwrap_or(self.current_tab);
@@ -3488,6 +3627,68 @@ impl BrowserManager {
         }
         self.ensure_started()?;
         let reload_note = self.maybe_auto_reload_default_state();
+        let (_ctx_name_pre, ctx_ephemeral_pre, _ctx_prof_pre) = self.current_context_trace_meta();
+        let pre_mem = if !ctx_ephemeral_pre
+            && nav_opts.use_site_hints
+            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        {
+            load_site_memory(self.trace_recorder.sessfork_root(), trimmed)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let effective_wait_until = if !nav_opts.wait_until_explicit
+            && pre_mem.as_ref().is_some_and(|m| {
+                m.quirks.dom_content_loaded_fallbacks > 0
+                    || m.wait.as_ref().and_then(|w| w.wait_until.as_deref())
+                        == Some("domcontentloaded")
+            }) {
+            NavigationWaitUntil::DomContentLoaded
+        } else {
+            nav_opts.wait_until
+        };
+        let has_caller_wait_cond = nav_opts
+            .wait_for_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || nav_opts
+                .wait_for_text_gone
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || nav_opts
+                .wait_for_any_text
+                .iter()
+                .any(|s| !s.trim().is_empty());
+        let target_route = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Some(sanitize_habit_path(trimmed))
+        } else {
+            None
+        };
+        let preset_wait = if !has_caller_wait_cond && nav_opts.use_site_hints {
+            pre_mem.as_ref().and_then(|m| m.wait.as_ref()).filter(|w| {
+                match (&w.path, &target_route) {
+                    (Some(wp), Some(tr)) => wp == tr,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                }
+            })
+        } else {
+            None
+        };
+        let eff_wait_for_text = nav_opts.wait_for_text.clone();
+        let eff_wait_for_text_gone = nav_opts
+            .wait_for_text_gone
+            .clone()
+            .or_else(|| preset_wait.and_then(|w| w.wait_for_text_gone.first().cloned()));
+        let eff_wait_for_any_text = if !nav_opts.wait_for_any_text.is_empty() {
+            nav_opts.wait_for_any_text.clone()
+        } else {
+            preset_wait
+                .map(|w| w.wait_for_any_text.clone())
+                .unwrap_or_default()
+        };
+
         let sid = self.current_session_id()?;
         let prev_url = self
             .tabs
@@ -3515,7 +3716,7 @@ impl BrowserManager {
                 }
             }
             Err(err) => {
-                let dom_advanced = nav_opts.wait_until == NavigationWaitUntil::DomContentLoaded
+                let dom_advanced = effective_wait_until == NavigationWaitUntil::DomContentLoaded
                     && err.contains("timed out")
                     && self.cdp()?.current_dom_seq(&sid) > prev_dom_seq;
                 let landed_valid_http = dom_advanced
@@ -3533,47 +3734,54 @@ impl BrowserManager {
 
         let load_wait = nav_timeout.min(DEFAULT_LOAD_TIMEOUT);
         if !subresource_timeout_note {
-            match nav_opts.wait_until {
+            match effective_wait_until {
                 NavigationWaitUntil::DomContentLoaded => {
                     let _ = self
                         .cdp()?
                         .wait_for_dom_advance(&sid, prev_dom_seq, load_wait);
                 }
                 NavigationWaitUntil::Load => {
-                    let _ = self
+                    let loaded = self
                         .cdp()?
                         .wait_for_load_advance(&sid, prev_load_seq, load_wait);
+                    if !loaded && self.cdp()?.current_dom_seq(&sid) > prev_dom_seq {
+                        subresource_timeout_note = true;
+                    }
                 }
             }
         }
 
-        let has_wait_cond = nav_opts
-            .wait_for_text
+        let has_wait_cond = eff_wait_for_text
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
-            || nav_opts
-                .wait_for_text_gone
+            || eff_wait_for_text_gone
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
-            || nav_opts
-                .wait_for_any_text
-                .iter()
-                .any(|s| !s.trim().is_empty());
+            || eff_wait_for_any_text.iter().any(|s| !s.trim().is_empty());
+        let mut wait_succeeded = false;
         let wait_note = if has_wait_cond {
             let safe_wt = if nav_opts.wait_timeout_secs.is_finite() {
-                nav_opts.wait_timeout_secs.clamp(0.5, 25.0)
+                let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
+                if has_caller_wait_cond {
+                    base
+                } else {
+                    base.min(8.0)
+                }
             } else {
-                10.0
+                8.0
             };
             let w_dur = Duration::from_secs_f64(safe_wt);
             match self.poll_wait_condition(
                 &sid,
-                nav_opts.wait_for_text.as_deref(),
-                nav_opts.wait_for_text_gone.as_deref(),
-                &nav_opts.wait_for_any_text,
+                eff_wait_for_text.as_deref(),
+                eff_wait_for_text_gone.as_deref(),
+                &eff_wait_for_any_text,
                 w_dur,
             ) {
-                Ok(msg) => Some(msg),
+                Ok(msg) => {
+                    wait_succeeded = true;
+                    Some(msg)
+                }
                 Err(warn_msg) => Some(format!("WARN: {}", warn_msg)),
             }
         } else {
@@ -3586,9 +3794,13 @@ impl BrowserManager {
             tab.last_snapshot = None;
             tab.ref_registry.reset();
             tab.staged_uploads.clear();
+            tab.last_hinted_host = None;
+            tab.pending_combobox_mismatch = None;
         }
-        // Skip readyState=='complete' 2.5s settle when caller explicitly opted into DomContentLoaded.
-        let settle = !has_wait_cond && nav_opts.wait_until == NavigationWaitUntil::Load;
+        // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded.
+        let settle = !has_wait_cond
+            && effective_wait_until == NavigationWaitUntil::Load
+            && !subresource_timeout_note;
         let has_extract = nav_opts.extract != NavigateExtractMode::None;
         let snap_budget = if has_extract && nav_opts.include_snapshot {
             (nav_opts.max_chars / 2).max(512)
@@ -3637,6 +3849,10 @@ impl BrowserManager {
             }
             if subresource_timeout_note {
                 hint_parts.push("DOMContentLoaded ready (slow subresources skipped)".to_string());
+            } else if effective_wait_until == NavigationWaitUntil::DomContentLoaded
+                && !nav_opts.wait_until_explicit
+            {
+                hint_parts.push("site waitUntil=domcontentloaded preset applied".to_string());
             }
             extra_headers.push_str(&format!("- Auth Hint: {}\n", hint_parts.join("; ")));
             let (_ctx_name, ctx_ephemeral, ctx_profile) = self.current_context_trace_meta();
@@ -3646,9 +3862,31 @@ impl BrowserManager {
                 ctx_ephemeral,
                 ctx_profile.as_deref(),
                 subresource_timeout_note
-                    || nav_opts.wait_until == NavigationWaitUntil::DomContentLoaded,
+                    || effective_wait_until == NavigationWaitUntil::DomContentLoaded,
                 !req_is_auth && landed_is_auth,
             );
+            if has_caller_wait_cond && wait_succeeded {
+                let wu_str = if effective_wait_until == NavigationWaitUntil::DomContentLoaded {
+                    Some("domcontentloaded")
+                } else {
+                    None
+                };
+                record_site_wait_success(
+                    self.trace_recorder.sessfork_root(),
+                    &landed_url,
+                    ctx_ephemeral,
+                    wu_str,
+                    nav_opts.wait_for_text.as_deref(),
+                    nav_opts.wait_for_text_gone.as_deref(),
+                    &nav_opts.wait_for_any_text,
+                );
+            }
+            if nav_opts.use_site_hints {
+                if let Some(site_hint_line) = self.maybe_site_hint_for_current_tab(true) {
+                    extra_headers.push_str(&site_hint_line);
+                    extra_headers.push('\n');
+                }
+            }
         }
         if let Some(wn) = wait_note {
             extra_headers.push_str(&format!("- Wait Hint: {}\n", wn));
@@ -4287,7 +4525,8 @@ impl BrowserManager {
         let mut blocked: Option<ActionBlock> = None;
         let mut guard_armed = false;
         if self.cfg.guard_destructive && is_activation_key(key) {
-            let pre_js = build_press_key_precheck_js(key, &self.guard_token, GUARD_DEFAULT_WINDOW_MS);
+            let pre_js =
+                build_press_key_precheck_js(key, &self.guard_token, GUARD_DEFAULT_WINDOW_MS);
             let pre_res = self.cdp()?.call(
                 "Runtime.evaluate",
                 json!({ "expression": pre_js, "returnByValue": true }),
@@ -4562,6 +4801,524 @@ impl BrowserManager {
             .unwrap_or_else(|| ev.get("result").cloned().unwrap_or(Value::Null));
         let rendered = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
         Ok(truncate_chars(&rendered, DEFAULT_MAX_SNAPSHOT_CHARS))
+    }
+
+    fn snapshot_anchor_for_batch_target(
+        &self,
+        sid: &str,
+        target: &BatchTarget,
+    ) -> Option<TargetAnchor> {
+        let mut role = target.role.clone();
+        let mut name = target.text.clone();
+        let mut selector = target.selector.clone();
+        if let Some(ref r) = target.ref_id {
+            if let Some(tab) = self.tabs.get(self.current_tab) {
+                if role.is_none() || name.is_none() {
+                    if let Some(ref snap) = tab.last_snapshot {
+                        let suffix = format!(" [ref={}]", r);
+                        if let Some(entry) =
+                            snap.entries.iter().find(|e| e.rendered.ends_with(&suffix))
+                        {
+                            let (ax_role, ax_name) = parse_role_and_name_from_ax_key(&entry.key);
+                            if role.is_none() {
+                                role = ax_role;
+                            }
+                            if name.is_none() {
+                                name = ax_name;
+                            }
+                        }
+                    }
+                }
+                if selector.is_none() {
+                    selector = tab.selector_ref_map.get(r).cloned();
+                }
+            }
+            if selector.is_none() && role.is_none() && name.is_none() {
+                selector = self.export_portable_selector_from_current_tab(sid, r);
+            }
+        }
+        TargetAnchor::sanitized(None, role.as_deref(), name.as_deref(), selector.as_deref())
+    }
+
+    fn build_playbook_from_batch_steps(
+        &self,
+        sid: &str,
+        steps: &[BatchStep],
+        spec: &SavePlaybookSpec,
+    ) -> Result<SitePlaybook, String> {
+        let mut templates = Vec::with_capacity(steps.len());
+        let mut params = Vec::new();
+        let mut ordered_iter = spec.ordered_param_keys.iter();
+        let mut auto_seq = 1usize;
+
+        for (idx, step) in steps.iter().enumerate() {
+            match step {
+                BatchStep::Click {
+                    target,
+                    allow_navigation,
+                } => {
+                    let anchor = self
+                        .snapshot_anchor_for_batch_target(sid, target)
+                        .ok_or_else(|| {
+                            format!(
+                                "Step {} (click) has no portable role/name/selector anchor to save into a playbook",
+                                idx + 1
+                            )
+                        })?;
+                    templates.push(PlaybookStepTemplate {
+                        action: "click".to_string(),
+                        anchor: Some(anchor),
+                        allow_navigation: *allow_navigation,
+                        nth: target.nth,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+                BatchStep::Type {
+                    target,
+                    text: _,
+                    clear,
+                    submit,
+                    allow_navigation,
+                } => {
+                    let anchor = self
+                        .snapshot_anchor_for_batch_target(sid, target)
+                        .ok_or_else(|| {
+                            format!(
+                                "Step {} (type) has no portable role/name/selector anchor to save into a playbook",
+                                idx + 1
+                            )
+                        })?;
+                    if anchor_looks_sensitive(&anchor) {
+                        return Err(format!(
+                            "Refused to save step {} targeting a password/secret input into a playbook",
+                            idx + 1
+                        ));
+                    }
+                    if let Ok(obj_id) = self.resolve_batch_target_object_id(sid, target) {
+                        let is_pw = self
+                            .cdp()
+                            .and_then(|c| {
+                                c.call(
+                                    "Runtime.callFunctionOn",
+                                    json!({
+                                        "objectId": obj_id,
+                                        "functionDeclaration": "function() { const t = String(this.type || '').toLowerCase(); const n = String(this.name || '').toLowerCase(); const ac = String((this.getAttribute && this.getAttribute('autocomplete')) || '').toLowerCase(); return t === 'password' || /password|passwd|passcode|pin|secret/.test(n) || ac.includes('password'); }",
+                                        "returnByValue": true,
+                                    }),
+                                    Some(sid),
+                                    DEFAULT_CDP_TIMEOUT,
+                                )
+                            })
+                            .ok()
+                            .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+                            .unwrap_or(false);
+                        if is_pw {
+                            return Err(format!(
+                                "Refused to save step {} targeting a password/secret input into a playbook",
+                                idx + 1
+                            ));
+                        }
+                    }
+                    let pkey = if let Some(explicit) = spec.param_keys_by_index.get(&idx) {
+                        explicit.clone()
+                    } else if let Some(next_k) = ordered_iter.next() {
+                        next_k.clone()
+                    } else {
+                        let k = format!("param_{}", auto_seq);
+                        auto_seq += 1;
+                        k
+                    };
+                    if !params.contains(&pkey) {
+                        params.push(pkey.clone());
+                    }
+                    templates.push(PlaybookStepTemplate {
+                        action: "type".to_string(),
+                        anchor: Some(anchor),
+                        param_key: Some(pkey),
+                        clear: Some(*clear),
+                        submit: Some(*submit),
+                        allow_navigation: *allow_navigation,
+                        nth: target.nth,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+                BatchStep::Select {
+                    target,
+                    value,
+                    option_label,
+                } => {
+                    let anchor = self
+                        .snapshot_anchor_for_batch_target(sid, target)
+                        .ok_or_else(|| {
+                            format!(
+                                "Step {} (select) has no portable anchor to save into a playbook",
+                                idx + 1
+                            )
+                        })?;
+                    let lbl = option_label
+                        .as_deref()
+                        .or(value.as_deref())
+                        .and_then(|s| sanitize_site_token(s, 64))
+                        .ok_or_else(|| {
+                            format!("Step {} (select) missing safe option label", idx + 1)
+                        })?;
+                    if looks_like_secret_or_pii(&lbl) {
+                        return Err(format!(
+                            "Refused to store secret/PII in step {} (select)",
+                            idx + 1
+                        ));
+                    }
+                    templates.push(PlaybookStepTemplate {
+                        action: "select".to_string(),
+                        anchor: Some(anchor),
+                        option_label: Some(lbl),
+                        nth: target.nth,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+                BatchStep::Check { target, checked } => {
+                    let anchor = self
+                        .snapshot_anchor_for_batch_target(sid, target)
+                        .ok_or_else(|| {
+                            format!(
+                                "Step {} (check) has no portable anchor to save into a playbook",
+                                idx + 1
+                            )
+                        })?;
+                    templates.push(PlaybookStepTemplate {
+                        action: "check".to_string(),
+                        anchor: Some(anchor),
+                        checked: Some(*checked),
+                        nth: target.nth,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+                BatchStep::PressKey {
+                    key,
+                    allow_navigation,
+                } => {
+                    let clean_key = sanitize_site_token(key, 24)
+                        .ok_or_else(|| format!("Step {} (press_key) invalid key", idx + 1))?;
+                    templates.push(PlaybookStepTemplate {
+                        action: "press_key".to_string(),
+                        key: Some(clean_key),
+                        allow_navigation: *allow_navigation,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+                BatchStep::WaitFor {
+                    text,
+                    text_gone,
+                    any_text,
+                    download,
+                    seconds,
+                } => {
+                    let clean_t = text
+                        .as_deref()
+                        .and_then(|s| sanitize_site_token(s, 64))
+                        .filter(|s| !looks_like_secret_or_pii(s));
+                    let clean_g = text_gone
+                        .as_deref()
+                        .and_then(|s| sanitize_site_token(s, 64))
+                        .filter(|s| !looks_like_secret_or_pii(s));
+                    let clean_any: Vec<String> = any_text
+                        .iter()
+                        .filter_map(|s| sanitize_site_token(s, 64))
+                        .filter(|s| !looks_like_secret_or_pii(s))
+                        .take(4)
+                        .collect();
+                    let wait_ms = seconds.map(|s| (s.clamp(0.0, 10.0) * 1000.0).round() as u64);
+                    templates.push(PlaybookStepTemplate {
+                        action: "wait_for".to_string(),
+                        wait_text: clean_t,
+                        wait_text_gone: clean_g,
+                        wait_any_text: clean_any,
+                        wait_download: *download,
+                        wait_ms,
+                        ..PlaybookStepTemplate::default()
+                    });
+                }
+            }
+        }
+
+        Ok(SitePlaybook {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            params,
+            steps: templates,
+            success_count: 1,
+            fail_count: 0,
+            updated_at_secs: 0,
+            consecutive_fails: 0,
+            degraded: false,
+            wait_preset: None,
+        })
+    }
+
+    fn materialize_playbook_steps(
+        pb: &SitePlaybook,
+        params: &HashMap<String, String>,
+    ) -> Result<Vec<BatchStep>, String> {
+        let mut out = Vec::with_capacity(pb.steps.len());
+        for (idx, tmpl) in pb.steps.iter().enumerate() {
+            let target_from_anchor = |a: &Option<TargetAnchor>| -> Result<BatchTarget, String> {
+                let anc = a.as_ref().ok_or_else(|| {
+                    format!(
+                        "Playbook '{}' step {} is missing target anchor",
+                        pb.id,
+                        idx + 1
+                    )
+                })?;
+                if anc.role.is_none() && anc.name.is_none() && anc.selector.is_none() {
+                    return Err(format!(
+                        "Playbook '{}' step {} has empty anchor",
+                        pb.id,
+                        idx + 1
+                    ));
+                }
+                Ok(BatchTarget {
+                    ref_id: None,
+                    selector: anc.selector.clone(),
+                    role: anc.role.clone(),
+                    text: anc.name.clone(),
+                    nth: tmpl.nth,
+                })
+            };
+            match tmpl.action.as_str() {
+                "click" => out.push(BatchStep::Click {
+                    target: target_from_anchor(&tmpl.anchor)?,
+                    allow_navigation: tmpl.allow_navigation,
+                }),
+                "type" => {
+                    let target = target_from_anchor(&tmpl.anchor)?;
+                    let pkey = tmpl.param_key.as_deref().ok_or_else(|| {
+                        format!(
+                            "Playbook '{}' step {} ('type') lacks parameter placeholder",
+                            pb.id,
+                            idx + 1
+                        )
+                    })?;
+                    let text = params.get(pkey).cloned().ok_or_else(|| {
+                        format!(
+                            "Missing required parameter '{}' for playbook '{}'",
+                            pkey, pb.id
+                        )
+                    })?;
+                    out.push(BatchStep::Type {
+                        target,
+                        text,
+                        clear: tmpl.clear.unwrap_or(true),
+                        submit: tmpl.submit.unwrap_or(false),
+                        allow_navigation: tmpl.allow_navigation,
+                    });
+                }
+                "select" => {
+                    let target = target_from_anchor(&tmpl.anchor)?;
+                    let opt = if let Some(ref pkey) = tmpl.param_key {
+                        params.get(pkey).cloned().ok_or_else(|| {
+                            format!(
+                                "Missing required parameter '{}' for playbook '{}'",
+                                pkey, pb.id
+                            )
+                        })?
+                    } else {
+                        tmpl.option_label.clone().ok_or_else(|| {
+                            format!(
+                                "Playbook '{}' step {} ('select') lacks optionLabel",
+                                pb.id,
+                                idx + 1
+                            )
+                        })?
+                    };
+                    out.push(BatchStep::Select {
+                        target,
+                        value: None,
+                        option_label: Some(opt),
+                    });
+                }
+                "check" => out.push(BatchStep::Check {
+                    target: target_from_anchor(&tmpl.anchor)?,
+                    checked: tmpl.checked.unwrap_or(true),
+                }),
+                "press_key" => {
+                    let key = tmpl.key.clone().ok_or_else(|| {
+                        format!(
+                            "Playbook '{}' step {} ('press_key') lacks key",
+                            pb.id,
+                            idx + 1
+                        )
+                    })?;
+                    out.push(BatchStep::PressKey {
+                        key,
+                        allow_navigation: tmpl.allow_navigation,
+                    });
+                }
+                "wait_for" => out.push(BatchStep::WaitFor {
+                    text: tmpl.wait_text.clone(),
+                    text_gone: tmpl.wait_text_gone.clone(),
+                    any_text: tmpl.wait_any_text.clone(),
+                    download: tmpl.wait_download,
+                    seconds: tmpl.wait_ms.map(|ms| (ms as f64) / 1000.0),
+                }),
+                other => {
+                    return Err(format!(
+                        "Unsupported action '{}' inside playbook '{}'",
+                        other, pb.id
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn tool_batch_with_playbook(
+        &mut self,
+        steps_opt: Option<&[BatchStep]>,
+        playbook_id_opt: Option<&str>,
+        params: &HashMap<String, String>,
+        save_playbook: Option<&SavePlaybookSpec>,
+        snapshot_opts: (Option<bool>, Option<bool>, Option<bool>),
+    ) -> Result<String, String> {
+        let (compact, diff, scope_modal) = snapshot_opts;
+        let (_ctx, ctx_ephemeral, _) = self.current_context_trace_meta();
+        if let Some(raw_pb_id) = playbook_id_opt {
+            if steps_opt.is_some() {
+                return Err("Pass either 'steps' or 'playbook', not both".to_string());
+            }
+            if save_playbook.is_some() {
+                return Err("'savePlaybook' cannot be combined with 'playbook' replay".to_string());
+            }
+            let pb_id = validate_playbook_id(raw_pb_id)?;
+            self.ensure_started()?;
+            let (cur_url, _, _) = self.sync_current_page_meta()?;
+            let host = validate_site_host(&cur_url).map_err(|e| {
+                format!(
+                    "Playbook '{}' requires an active http(s) page: {}",
+                    pb_id, e
+                )
+            })?;
+            let mem = load_site_memory(self.trace_recorder.sessfork_root(), &host)?
+                .ok_or_else(|| format!("No site memory or playbooks found for host '{}'", host))?;
+            let pb = mem
+                .playbooks
+                .iter()
+                .find(|p| p.id == pb_id)
+                .ok_or_else(|| format!("Playbook '{}' not found for host '{}'", pb_id, host))?
+                .clone();
+            let steps = Self::materialize_playbook_steps(&pb, params)?;
+            let res = self.tool_batch(&steps, compact, diff, scope_modal);
+            match res {
+                Ok(mut resp) => {
+                    let guarded =
+                        resp.contains("GUARDED_DESTRUCTIVE") || resp.contains("STOPPED_GUARDED");
+                    let stopped_blocked = resp.contains("STOPPED_BLOCKED");
+                    let succeeded = !guarded && !stopped_blocked;
+                    let stats = record_playbook_outcome(
+                        self.trace_recorder.sessfork_root(),
+                        &cur_url,
+                        ctx_ephemeral,
+                        &pb_id,
+                        succeeded,
+                        guarded,
+                    )
+                    .ok()
+                    .flatten();
+                    if let Some((ok_c, fail_c, deg)) = stats {
+                        let note = if guarded {
+                            format!(
+                                "\n- Playbook: '{}' hit GUARDED_DESTRUCTIVE (health preserved: {}ok/{}fail)\n",
+                                pb_id, ok_c, fail_c
+                            )
+                        } else {
+                            format!(
+                                "\n- Playbook: replayed '{}' ({}ok/{}fail, degraded={})\n",
+                                pb_id, ok_c, fail_c, deg
+                            )
+                        };
+                        if let Some(pos) = resp.find("\n### Receipt\n") {
+                            resp.insert_str(pos, &note);
+                        } else {
+                            resp.push_str(&note);
+                        }
+                    }
+                    Ok(resp)
+                }
+                Err(err_msg) => {
+                    let guarded = err_msg.contains("GUARDED_DESTRUCTIVE");
+                    let stats = record_playbook_outcome(
+                        self.trace_recorder.sessfork_root(),
+                        &cur_url,
+                        ctx_ephemeral,
+                        &pb_id,
+                        false,
+                        guarded,
+                    )
+                    .ok()
+                    .flatten();
+                    let status_note = match stats {
+                        Some((ok_c, fail_c, deg)) => {
+                            format!(" ({}ok/{}fail, degraded={})", ok_c, fail_c, deg)
+                        }
+                        None => String::new(),
+                    };
+                    let snap_fallback = self
+                        .tool_snapshot(8_000, Some(true), Some(false), scope_modal, None)
+                        .unwrap_or_default();
+                    Err(format!(
+                        "Playbook '{}' failed and degraded gracefully{}: {}\nFallback: continue with live page controls below instead of retrying this playbook.\n\n{}",
+                        pb_id, status_note, err_msg, snap_fallback
+                    ))
+                }
+            }
+        } else if let Some(steps) = steps_opt {
+            let pending_pb = if let Some(spec) = save_playbook {
+                if ctx_ephemeral {
+                    return Err("Refused 'savePlaybook' in ephemeral (zero-disk) mode".to_string());
+                }
+                self.ensure_started()?;
+                let sid = self.current_session_id()?;
+                Some(self.build_playbook_from_batch_steps(&sid, steps, spec)?)
+            } else {
+                None
+            };
+            let mut resp = self.tool_batch(steps, compact, diff, scope_modal)?;
+            if let Some(pb) = pending_pb {
+                let clean = !resp.contains("GUARDED_DESTRUCTIVE")
+                    && !resp.contains("STOPPED_GUARDED")
+                    && !resp.contains("STOPPED_BLOCKED")
+                    && !resp.contains("STOPPED_TIMEOUT");
+                if clean {
+                    let cur_url = self
+                        .tabs
+                        .get(self.current_tab)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+                        let pb_id = pb.id.clone();
+                        let n_steps = pb.steps.len();
+                        let pb_params = pb.params.clone();
+                        upsert_site_playbook(
+                            self.trace_recorder.sessfork_root(),
+                            &cur_url,
+                            ctx_ephemeral,
+                            pb,
+                        )?;
+                        let note = format!(
+                            "\n- Playbook Saved: '{}' ({} steps, params={:?})\n",
+                            pb_id, n_steps, pb_params
+                        );
+                        if let Some(pos) = resp.find("\n### Receipt\n") {
+                            resp.insert_str(pos, &note);
+                        } else {
+                            resp.push_str(&note);
+                        }
+                    }
+                }
+            }
+            Ok(resp)
+        } else {
+            Err("browser_batch requires either 'steps' or 'playbook'".to_string())
+        }
     }
 
     pub fn tool_batch(
@@ -4992,7 +5749,8 @@ impl BrowserManager {
                                 )
                             })?;
                         if let Some(guard_val) = pre_res.pointer("/result/value/guardBlocked") {
-                            if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate")
+                            if let Some(intercept) =
+                                parse_guard_intercept_value(guard_val, "pre_gate")
                             {
                                 logs.push(format!(
                                     "step {}: press_key({}) -> BLOCKED (GUARDED_DESTRUCTIVE: {} [{}])",
@@ -5253,14 +6011,25 @@ impl BrowserManager {
             }
         }
         let opts = self.resolve_snapshot_options(None, None);
-        self.format_page_response(
+        let mut out = self.format_page_response(
             true,
             DEFAULT_MAX_SNAPSHOT_CHARS,
             navigated,
             opts,
             false,
             navigated,
-        )
+        )?;
+        if navigated {
+            if let Some(hint) = self.maybe_site_hint_for_current_tab(false) {
+                let line = format!("{}\n", hint);
+                if let Some(pos) = out.find("\n\n") {
+                    out.insert_str(pos + 1, &line);
+                } else {
+                    out.push_str(&line);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn on_batch_step_navigated(
@@ -5629,11 +6398,11 @@ impl BrowserManager {
                     let close_calls: Vec<(&str, Value, Option<&str>)> = self
                         .targets
                         .iter()
-                        .map(|(tid, _)| {
-                            ("Target.closeTarget", json!({ "targetId": tid }), None)
-                        })
+                        .map(|(tid, _)| ("Target.closeTarget", json!({ "targetId": tid }), None))
                         .collect();
-                    let _ = self.cdp.call_pipelined(&close_calls, Duration::from_secs(5));
+                    let _ = self
+                        .cdp
+                        .call_pipelined(&close_calls, Duration::from_secs(5));
                     for (_tid, sid) in &self.targets {
                         if !sid.is_empty() {
                             self.cdp.clear_session_state(sid);
@@ -5803,8 +6572,17 @@ impl BrowserManager {
         let wait_until = opts.wait_until;
         let extract_mode = opts.extract;
         let max_chars = opts.max_chars_per_url;
+        let sessfork_root_for_scout = self.trace_recorder.sessfork_root().to_path_buf();
+        let (_, scout_ephemeral, _) = self.current_context_trace_meta();
 
-        let sections: Vec<String> = {
+        struct ScoutSiteObservation {
+            landed_url: String,
+            dom_fallback: bool,
+            auth_wall: bool,
+            captchas: Vec<String>,
+        }
+
+        let results: Vec<(String, Option<ScoutSiteObservation>)> = {
             let cdp_ref = self.cdp()?;
             let guard = ScoutCleanupGuard {
                 cdp: cdp_ref,
@@ -5821,6 +6599,7 @@ impl BrowserManager {
                     guard.targets.iter().zip(opts.urls.iter()).enumerate()
                 {
                     let combined_js = combined_scout_expr.as_str();
+                    let root_ref = sessfork_root_for_scout.as_path();
                     handles.push(s.spawn(move || {
                         let clean_line = |raw: &str| sanitize_reason(Some(raw)).unwrap_or_default();
                         let item_start = Instant::now();
@@ -5834,6 +6613,7 @@ impl BrowserManager {
                             timeout,
                         );
                         let mut nav_err: Option<String> = None;
+                        let mut dom_fallback = wait_until == NavigationWaitUntil::DomContentLoaded;
                         match nav_call {
                             Ok(v) => {
                                 if let Some(et) = v.get("errorText").and_then(|x| x.as_str()) {
@@ -5856,18 +6636,23 @@ impl BrowserManager {
                                         top.url.starts_with("http://")
                                             || top.url.starts_with("https://")
                                     });
-                                if !partial_ok {
+                                if partial_ok {
+                                    dom_fallback = true;
+                                } else {
                                     nav_err = Some(e);
                                 }
                             }
                         }
                         if let Some(err_msg) = nav_err {
-                            return format!(
-                                "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
-                                idx + 1,
-                                sanitize_url_for_receipt(url),
-                                item_start.elapsed().as_millis(),
-                                clean_line(&err_msg)
+                            return (
+                                format!(
+                                    "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
+                                    idx + 1,
+                                    sanitize_url_for_receipt(url),
+                                    item_start.elapsed().as_millis(),
+                                    clean_line(&err_msg)
+                                ),
+                                None,
                             );
                         }
                         let rem = timeout.saturating_sub(item_start.elapsed());
@@ -5877,7 +6662,10 @@ impl BrowserManager {
                                     let _ = cdp_ref.wait_for_dom_advance(sid, prev_dom, rem);
                                 }
                                 NavigationWaitUntil::Load => {
-                                    let _ = cdp_ref.wait_for_load_advance(sid, prev_load, rem);
+                                    let loaded = cdp_ref.wait_for_load_advance(sid, prev_load, rem);
+                                    if !loaded && cdp_ref.current_dom_seq(sid) > prev_dom {
+                                        dom_fallback = true;
+                                    }
                                 }
                             }
                         }
@@ -5894,12 +6682,15 @@ impl BrowserManager {
                                 ) {
                                     Ok((top, _)) => (top.frame_id, top.url),
                                     Err(e) => {
-                                        return format!(
-                                            "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
-                                            idx + 1,
-                                            sanitize_url_for_receipt(url),
-                                            item_start.elapsed().as_millis(),
-                                            clean_line(&e)
+                                        return (
+                                            format!(
+                                                "#### [{}] {} ({}ms) — FAILED\n- Error: {}\n",
+                                                idx + 1,
+                                                sanitize_url_for_receipt(url),
+                                                item_start.elapsed().as_millis(),
+                                                clean_line(&e)
+                                            ),
+                                            None,
                                         );
                                     }
                                 }
@@ -5967,7 +6758,16 @@ impl BrowserManager {
                         if auth_wall {
                             sec.push_str("- Auth Hint: redirected to login/auth page\n");
                         }
+                        if !scout_ephemeral {
+                            if let Ok(Some(mem)) = load_site_memory(root_ref, &raw_landed_url) {
+                                if let Some(hint) = format_site_hint_line(&mem) {
+                                    sec.push_str(&hint);
+                                    sec.push('\n');
+                                }
+                            }
+                        }
 
+                        let mut observed_captchas: Vec<String> = Vec::new();
                         match eval_res {
                             Ok(ev) => {
                                 if let Some(js_err) = ev
@@ -5982,6 +6782,15 @@ impl BrowserManager {
                                 } else if let Some(val) =
                                     ev.pointer("/result/value/extract").filter(|v| !v.is_null())
                                 {
+                                    if let Some(arr) =
+                                        val.get("captchaProviders").and_then(|v| v.as_array())
+                                    {
+                                        for item in arr {
+                                            if let Some(s) = item.as_str() {
+                                                observed_captchas.push(s.to_string());
+                                            }
+                                        }
+                                    }
                                     match extract_mode {
                                         ScoutExtractMode::Forms => {
                                             let mut dummy_refs = HashMap::new();
@@ -6067,19 +6876,25 @@ impl BrowserManager {
                                     }
                                 }
                             }
-                            Err(e) => sec.push_str(&format!(
-                                "- Extract Hint: WARN ({})\n",
-                                clean_line(&e)
-                            )),
+                            Err(e) => sec
+                                .push_str(&format!("- Extract Hint: WARN ({})\n", clean_line(&e))),
                         }
-                        sec
+                        (
+                            sec,
+                            Some(ScoutSiteObservation {
+                                landed_url: raw_landed_url,
+                                dom_fallback,
+                                auth_wall,
+                                captchas: observed_captchas,
+                            }),
+                        )
                     }));
                 }
                 handles
                     .into_iter()
                     .map(|h| {
                         h.join()
-                            .unwrap_or_else(|_| "#### Worker panicked\n".to_string())
+                            .unwrap_or_else(|_| ("#### Worker panicked\n".to_string(), None))
                     })
                     .collect()
             })
@@ -6087,6 +6902,31 @@ impl BrowserManager {
 
         if dispose_ephemeral_ctx {
             self.contexts.remove(&ctx_name);
+        }
+
+        let mut sections = Vec::with_capacity(results.len());
+        for (sec, obs_opt) in results {
+            sections.push(sec);
+            if !scout_ephemeral {
+                if let Some(obs) = obs_opt {
+                    record_site_navigation(
+                        self.trace_recorder.sessfork_root(),
+                        &obs.landed_url,
+                        scout_ephemeral,
+                        None,
+                        obs.dom_fallback,
+                        obs.auth_wall,
+                    );
+                    if !obs.captchas.is_empty() {
+                        record_site_captcha(
+                            self.trace_recorder.sessfork_root(),
+                            &obs.landed_url,
+                            scout_ephemeral,
+                            &obs.captchas,
+                        );
+                    }
+                }
+            }
         }
 
         let mut out = format!(
@@ -6499,6 +7339,24 @@ impl BrowserManager {
         let val = ev
             .pointer("/result/value")
             .ok_or_else(|| "Form inspector returned no object payload".to_string())?;
+        let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
+        if !ctx_ephemeral {
+            if let Some(arr) = val.get("captchaProviders").and_then(|v| v.as_array()) {
+                let providers: Vec<String> = arr
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .map(ToString::to_string)
+                    .collect();
+                if !providers.is_empty() {
+                    record_site_captcha(
+                        self.trace_recorder.sessfork_root(),
+                        &url,
+                        ctx_ephemeral,
+                        &providers,
+                    );
+                }
+            }
+        }
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             format_inspect_forms_response(&url, val, &mut tab.selector_ref_map)
         } else {
@@ -6723,6 +7581,7 @@ impl BrowserManager {
         batch_start_idx: usize,
         include_post_check: bool,
         scroll_to_submit: bool,
+        combobox_aliases: Option<&std::collections::BTreeMap<String, String>>,
     ) -> Result<FormBatchOutcome, String> {
         let tab = self.tabs.get(self.current_tab);
         let ref_map = tab.map(|t| &t.ref_map);
@@ -6730,17 +7589,42 @@ impl BrowserManager {
 
         let mut items: Vec<Value> = Vec::with_capacity(batch.len());
         let mut specs: Vec<Value> = Vec::with_capacity(batch.len());
+        let mut tried_aliases: Vec<Option<String>> = Vec::with_capacity(batch.len());
         // (item_idx, ref_id, backend_node_id)
         let mut pending_resolve: Vec<(usize, String, i64)> = Vec::new();
 
         for (local_idx, rf) in batch.iter().enumerate() {
-            let spec = json!({
-                "mode": rf.mode.as_str(),
-                "value": rf.value,
-                "checked": rf.checked,
-                "optionLabel": rf.option_label,
-                "clear": rf.clear,
-            });
+            let query_opt = rf
+                .option_label
+                .as_deref()
+                .or(rf.value.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let alias_match = if matches!(
+                rf.mode,
+                FormFieldMode::Combobox | FormFieldMode::Auto | FormFieldMode::Select
+            ) {
+                combobox_aliases.and_then(|map| {
+                    query_opt.and_then(|q| {
+                        map.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(q))
+                            .map(|(_, v)| v.clone())
+                    })
+                })
+            } else {
+                None
+            };
+            tried_aliases.push(alias_match.clone());
+            let mut spec_map = serde_json::Map::new();
+            spec_map.insert("mode".to_string(), json!(rf.mode.as_str()));
+            spec_map.insert("value".to_string(), json!(rf.value));
+            spec_map.insert("checked".to_string(), json!(rf.checked));
+            spec_map.insert("optionLabel".to_string(), json!(rf.option_label));
+            spec_map.insert("clear".to_string(), json!(rf.clear));
+            if let Some(ref alias_lbl) = alias_match {
+                spec_map.insert("aliasOptionLabel".to_string(), json!(alias_lbl));
+            }
+            let spec = Value::Object(spec_map);
             if let Some(r) = rf.ref_id.as_deref().filter(|s| !s.is_empty()) {
                 if let Some(bid) = ref_map.and_then(|m| m.get(r).copied()) {
                     pending_resolve.push((local_idx, r.to_string(), bid));
@@ -6896,7 +7780,8 @@ impl BrowserManager {
                 ) {
                     Ok(v) => field_res = v,
                     Err(e) => {
-                        field_res = json!({ "ok": false, "verified": false, "retried": false, "error": e });
+                        field_res =
+                            json!({ "ok": false, "verified": false, "retried": false, "error": e });
                     }
                 }
                 need_fresh_post_check = true;
@@ -6909,6 +7794,7 @@ impl BrowserManager {
             results: out_results,
             inline_post_check,
             need_fresh_post_check,
+            tried_aliases,
         })
     }
 
@@ -6959,7 +7845,26 @@ impl BrowserManager {
         if self.cfg.guard_destructive {
             self.disarm_guard_fence(&sid);
         }
+        let (_ctx_name, ctx_ephemeral, _) = self.current_context_trace_meta();
+        let cur_url = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let cur_host = if !ctx_ephemeral
+            && (cur_url.starts_with("http://") || cur_url.starts_with("https://"))
+        {
+            validate_site_host(&cur_url).ok()
+        } else {
+            None
+        };
+        let pre_site_mem = cur_host.as_deref().and_then(|h| {
+            load_site_memory(self.trace_recorder.sessfork_root(), h)
+                .ok()
+                .flatten()
+        });
         let mut results: Vec<(String, Value)> = Vec::with_capacity(resolved_fields.len());
+        let mut tried_aliases: Vec<Option<String>> = Vec::with_capacity(resolved_fields.len());
         let mut inline_post_check: Option<Value> = None;
         let mut need_fresh_post_check = prepared_uploads.is_empty() && resolved_fields.is_empty();
 
@@ -6982,8 +7887,10 @@ impl BrowserManager {
                     b_start,
                     want_inline_post,
                     scroll_to_submit && (!submit || self.cfg.guard_destructive),
+                    pre_site_mem.as_ref().map(|m| &m.combobox_aliases),
                 )?;
                 results.extend(outcome.results);
+                tried_aliases.extend(outcome.tried_aliases);
                 if want_inline_post {
                     inline_post_check = outcome.inline_post_check;
                 }
@@ -6993,6 +7900,80 @@ impl BrowserManager {
                 let tail_wait = resolved_fields[b_end - 1].wait_after_ms;
                 if tail_wait > 0 {
                     thread::sleep(Duration::from_millis(tail_wait));
+                }
+            }
+        }
+
+        if let Some(ref host) = cur_host {
+            let canonical_field_key = |rf: &ResolvedFormField, tab: Option<&TabState>| -> String {
+                if let Some(ref s) = rf.selector {
+                    return s.clone();
+                }
+                if let Some(ref r) = rf.ref_id {
+                    if let Some(mapped) = tab.and_then(|t| t.selector_ref_map.get(r)) {
+                        return mapped.clone();
+                    }
+                    return r.clone();
+                }
+                rf.label
+                    .clone()
+                    .unwrap_or_else(|| rf.display_target.clone())
+            };
+            let sess_root = self.trace_recorder.sessfork_root().to_path_buf();
+            for (idx, (rf, (_, res))) in resolved_fields.iter().zip(results.iter()).enumerate() {
+                let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let mode_str = res.get("mode").and_then(Value::as_str).unwrap_or("");
+                let err_str = res.get("error").and_then(Value::as_str).unwrap_or("");
+                let field_key = res
+                    .get("controlKey")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| canonical_field_key(rf, self.tabs.get(self.current_tab)));
+                let query_opt = rf
+                    .option_label
+                    .as_deref()
+                    .or(rf.value.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                if !ok
+                    && (rf.mode == FormFieldMode::Combobox
+                        || mode_str == "combobox"
+                        || err_str.contains("No combobox option matched"))
+                {
+                    if let Some(q) = query_opt {
+                        if tried_aliases.get(idx).and_then(|a| a.as_ref()).is_some() {
+                            remove_combobox_alias(&sess_root, &cur_url, ctx_ephemeral, q);
+                        }
+                        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                            tab.pending_combobox_mismatch =
+                                Some((host.clone(), field_key, q.to_string()));
+                        }
+                    }
+                } else if ok && mode_str == "combobox" {
+                    if let Some(matched_lbl) = res.get("matchedLabel").and_then(Value::as_str) {
+                        let pending_match = self
+                            .tabs
+                            .get(self.current_tab)
+                            .and_then(|t| t.pending_combobox_mismatch.as_ref())
+                            .filter(|(p_host, p_key, _)| p_host == host && p_key == &field_key)
+                            .map(|(_, _, q)| q.clone());
+                        if let Some(failed_q) = pending_match {
+                            if !failed_q.eq_ignore_ascii_case(matched_lbl) {
+                                let _ = record_combobox_alias(
+                                    &sess_root,
+                                    &cur_url,
+                                    ctx_ephemeral,
+                                    &failed_q,
+                                    matched_lbl,
+                                );
+                            }
+                            if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                                tab.pending_combobox_mismatch = None;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -7051,10 +8032,8 @@ impl BrowserManager {
             if let Some(pc) = inline_post_check {
                 pc
             } else {
-                let check_expr = build_post_fill_check_expression(
-                    eff_scroll,
-                    scope_form_selector.as_deref(),
-                );
+                let check_expr =
+                    build_post_fill_check_expression(eff_scroll, scope_form_selector.as_deref());
                 let check_ev = self.cdp()?.call(
                     "Runtime.evaluate",
                     json!({ "expression": check_expr, "returnByValue": true }),
@@ -7067,10 +8046,8 @@ impl BrowserManager {
                     .unwrap_or_else(|| json!({}))
             }
         } else {
-            let check_expr = build_post_fill_check_expression(
-                eff_scroll,
-                scope_form_selector.as_deref(),
-            );
+            let check_expr =
+                build_post_fill_check_expression(eff_scroll, scope_form_selector.as_deref());
             let check_ev = self.cdp()?.call(
                 "Runtime.evaluate",
                 json!({ "expression": check_expr, "returnByValue": true }),
@@ -7110,7 +8087,8 @@ impl BrowserManager {
                     let dirty_controls = guard_ev
                         .pointer("/result/value/dirtyControls")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(results.len() as u64) as usize;
+                        .unwrap_or(results.len() as u64)
+                        as usize;
                     let intercept = GuardIntercept {
                         layer: "pre_gate",
                         kind: "submit".to_string(),
@@ -7471,10 +8449,8 @@ impl BrowserManager {
                             ));
                         }
                         WebMcpInvokeWait::Closed => {
-                            return Err(
-                                "CDP pipe closed while waiting for WebMCP form activation"
-                                    .to_string(),
-                            );
+                            return Err("CDP pipe closed while waiting for WebMCP form activation"
+                                .to_string());
                         }
                     }
                 }
@@ -7586,7 +8562,8 @@ impl BrowserManager {
             }
         }
         if !probe_selectors.is_empty() {
-            let sels_json = serde_json::to_string(&probe_selectors).unwrap_or_else(|_| "[]".to_string());
+            let sels_json =
+                serde_json::to_string(&probe_selectors).unwrap_or_else(|_| "[]".to_string());
             let probe_expr = format!(
                 "{}.some((s) => {{ try {{ return Boolean(document.querySelector(s)); }} catch (_) {{ return false; }} }})",
                 sels_json
@@ -8486,10 +9463,8 @@ impl BrowserManager {
                 if resolved_role.is_none() || resolved_name.is_none() {
                     if let Some(ref snap) = tab.last_snapshot {
                         let suffix = format!(" [ref={}]", r);
-                        if let Some(entry) = snap
-                            .entries
-                            .iter()
-                            .find(|e| e.rendered.ends_with(&suffix))
+                        if let Some(entry) =
+                            snap.entries.iter().find(|e| e.rendered.ends_with(&suffix))
                         {
                             let (ax_role, ax_name) = parse_role_and_name_from_ax_key(&entry.key);
                             if resolved_role.is_none() {
@@ -8560,31 +9535,37 @@ impl BrowserManager {
             None
         };
         let switched_ctx = active_ctx != snap.context_name;
-        let (rec_ctx, rec_ephem, url_before_for_rec, url_after) =
-            if tool_name == "browser_tabs" && outcome.is_ok() && !matches!(tabs_action, Some("close"))
-            {
-                let before = if switched_ctx {
-                    String::new()
-                } else {
-                    snap.url_before.clone()
-                };
-                let after = self
-                    .tabs
+        let (rec_ctx, rec_ephem, url_before_for_rec, url_after) = if tool_name == "browser_tabs"
+            && outcome.is_ok()
+            && !matches!(tabs_action, Some("close"))
+        {
+            let before = if switched_ctx {
+                String::new()
+            } else {
+                snap.url_before.clone()
+            };
+            let after = self
+                .tabs
+                .get(self.current_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            (active_ctx, active_ephem, before, after)
+        } else {
+            let after = if switched_ctx {
+                String::new()
+            } else {
+                self.tabs
                     .get(self.current_tab)
                     .map(|t| t.url.clone())
-                    .unwrap_or_default();
-                (active_ctx, active_ephem, before, after)
-            } else {
-                let after = if switched_ctx {
-                    String::new()
-                } else {
-                    self.tabs
-                        .get(self.current_tab)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_else(|| snap.url_before.clone())
-                };
-                (snap.context_name, snap.ephemeral, snap.url_before.clone(), after)
+                    .unwrap_or_else(|| snap.url_before.clone())
             };
+            (
+                snap.context_name,
+                snap.ephemeral,
+                snap.url_before.clone(),
+                after,
+            )
+        };
 
         let mut net_alerts = Vec::new();
         let mut http_401_403_hits = 0u64;
@@ -8660,24 +9641,231 @@ impl BrowserManager {
         );
     }
 
-    pub fn tool_trace(&mut self, action: TraceAction, last: usize) -> Result<String, String> {
+    pub fn tool_trace_with_args(
+        &mut self,
+        action: TraceAction,
+        last: usize,
+        args: &Value,
+    ) -> Result<String, String> {
         let (ctx_name, ephemeral, _) = self.current_context_trace_meta();
         let cur_url = self
             .tabs
             .get(self.current_tab)
-            .map(|t| t.url.as_str())
+            .map(|t| t.url.clone())
             .filter(|u| !u.is_empty());
         match action {
             TraceAction::Summary => Ok(self.trace_recorder.format_summary(
                 &ctx_name,
                 ephemeral,
                 last,
-                cur_url,
+                cur_url.as_deref(),
             )),
             TraceAction::Save => self.trace_recorder.save_ring_to_disk(&ctx_name, ephemeral),
             TraceAction::Start => self.trace_recorder.start_stream(&ctx_name, ephemeral),
             TraceAction::Stop => Ok(self.trace_recorder.stop_stream(&ctx_name)),
             TraceAction::Clear => Ok(self.trace_recorder.clear_context(&ctx_name)),
+            TraceAction::PromotePlaybook => {
+                let target_url = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(|h| format!("https://{}/", h.trim()))
+                    .or(cur_url)
+                    .ok_or_else(|| {
+                        "promote_playbook requires an active http(s) tab or 'host'".to_string()
+                    })?;
+                let pb_id = args
+                    .get("playbookId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "promote_playbook requires 'playbookId'".to_string())?;
+                let pb_name = args
+                    .get("playbookName")
+                    .and_then(Value::as_str)
+                    .unwrap_or(pb_id);
+                let pb = self.trace_recorder.promote_playbook_from_ring(
+                    &ctx_name,
+                    &target_url,
+                    ephemeral,
+                    pb_id,
+                    pb_name,
+                    last,
+                )?;
+                let n_steps = pb.steps.len();
+                let params = pb.params.clone();
+                let saved = upsert_site_playbook(
+                    self.trace_recorder.sessfork_root(),
+                    &target_url,
+                    ephemeral,
+                    pb,
+                )?;
+                Ok(format!(
+                    "Promoted playbook '{}' for host '{}' ({} steps, params={:?}; {} total playbooks)",
+                    pb_id,
+                    saved.host,
+                    n_steps,
+                    params,
+                    saved.playbooks.len()
+                ))
+            }
+            TraceAction::SetSiteHint => {
+                if ephemeral {
+                    return Err("Refused set_site_hint in ephemeral (zero-disk) mode".to_string());
+                }
+                let target_host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(validate_site_host)
+                    .transpose()?
+                    .or_else(|| cur_url.as_deref().and_then(|u| validate_site_host(u).ok()))
+                    .ok_or_else(|| {
+                        "set_site_hint requires an active http(s) tab or 'host'".to_string()
+                    })?;
+
+                let mut parsed_wait: Option<SiteWaitPreset> = None;
+                if let Some(w_obj) = args.get("wait").and_then(Value::as_object) {
+                    let wu = w_obj
+                        .get("waitUntil")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    if let Some(ref wu_s) = wu {
+                        if wu_s != "load" && wu_s != "domcontentloaded" {
+                            return Err(format!(
+                                "Unsupported wait.waitUntil '{}': expected 'load' or 'domcontentloaded'",
+                                wu_s
+                            ));
+                        }
+                    }
+                    let any_text: Vec<String> = w_obj
+                        .get("waitForAnyText")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let text_gone: Vec<String> = w_obj
+                        .get("waitForTextGone")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut wp = SiteWaitPreset {
+                        path: w_obj
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                        wait_until: wu,
+                        wait_for_any_text: any_text,
+                        wait_for_text_gone: text_gone,
+                    };
+                    wp.sanitize_in_place();
+                    parsed_wait = Some(wp);
+                }
+
+                let parsed_captcha = match args.get("knownCaptcha").and_then(Value::as_str) {
+                    Some(raw) => Some(KnownCaptcha::parse(raw).ok_or_else(|| {
+                        format!(
+                            "Unsupported knownCaptcha '{}': expected none, recaptcha, hcaptcha, or turnstile",
+                            raw
+                        )
+                    })?),
+                    None => None,
+                };
+
+                let mut parsed_aliases: Vec<(String, String)> = Vec::new();
+                if let Some(alias_obj) = args.get("comboboxAliases").and_then(Value::as_object) {
+                    for (k, v) in alias_obj {
+                        let vs = v
+                            .as_str()
+                            .ok_or_else(|| "comboboxAliases values must be strings".to_string())?;
+                        parsed_aliases.push(crate::trace::validate_combobox_alias(k, vs)?);
+                    }
+                }
+
+                let updated = update_site_memory(
+                    self.trace_recorder.sessfork_root(),
+                    &target_host,
+                    ephemeral,
+                    |mem| {
+                        if let Some(ref wp) = parsed_wait {
+                            mem.wait = if wp.is_empty() {
+                                None
+                            } else {
+                                Some(wp.clone())
+                            };
+                        }
+                        if let Some(cap) = parsed_captcha {
+                            mem.known_captcha = cap;
+                        }
+                        for (k, v) in &parsed_aliases {
+                            if mem.combobox_aliases.len() < 24
+                                || mem.combobox_aliases.contains_key(k)
+                            {
+                                mem.combobox_aliases.insert(k.clone(), v.clone());
+                            }
+                        }
+                        mem.sanitize_in_place();
+                    },
+                )?
+                .ok_or_else(|| "Failed to update site memory".to_string())?;
+                Ok(format!(
+                    "Updated site hint for '{}': {}",
+                    updated.host,
+                    format_site_hint_line(&updated).unwrap_or_else(|| "(empty)".to_string())
+                ))
+            }
+            TraceAction::DeletePlaybook => {
+                let target_host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(validate_site_host)
+                    .transpose()?
+                    .or_else(|| cur_url.as_deref().and_then(|u| validate_site_host(u).ok()))
+                    .ok_or_else(|| {
+                        "delete_playbook requires an active http(s) tab or 'host'".to_string()
+                    })?;
+                let pb_id = args
+                    .get("playbookId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "delete_playbook requires 'playbookId'".to_string())?;
+                let removed = delete_site_playbook(
+                    self.trace_recorder.sessfork_root(),
+                    &target_host,
+                    ephemeral,
+                    pb_id,
+                )?;
+                Ok(if removed {
+                    format!("Deleted playbook '{}' for host '{}'.", pb_id, target_host)
+                } else {
+                    format!("Playbook '{}' not found for host '{}'.", pb_id, target_host)
+                })
+            }
+            TraceAction::ClearSiteHint => {
+                let target_host = args
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .map(validate_site_host)
+                    .transpose()?
+                    .or_else(|| cur_url.as_deref().and_then(|u| validate_site_host(u).ok()))
+                    .ok_or_else(|| {
+                        "clear_site_hint requires an active http(s) tab or 'host'".to_string()
+                    })?;
+                let removed = clear_site_memory(
+                    self.trace_recorder.sessfork_root(),
+                    &target_host,
+                    ephemeral,
+                )?;
+                Ok(if removed {
+                    format!("Cleared site memory for host '{}'.", target_host)
+                } else {
+                    format!("No site memory file existed for host '{}'.", target_host)
+                })
+            }
         }
     }
 
@@ -8770,10 +9958,8 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         let c = BASE64_LUT[usize::from(bytes[idx + 2])];
         let d = BASE64_LUT[usize::from(bytes[idx + 3])];
         if (a | b | c | d) < 64 {
-            let word = (u32::from(a) << 18)
-                | (u32::from(b) << 12)
-                | (u32::from(c) << 6)
-                | u32::from(d);
+            let word =
+                (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
             out.push((word >> 16) as u8);
             out.push((word >> 8) as u8);
             out.push(word as u8);
@@ -9343,8 +10529,9 @@ mod tests {
                                 }
                                 _ => json!({}),
                             };
-                            let mut resp = serde_json::to_vec(&json!({ "id": id, "result": result }))
-                                .expect("encode resp");
+                            let mut resp =
+                                serde_json::to_vec(&json!({ "id": id, "result": result }))
+                                    .expect("encode resp");
                             resp.push(0);
                             srv_write.write_all(&resp).expect("write resp");
                             srv_write.flush().expect("flush resp");
@@ -9398,6 +10585,8 @@ mod tests {
             fresh_meta: None,
             webmcp_error: None,
             staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
         });
 
         // 1. 5 CSS selector fields -> 1 single Runtime.evaluate call (with inline postCheck)
@@ -9471,10 +10660,7 @@ mod tests {
         assert_eq!(decode_base64("Zm8=").expect("2-byte"), b"fo");
         assert_eq!(decode_base64("Zm9v").expect("3-byte"), b"foo");
         assert_eq!(decode_base64("Zm9v\r\n YmFy\t").expect("ws"), b"foobar");
-        assert_eq!(
-            decode_base64("+/8=").expect("symbols"),
-            vec![0xFB, 0xFF]
-        );
+        assert_eq!(decode_base64("+/8=").expect("symbols"), vec![0xFB, 0xFF]);
         // Large payload exercising fast 4-byte loop + tail padding
         let raw_payload: Vec<u8> = (0u8..=255).cycle().take(1025).collect();
         let b64 = crate::ws_cdp::base64_encode(&raw_payload);
@@ -9536,7 +10722,8 @@ mod tests {
             .expect_err("unmapped upload ref must fail closed");
         assert!(err.contains("e99"), "got: {}", err);
         assert_eq!(
-            mgr.resolve_handoff_upload_selector(None, None, None).unwrap(),
+            mgr.resolve_handoff_upload_selector(None, None, None)
+                .unwrap(),
             "input[type='file']"
         );
         assert_eq!(

@@ -1200,17 +1200,29 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
     if (isReadonly) return { earlyError: { ok: false, verified: false, retried: false, blocked: "readonly", error: "Control is readonly" } };
     const tag = String(el.tagName || "").toUpperCase();
     const rawType = tag === "INPUT" ? String(el.type || "text").toLowerCase() : "";
+    const roleAttr = el.getAttribute ? String(el.getAttribute("role") || "").toLowerCase() : "";
     let mode = (spec && spec.mode) || "auto";
     if (mode === "auto") {
       if (el.classList && el.classList.contains("CodeMirror")) mode = "richtext";
       else if (el.getAttribute && (el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "")) mode = "richtext";
-      else if (el.getAttribute && el.getAttribute("role") === "combobox") mode = "combobox";
+      else if (roleAttr === "combobox") mode = "combobox";
       else if (tag === "SELECT") mode = "select";
-      else if (rawType === "checkbox" || (el.getAttribute && (el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "switch"))) mode = "checkbox";
-      else if (rawType === "radio" || (el.getAttribute && el.getAttribute("role") === "radio")) mode = "radio";
+      else if (rawType === "checkbox" || roleAttr === "checkbox" || roleAttr === "switch") mode = "checkbox";
+      else if (rawType === "radio" || roleAttr === "radio") mode = "radio";
       else mode = "text";
+    } else if (mode === "select" && tag !== "SELECT" && roleAttr === "combobox") {
+      mode = "combobox";
+    } else if (
+      mode === "text"
+      && tag !== "INPUT"
+      && tag !== "TEXTAREA"
+      && ((el.classList && el.classList.contains("CodeMirror"))
+        || (el.getAttribute && (el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "")))
+    ) {
+      mode = "richtext";
     }
-    return { formSelector, tag, mode };
+    const controlKey = buildUniqueOwnerSelector(el);
+    return { formSelector, tag, mode, controlKey };
   };
   const applyOnceOn = async (el, tag, mode, spec) => {
     if (typeof el.scrollIntoView === "function") {
@@ -1344,16 +1356,18 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
     if (mode === "combobox") {
       const filterText = spec.value !== null && spec.value !== undefined ? String(spec.value) : "";
       const wantText = clean(spec.optionLabel || filterText).toLowerCase();
+      const aliasRaw = spec.aliasOptionLabel ? String(spec.aliasOptionLabel) : "";
+      const aliasLow = clean(aliasRaw).toLowerCase();
       el.focus && el.focus();
       el.click && el.click();
       let inputEl = (tag === "INPUT" || tag === "TEXTAREA") ? el : (el.querySelector && el.querySelector("input"));
       if (inputEl && filterText) {
         setNativeVal(inputEl, filterText);
       }
-      let picked = await (async () => {
+      const pollOptions = async (needleLow, maxAttempts) => {
         const seenLabels = [];
         const seenSet = new Set();
-        for (let attempt = 0; attempt < 16; attempt++) {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
           await sleep(50);
           const candidates = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] li, [role="menuitem"], .el-select-dropdown__item, .ant-select-item-option')).filter(isVisible);
           if (!candidates.length) continue;
@@ -1365,18 +1379,37 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
               seenLabels.push(lbl);
             }
           }
-          const exact = candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase() === wantText);
-          const partial = exact || candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase().includes(wantText));
+          const exact = candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase() === needleLow);
+          const partial = exact || candidates.find((c) => clean(c.innerText || c.textContent).toLowerCase().includes(needleLow));
           if (partial) {
+            const matchedLabel = clean(partial.innerText || partial.textContent).slice(0, 64);
             partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
             partial.click();
             await sleep(40);
             dispatchBlur(inputEl || el);
-            return { ok: true, available: seenLabels };
+            return { ok: true, available: seenLabels, matchedLabel };
+          }
+          // Static dropdown already rendered visible options without a match: fail fast if alias fallback is available.
+          if (aliasLow && attempt >= 1 && seenLabels.length > 0 && !inputEl) {
+            break;
           }
         }
-        return { ok: false, available: seenLabels };
-      })();
+        return { ok: false, available: seenLabels, matchedLabel: null };
+      };
+      let picked = await pollOptions(wantText, aliasLow ? 8 : 16);
+      let usedAlias = false;
+      if (!picked.ok && aliasLow) {
+        if (inputEl) {
+          setNativeVal(inputEl, aliasRaw);
+        }
+        const aliasPicked = await pollOptions(aliasLow, 10);
+        if (aliasPicked.ok) {
+          picked = aliasPicked;
+          usedAlias = true;
+        } else if (!picked.available.length && aliasPicked.available.length) {
+          picked.available = aliasPicked.available;
+        }
+      }
       if (!picked.ok) {
         const activeTarget = document.activeElement || el;
         const escInit = { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true };
@@ -1389,7 +1422,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
           : "";
         return { applyError: "No combobox option matched within 800ms" + hint };
       }
-      return;
+      return { matchedLabel: picked.matchedLabel, usedAlias };
     }
     const rawVal = String(spec.value || "");
     const nextVal = spec.clear === false ? ((el.value || "") + rawVal) : rawVal;
@@ -1428,6 +1461,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
     }
     if (mode === "combobox") {
       const wantLow = clean(spec.optionLabel || spec.value || "").toLowerCase();
+      const aliasLow = clean(spec.aliasOptionLabel || "").toLowerCase();
       const innerInput = (tag !== "INPUT" && tag !== "TEXTAREA" && el.querySelector)
         ? el.querySelector("input, textarea")
         : null;
@@ -1438,9 +1472,14 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
         el.innerText || el.textContent || "",
         widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : ""
       ].map((t) => clean(t)).filter(Boolean);
-      const bestText = candidateTexts.find((t) => wantLow && t.toLowerCase().includes(wantLow)) || candidateTexts[0] || "";
-      const ok = wantLow ? bestText.toLowerCase().includes(wantLow) : true;
-      return { ok, actualLen: Array.from(bestText).length };
+      const matchesTarget = (t) => {
+        const low = t.toLowerCase();
+        return Boolean((wantLow && low.includes(wantLow)) || (aliasLow && low.includes(aliasLow)));
+      };
+      const bestText = candidateTexts.find(matchesTarget) || candidateTexts[0] || "";
+      const ok = (wantLow || aliasLow) ? matchesTarget(bestText) : true;
+      const usedAlias = Boolean(ok && aliasLow && (!wantLow || !bestText.toLowerCase().includes(wantLow)) && bestText.toLowerCase().includes(aliasLow));
+      return { ok, actualLen: Array.from(bestText).length, matchedLabel: ok ? bestText.slice(0, 64) : null, usedAlias };
     }
     const expected = String(spec.value || "");
     const actual = String(el.value || "");
@@ -1461,6 +1500,14 @@ const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
           const l = document.querySelector('label[for="' + esc + '"]');
           if (l) { const t = clean(l.innerText || l.textContent).toLowerCase(); if (t) return t; }
         } catch (_) {}
+      }
+      const lby = el.getAttribute && el.getAttribute("aria-labelledby");
+      if (lby) {
+        const txt = lby.split(/\s+/).map((id) => {
+          const refEl = id ? document.getElementById(id) : null;
+          return refEl ? clean(refEl.innerText || refEl.textContent) : "";
+        }).filter(Boolean).join(" ").toLowerCase();
+        if (txt) return txt;
       }
       const wrap = el.closest && el.closest("label");
       if (wrap) {
@@ -1492,23 +1539,27 @@ pub fn single_field_fill_function_decl() -> &'static str {
 {helpers}
   const prep = prepareControl(this, spec);
   if (prep.earlyError) return prep.earlyError;
-  const {{ formSelector, tag, mode }} = prep;
+  const {{ formSelector, tag, mode, controlKey }} = prep;
   const r1 = await applyOnceOn(this, tag, mode, spec);
   if (r1 && r1.applyError) {{
-    return {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector, error: r1.applyError }};
+    return {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector, controlKey, mode, error: r1.applyError }};
   }}
   await sleep(50);
   let v = verifyOnceOn(this, tag, mode, spec);
   let retried = false;
+  let lastApply = r1;
   if (!v.ok) {{
     retried = true;
     const r2 = await applyOnceOn(this, tag, mode, spec);
     if (r2 && r2.applyError) {{
-      return {{ ok: false, verified: false, retried: true, actualLen: 0, formSelector, error: r2.applyError }};
+      return {{ ok: false, verified: false, retried: true, actualLen: 0, formSelector, controlKey, mode, error: r2.applyError }};
     }}
+    lastApply = r2;
     await sleep(50);
     v = verifyOnceOn(this, tag, mode, spec);
   }}
+  const safeMatched = mode === "combobox" ? ((lastApply && lastApply.matchedLabel) || v.matchedLabel || null) : null;
+  const usedAlias = mode === "combobox" ? Boolean((lastApply && lastApply.usedAlias) || v.usedAlias) : false;
   return {{
     ok: v.ok,
     verified: v.ok,
@@ -1516,6 +1567,9 @@ pub fn single_field_fill_function_decl() -> &'static str {
     actualLen: v.actualLen,
     mode,
     formSelector,
+    controlKey,
+    matchedLabel: safeMatched,
+    usedAlias,
     error: v.ok ? null : "Read-back mismatch after retry"
   }};
 }}"##,
@@ -1584,10 +1638,10 @@ pub fn batch_fill_form_function_decl() -> &'static str {
     }}
     const r1 = await applyOnceOn(el, prep.tag, prep.mode, spec);
     if (r1 && r1.applyError) {{
-      results[i] = {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector: prep.formSelector, error: r1.applyError }};
+      results[i] = {{ ok: false, verified: false, retried: false, actualLen: 0, mode: prep.mode, formSelector: prep.formSelector, controlKey: prep.controlKey, error: r1.applyError }};
       continue;
     }}
-    pending.push({{ idx: i, el, tag: prep.tag, mode: prep.mode, formSelector: prep.formSelector, spec }});
+    pending.push({{ idx: i, el, tag: prep.tag, mode: prep.mode, formSelector: prep.formSelector, controlKey: prep.controlKey, spec, applyMeta: r1 }});
   }}
 
   if (pending.length > 0) {{
@@ -1596,6 +1650,8 @@ pub fn batch_fill_form_function_decl() -> &'static str {
     for (const p of pending) {{
       const v = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
       if (v.ok) {{
+        const safeMatched = p.mode === "combobox" ? ((p.applyMeta && p.applyMeta.matchedLabel) || v.matchedLabel || null) : null;
+        const usedAlias = p.mode === "combobox" ? Boolean((p.applyMeta && p.applyMeta.usedAlias) || v.usedAlias) : false;
         results[p.idx] = {{
           ok: true,
           verified: true,
@@ -1603,6 +1659,9 @@ pub fn batch_fill_form_function_decl() -> &'static str {
           actualLen: v.actualLen,
           mode: p.mode,
           formSelector: p.formSelector,
+          controlKey: p.controlKey,
+          matchedLabel: safeMatched,
+          usedAlias,
           error: null
         }};
       }} else {{
@@ -1619,10 +1678,13 @@ pub fn batch_fill_form_function_decl() -> &'static str {
             verified: false,
             retried: true,
             actualLen: 0,
+            mode: p.mode,
             formSelector: p.formSelector,
+            controlKey: p.controlKey,
             error: r2.applyError
           }};
         }} else {{
+          p.applyMeta = r2;
           verifySecond.push(p);
         }}
       }}
@@ -1630,6 +1692,8 @@ pub fn batch_fill_form_function_decl() -> &'static str {
         await sleep(50);
         for (const p of verifySecond) {{
           const v2 = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
+          const safeMatched = p.mode === "combobox" ? ((p.applyMeta && p.applyMeta.matchedLabel) || v2.matchedLabel || null) : null;
+          const usedAlias = p.mode === "combobox" ? Boolean((p.applyMeta && p.applyMeta.usedAlias) || v2.usedAlias) : false;
           results[p.idx] = {{
             ok: v2.ok,
             verified: v2.ok,
@@ -1637,6 +1701,9 @@ pub fn batch_fill_form_function_decl() -> &'static str {
             actualLen: v2.actualLen,
             mode: p.mode,
             formSelector: p.formSelector,
+            controlKey: p.controlKey,
+            matchedLabel: safeMatched,
+            usedAlias,
             error: v2.ok ? null : "Read-back mismatch after retry"
           }};
         }}
@@ -1700,8 +1767,8 @@ pub fn batch_fill_form_function_decl() -> &'static str {
 /// Build a single `Runtime.evaluate` expression for batched form filling when no `backendNodeId`
 /// `objectId` arguments are needed (all targets are CSS selectors, `selector_ref_map`, or labels).
 pub fn build_batch_fill_evaluate_expression(payload: &Value) -> Result<String, String> {
-    let payload_json =
-        serde_json::to_string(payload).map_err(|e| format!("Invalid batch payload encoding: {}", e))?;
+    let payload_json = serde_json::to_string(payload)
+        .map_err(|e| format!("Invalid batch payload encoding: {}", e))?;
     Ok(format!(
         "({})({})",
         batch_fill_form_function_decl(),
@@ -1885,6 +1952,10 @@ pub fn format_fill_receipt_with_uploads(
             .get("retried")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let used_alias = res
+            .get("usedAlias")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let actual_len = res.get("actualLen").and_then(|v| v.as_u64()).unwrap_or(0);
         let mode = res.get("mode").and_then(|v| v.as_str()).unwrap_or("auto");
         if ok {
@@ -1893,11 +1964,16 @@ pub fn format_fill_receipt_with_uploads(
                 retried_count += 1;
             }
             lines.push(format!(
-                "- {} [{}]: OK (verified, len={}{})",
+                "- {} [{}]: OK (verified, len={}{}{})",
                 target,
                 mode,
                 actual_len,
-                if retried { ", retried=1" } else { "" }
+                if retried { ", retried=1" } else { "" },
+                if used_alias {
+                    ", aliasApplied=true"
+                } else {
+                    ""
+                }
             ));
         } else {
             failed_count += 1;
@@ -2223,7 +2299,8 @@ mod tests {
         let receipt = format_fill_receipt_with_uploads(&res, &uploads, &post, false);
         assert!(receipt.contains("- Uploads: 1/2 attached (1 failed)"));
         assert!(receipt.contains("### File Uploads"));
-        assert!(receipt.contains("- #icp_file: OK (1 file(s): icp.png (verified: icp.png (2048 bytes)))"));
+        assert!(receipt
+            .contains("- #icp_file: OK (1 file(s): icp.png (verified: icp.png (2048 bytes)))"));
         assert!(receipt.contains("- #home_file: FAILED (Element not found)"));
         assert!(!receipt.contains("/Users/"));
     }
@@ -2247,5 +2324,20 @@ mod tests {
         let expr = build_batch_fill_evaluate_expression(&payload).expect("batch eval expr");
         assert!(expr.starts_with("(async function(payload)"));
         assert!(expr.contains("\"#email\""));
+    }
+
+    #[test]
+    fn fill_js_resolves_aria_labelledby_normalizes_custom_modes_and_emits_control_key() {
+        let single_js = single_field_fill_function_decl();
+        let batch_js = batch_fill_form_function_decl();
+        assert!(batch_js.contains("aria-labelledby"));
+        for js in [single_js, batch_js] {
+            assert!(
+                js.contains(r#"mode === "select" && tag !== "SELECT" && roleAttr === "combobox""#)
+            );
+            assert!(js.contains("mode = \"combobox\""));
+            assert!(js.contains("mode = \"richtext\""));
+            assert!(js.contains("controlKey"));
+        }
     }
 }

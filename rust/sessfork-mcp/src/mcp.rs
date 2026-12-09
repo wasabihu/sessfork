@@ -1,6 +1,7 @@
 use crate::browser::{
-    parse_batch_steps, parse_scout_options, parse_upload_paths, BrowserManager,
-    NavigateCallOptions, NavigateExtractMode, NavigationWaitUntil,
+    parse_batch_params, parse_batch_steps, parse_save_playbook_spec, parse_scout_options,
+    parse_upload_paths, BrowserManager, NavigateCallOptions, NavigateExtractMode,
+    NavigationWaitUntil,
 };
 use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
 use crate::trace::parse_trace_call_args_with_max;
@@ -48,7 +49,8 @@ pub fn tools_manifest() -> Value {
                     "waitForTextGone": { "type": "string", "description": "Optional loading/skeleton text to wait to disappear before snapshot" },
                     "waitForAnyText": { "type": "array", "items": { "type": "string" }, "description": "Optional race-wait text branches (e.g. bilingual labels + login indicators) before snapshot" },
                     "waitTimeoutSecs": { "type": "number", "description": "Timeout in seconds for waitFor* condition (0.5..25, default: 10)" },
-                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"], "description": "Optionally extract clean Markdown, structured forms, or the first table in the same single turn" }
+                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"], "description": "Optionally extract clean Markdown, structured forms, or the first table in the same single turn" },
+                    "useSiteHints": { "type": "boolean", "description": "Apply local host site wait presets and inject - Site Hint header (default: true)" }
                 },
                 "required": ["url"]
             }
@@ -266,7 +268,7 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Execute up to 12 whitelisted UI steps (click, type, select, check, press_key, wait_for) in one call with runtime role+text target resolution, optional allowNavigation, and single Action Receipt + Diff (typed text is never echoed).",
+            "description": "Execute up to 12 whitelisted UI steps (or replay a saved same-origin SitePlaybook) in one call with runtime role+text target resolution, optional savePlaybook, and single Action Receipt + Diff (typed text is never echoed).",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -276,11 +278,13 @@ pub fn tools_manifest() -> Value {
                         "description": "Ordered list of 1..12 steps. Targets accept ref, selector, or runtime { role?, text?|targetText?|name?, nth? }. Actions: click (allowNavigation?), type (text, clear?, submit?, allowMidSubmit?, allowNavigation?), select (value?|optionLabel?), check (checked?), press_key (key, allowNavigation?), wait_for (text?, textGone?, anyText?, download?, time? <= 10s, total <= 15s).",
                         "items": { "type": "object" }
                     },
+                    "playbook": { "type": "string", "description": "Saved same-origin SitePlaybook ID to replay instead of 'steps'" },
+                    "params": { "type": "object", "description": "Runtime parameter values for {{param}} placeholders inside 'playbook'" },
+                    "savePlaybook": { "type": "object", "description": "Persist successful 'steps' as a parameterized same-origin playbook: { id, name?, paramKeys? }" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
                     "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
-                },
-                "required": ["steps"]
+                }
             }
         }),
         json!({
@@ -443,20 +447,26 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_trace",
-            "description": "Inspect the always-on in-memory redacted flight recorder (default 128 steps, configurable via --trace-steps / SESSFORK_TRACE_STEPS) and same-origin site memory summary for the active context, flush a redacted .jsonl trace to disk on demand (save), or start/stop/clear live trace streaming (auto-seals on idle timeout or browser_close; zero raw passwords, cookies, typed plaintext, or arbitrary path reads).",
+            "description": "Inspect the always-on in-memory redacted flight recorder (default 128 steps) and same-origin site memory, flush/stream redacted .jsonl traces, or promote/manage same-origin SitePlaybooks and site hints (zero raw passwords, cookies, typed plaintext, or arbitrary path reads).",
             "annotations": tool_annotations("Inspect or Save Session Trace", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "save", "start", "stop", "clear"],
-                        "description": "Operation: 'summary' (default: show recent steps + site quirks in RAM), 'save' (flush buffered ring to 0600 .jsonl), 'start' (stream long sessions to disk; auto-seals on close/idle), 'stop' (seal active stream), or 'clear' (clear current context ring)"
+                        "enum": ["summary", "save", "start", "stop", "clear", "promote_playbook", "set_site_hint", "delete_playbook", "clear_site_hint"],
+                        "description": "Operation: 'summary' (default), 'save', 'start', 'stop', 'clear', 'promote_playbook', 'set_site_hint', 'delete_playbook', or 'clear_site_hint'"
                     },
                     "last": {
                         "type": "integer",
-                        "description": "Number of recent steps to display in 'summary' mode (1..=configured ring size, default: 20)"
-                    }
+                        "description": "Recent step count for 'summary' or 'promote_playbook' (1..=ring size, default: 20)"
+                    },
+                    "playbookId": { "type": "string", "description": "Playbook ID for promote_playbook / delete_playbook" },
+                    "playbookName": { "type": "string", "description": "Short human label for promote_playbook" },
+                    "host": { "type": "string", "description": "Optional explicit host for site-memory actions (defaults to current tab host)" },
+                    "wait": { "type": "object", "description": "Wait preset { waitUntil?, waitForAnyText?, waitForTextGone? } for set_site_hint" },
+                    "comboboxAliases": { "type": "object", "description": "Map of { queryLabel: canonicalOption } for set_site_hint" },
+                    "knownCaptcha": { "type": "string", "enum": ["none", "recaptcha", "hcaptcha", "turnstile"], "description": "CAPTCHA hint enum for set_site_hint" }
                 }
             }
         }),
@@ -579,10 +589,15 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             let include_chrome = args.get("includeChrome").and_then(|v| v.as_bool());
+            let wait_until_explicit = args.get("waitUntil").and_then(|v| v.as_str()).is_some();
             let wait_until = NavigationWaitUntil::parse(
                 args.get("waitUntil").and_then(|v| v.as_str()),
                 NavigationWaitUntil::Load,
             )?;
+            let use_site_hints = args
+                .get("useSiteHints")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
             let timeout_ms = args
                 .get("timeoutMs")
                 .and_then(|v| v.as_u64())
@@ -618,6 +633,8 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 scope_modal,
                 include_chrome,
                 wait_until,
+                wait_until_explicit,
+                use_site_hints,
                 timeout_ms,
                 wait_for_text,
                 wait_for_text_gone,
@@ -796,14 +813,30 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         }
         "browser_frames" => browser.tool_frames(),
         "browser_batch" => {
-            let steps_val = args
-                .get("steps")
-                .ok_or_else(|| "Missing required parameter 'steps'".to_string())?;
-            let steps = parse_batch_steps(steps_val)?;
+            let steps_opt = match args.get("steps").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_batch_steps(v)?),
+                None => None,
+            };
+            let playbook_opt = args
+                .get("playbook")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let params = parse_batch_params(args.get("params"))?;
+            let save_pb = match args.get("savePlaybook").filter(|v| !v.is_null()) {
+                Some(v) => Some(parse_save_playbook_spec(v)?),
+                None => None,
+            };
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
-            browser.tool_batch(&steps, compact, diff, scope_modal)
+            browser.tool_batch_with_playbook(
+                steps_opt.as_deref(),
+                playbook_opt,
+                &params,
+                save_pb.as_ref(),
+                (compact, diff, scope_modal),
+            )
         }
         "browser_evaluate" => {
             let script = args
@@ -968,7 +1001,7 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         "browser_trace" => {
             let (action, last) =
                 parse_trace_call_args_with_max(args, browser.trace_ring_capacity())?;
-            browser.tool_trace(action, last)
+            browser.tool_trace_with_args(action, last, args)
         }
         "browser_close" => browser.tool_close(),
         other => Err(format!("Unknown tool '{}'", other)),
@@ -2106,7 +2139,8 @@ mod tests {
     }
 
     #[test]
-    fn browser_trace_records_redacted_steps_blocks_path_injection_and_respects_ephemeral_zero_disk() {
+    fn browser_trace_records_redacted_steps_blocks_path_injection_and_respects_ephemeral_zero_disk()
+    {
         let sandbox_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
             .join("test_tmp")
@@ -2177,7 +2211,11 @@ mod tests {
         let sum_txt = sum_resp["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("");
-        assert!(sum_txt.contains("Buffer: 1/128 step(s) in RAM"), "got: {}", sum_txt);
+        assert!(
+            sum_txt.contains("Buffer: 1/128 step(s) in RAM"),
+            "got: {}",
+            sum_txt
+        );
         assert!(sum_txt.contains("browser_type"));
         assert!(sum_txt.contains("sel=input#pin"));
         assert!(!sum_txt.contains("DO_NOT_ECHO_THIS_PIN_7788"));
@@ -2217,7 +2255,10 @@ mod tests {
         )
         .expect("trace start");
         assert_eq!(start_resp["result"]["isError"], false);
-        assert!(sandbox_root.join("traces").join(".metadata_never_index").is_file());
+        assert!(sandbox_root
+            .join("traces")
+            .join(".metadata_never_index")
+            .is_file());
 
         let _ = handle_jsonrpc_message(
             &json!({
@@ -2360,5 +2401,152 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&sandbox_root);
     }
-}
 
+    #[test]
+    fn v15_v2_schema_preserves_tool_count_and_enforces_site_hint_contracts() {
+        let tools = tools_manifest();
+        let arr = tools.as_array().expect("tools array");
+        assert_eq!(
+            arr.len(),
+            27,
+            "must preserve existing 27 MCP tools without adding a 28th"
+        );
+        let schema_json = serde_json::to_string(&json!({ "tools": tools })).unwrap();
+        let approx_tokens = schema_json.len().div_ceil(4);
+        assert!(
+            approx_tokens < 6700,
+            "tools/list schema tax grew too large: {} tokens",
+            approx_tokens
+        );
+
+        let sandbox_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp")
+            .join(format!("mcp_v2_contracts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+        let out_dir = sandbox_root.join("playwright-output");
+        let profiles_dir = sandbox_root.join("profiles");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+        std::fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+
+        let mut mgr = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_v2_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: out_dir,
+            profiles_dir,
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        });
+
+        // Empty browser_batch and both-set browser_batch must fail closed.
+        let empty_batch = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": { "name": "browser_batch", "arguments": {} }
+            }),
+            &mut mgr,
+        )
+        .unwrap();
+        assert_eq!(empty_batch["result"]["isError"], true);
+
+        let both_batch = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 402,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_batch",
+                    "arguments": {
+                        "steps": [{ "action": "wait_for", "time": 0.1 }],
+                        "playbook": "export_csv"
+                    }
+                }
+            }),
+            &mut mgr,
+        )
+        .unwrap();
+        assert_eq!(both_batch["result"]["isError"], true);
+
+        // set_site_hint -> verify persisted -> reject traversal/public suffix -> clear_site_hint.
+        let set_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 403,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_trace",
+                    "arguments": {
+                        "action": "set_site_hint",
+                        "host": "console.example.com",
+                        "wait": { "waitUntil": "domcontentloaded", "waitForAnyText": ["Overview"] },
+                        "knownCaptcha": "turnstile",
+                        "comboboxAliases": { "Missing Auth": "Bypass Vulnerability" }
+                    }
+                }
+            }),
+            &mut mgr,
+        )
+        .unwrap();
+        assert_eq!(set_resp["result"]["isError"], false);
+        let set_txt = set_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            set_txt.contains("knownCaptcha=turnstile"),
+            "got: {}",
+            set_txt
+        );
+
+        for bad_host in ["../etc/passwd", "co.uk", "*.example.com"] {
+            let bad = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 404,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_trace",
+                        "arguments": { "action": "set_site_hint", "host": bad_host }
+                    }
+                }),
+                &mut mgr,
+            )
+            .unwrap();
+            assert_eq!(bad["result"]["isError"], true, "must reject {}", bad_host);
+        }
+
+        let clr = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 405,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_trace",
+                    "arguments": { "action": "clear_site_hint", "host": "console.example.com" }
+                }
+            }),
+            &mut mgr,
+        )
+        .unwrap();
+        assert_eq!(clr["result"]["isError"], false);
+        assert!(!sandbox_root
+            .join("sites")
+            .join("console.example.com.json")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+    }
+}

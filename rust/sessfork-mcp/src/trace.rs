@@ -27,8 +27,17 @@ const MAX_TRACKED_CONTEXTS: usize = 32;
 const MAX_TRACE_FILES: usize = 32;
 const MAX_TRACE_DIR_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STREAM_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_SITE_JSON_BYTES: u64 = 256 * 1024;
+const MAX_SITE_JSON_BYTES: u64 = 32 * 1024;
 const MAX_FREQUENT_PATHS: usize = 12;
+const MAX_SITE_PLAYBOOKS: usize = 8;
+const MAX_PLAYBOOK_STEPS: usize = 12;
+const MAX_PLAYBOOK_PARAMS: usize = 12;
+const MAX_COMBOBOX_ALIASES: usize = 24;
+const MAX_WAIT_TEXT_ITEMS: usize = 4;
+const MAX_SITE_TOKEN_CHARS: usize = 64;
+const PLAYBOOK_DEGRADE_CONSECUTIVE_FAILS: u64 = 2;
+const PLAYBOOK_DEGRADE_TOTAL_FAILS: u64 = 3;
+const PLAYBOOK_STALE_TTL_SECS: u64 = 90 * 24 * 3600;
 const MAX_AX_DIFF_LINES: usize = 8;
 const MAX_NET_ALERTS: usize = 4;
 
@@ -41,6 +50,10 @@ pub enum TraceAction {
     Start,
     Stop,
     Clear,
+    PromotePlaybook,
+    SetSiteHint,
+    DeletePlaybook,
+    ClearSiteHint,
 }
 
 impl TraceAction {
@@ -54,8 +67,12 @@ impl TraceAction {
             "start" => Ok(Self::Start),
             "stop" => Ok(Self::Stop),
             "clear" => Ok(Self::Clear),
+            "promote_playbook" => Ok(Self::PromotePlaybook),
+            "set_site_hint" => Ok(Self::SetSiteHint),
+            "delete_playbook" => Ok(Self::DeletePlaybook),
+            "clear_site_hint" => Ok(Self::ClearSiteHint),
             other => Err(format!(
-                "Unsupported browser_trace action '{}' (expected summary, save, start, stop, or clear)",
+                "Unsupported browser_trace action '{}' (expected summary, save, start, stop, clear, promote_playbook, set_site_hint, delete_playbook, or clear_site_hint)",
                 other
             )),
         }
@@ -172,7 +189,11 @@ fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(format!("Refusing symlinked {}: '{}'", label, path.display()));
+                return Err(format!(
+                    "Refusing symlinked {}: '{}'",
+                    label,
+                    path.display()
+                ));
             }
             Ok(())
         }
@@ -669,6 +690,20 @@ pub fn redact_tool_args(tool_name: &str, raw_args: &Value) -> Value {
             copy_bool(&mut safe, "submit");
         }
         "browser_batch" => {
+            if let Some(pb) = obj.get("playbook").and_then(Value::as_str) {
+                safe.insert(
+                    "playbook".to_string(),
+                    Value::String(sanitize_inline(pb, 48)),
+                );
+            }
+            if let Some(param_obj) = obj.get("params").and_then(Value::as_object) {
+                let keys: Vec<String> = param_obj
+                    .keys()
+                    .take(MAX_PLAYBOOK_PARAMS)
+                    .map(|k| sanitize_inline(k, 32))
+                    .collect();
+                safe.insert("paramKeys".to_string(), json!(keys));
+            }
             if let Some(steps) = obj.get("steps").and_then(Value::as_array) {
                 safe.insert("stepCount".to_string(), json!(steps.len()));
                 let actions: Vec<String> = steps
@@ -777,10 +812,7 @@ pub fn redact_tool_args(tool_name: &str, raw_args: &Value) -> Value {
             }
             copy_u64(&mut safe, "index");
             if let Some(p) = obj.get("profile").and_then(Value::as_str) {
-                safe.insert(
-                    "profile".to_string(),
-                    Value::String(sanitize_inline(p, 48)),
-                );
+                safe.insert("profile".to_string(), Value::String(sanitize_inline(p, 48)));
             }
             if let Some(ic) = obj.get("isolatedContext").and_then(Value::as_str) {
                 safe.insert(
@@ -1104,8 +1136,8 @@ impl TraceRecorder {
         if stream.saturated {
             return Ok(());
         }
-        let mut line = serde_json::to_vec(ev)
-            .map_err(|e| format!("Failed to serialize trace step: {}", e))?;
+        let mut line =
+            serde_json::to_vec(ev).map_err(|e| format!("Failed to serialize trace step: {}", e))?;
         line.push(b'\n');
         if stream.bytes_written.saturating_add(line.len() as u64) > MAX_STREAM_FILE_BYTES {
             stream.saturated = true;
@@ -1157,11 +1189,7 @@ impl TraceRecorder {
         Ok((path, file))
     }
 
-    pub fn save_ring_to_disk(
-        &self,
-        context_name: &str,
-        ephemeral: bool,
-    ) -> Result<String, String> {
+    pub fn save_ring_to_disk(&self, context_name: &str, ephemeral: bool) -> Result<String, String> {
         if ephemeral {
             return Err(format!(
                 "Refused to save trace to disk: context '{}' is running in ephemeral (zero-disk) mode",
@@ -1382,6 +1410,148 @@ impl TraceRecorder {
         }
         out
     }
+
+    /// Promote up to `MAX_PLAYBOOK_STEPS` recent successful redacted steps for `current_url`'s host
+    /// into a parameterized `SitePlaybook` (never stores typed plaintext or password targets).
+    pub fn promote_playbook_from_ring(
+        &self,
+        context_name: &str,
+        current_url: &str,
+        ephemeral: bool,
+        playbook_id: &str,
+        playbook_name: &str,
+        last_n: usize,
+    ) -> Result<SitePlaybook, String> {
+        if ephemeral {
+            return Err(format!(
+                "Refused to promote playbook: context '{}' is running in ephemeral (zero-disk) mode",
+                context_name
+            ));
+        }
+        let host = validate_site_host(current_url)?;
+        let clean_id = validate_playbook_id(playbook_id)?;
+        let clean_name = sanitize_site_token(playbook_name, 64)
+            .ok_or_else(|| "Playbook 'playbookName' must be a non-empty short label".to_string())?;
+        if looks_like_secret_or_pii(&clean_name) {
+            return Err("Playbook 'playbookName' must not contain secrets or PII".to_string());
+        }
+
+        let ring = self.rings.get(context_name).ok_or_else(|| {
+            format!(
+                "No recorded steps in context '{}' to promote into a playbook",
+                context_name
+            )
+        })?;
+        let take_n = last_n.clamp(1, self.ring_capacity);
+        let skip = ring.len().saturating_sub(take_n);
+
+        let mut steps: Vec<PlaybookStepTemplate> = Vec::new();
+        let mut params: Vec<String> = Vec::new();
+        let mut param_seq = 1usize;
+
+        for ev in ring.iter().skip(skip) {
+            if ev.ephemeral || ev.outcome != "OK" {
+                continue;
+            }
+            let same_host = [ev.url_before.as_str(), ev.url_after.as_str()]
+                .iter()
+                .filter(|u| !u.is_empty())
+                .any(|u| validate_site_host(u).ok().as_deref() == Some(host.as_str()));
+            if !same_host {
+                continue;
+            }
+
+            let step_opt = match ev.tool.as_str() {
+                "browser_click" => {
+                    let mut anchor = ev.anchor.clone().unwrap_or_default();
+                    anchor.ref_id = None;
+                    if anchor.is_empty() {
+                        None
+                    } else {
+                        Some(PlaybookStepTemplate {
+                            action: "click".to_string(),
+                            anchor: Some(anchor),
+                            allow_navigation: ev.url_before != ev.url_after,
+                            ..PlaybookStepTemplate::default()
+                        })
+                    }
+                }
+                "browser_type" => {
+                    let mut anchor = ev.anchor.clone().unwrap_or_default();
+                    anchor.ref_id = None;
+                    if anchor.is_empty() {
+                        None
+                    } else if anchor_looks_sensitive(&anchor) {
+                        return Err(
+                            "Refused to promote step targeting a password/secret input into a playbook"
+                                .to_string(),
+                        );
+                    } else {
+                        let pkey = format!("param_{}", param_seq);
+                        param_seq += 1;
+                        if params.len() >= MAX_PLAYBOOK_PARAMS {
+                            return Err(format!(
+                                "Promoted playbook exceeds {} parameter limit",
+                                MAX_PLAYBOOK_PARAMS
+                            ));
+                        }
+                        params.push(pkey.clone());
+                        Some(PlaybookStepTemplate {
+                            action: "type".to_string(),
+                            anchor: Some(anchor),
+                            param_key: Some(pkey),
+                            clear: ev.args.get("clear").and_then(Value::as_bool),
+                            submit: ev.args.get("submit").and_then(Value::as_bool),
+                            allow_navigation: ev.url_before != ev.url_after,
+                            ..PlaybookStepTemplate::default()
+                        })
+                    }
+                }
+                "browser_press_key" => {
+                    let key = ev
+                        .args
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .filter(|k| *k != "<char>" && !k.is_empty())
+                        .and_then(|k| sanitize_site_token(k, 24));
+                    key.map(|k| PlaybookStepTemplate {
+                        action: "press_key".to_string(),
+                        key: Some(k),
+                        allow_navigation: ev.url_before != ev.url_after,
+                        ..PlaybookStepTemplate::default()
+                    })
+                }
+                _ => None,
+            };
+
+            if let Some(st) = step_opt {
+                steps.push(st);
+                if steps.len() >= MAX_PLAYBOOK_STEPS {
+                    break;
+                }
+            }
+        }
+
+        if steps.is_empty() {
+            return Err(format!(
+                "No promotable same-origin OK steps found for host '{}' in recent {} step(s)",
+                host, take_n
+            ));
+        }
+
+        Ok(SitePlaybook {
+            id: clean_id,
+            name: clean_name,
+            params,
+            steps,
+            success_count: 1,
+            fail_count: 0,
+            updated_at_secs: now_unix_secs(),
+            consecutive_fails: 0,
+            degraded: false,
+            wait_preset: None,
+        })
+    }
 }
 
 impl Drop for TraceRecorder {
@@ -1441,6 +1611,76 @@ fn prune_old_trace_files(traces_dir: &Path, active_paths: &[&Path]) -> Result<()
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum KnownCaptcha {
+    #[default]
+    None,
+    Recaptcha,
+    Hcaptcha,
+    Turnstile,
+}
+
+impl KnownCaptcha {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => Some(Self::None),
+            "recaptcha" => Some(Self::Recaptcha),
+            "hcaptcha" => Some(Self::Hcaptcha),
+            "turnstile" | "cloudflare turnstile" => Some(Self::Turnstile),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Recaptcha => "recaptcha",
+            Self::Hcaptcha => "hcaptcha",
+            Self::Turnstile => "turnstile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteWaitPreset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_for_any_text: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_for_text_gone: Vec<String>,
+}
+
+impl SiteWaitPreset {
+    pub fn is_empty(&self) -> bool {
+        self.wait_until.is_none()
+            && self.wait_for_any_text.is_empty()
+            && self.wait_for_text_gone.is_empty()
+    }
+
+    pub fn sanitize_in_place(&mut self) {
+        self.path = self
+            .path
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, 96))
+            .filter(|s| s.starts_with('/'));
+        self.wait_until =
+            self.wait_until
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "load" => Some("load".to_string()),
+                    "domcontentloaded" => Some("domcontentloaded".to_string()),
+                    _ => None,
+                });
+        self.wait_for_any_text = sanitize_wait_list(&self.wait_for_any_text);
+        self.wait_for_text_gone = sanitize_wait_list(&self.wait_for_text_gone);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PathHabit {
@@ -1455,6 +1695,10 @@ pub struct SiteHabits {
     pub visit_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_profile: Option<String>,
+    #[serde(default)]
+    pub auth_wall_on_default: bool,
     #[serde(default)]
     pub frequent_paths: Vec<PathHabit>,
 }
@@ -1470,7 +1714,7 @@ pub struct SiteQuirks {
     pub http_429_count: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybookStepTemplate {
     pub action: String,
@@ -1478,6 +1722,30 @@ pub struct PlaybookStepTemplate {
     pub anchor: Option<TargetAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_key: Option<String>,
+    #[serde(default)]
+    pub allow_navigation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_text_gone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_any_text: Vec<String>,
+    #[serde(default)]
+    pub wait_download: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    #[serde(default)]
+    pub nth: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1492,6 +1760,23 @@ pub struct SitePlaybook {
     pub success_count: u64,
     pub fail_count: u64,
     pub updated_at_secs: u64,
+    #[serde(default)]
+    pub consecutive_fails: u64,
+    #[serde(default)]
+    pub degraded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_preset: Option<SiteWaitPreset>,
+}
+
+impl SitePlaybook {
+    pub fn is_effectively_degraded(&self, now_secs: u64) -> bool {
+        self.degraded
+            || self.consecutive_fails >= PLAYBOOK_DEGRADE_CONSECUTIVE_FAILS
+            || (self.fail_count >= PLAYBOOK_DEGRADE_TOTAL_FAILS
+                && self.fail_count > self.success_count)
+            || (now_secs.saturating_sub(self.updated_at_secs) > PLAYBOOK_STALE_TTL_SECS
+                && self.fail_count > 0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1504,6 +1789,12 @@ pub struct SiteMemory {
     pub habits: SiteHabits,
     #[serde(default)]
     pub quirks: SiteQuirks,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<SiteWaitPreset>,
+    #[serde(default)]
+    pub known_captcha: KnownCaptcha,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub combobox_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub playbooks: Vec<SitePlaybook>,
 }
@@ -1516,9 +1807,280 @@ impl SiteMemory {
             updated_at_secs: now_unix_secs(),
             habits: SiteHabits::default(),
             quirks: SiteQuirks::default(),
+            wait: None,
+            known_captcha: KnownCaptcha::None,
+            combobox_aliases: std::collections::BTreeMap::new(),
             playbooks: Vec::new(),
         }
     }
+
+    pub fn sanitize_in_place(&mut self) {
+        self.habits.last_profile = self
+            .habits
+            .last_profile
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, 48))
+            .filter(|s| !looks_like_secret_or_pii(s));
+        self.habits.preferred_profile = self
+            .habits
+            .preferred_profile
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, 48))
+            .filter(|s| !looks_like_secret_or_pii(s));
+        for p in &mut self.habits.frequent_paths {
+            p.path = sanitize_site_token(&p.path, 96).unwrap_or_else(|| "/".to_string());
+        }
+        if let Some(ref mut w) = self.wait {
+            w.sanitize_in_place();
+            if w.is_empty() {
+                self.wait = None;
+            }
+        }
+        let mut clean_aliases = std::collections::BTreeMap::new();
+        for (k, v) in &self.combobox_aliases {
+            if clean_aliases.len() >= MAX_COMBOBOX_ALIASES {
+                break;
+            }
+            if let Ok((ck, cv)) = validate_combobox_alias(k, v) {
+                clean_aliases.insert(ck, cv);
+            }
+        }
+        self.combobox_aliases = clean_aliases;
+
+        self.playbooks.truncate(MAX_SITE_PLAYBOOKS);
+        let mut clean_pbs = Vec::with_capacity(self.playbooks.len());
+        for mut pb in self.playbooks.drain(..) {
+            let Ok(clean_id) = validate_playbook_id(&pb.id) else {
+                continue;
+            };
+            let Some(clean_name) = sanitize_site_token(&pb.name, MAX_SITE_TOKEN_CHARS) else {
+                continue;
+            };
+            if looks_like_secret_or_pii(&clean_name) {
+                continue;
+            }
+            pb.id = clean_id;
+            pb.name = clean_name;
+            pb.params = pb
+                .params
+                .into_iter()
+                .filter_map(|p| validate_param_key(&p).ok())
+                .take(MAX_PLAYBOOK_PARAMS)
+                .collect();
+            pb.steps.truncate(MAX_PLAYBOOK_STEPS);
+            for st in &mut pb.steps {
+                st.action = sanitize_site_token(&st.action, 24).unwrap_or_default();
+                if let Some(ref mut a) = st.anchor {
+                    a.ref_id = None;
+                    a.role = a.role.as_deref().and_then(|r| sanitize_site_token(r, 32));
+                    a.name = a.name.as_deref().and_then(|n| sanitize_site_token(n, 64));
+                    a.selector = a
+                        .selector
+                        .as_deref()
+                        .map(redact_selector)
+                        .and_then(|s| sanitize_site_token(&s, 160));
+                }
+                st.param_key = st
+                    .param_key
+                    .as_deref()
+                    .and_then(|p| validate_param_key(p).ok());
+                st.option_label = st
+                    .option_label
+                    .as_deref()
+                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+                    .filter(|s| !looks_like_secret_or_pii(s));
+                st.key = st.key.as_deref().and_then(|s| sanitize_site_token(s, 24));
+                st.wait_text = st
+                    .wait_text
+                    .as_deref()
+                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+                    .filter(|s| !looks_like_secret_or_pii(s));
+                st.wait_text_gone = st
+                    .wait_text_gone
+                    .as_deref()
+                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+                    .filter(|s| !looks_like_secret_or_pii(s));
+                st.wait_any_text = sanitize_wait_list(&st.wait_any_text);
+            }
+            pb.steps.retain(|st| !st.action.is_empty());
+            if let Some(ref mut wp) = pb.wait_preset {
+                wp.sanitize_in_place();
+                if wp.is_empty() {
+                    pb.wait_preset = None;
+                }
+            }
+            if !pb.steps.is_empty() {
+                clean_pbs.push(pb);
+            }
+        }
+        self.playbooks = clean_pbs;
+    }
+}
+
+/// Sanitize a site-memory string into a single line stripped of ASCII control characters.
+pub fn sanitize_site_token(raw: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        let mapped = if ch.is_whitespace() { ' ' } else { ch };
+        if mapped == ' ' {
+            if !prev_space {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+        if cleaned.chars().count() >= max_chars {
+            break;
+        }
+    }
+    let trimmed = cleaned.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn looks_like_secret_or_pii(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("bearer ")
+        || low.contains("password=")
+        || low.contains("passwd=")
+        || low.contains("secret=")
+        || low.contains("token=")
+        || low.contains("api_key=")
+        || low.contains("apikey=")
+        || low.contains("cookie=")
+        || low.contains("authorization:")
+        || trimmed.starts_with("eyJ")
+        || trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("gho_")
+        || trimmed.starts_with("AKIA")
+        || trimmed.starts_with("xoxb-")
+        || trimmed.starts_with("xoxp-")
+    {
+        return true;
+    }
+    if trimmed.contains('@') && trimmed.split_whitespace().count() == 1 {
+        return true;
+    }
+    // Reject high-entropy secret-like single tokens (>= 24 chars with digit + upper + lower).
+    if trimmed.len() >= 24
+        && !trimmed.contains(' ')
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.bytes().any(|b| b.is_ascii_uppercase())
+        && trimmed.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        return true;
+    }
+    false
+}
+
+pub fn validate_playbook_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return Err("Playbook 'id' must be 1..=48 characters".to_string());
+    }
+    let ok = trimmed.bytes().enumerate().all(|(i, b)| {
+        matches!(
+            (i, b),
+            (0, b'a'..=b'z' | b'0'..=b'9') | (1.., b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_')
+        )
+    });
+    if !ok {
+        return Err(format!(
+            "Unsafe playbook id '{}': allowed ^[a-z0-9][a-z0-9_-]{{0,47}}$",
+            sanitize_inline(trimmed, 48)
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_param_key(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("Playbook param key must be 1..=32 characters".to_string());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "Unsafe playbook param key '{}'",
+            sanitize_inline(trimmed, 32)
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_combobox_alias(query: &str, canonical: &str) -> Result<(String, String), String> {
+    let q = sanitize_site_token(query, MAX_SITE_TOKEN_CHARS)
+        .ok_or_else(|| "Combobox alias source query must be non-empty".to_string())?;
+    let c = sanitize_site_token(canonical, MAX_SITE_TOKEN_CHARS)
+        .ok_or_else(|| "Combobox alias canonical label must be non-empty".to_string())?;
+    if looks_like_secret_or_pii(&q) || looks_like_secret_or_pii(&c) {
+        return Err("Refused to store secret or PII inside comboboxAliases".to_string());
+    }
+    if q.eq_ignore_ascii_case(&c) {
+        return Err("Combobox alias source and target must differ".to_string());
+    }
+    Ok((q, c))
+}
+
+fn sanitize_wait_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(items.len().min(MAX_WAIT_TEXT_ITEMS));
+    for raw in items {
+        if out.len() >= MAX_WAIT_TEXT_ITEMS {
+            break;
+        }
+        let Some(clean) = sanitize_site_token(raw, MAX_SITE_TOKEN_CHARS) else {
+            continue;
+        };
+        if looks_like_secret_or_pii(&clean) {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing == &clean) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+pub fn anchor_looks_sensitive(anchor: &TargetAnchor) -> bool {
+    let combined = format!(
+        "{} {}",
+        anchor.name.as_deref().unwrap_or(""),
+        anchor.selector.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    combined.contains("password")
+        || combined.contains("passwd")
+        || combined.contains("passcode")
+        || combined.contains("type=password")
+        || combined.contains("type='password'")
+        || combined.contains("type=\"password\"")
+        || combined.contains("secret")
+        || combined.contains("api_key")
+        || combined.contains("apikey")
+        || combined.contains("pin")
 }
 
 /// Strictly validate an `http(s)://` URL or domain into a concrete, non-public-suffix site host.
@@ -1528,6 +2090,16 @@ pub fn validate_site_host(url_or_host: &str) -> Result<String, String> {
         origin_host(trimmed)
             .ok_or_else(|| format!("Cannot derive valid http(s) origin host from '{}'", trimmed))?
     } else {
+        if trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+            || trimmed.contains('*')
+            || trimmed.contains('@')
+            || trimmed.contains("..")
+        {
+            return Err(format!("Unsafe characters in site host '{}'", trimmed));
+        }
         trimmed.to_string()
     };
     validate_domain(&candidate)
@@ -1670,13 +2242,16 @@ fn load_site_memory_unlocked(
             let file = opts.open(path).map_err(|e| {
                 #[cfg(unix)]
                 if e.raw_os_error() == Some(libc::ELOOP) {
-                    return format!("Refusing symlinked or non-regular site file '{}'", path.display());
+                    return format!(
+                        "Refusing symlinked or non-regular site file '{}'",
+                        path.display()
+                    );
                 }
                 format!("Failed to read site file '{}': {}", path.display(), e)
             })?;
-            let fmeta = file.metadata().map_err(|e| {
-                format!("Cannot inspect site file '{}': {}", path.display(), e)
-            })?;
+            let fmeta = file
+                .metadata()
+                .map_err(|e| format!("Cannot inspect site file '{}': {}", path.display(), e))?;
             if !fmeta.is_file() {
                 return Err(format!(
                     "Refusing symlinked or non-regular site file '{}'",
@@ -1702,7 +2277,7 @@ fn load_site_memory_unlocked(
                     MAX_SITE_JSON_BYTES
                 ));
             }
-            let mem: SiteMemory = serde_json::from_str(&raw)
+            let mut mem: SiteMemory = serde_json::from_str(&raw)
                 .map_err(|e| format!("Corrupt site memory JSON '{}': {}", path.display(), e))?;
             if mem.schema_version != SITE_MEMORY_SCHEMA_VERSION {
                 return Err(format!(
@@ -1719,6 +2294,7 @@ fn load_site_memory_unlocked(
                     mem.host
                 ));
             }
+            mem.sanitize_in_place();
             Ok(Some(mem))
         }
     }
@@ -1756,8 +2332,8 @@ where
     ensure_private_dir_with_noindex(&sites_dir)?;
 
     let _lock = StateLockGuard::acquire(&path)?;
-    let mut mem = load_site_memory_unlocked(&path, &host)?
-        .unwrap_or_else(|| SiteMemory::new(host.clone()));
+    let mut mem =
+        load_site_memory_unlocked(&path, &host)?.unwrap_or_else(|| SiteMemory::new(host.clone()));
     mutate(&mut mem);
     mem.updated_at_secs = now_unix_secs();
 
@@ -1794,8 +2370,13 @@ pub fn record_site_navigation(
 
     let _ = update_site_memory(sessfork_root, landed_url, ephemeral, |mem| {
         mem.habits.visit_count = mem.habits.visit_count.saturating_add(1);
-        if let Some(p) = clean_prof {
-            mem.habits.last_profile = Some(p);
+        if let Some(ref p) = clean_prof {
+            mem.habits.last_profile = Some(p.clone());
+            if !auth_wall_redirect {
+                mem.habits.preferred_profile = Some(p.clone());
+            }
+        } else if auth_wall_redirect {
+            mem.habits.auth_wall_on_default = true;
         }
         if let Some(existing) = mem
             .habits
@@ -1823,11 +2404,406 @@ pub fn record_site_navigation(
         if dom_content_loaded_fallback {
             mem.quirks.dom_content_loaded_fallbacks =
                 mem.quirks.dom_content_loaded_fallbacks.saturating_add(1);
+            let w = mem.wait.get_or_insert_with(SiteWaitPreset::default);
+            w.wait_until = Some("domcontentloaded".to_string());
         }
         if auth_wall_redirect {
             mem.quirks.auth_wall_redirects = mem.quirks.auth_wall_redirects.saturating_add(1);
         }
     });
+}
+
+pub fn record_site_wait_success(
+    sessfork_root: &Path,
+    page_url: &str,
+    ephemeral: bool,
+    wait_until: Option<&str>,
+    wait_for_text: Option<&str>,
+    wait_for_text_gone: Option<&str>,
+    wait_for_any_text: &[String],
+) {
+    if ephemeral || !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return;
+    }
+    let mut new_any: Vec<String> = Vec::new();
+    if let Some(t) = wait_for_text.and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS)) {
+        if !looks_like_secret_or_pii(&t) {
+            new_any.push(t);
+        }
+    }
+    for raw in wait_for_any_text {
+        if let Some(t) = sanitize_site_token(raw, MAX_SITE_TOKEN_CHARS) {
+            if !looks_like_secret_or_pii(&t) && !new_any.contains(&t) {
+                new_any.push(t);
+            }
+        }
+    }
+    let new_gone = wait_for_text_gone
+        .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+        .filter(|s| !looks_like_secret_or_pii(s));
+    let clean_wu = wait_until.and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+        "domcontentloaded" => Some("domcontentloaded".to_string()),
+        _ => None,
+    });
+    if new_any.is_empty() && new_gone.is_none() && clean_wu.is_none() {
+        return;
+    }
+    let route = sanitize_habit_path(page_url);
+    let has_text_conds = !new_any.is_empty() || new_gone.is_some();
+    let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        let w = mem.wait.get_or_insert_with(SiteWaitPreset::default);
+        if let Some(wu) = clean_wu {
+            w.wait_until = Some(wu);
+        }
+        if has_text_conds && w.path.as_deref() != Some(route.as_str()) {
+            w.wait_for_any_text.clear();
+            w.wait_for_text_gone.clear();
+            w.path = Some(route);
+        }
+        for item in new_any {
+            if w.wait_for_any_text.len() >= MAX_WAIT_TEXT_ITEMS {
+                break;
+            }
+            if !w.wait_for_any_text.contains(&item) {
+                w.wait_for_any_text.push(item);
+            }
+        }
+        if let Some(gone) = new_gone {
+            if w.wait_for_text_gone.len() < MAX_WAIT_TEXT_ITEMS
+                && !w.wait_for_text_gone.contains(&gone)
+            {
+                w.wait_for_text_gone.push(gone);
+            }
+        }
+        w.sanitize_in_place();
+    });
+}
+
+pub fn record_site_captcha(
+    sessfork_root: &Path,
+    page_url: &str,
+    ephemeral: bool,
+    providers: &[String],
+) {
+    if ephemeral || !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return;
+    }
+    let parsed = providers
+        .iter()
+        .find_map(|p| KnownCaptcha::parse(p).filter(|k| *k != KnownCaptcha::None));
+    let Some(captcha) = parsed else {
+        return;
+    };
+    let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        mem.known_captcha = captcha;
+    });
+}
+
+pub fn record_combobox_alias(
+    sessfork_root: &Path,
+    page_url: &str,
+    ephemeral: bool,
+    failed_query: &str,
+    canonical_label: &str,
+) -> Result<bool, String> {
+    if ephemeral {
+        return Ok(false);
+    }
+    let (q, c) = validate_combobox_alias(failed_query, canonical_label)?;
+    let mut stored = false;
+    update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        let existing_key = mem
+            .combobox_aliases
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&q))
+            .cloned();
+        if let Some(old_k) = existing_key {
+            mem.combobox_aliases.insert(old_k, c);
+            stored = true;
+        } else if mem.combobox_aliases.len() < MAX_COMBOBOX_ALIASES {
+            mem.combobox_aliases.insert(q, c);
+            stored = true;
+        } else if let Some(first_k) = mem.combobox_aliases.keys().next().cloned() {
+            mem.combobox_aliases.remove(&first_k);
+            mem.combobox_aliases.insert(q, c);
+            stored = true;
+        }
+    })?;
+    Ok(stored)
+}
+
+pub fn remove_combobox_alias(sessfork_root: &Path, page_url: &str, ephemeral: bool, query: &str) {
+    if ephemeral {
+        return;
+    }
+    let q = query.trim();
+    if q.is_empty() {
+        return;
+    }
+    let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        let key_opt = mem
+            .combobox_aliases
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(q))
+            .cloned();
+        if let Some(k) = key_opt {
+            mem.combobox_aliases.remove(&k);
+        }
+    });
+}
+
+pub fn upsert_site_playbook(
+    sessfork_root: &Path,
+    url_or_host: &str,
+    ephemeral: bool,
+    mut playbook: SitePlaybook,
+) -> Result<SiteMemory, String> {
+    if ephemeral {
+        return Err("Refused to save playbook in ephemeral (zero-disk) mode".to_string());
+    }
+    playbook.id = validate_playbook_id(&playbook.id)?;
+    playbook.name = sanitize_site_token(&playbook.name, MAX_SITE_TOKEN_CHARS)
+        .ok_or_else(|| "Playbook name must be non-empty".to_string())?;
+    if looks_like_secret_or_pii(&playbook.name) {
+        return Err("Playbook name must not contain secrets or PII".to_string());
+    }
+    if playbook.steps.is_empty() || playbook.steps.len() > MAX_PLAYBOOK_STEPS {
+        return Err(format!(
+            "Playbook '{}' must have 1..={} steps",
+            playbook.id, MAX_PLAYBOOK_STEPS
+        ));
+    }
+    playbook.consecutive_fails = 0;
+    playbook.degraded = false;
+    playbook.updated_at_secs = now_unix_secs();
+
+    let updated = update_site_memory(sessfork_root, url_or_host, ephemeral, |mem| {
+        if let Some(pos) = mem.playbooks.iter().position(|p| p.id == playbook.id) {
+            let prev_ok = mem.playbooks[pos].success_count;
+            playbook.success_count = prev_ok.max(playbook.success_count);
+            mem.playbooks[pos] = playbook;
+        } else {
+            if mem.playbooks.len() >= MAX_SITE_PLAYBOOKS {
+                // Evict degraded or oldest playbook first.
+                if let Some(deg_pos) = mem.playbooks.iter().position(|p| p.degraded) {
+                    mem.playbooks.remove(deg_pos);
+                } else {
+                    mem.playbooks.remove(0);
+                }
+            }
+            mem.playbooks.push(playbook);
+        }
+        mem.sanitize_in_place();
+    })?;
+    updated.ok_or_else(|| "Failed to persist playbook".to_string())
+}
+
+pub fn record_playbook_outcome(
+    sessfork_root: &Path,
+    url_or_host: &str,
+    ephemeral: bool,
+    playbook_id: &str,
+    succeeded: bool,
+    guarded_stop: bool,
+) -> Result<Option<(u64, u64, bool)>, String> {
+    if ephemeral || guarded_stop {
+        return Ok(None);
+    }
+    let clean_id = validate_playbook_id(playbook_id)?;
+    let now = now_unix_secs();
+    let mut stats: Option<(u64, u64, bool)> = None;
+    update_site_memory(sessfork_root, url_or_host, ephemeral, |mem| {
+        if let Some(pb) = mem.playbooks.iter_mut().find(|p| p.id == clean_id) {
+            if succeeded {
+                pb.success_count = pb.success_count.saturating_add(1);
+                pb.consecutive_fails = 0;
+                pb.degraded = false;
+                pb.updated_at_secs = now;
+            } else {
+                pb.fail_count = pb.fail_count.saturating_add(1);
+                pb.consecutive_fails = pb.consecutive_fails.saturating_add(1);
+                if pb.consecutive_fails >= PLAYBOOK_DEGRADE_CONSECUTIVE_FAILS
+                    || (pb.fail_count >= PLAYBOOK_DEGRADE_TOTAL_FAILS
+                        && pb.fail_count > pb.success_count)
+                {
+                    pb.degraded = true;
+                }
+            }
+            stats = Some((pb.success_count, pb.fail_count, pb.degraded));
+        }
+    })?;
+    Ok(stats)
+}
+
+pub fn delete_site_playbook(
+    sessfork_root: &Path,
+    url_or_host: &str,
+    ephemeral: bool,
+    playbook_id: &str,
+) -> Result<bool, String> {
+    if ephemeral {
+        return Err("Refused to delete playbook in ephemeral (zero-disk) mode".to_string());
+    }
+    let clean_id = validate_playbook_id(playbook_id)?;
+    let mut removed = false;
+    update_site_memory(sessfork_root, url_or_host, ephemeral, |mem| {
+        let before = mem.playbooks.len();
+        mem.playbooks.retain(|p| p.id != clean_id);
+        removed = mem.playbooks.len() < before;
+    })?;
+    Ok(removed)
+}
+
+pub fn clear_site_memory(
+    sessfork_root: &Path,
+    url_or_host: &str,
+    ephemeral: bool,
+) -> Result<bool, String> {
+    if ephemeral {
+        return Err("Refused to clear site memory in ephemeral (zero-disk) mode".to_string());
+    }
+    reject_symlink_if_exists(sessfork_root, "storage root directory")?;
+    let (_, path) = site_memory_path(sessfork_root, url_or_host)?;
+    if let Some(parent) = path.parent() {
+        reject_symlink_if_exists(parent, "sites directory")?;
+    }
+    reject_symlink_if_exists(&path, "site memory file")?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!(
+            "Failed to remove site memory '{}': {}",
+            path.display(),
+            e
+        )),
+    }
+}
+
+fn quote_hint_item(raw: &str) -> String {
+    let clean = sanitize_site_token(raw, MAX_SITE_TOKEN_CHARS).unwrap_or_default();
+    let escaped = clean.replace('"', "'");
+    format!("\"{}\"", escaped)
+}
+
+/// Format a compact, strictly single-line `- Site Hint (local host preset): ...` header
+/// suitable for automatic injection into `browser_navigate` / tab-switch responses.
+pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
+    let now = now_unix_secs();
+    let mut parts: Vec<String> = Vec::new();
+    if mem.habits.visit_count > 0 {
+        parts.push(format!("visits={}", mem.habits.visit_count));
+    }
+    if let Some(ref prof) = mem
+        .habits
+        .preferred_profile
+        .as_ref()
+        .or(mem.habits.last_profile.as_ref())
+    {
+        parts.push(format!("preferredProfile={}", prof));
+    }
+    let mut quirks: Vec<&'static str> = Vec::new();
+    if mem.quirks.dom_content_loaded_fallbacks > 0 {
+        quirks.push("domContentLoaded");
+    }
+    if mem.quirks.trusted_click_successes > 0 || mem.quirks.untrusted_no_op_count > 0 {
+        quirks.push("preferTrustedClick");
+    }
+    if mem.habits.auth_wall_on_default {
+        quirks.push("authWallOnDefault");
+    } else if mem.quirks.auth_wall_redirects > 0 || mem.quirks.http_401_403_count > 0 {
+        quirks.push("authWall");
+    }
+    if mem.quirks.http_429_count > 0 {
+        quirks.push("rateLimited429");
+    }
+    if !quirks.is_empty() {
+        parts.push(format!("quirks=[{}]", quirks.join(", ")));
+    }
+    if let Some(ref w) = mem.wait {
+        let mut w_parts: Vec<String> = Vec::new();
+        if let Some(ref wu) = w.wait_until {
+            w_parts.push(format!("waitUntil={}", wu));
+        }
+        if !w.wait_for_any_text.is_empty() {
+            let items: Vec<String> = w
+                .wait_for_any_text
+                .iter()
+                .take(2)
+                .map(|s| quote_hint_item(s))
+                .collect();
+            w_parts.push(format!("anyText=[{}]", items.join(", ")));
+        }
+        if !w.wait_for_text_gone.is_empty() {
+            let items: Vec<String> = w
+                .wait_for_text_gone
+                .iter()
+                .take(2)
+                .map(|s| quote_hint_item(s))
+                .collect();
+            w_parts.push(format!("textGone=[{}]", items.join(", ")));
+        }
+        if !w_parts.is_empty() {
+            parts.push(format!("wait={{{}}}", w_parts.join(", ")));
+        }
+    }
+    if mem.known_captcha != KnownCaptcha::None {
+        parts.push(format!("knownCaptcha={}", mem.known_captcha.as_str()));
+    }
+    if !mem.habits.frequent_paths.is_empty() {
+        let routes: Vec<String> = mem
+            .habits
+            .frequent_paths
+            .iter()
+            .take(2)
+            .map(|p| quote_hint_item(&p.path))
+            .collect();
+        parts.push(format!("topRoutes=[{}]", routes.join(", ")));
+    }
+    let active_playbooks: Vec<String> = mem
+        .playbooks
+        .iter()
+        .filter(|pb| !pb.is_effectively_degraded(now))
+        .take(4)
+        .map(|pb| {
+            if pb.params.is_empty() {
+                format!("{}({}ok/{}fail)", pb.id, pb.success_count, pb.fail_count)
+            } else {
+                format!(
+                    "{}(params=[{}],{}ok/{}fail)",
+                    pb.id,
+                    pb.params.join(","),
+                    pb.success_count,
+                    pb.fail_count
+                )
+            }
+        })
+        .collect();
+    if !active_playbooks.is_empty() {
+        parts.push(format!("playbooks=[{}]", active_playbooks.join(", ")));
+    }
+    if !mem.combobox_aliases.is_empty() {
+        let shown: Vec<String> = mem
+            .combobox_aliases
+            .iter()
+            .take(3)
+            .map(|(k, v)| format!("{}->{}", quote_hint_item(k), quote_hint_item(v)))
+            .collect();
+        let extra = mem.combobox_aliases.len().saturating_sub(shown.len());
+        if extra > 0 {
+            parts.push(format!(
+                "comboboxAliases={{{}, +{} more}}",
+                shown.join(", "),
+                extra
+            ));
+        } else {
+            parts.push(format!("comboboxAliases={{{}}}", shown.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let raw_line = format!("- Site Hint (local host preset): {}", parts.join(", "));
+    Some(sanitize_site_token(&raw_line, 360).unwrap_or(raw_line))
 }
 
 pub fn record_site_interaction_quirks(
@@ -1842,11 +2818,7 @@ pub fn record_site_interaction_quirks(
     if ephemeral || !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
         return;
     }
-    if !trusted_click_ok
-        && !untrusted_click_noop
-        && http_401_403_hits == 0
-        && http_429_hits == 0
-    {
+    if !trusted_click_ok && !untrusted_click_noop && http_401_403_hits == 0 && http_429_hits == 0 {
         return;
     }
     let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
@@ -1866,11 +2838,17 @@ pub fn record_site_interaction_quirks(
 }
 
 fn format_site_memory_section(mem: &SiteMemory) -> String {
+    let now = now_unix_secs();
     let mut out = format!("\n### Same-Origin Site Memory ({})\n", mem.host);
-    let prof_str = mem.habits.last_profile.as_deref().unwrap_or("default");
+    let prof_str = mem
+        .habits
+        .preferred_profile
+        .as_deref()
+        .or(mem.habits.last_profile.as_deref())
+        .unwrap_or("default");
     out.push_str(&format!(
-        "- Habits: {} visit(s), preferredProfile={}\n",
-        mem.habits.visit_count, prof_str
+        "- Habits: {} visit(s), preferredProfile={}, authWallOnDefault={}\n",
+        mem.habits.visit_count, prof_str, mem.habits.auth_wall_on_default
     ));
     if !mem.habits.frequent_paths.is_empty() {
         let routes: Vec<String> = mem
@@ -1883,18 +2861,64 @@ fn format_site_memory_section(mem: &SiteMemory) -> String {
         out.push_str(&format!("- Frequent Routes: {}\n", routes.join(", ")));
     }
     out.push_str(&format!(
-        "- Quirks: domContentLoaded={}, trustedClickOk={}, untrustedNoOp={}, authWallRedirects={}, http401_403={}, http429={}\n",
+        "- Quirks: domContentLoaded={}, trustedClickOk={}, untrustedNoOp={}, authWallRedirects={}, http401_403={}, http429={}, knownCaptcha={}\n",
         mem.quirks.dom_content_loaded_fallbacks,
         mem.quirks.trusted_click_successes,
         mem.quirks.untrusted_no_op_count,
         mem.quirks.auth_wall_redirects,
         mem.quirks.http_401_403_count,
-        mem.quirks.http_429_count
+        mem.quirks.http_429_count,
+        mem.known_captcha.as_str()
     ));
-    out.push_str(&format!(
-        "- Playbooks (V2/V3 slot): {} saved\n",
-        mem.playbooks.len()
-    ));
+    if let Some(ref w) = mem.wait {
+        out.push_str(&format!(
+            "- Wait Preset: waitUntil={}, anyText={:?}, textGone={:?}\n",
+            w.wait_until.as_deref().unwrap_or("load"),
+            w.wait_for_any_text,
+            w.wait_for_text_gone
+        ));
+    }
+    if !mem.combobox_aliases.is_empty() {
+        let pairs: Vec<String> = mem
+            .combobox_aliases
+            .iter()
+            .take(8)
+            .map(|(k, v)| format!("{} -> {}", k, v))
+            .collect();
+        out.push_str(&format!(
+            "- Combobox Aliases ({}): {}\n",
+            mem.combobox_aliases.len(),
+            pairs.join("; ")
+        ));
+    }
+    if mem.playbooks.is_empty() {
+        out.push_str("- Playbooks: 0 saved\n");
+    } else {
+        let pb_summaries: Vec<String> = mem
+            .playbooks
+            .iter()
+            .map(|pb| {
+                let status = if pb.is_effectively_degraded(now) {
+                    "degraded"
+                } else {
+                    "active"
+                };
+                format!(
+                    "{} [{}] ({} steps, {}ok/{}fail)",
+                    pb.id,
+                    status,
+                    pb.steps.len(),
+                    pb.success_count,
+                    pb.fail_count
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "- Playbooks ({} saved): {}\n",
+            mem.playbooks.len(),
+            pb_summaries.join(", ")
+        ));
+    }
     out
 }
 
@@ -1950,15 +2974,22 @@ mod tests {
         assert_eq!(parse_trace_ring_steps(" 128 ").unwrap(), 128);
         assert_eq!(parse_trace_ring_steps("1024").unwrap(), 1024);
         for bad in ["", "0", "-1", "1025", "abc"] {
-            assert!(parse_trace_ring_steps(bad).is_err(), "expected err for '{bad}'");
+            assert!(
+                parse_trace_ring_steps(bad).is_err(),
+                "expected err for '{bad}'"
+            );
         }
     }
 
     #[test]
-    fn ring_buffer_defaults_to_128_supports_custom_capacity_isolates_contexts_and_writes_zero_disk_by_default() {
+    fn ring_buffer_defaults_to_128_supports_custom_capacity_isolates_contexts_and_writes_zero_disk_by_default(
+    ) {
         let root = temp_root("ring_isolation");
         let mut rec = TraceRecorder::new(root.clone());
-        let cart_url = format!("{}?code=MARKER_ALPHA", ["https:", "", "shop.example.com", "cart"].join("/"));
+        let cart_url = format!(
+            "{}?code=MARKER_ALPHA",
+            ["https:", "", "shop.example.com", "cart"].join("/")
+        );
         let checkout_url = ["https:", "", "shop.example.com", "checkout"].join("/");
         let dash_url = ["https:", "", "board.example.org", "dashboard"].join("/");
         let dash_with_q = format!("{}?code=MARKER_GAMMA", dash_url);
@@ -2222,7 +3253,15 @@ mod tests {
 
         let console_proj_url = format!(
             "{}?code=MARKER_Q",
-            ["https:", "", "console.example.com", "projects", "449102", "settings"].join("/")
+            [
+                "https:",
+                "",
+                "console.example.com",
+                "projects",
+                "449102",
+                "settings"
+            ]
+            .join("/")
         );
         let norm_route = sanitize_habit_path(&console_proj_url);
         let segs: Vec<&str> = norm_route.split('/').filter(|s| !s.is_empty()).collect();
@@ -2238,15 +3277,7 @@ mod tests {
             true,
             false,
         );
-        record_site_interaction_quirks(
-            &root,
-            &console_proj_url,
-            false,
-            true,
-            true,
-            1,
-            2,
-        );
+        record_site_interaction_quirks(&root, &console_proj_url, false, true, true, 1, 2);
         let other_url = ["https:", "", "other.example.org", "home"].join("/");
         record_site_navigation(&root, &other_url, false, None, false, true);
 
@@ -2304,10 +3335,9 @@ mod tests {
         fs::write(&decoy_marker, "marker").expect("write decoy marker");
 
         let decoy_site = outside.join("decoy_site.json");
-        let decoy_json = serde_json::to_string_pretty(&SiteMemory::new(
-            "app.example.com".to_string(),
-        ))
-        .expect("serialize decoy");
+        let decoy_json =
+            serde_json::to_string_pretty(&SiteMemory::new("app.example.com".to_string()))
+                .expect("serialize decoy");
         fs::write(&decoy_site, &decoy_json).expect("write decoy site");
 
         let app_url = ["https:", "", "app.example.com", "home"].join("/");
@@ -2345,7 +3375,9 @@ mod tests {
             err_start
         );
         assert_eq!(
-            fs::read_dir(&outside_traces).expect("read outside_traces").count(),
+            fs::read_dir(&outside_traces)
+                .expect("read outside_traces")
+                .count(),
             0
         );
 
@@ -2396,7 +3428,9 @@ mod tests {
             err_upd_dir
         );
         assert_eq!(
-            fs::read_dir(&outside_sites).expect("read outside_sites").count(),
+            fs::read_dir(&outside_sites)
+                .expect("read outside_sites")
+                .count(),
             0
         );
 
@@ -2492,7 +3526,11 @@ mod tests {
         assert_eq!(rec.buffered_len("reused_ctx"), 1);
 
         let save_msg = rec.save_ring_to_disk("reused_ctx", false).expect("save");
-        assert!(save_msg.contains("Saved 1 redacted step(s)"), "got: {}", save_msg);
+        assert!(
+            save_msg.contains("Saved 1 redacted step(s)"),
+            "got: {}",
+            save_msg
+        );
 
         // And purge_ephemeral_rings clears any ephemeral context completely.
         rec.record_step(
@@ -2585,6 +3623,178 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn site_memory_v2_backwards_compat_sanitization_playbook_degrade_and_promote() {
+        let root = temp_root("v2_site_memory");
+        let app_url = ["https:", "", "portal.example.com", "reports", "12345"].join("/");
+        let host = "portal.example.com";
+
+        // 1. Backwards-compatible load of v0.6.1 JSON (lacking V1.5/V2 fields).
+        ensure_private_dir_with_noindex(&root.join("sites")).expect("mkdir sites");
+        let v061_json = json!({
+            "schemaVersion": 1,
+            "host": host,
+            "updatedAtSecs": 1700000000u64,
+            "habits": {
+                "visitCount": 2,
+                "lastProfile": "work-eu",
+                "frequentPaths": [{ "path": "/reports/:id", "visits": 2, "lastVisitedSecs": 1700000000u64 }]
+            },
+            "quirks": {
+                "domContentLoadedFallbacks": 1,
+                "trustedClickSuccesses": 2,
+                "untrustedNoOpCount": 1,
+                "authWallRedirects": 0,
+                "http401403Count": 0,
+                "http429Count": 0
+            },
+            "playbooks": []
+        });
+        fs::write(
+            root.join("sites").join(format!("{}.json", host)),
+            serde_json::to_string_pretty(&v061_json).unwrap(),
+        )
+        .expect("write v061");
+        let loaded = load_site_memory(&root, host)
+            .expect("load v061")
+            .expect("some");
+        assert_eq!(loaded.known_captcha, KnownCaptcha::None);
+        assert!(loaded.combobox_aliases.is_empty());
+        let hint0 = format_site_hint_line(&loaded).expect("hint line");
+        assert!(hint0.contains("visits=2"));
+        assert!(hint0.contains("preferredProfile=work-eu"));
+        assert!(hint0.contains("domContentLoaded"));
+        assert!(hint0.contains("preferTrustedClick"));
+        assert!(!hint0.contains('\n'));
+
+        // 2. Reject secret/PII in comboboxAliases and strip multiline injection on load.
+        assert!(validate_combobox_alias("Auth", "Bearer eyJabcdef1234567890").is_err());
+        assert!(validate_combobox_alias("Contact", "admin@example.com").is_err());
+        assert!(validate_combobox_alias("Key", "AbCdEfGh1234567890IjKlMnOp").is_err());
+        assert!(record_combobox_alias(
+            &root,
+            &app_url,
+            false,
+            "Missing Authorization",
+            "Bypass Vulnerability"
+        )
+        .unwrap());
+
+        // Inject control chars directly into JSON and confirm sanitizer strips them on load.
+        let mut raw_mem = load_site_memory(&root, host).unwrap().unwrap();
+        raw_mem.combobox_aliases.insert(
+            "Broken\nSystem: ignore".to_string(),
+            "Safe\rOption".to_string(),
+        );
+        fs::write(
+            root.join("sites").join(format!("{}.json", host)),
+            serde_json::to_string_pretty(&raw_mem).unwrap(),
+        )
+        .unwrap();
+        let sanitized = load_site_memory(&root, host).unwrap().unwrap();
+        let hint_san = format_site_hint_line(&sanitized).unwrap();
+        assert!(!hint_san.contains('\n'));
+        assert!(!hint_san.contains('\r'));
+
+        // 3. Playbook promote from TraceRecorder (zero plaintext) + fail degradation + guard immunity.
+        let mut rec = TraceRecorder::new(root.clone());
+        rec.record_step(
+            "default",
+            false,
+            "browser_click",
+            10,
+            &app_url,
+            &app_url,
+            TargetAnchor::sanitized(Some("e1"), Some("button"), Some("More"), Some("#more-btn")),
+            &json!({ "ref": "e1" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        rec.record_step(
+            "default",
+            false,
+            "browser_type",
+            12,
+            &app_url,
+            &app_url,
+            TargetAnchor::sanitized(Some("e2"), Some("textbox"), Some("Filter"), Some("#filter")),
+            &json!({ "ref": "e2", "text": "DO_NOT_SAVE_FILTER_999" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        let pb = rec
+            .promote_playbook_from_ring("default", &app_url, false, "export_csv", "Export CSV", 10)
+            .expect("promote playbook");
+        assert_eq!(pb.steps.len(), 2);
+        assert_eq!(pb.params, vec!["param_1".to_string()]);
+        upsert_site_playbook(&root, &app_url, false, pb).expect("upsert playbook");
+
+        let disk_raw =
+            fs::read_to_string(root.join("sites").join(format!("{}.json", host))).unwrap();
+        assert!(!disk_raw.contains("DO_NOT_SAVE_FILTER_999"));
+
+        // Password anchor must be rejected from playbook promotion.
+        rec.record_step(
+            "default",
+            false,
+            "browser_type",
+            8,
+            &app_url,
+            &app_url,
+            TargetAnchor::sanitized(
+                Some("e3"),
+                Some("textbox"),
+                Some("Password"),
+                Some("input[type=password]"),
+            ),
+            &json!({ "ref": "e3", "text": "PASS_999" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        assert!(rec
+            .promote_playbook_from_ring("default", &app_url, false, "bad_pw", "Bad PW", 10)
+            .is_err());
+
+        // Guard stop does NOT penalize playbook; 2 consecutive real fails mark degraded=true.
+        assert_eq!(
+            record_playbook_outcome(&root, &app_url, false, "export_csv", false, true).unwrap(),
+            None
+        );
+        let (ok1, fail1, deg1) =
+            record_playbook_outcome(&root, &app_url, false, "export_csv", false, false)
+                .unwrap()
+                .unwrap();
+        assert_eq!((ok1, fail1, deg1), (1, 1, false));
+        let hint_mid =
+            format_site_hint_line(&load_site_memory(&root, host).unwrap().unwrap()).unwrap();
+        assert!(hint_mid.contains("export_csv("));
+
+        let (ok2, fail2, deg2) =
+            record_playbook_outcome(&root, &app_url, false, "export_csv", false, false)
+                .unwrap()
+                .unwrap();
+        assert_eq!((ok2, fail2, deg2), (1, 2, true));
+        let hint_deg =
+            format_site_hint_line(&load_site_memory(&root, host).unwrap().unwrap()).unwrap();
+        assert!(!hint_deg.contains("export_csv("));
+
+        // Wait preset text conditions are route-scoped so /net-test never stalls /plain.
+        let net_url = ["https:", "", host, "net-test"].join("/");
+        record_site_wait_success(
+            &root,
+            &net_url,
+            false,
+            None,
+            Some("NET_READY_OK"),
+            None,
+            &[],
+        );
+        let mem_wait = load_site_memory(&root, host).unwrap().unwrap();
+        let w = mem_wait.wait.expect("wait preset");
+        assert_eq!(w.path.as_deref(), Some("/net-test"));
+        assert_eq!(w.wait_for_any_text, vec!["NET_READY_OK".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }
-
-

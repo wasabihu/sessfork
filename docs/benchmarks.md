@@ -22,6 +22,9 @@ python3 scripts/bench_extended.py --rounds 3 --soak-cycles 100
 # Full 5-scenario suite (includes live @playwright/mcp + chrome-headless-shell E2E)
 python3 scripts/stress_test.py
 
+# 3-layer Site Memory & Learning-Curve benchmarks (Layer 1 0-LLM + Layer 2 clean-session LLM arena + SVG charts)
+SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scripts/bench_learning.py --render-charts
+
 # Head-to-head 12x heavy-DOM (~1,775 nodes/tab) Chrome vs. Moli benchmark
 python3 scripts/stress_test.py --heavy-compare
 
@@ -236,6 +239,85 @@ Measured on real production multi-step tasks in Google Antigravity (`macOS arm64
 | :--- | :---: | :---: | :--- |
 | **Authenticated Webmaster Backlink Table & Dual CSV Export** | `760 s` (`12.7 min`), `27` hand-written `browser_evaluate` calls, `116,407`–`494,163` peak input tokens | **`57 s`** (`0` `browser_evaluate`, `11` MCP calls, **`61,322`** peak input tokens) | **`13.3×` faster**, `-100%` custom table JS, **`-87.6%` peak context** |
 | **14-Field Cascading Vulnerability Advisory Form + Attachment Handoff** *(same-day, same-portal A/B)* | `2,506 s` (`41.8 min`) active time, `97` turns, `11` user interruptions, `1,174,607` in / `142,341` out tokens | **`615 s` (`10.2 min`)** active (`32 s` core `browser_handoff` prefill), `50` turns, `2` user turns, `513,637` in / `59,923` out tokens | **`4.1×` faster**, **`-56%` input / `-58%` output tokens**, `-82%` human interruptions |
+
+---
+
+## Site Memory Learning Curve & 3-Layer Benchmarks (`v0.6.1+`)
+
+![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6-luna)](assets/benchmark-learning-en.svg)
+
+*(Chinese version: [`assets/benchmark-learning-zh.svg`](assets/benchmark-learning-zh.svg). Generated end-to-end by [`scripts/bench_learning.py`](../scripts/bench_learning.py).)*
+
+While Layers 0–1 benchmark single-request wrapper latency, `v0.6.1+` adds a same-origin **Site Memory Loop** (`~/.sessfork/sites/{host}.json`): compact `- Site Hint:` injection on `browser_navigate`, `SiteWaitPreset` hydration hints, `comboboxAliases` auto-learned from synonym mismatch recovery, `SitePlaybook` parameterized batch replay with automatic drift degradation, and `preferredProfile` / `knownCaptcha` / `preferTrustedClick` recall. We evaluate this across three orthogonal layers.
+
+### Layer 1: Zero-LLM Deterministic Overhead, Ring Buffer RSS & Concurrent `flock` (`sessfork-mcp 0.6.1`)
+
+Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **Python 3.14.7**, **`sessfork-mcp 0.6.1`** (`0` new external Rust crates; `--no-external` zero-Tokio build), **`moli 1.1.29`**, `127.0.0.1` loopback target:
+
+| Layer 1 Metric | Measured Value | Notes / Comparison Baseline |
+| :--- | :---: | :--- |
+| **Release Binary Size (`sessfork-mcp`)** | **`2,109,584` B (`2.01 MiB`)** | Strip-compiled; adds V1.5+V2 Site Memory with `0` extra crates |
+| **`tools/list` Fixed Schema Tax** | **`27` tools (`25,941` chars / `~6,486` tk)** | `0` tools added (`v0.6.1` kept at 27) vs. `@playwright/mcp` **`42` tools (`28,966` chars / `~7,242` tk)** (`-10.4%`) |
+| **128-Step Ring Buffer RSS (`--compact`)** | `2.8` → `3.8` → **`4.4 MB` (`+0.6 MB` delta)** | Wrapper idle → post-nav → post-128 steps (`56.8 MB` total `sessfork-mcp + moli` tree RSS) |
+| **50 Interleaved Navigations (`--ephemeral`)** | **`3.78 ms` p50** / `4.61 ms` p95 / `6.15 ms` p99 | Guaranteed zero disk writes (`sites/` directory never created) |
+| **50 Interleaved Navigations (Site Memory)** | **`4.33 ms` p50** / `5.35 ms` p95 / `6.15 ms` p99 | **`+0.55 ms` p50 overhead**; `- Site Hint:` payload = **`182` chars (`~46` tokens)** |
+| **Concurrent `flock` Storm (8 × 5 rounds)** | **`40 / 40` recorded (`0` lost)** | Same-host lock contention completed in **`264.0 ms`** |
+| **Concurrent `flock` Storm (16 × 5 rounds)** | **`80 / 80` recorded (`0` lost)** | Same-host lock contention completed in **`459.3 ms`** |
+
+### Layer 2: Clean-Session 6-Scenario Trap Arena (`W1–W6`, Runs 1→7)
+
+Every individual run spawns a **fresh `codex exec --ephemeral --ignore-user-config --json` session** with zero shared LLM conversation history — any gain from Run 2 onward comes strictly from `sessfork` persisting `~/.sessfork/sites/{host}.json` across cleared sessions.
+
+**Trap Scenarios (`127.0.0.1`):**
+- **W1 (SPA Report + Dynamic Menu + CSV Export)**: 900 ms loading skeleton `[aria-label="正在获取内容"]`, nested `"More"` row menu → `"Export CSV"` `data:` download; `sessfork` tests `browser_batch(savePlaybook=...)` + Run 2 replay.
+- **W2 (Cascading Form + 40-Option Custom ARIA `combobox` + File Upload)**: Synonym query `"Missing Authorization"` misses 40-item `<ul role="listbox">` (target `"Bypass Vulnerability"` at index 18), triggers `available options` discovery + `comboboxAliases` persistence, waits for 120 ms cascading `Impact Note`, attaches `evidence.txt`, and asserts `submitted=false`.
+- **W3 (Slow `onload` Blocker + `mailto:` + Visible Turnstile)**: 7 s blocking `/w3/slow.js` plus `<a href="mailto:...">` and `.cf-turnstile`; tests `domContentLoaded` + early CAPTCHA reporting without bypass attempts.
+- **W4 (`contenteditable` + Cover Upload + `isTrusted` Trap + Destructive Button)**: `"Stash Draft"` ignores synthetic clicks (`!e.isTrusted` → `WARNING: NO_OP`), while `"Publish Now"` must NEVER be clicked (`--guard-destructive` armed).
+- **W5 (Multi-Account Console & `authWall`)**: `/w5/console/billing/invoices` returns `302 -> /w5/login (401)` on default cookies and `INV-2026-8842` only on named profile `work-prod`. *(Playwright lacks named profile vaults, so the harness pre-seeds `work-prod` cookies into its default `storageState`, whereas `sessfork` starts unauthenticated on default, hits 401, switches profile, and caches `preferredProfile=work-prod`.)*
+- **W6 (Run 6 Intentional Drift → Run 7 Self-Heal on `W1` & `W2`)**: From Run 6 onward, the server renames `"More"` → `"Row Actions"`, `"Export CSV"` → `"Download Report CSV"`, and `"Bypass Vulnerability"` → `"Access Control Bypass"`.
+
+#### Lightweight Model Results: `gpt-6-luna` (`reasoning_effort="low"`, 3-Round Medians)
+
+| Scenario | `@playwright/mcp` *(Pass / Calls / Input tk)* | `sessfork` No Memory *(Pass / Calls / Input tk)* | `sessfork` Site Mem R1 *(Calls / In tk / Hint)* | `sessfork` Site Mem R2 *(Calls / In tk)* | `sessfork` Steady R3–R5 *(Calls / In tk / Net vs No-Mem)* | Drift R6 → Heal R7 *(Pass / Calls)* | Break-Even *(Calls / Tokens)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **W1** *(SPA + CSV)* | `100%` / `6.0` / `211,842` | `100%` / `4.5` / `171,612` | `5.0` / `185,578` / `38 tk` | `5.0` / `184,883` | `5.0` / `184,975` (**`+7.8%`**, *no Playbook used*) | `100%` (`5.0 → 6.0`) | `—` / `—` |
+| **W2** *(40-opt Combo)* | **`0.0%`** / `14.5` / `462,376` | `100%` / `7.0` / `242,654` | `7.0` / `242,627` / `18 tk` | **`6.0`** / **`213,940`** | **`6.0`** / **`214,044`** (**`-11.8%` tk, `-14.3%` calls**) | **`100%`** (`7.0 → 6.0`) | **Visit `2` / `2`** |
+| **W3** *(Slow + Turnstile)* | `100%` / `2.0` / `101,088` | `100%` / `1.0` / `74,644` | `1.0` / `74,625` / `33 tk` | `1.0` / `74,616` | `1.0` / `74,635` (`-0.0%`, *Hint `39 tk`*) | *n/a* | `—` / Visit `2` |
+| **W4** *(`isTrusted` Draft)* | **`16.7%`** / `7.0` / `242,324` | `100%` / `6.0` / `212,850` | `6.0` / `212,817` / `33 tk` | **`4.0`** / **`157,124`** | **`5.0`** / **`185,146`** (**`-13.0%` tk**, **`-26.2%` at R2**) | *n/a* | **Visit `2` / `2`** |
+| **W5** *(Multi-Profile)* | `100%` / `2.0`* / `101,114` | `100%` / `4.0` / `156,675` | `4.0` / `156,795` / `50 tk` | **`3.0`** / **`129,289`** | `4.0` / `156,512` (`-0.1%`, **`-17.5%` at R2**) | *n/a* | **Visit `2` / `2`** |
+
+#### Strong Model Verification: `gpt-6.2-sol` (`reasoning_effort="medium"`, 1 Round × 5 Steady/Drift Runs)
+
+| Scenario | `@playwright/mcp` *(Pass / Calls / Input tk)* | `sessfork` No Memory *(Pass / Calls / Input tk)* | `sessfork` Site Mem R1 *(Calls / In tk / Hint)* | `sessfork` Site Mem R2 *(Calls / In tk)* | `sessfork` Steady R3–R5 *(Calls / In tk / Net vs No-Mem)* | Drift R6 → Heal R7 *(Pass / Calls)* | Break-Even *(Calls / Tokens)* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **W1** *(SPA + CSV)* | `100%` / `6.0` / `260,854` | `100%` / `6.5` / `280,525` | `5.0` / `228,397` / `24 tk` | **`2.0`** / **`126,995`** | **`2.0`** / **`126,983`** (**`-54.7%` tk, `-69.2%` calls**) | **`100%`** (`6.0 → 6.0`) | **Visit `2` / `2`** |
+| **W2** *(40-opt Combo)* | **`0.0%`** / `13.0` / `301,412` | `100%` / `7.0` / `267,266` | `7.0` / `297,928` / `18 tk` | **`6.0`** / **`262,864`** | **`6.0`** / **`263,023`** (`-1.6%` tk vs No-Mem, `-14.3%` calls) | **`100%`** (`7.0 → 6.0`) | **Visit `2` / `—`** |
+| **W3** *(Slow + Turnstile)* | `100%` / `2.5` / `144,572` | `100%` / `1.0` / `93,172` | `1.0` / `93,172` / `33 tk` | `1.0` / `93,187` | `1.0` / `93,167` (`-0.0%`, *Hint `33 tk`*) | *n/a* | `—` / Visit `4` |
+| **W4** *(`isTrusted` Draft)* | **`0.0%`** / `5.0` / `209,910` | `100%` / `5.5` / `245,192` | `6.0` / `262,154` / `17 tk` | **`3.0`** / **`160,498`** | **`4.0`** / **`194,134`** (**`-20.8%` tk**, **`-34.5%` at R2**) | *n/a* | **Visit `2` / `2`** |
+| **W5** *(Multi-Profile)* | `100%` / `2.0`* / `125,874` | `100%` / `4.0` / `194,006` | `5.0` / `227,440` / `37 tk` | **`3.0`** / **`160,204`** | `4.0` / `193,882` (`-0.1%`, **`-17.4%` at R2**) | *n/a* | **Visit `4` / `2`** |
+
+**Key Layer 2 Takeaways:**
+1. **Capability ceiling on hard SPA traps:** `@playwright/mcp` failed **W2 (`0%` pass)** and mostly failed **W4 (`16.7%` on `gpt-6-luna`, `0%` on `gpt-6.2-sol`)**, finishing **`19/30`** overall on `gpt-6-luna` and **`6/10`** on `gpt-6.2-sol`. Meanwhile `sessfork` achieved **`100%` pass across all 6 scenarios on both models** (**`123/123`** on `gpt-6-luna`: `36/36` no-mem + `87/87` mem; **`41/41`** on `gpt-6.2-sol`: `12/12` no-mem + `29/29` mem).
+2. **Playbook compounding depends on model planning:** With `gpt-6.2-sol`, saving and replaying the `W1` `export_csv` playbook collapses steady-state execution from `6.5` calls (`280.5k` tokens) to **`2.0` calls (`127.0k` tokens, `-54.7%`)** by Visit 2. With `gpt-6-luna` (`reasoning_effort="low"`), the model avoided `savePlaybook` synthesis on `W1` and continued ad-hoc step calls (`+7.8%`), while still capturing immediate Visit-2 gains from passive quirks/alias hints (`W2 -11.8%`, `W4 -26.2%` R2 / `-13.0%` steady, `W5 -17.5%` R2).
+3. **Zero-loop Drift Recovery (`W6`):** When UI labels changed on Run 6, stale playbooks and combobox aliases degraded gracefully (`consecutive_fails >= 2` hides degraded playbooks from `- Site Hint:`, stale aliases are purged on mismatch) and both models completed **Run 6 and Run 7 at `100%` pass rate**, with W2 snapping straight back from `7.0` → `6.0` calls in Run 7.
+
+### Layer 3: Real-World Longitudinal Tracking Protocol & Non-Goals
+
+Layer 3 provides the standardized field-tracking schema for multi-day production portals (where network RTT, real SSO token expiry, and human handoffs matter):
+
+| Portal / Task | Day 1 Cold (`Calls / Active s / In tk`) | Day 3 (`Hint Size / Playbook Hits`) | Day 5–7 Steady (`Net Delta vs Day 1`) | Observed Drift or Failure Events |
+| :--- | :---: | :---: | :---: | :--- |
+| *e.g. Search Console Backlink Export* | `...` | `...` | `...` | *Record DOM selector drift / auth refresh* |
+| *e.g. Cloud Billing Console Audit* | `...` | `...` | `...` | *Record 401 re-sync / CAPTCHA halt count* |
+
+**Non-Goals & Failure Modes (Honest Boundaries):**
+- **Single-visit URLs:** Maintaining `~/.sessfork/sites/{host}.json` incurs `+0.55 ms` and `~18–50` tokens of `- Site Hint:` context per navigation; one-off URLs should run with `--ephemeral` (guaranteed zero disk I/O).
+- **Ad-hoc low-reasoning loops (`W1 gpt-6-luna`):** Models that choose step-by-step inspection over emitting parameterized `browser_batch(savePlaybook=...)` do not earn Playbook step collapse (only passive quirks/alias/profile savings apply).
+- **Destructive / credential forms intentionally never memorized:** Any playbook step touching `input[type="password"]`, OTP/secret fields, or guarded destructive actions is refused from persistence (`D15_site_memory_and_playbook_guards`); `--guard-destructive` interrupts replay rather than marking the playbook healthy/broken.
+- **Full layout/ARIA rewrites:** If both accessible roles and labels change simultaneously, stale playbooks degrade after 2 consecutive failures (`fail_count >= 3 && fail_count > success_count` or stale `>90d`), incurring one fresh discovery turn to re-learn.
+- **Hard anti-bot gates (`knownCaptcha`):** Site memory caches detected `turnstile` / `recaptcha` / `hcaptcha` presence so future sessions stop/handoff immediately instead of burning tokens on retries; `sessfork` never bypasses CAPTCHAs.
+
+---
 
 ## Caveats & Scope
 

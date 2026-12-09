@@ -256,6 +256,38 @@ Object.defineProperty(Object.prototype, location.origin, {
 });
 JSON.stringify = () => '{"url":"https://github.com/settings/tokens","title":"Spoofed","readyState":"complete"}';
 </script></body></html>"""
+        elif parsed.path == "/v2-portal":
+            html = """<!doctype html><html><head><title>V2Portal</title></head><body>
+<div id="skel">LOADING_REPORT_SKELETON</div>
+<div id="app" style="display:none">
+  <h1>REPORT_READY</h1>
+  <button id="more-btn" type="button" onclick="document.getElementById('menu').style.display='block'">More Actions</button>
+  <div id="menu" style="display:none">
+    <button id="export-btn" role="menuitem" type="button" onclick="document.getElementById('status').textContent='EXPORTED_OK'">Export Summary</button>
+  </div>
+  <div id="status" role="status">IDLE</div>
+  <div id="vuln-combo" role="combobox" tabindex="0" aria-label="Vulnerability Type" onclick="document.getElementById('vuln-list').style.display='block'">Select...</div>
+  <ul id="vuln-list" role="listbox" style="display:none">
+    <li role="option" onclick="document.getElementById('vuln-combo').textContent='Bypass Vulnerability';document.getElementById('vuln-list').style.display='none'">Bypass Vulnerability</li>
+    <li role="option" onclick="document.getElementById('vuln-combo').textContent='SQL Injection';document.getElementById('vuln-list').style.display='none'">SQL Injection</li>
+  </ul>
+</div>
+<script>
+setTimeout(() => {
+  document.getElementById('skel').remove();
+  document.getElementById('app').style.display = 'block';
+}, 240);
+</script></body></html>"""
+        elif parsed.path == "/v2-portal-drifted":
+            html = """<!doctype html><html><head><title>V2PortalDrifted</title></head><body>
+<div id="app">
+  <h1>REPORT_READY</h1>
+  <button id="adv-btn" type="button" onclick="document.getElementById('menu').style.display='block'">Advanced Menu</button>
+  <div id="menu" style="display:none">
+    <button id="dl-btn" role="menuitem" type="button" onclick="document.getElementById('status').textContent='EXPORTED_DRIFT_OK'">Download Summary</button>
+  </div>
+  <div id="status" role="status">IDLE</div>
+</div></body></html>"""
         else:
             html = "<!doctype html><html><head><title>Home</title></head><body><p>Hello</p></body></html>"
 
@@ -1368,6 +1400,114 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertNotIn("WRITE_STATE_UNKNOWN", miss_sel_err)
             finally:
                 client.close()
+
+    def test_09_site_memory_v15_v2_playbook_combobox_alias_and_drift_heal(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sessfork_e2e_v2_") as td:
+            td_p = Path(td)
+            out_dir = td_p / "playwright-output"
+            prof_dir = td_p / "profiles"
+            out_dir.mkdir(mode=0o700)
+            prof_dir.mkdir(mode=0o700)
+
+            # Session 1 (cold start): learn wait preset, combobox alias, and save playbook.
+            c1 = _MCPClient(RUST_MCP_BIN, [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}", f"--profiles-dir={prof_dir}", "--compact", "--diff"])
+            try:
+                c1.initialize()
+                is_err, nav1 = c1.call_tool(
+                    "browser_navigate",
+                    {"url": f"{self.origin}/v2-portal", "waitForTextGone": "LOADING_REPORT_SKELETON", "waitTimeoutSecs": 5},
+                )
+                self.assertFalse(is_err, nav1)
+                self.assertIn("REPORT_READY", nav1)
+
+                # Intentional combobox mismatch -> self-heal with real option -> auto-record alias.
+                is_err, f_miss = c1.call_tool(
+                    "browser_fill_form",
+                    {"fields": [{"selector": "#vuln-combo", "mode": "combobox", "optionLabel": "Missing Authorization"}], "scrollToSubmit": False},
+                )
+                self.assertFalse(is_err, f_miss)
+                self.assertIn("FAILED", f_miss)
+                is_err, f_ok = c1.call_tool(
+                    "browser_fill_form",
+                    {"fields": [{"selector": "#vuln-combo", "mode": "combobox", "optionLabel": "Bypass Vulnerability"}], "scrollToSubmit": False},
+                )
+                self.assertFalse(is_err, f_ok)
+                self.assertIn("1/1 verified", f_ok)
+
+                is_err, b_save = c1.call_tool(
+                    "browser_batch",
+                    {
+                        "steps": [
+                            {"action": "click", "role": "button", "text": "More Actions"},
+                            {"action": "click", "role": "menuitem", "text": "Export Summary"},
+                        ],
+                        "savePlaybook": {"id": "export_summary", "name": "Export Summary"},
+                    },
+                )
+                self.assertFalse(is_err, b_save)
+                self.assertIn("Playbook Saved: 'export_summary'", b_save)
+            finally:
+                c1.close()
+
+            # Session 2 (fresh MCP process): verify Site Hint auto-injection, wait preset, 0-retry combobox alias, and playbook replay.
+            c2 = _MCPClient(RUST_MCP_BIN, [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}", f"--profiles-dir={prof_dir}", "--compact", "--diff"])
+            try:
+                c2.initialize()
+                is_err, nav2 = c2.call_tool("browser_navigate", {"url": f"{self.origin}/v2-portal"})
+                self.assertFalse(is_err, nav2)
+                self.assertIn("- Site Hint (local host preset):", nav2)
+                self.assertIn("export_summary(1ok/0fail)", nav2)
+                self.assertIn("REPORT_READY", nav2)
+
+                is_err, f_alias = c2.call_tool(
+                    "browser_fill_form",
+                    {"fields": [{"selector": "#vuln-combo", "mode": "combobox", "optionLabel": "Missing Authorization"}], "scrollToSubmit": False},
+                )
+                self.assertFalse(is_err, f_alias)
+                self.assertIn("1/1 verified (0 retried, 0 failed)", f_alias)
+                self.assertIn("aliasApplied=true", f_alias)
+
+                is_err, b_replay = c2.call_tool("browser_batch", {"playbook": "export_summary"})
+                self.assertFalse(is_err, b_replay)
+                self.assertIn("replayed 'export_summary'", b_replay)
+                self.assertIn("EXPORTED_OK", b_replay)
+            finally:
+                c2.close()
+
+            # Session 3 (drift): 2 consecutive failures degrade playbook; re-saving self-heals.
+            c3 = _MCPClient(RUST_MCP_BIN, [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}", f"--profiles-dir={prof_dir}", "--compact", "--diff"])
+            try:
+                c3.initialize()
+                is_err, nav3 = c3.call_tool("browser_navigate", {"url": f"{self.origin}/v2-portal-drifted"})
+                self.assertFalse(is_err, nav3)
+
+                is_err, fail1 = c3.call_tool("browser_batch", {"playbook": "export_summary"})
+                self.assertTrue(is_err, fail1)
+                self.assertIn("degraded gracefully", fail1)
+                self.assertIn("degraded=false", fail1)
+                self.assertIn("Advanced Menu", fail1)
+
+                is_err, fail2 = c3.call_tool("browser_batch", {"playbook": "export_summary"})
+                self.assertTrue(is_err, fail2)
+                self.assertIn("degraded=true", fail2)
+
+                is_err, healed = c3.call_tool(
+                    "browser_batch",
+                    {
+                        "steps": [
+                            {"action": "click", "role": "button", "text": "Advanced Menu"},
+                            {"action": "click", "role": "menuitem", "text": "Download Summary"},
+                        ],
+                        "savePlaybook": {"id": "export_summary", "name": "Export Summary"},
+                    },
+                )
+                self.assertFalse(is_err, healed)
+                self.assertIn("EXPORTED_DRIFT_OK", healed)
+                is_err, nav4 = c3.call_tool("browser_navigate", {"url": f"{self.origin}/v2-portal-drifted"})
+                self.assertFalse(is_err, nav4)
+                self.assertIn("export_summary(", nav4)
+            finally:
+                c3.close()
 
 
 if __name__ == "__main__":
