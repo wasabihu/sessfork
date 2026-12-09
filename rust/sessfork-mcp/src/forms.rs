@@ -1095,12 +1095,7 @@ pub fn format_inspect_forms_response(
     Ok(out)
 }
 
-/// Async JS function invoked via `Runtime.callFunctionOn(..., awaitPromise: true)` on a single
-/// resolved DOM control (`this`). Supports text/textarea, select, checkbox/radio (with `<label>`
-/// fallback for hidden inputs), richtext (`CodeMirror` / `contenteditable`), and async searchable
-/// `combobox`, plus a 50ms read-back verification and 1 automatic retry. Never echoes plaintext.
-pub fn single_field_fill_function_decl() -> &'static str {
-    r##"async function(spec) {
+const FILL_COMMON_HELPERS_JS: &str = r##"
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const clean = (s) => String(s || "").replace(/[\uE000-\uF8FF]/g, " ").replace(/\s+/g, " ").trim();
   const isVisible = (node) => {
@@ -1152,33 +1147,6 @@ pub fn single_field_fill_function_decl() -> &'static str {
     }
     return parts.length ? parts.join(" > ") : null;
   };
-  const ownerFormEl = this.form || (this.closest && this.closest("form, [role='form'], [role='dialog']")) || null;
-  const formSelector = buildUniqueOwnerSelector(ownerFormEl);
-
-  const isDisabled = Boolean(
-    this.disabled
-    || (typeof this.matches === "function" && this.matches(":disabled"))
-    || (this.getAttribute && this.getAttribute("aria-disabled") === "true")
-  );
-  if (isDisabled) return { ok: false, verified: false, retried: false, blocked: "disabled", error: "Control is disabled" };
-  const isReadonly = Boolean(
-    this.readOnly || (this.getAttribute && this.getAttribute("aria-readonly") === "true")
-  );
-  if (isReadonly) return { ok: false, verified: false, retried: false, blocked: "readonly", error: "Control is readonly" };
-
-  const tag = String(this.tagName || "").toUpperCase();
-  const rawType = tag === "INPUT" ? String(this.type || "text").toLowerCase() : "";
-  let mode = spec.mode || "auto";
-  if (mode === "auto") {
-    if (this.classList && this.classList.contains("CodeMirror")) mode = "richtext";
-    else if (this.getAttribute && (this.getAttribute("contenteditable") === "true" || this.getAttribute("contenteditable") === "")) mode = "richtext";
-    else if (this.getAttribute && this.getAttribute("role") === "combobox") mode = "combobox";
-    else if (tag === "SELECT") mode = "select";
-    else if (rawType === "checkbox" || (this.getAttribute && (this.getAttribute("role") === "checkbox" || this.getAttribute("role") === "switch"))) mode = "checkbox";
-    else if (rawType === "radio" || (this.getAttribute && this.getAttribute("role") === "radio")) mode = "radio";
-    else mode = "text";
-  }
-
   const setNativeVal = (el, nextVal) => {
     const t = String(el.tagName || "").toUpperCase();
     const proto = t === "TEXTAREA"
@@ -1193,7 +1161,6 @@ pub fn single_field_fill_function_decl() -> &'static str {
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
   };
-
   const findAssociatedLabel = (el) => {
     if (el.id) {
       try {
@@ -1204,7 +1171,6 @@ pub fn single_field_fill_function_decl() -> &'static str {
     }
     return el.closest ? el.closest("label") : null;
   };
-
   const dispatchBlur = (el) => {
     if (!el) return;
     try {
@@ -1219,25 +1185,51 @@ pub fn single_field_fill_function_decl() -> &'static str {
       el.dispatchEvent(new Event("focusout", { bubbles: true }));
     }
   };
-
-  const applyOnce = async () => {
-    if (typeof this.scrollIntoView === "function") {
-      try { this.scrollIntoView({ block: "center" }); } catch (_) {}
+  const prepareControl = (el, spec) => {
+    const ownerFormEl = el.form || (el.closest && el.closest("form, [role='form'], [role='dialog']")) || null;
+    const formSelector = buildUniqueOwnerSelector(ownerFormEl);
+    const isDisabled = Boolean(
+      el.disabled
+      || (typeof el.matches === "function" && el.matches(":disabled"))
+      || (el.getAttribute && el.getAttribute("aria-disabled") === "true")
+    );
+    if (isDisabled) return { earlyError: { ok: false, verified: false, retried: false, blocked: "disabled", error: "Control is disabled" } };
+    const isReadonly = Boolean(
+      el.readOnly || (el.getAttribute && el.getAttribute("aria-readonly") === "true")
+    );
+    if (isReadonly) return { earlyError: { ok: false, verified: false, retried: false, blocked: "readonly", error: "Control is readonly" } };
+    const tag = String(el.tagName || "").toUpperCase();
+    const rawType = tag === "INPUT" ? String(el.type || "text").toLowerCase() : "";
+    let mode = (spec && spec.mode) || "auto";
+    if (mode === "auto") {
+      if (el.classList && el.classList.contains("CodeMirror")) mode = "richtext";
+      else if (el.getAttribute && (el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "")) mode = "richtext";
+      else if (el.getAttribute && el.getAttribute("role") === "combobox") mode = "combobox";
+      else if (tag === "SELECT") mode = "select";
+      else if (rawType === "checkbox" || (el.getAttribute && (el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "switch"))) mode = "checkbox";
+      else if (rawType === "radio" || (el.getAttribute && el.getAttribute("role") === "radio")) mode = "radio";
+      else mode = "text";
+    }
+    return { formSelector, tag, mode };
+  };
+  const applyOnceOn = async (el, tag, mode, spec) => {
+    if (typeof el.scrollIntoView === "function") {
+      try { el.scrollIntoView({ block: "center" }); } catch (_) {}
     }
     if (mode === "checkbox" || mode === "radio") {
       const want = spec.checked !== null && spec.checked !== undefined
         ? Boolean(spec.checked)
         : String(spec.value || "").toLowerCase() === "true";
-      const cur = () => Boolean(this.checked || (this.getAttribute && this.getAttribute("aria-checked") === "true"));
+      const cur = () => Boolean(el.checked || (el.getAttribute && el.getAttribute("aria-checked") === "true"));
       if (cur() !== want) {
-        const st = window.getComputedStyle ? window.getComputedStyle(this) : this.style;
+        const st = window.getComputedStyle ? window.getComputedStyle(el) : el.style;
         const visuallyHidden = (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0"))
-          || (this.offsetWidth === 0 && this.offsetHeight === 0);
-        const lbl = findAssociatedLabel(this);
+          || (el.offsetWidth === 0 && el.offsetHeight === 0);
+        const lbl = findAssociatedLabel(el);
         if (visuallyHidden && lbl) {
           lbl.click();
         } else {
-          this.click();
+          el.click();
         }
         await sleep(30);
         if (cur() !== want && lbl && !visuallyHidden) {
@@ -1246,34 +1238,32 @@ pub fn single_field_fill_function_decl() -> &'static str {
       }
       return;
     }
-
     if (mode === "select") {
       const targetRaw = String(spec.optionLabel || spec.value || "");
       const targetLow = targetRaw.trim().toLowerCase();
-      const opts = Array.from(this.options || []);
+      const opts = Array.from(el.options || []);
       let matched = opts.find((o) => String(o.value) === targetRaw)
         || opts.find((o) => clean(o.textContent || o.label || "").toLowerCase() === targetLow)
         || opts.find((o) => clean(o.textContent || o.label || "").toLowerCase().includes(targetLow));
       if (!matched) {
         return { applyError: "No <option> matched target value/label" };
       }
-      this.focus && this.focus();
+      el.focus && el.focus();
       matched.selected = true;
-      setNativeVal(this, matched.value);
-      dispatchBlur(this);
+      setNativeVal(el, matched.value);
+      dispatchBlur(el);
       return;
     }
-
     if (mode === "richtext") {
       const val = String(spec.value || "");
-      const cmHost = (this.classList && this.classList.contains("CodeMirror"))
-        ? this
-        : (this.closest && this.closest(".CodeMirror")) || (this.querySelector && this.querySelector(".CodeMirror"));
+      const cmHost = (el.classList && el.classList.contains("CodeMirror"))
+        ? el
+        : (el.closest && el.closest(".CodeMirror")) || (el.querySelector && el.querySelector(".CodeMirror"));
       if (cmHost && cmHost.CodeMirror && typeof cmHost.CodeMirror.setValue === "function") {
         cmHost.CodeMirror.setValue(val);
         return;
       }
-      this.focus && this.focus();
+      el.focus && el.focus();
       const looksHtml = /<[a-z][\s\S]*>/i.test(val);
       if (looksHtml) {
         if (typeof DOMParser === "undefined") {
@@ -1337,27 +1327,26 @@ pub fn single_field_fill_function_decl() -> &'static str {
           }
           if (outNode) frag.appendChild(outNode);
         }
-        if (typeof this.replaceChildren === "function") {
-          this.replaceChildren(frag);
+        if (typeof el.replaceChildren === "function") {
+          el.replaceChildren(frag);
         } else {
-          while (this.firstChild) this.removeChild(this.firstChild);
-          this.appendChild(frag);
+          while (el.firstChild) el.removeChild(el.firstChild);
+          el.appendChild(frag);
         }
       } else {
-        this.textContent = val;
+        el.textContent = val;
       }
-      this.dispatchEvent(new Event("input", { bubbles: true }));
-      this.dispatchEvent(new Event("change", { bubbles: true }));
-      dispatchBlur(this);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      dispatchBlur(el);
       return;
     }
-
     if (mode === "combobox") {
       const filterText = spec.value !== null && spec.value !== undefined ? String(spec.value) : "";
       const wantText = clean(spec.optionLabel || filterText).toLowerCase();
-      this.focus && this.focus();
-      this.click && this.click();
-      let inputEl = (tag === "INPUT" || tag === "TEXTAREA") ? this : (this.querySelector && this.querySelector("input"));
+      el.focus && el.focus();
+      el.click && el.click();
+      let inputEl = (tag === "INPUT" || tag === "TEXTAREA") ? el : (el.querySelector && el.querySelector("input"));
       if (inputEl && filterText) {
         setNativeVal(inputEl, filterText);
       }
@@ -1382,14 +1371,14 @@ pub fn single_field_fill_function_decl() -> &'static str {
             partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
             partial.click();
             await sleep(40);
-            dispatchBlur(inputEl || this);
+            dispatchBlur(inputEl || el);
             return { ok: true, available: seenLabels };
           }
         }
         return { ok: false, available: seenLabels };
       })();
       if (!picked.ok) {
-        const activeTarget = document.activeElement || this;
+        const activeTarget = document.activeElement || el;
         const escInit = { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true };
         try {
           activeTarget.dispatchEvent(new KeyboardEvent("keydown", escInit));
@@ -1402,26 +1391,23 @@ pub fn single_field_fill_function_decl() -> &'static str {
       }
       return;
     }
-
-    // Default: text/textbox/date/number/textarea
     const rawVal = String(spec.value || "");
-    const nextVal = spec.clear === false ? ((this.value || "") + rawVal) : rawVal;
-    this.focus && this.focus();
-    setNativeVal(this, nextVal);
-    dispatchBlur(this);
+    const nextVal = spec.clear === false ? ((el.value || "") + rawVal) : rawVal;
+    el.focus && el.focus();
+    setNativeVal(el, nextVal);
+    dispatchBlur(el);
   };
-
-  const verifyOnce = () => {
+  const verifyOnceOn = (el, tag, mode, spec) => {
     if (mode === "checkbox" || mode === "radio") {
       const want = spec.checked !== null && spec.checked !== undefined
         ? Boolean(spec.checked)
         : String(spec.value || "").toLowerCase() === "true";
-      const actual = Boolean(this.checked || (this.getAttribute && this.getAttribute("aria-checked") === "true"));
+      const actual = Boolean(el.checked || (el.getAttribute && el.getAttribute("aria-checked") === "true"));
       return { ok: actual === want, actualLen: actual ? 1 : 0 };
     }
     if (mode === "select") {
       const wantLow = clean(spec.optionLabel || spec.value || "").toLowerCase();
-      const selOpt = this.selectedOptions && this.selectedOptions[0];
+      const selOpt = el.selectedOptions && el.selectedOptions[0];
       const ok = Boolean(selOpt && (
         String(selOpt.value).toLowerCase() === wantLow
         || clean(selOpt.textContent || selOpt.label || "").toLowerCase().includes(wantLow)
@@ -1429,56 +1415,101 @@ pub fn single_field_fill_function_decl() -> &'static str {
       return { ok, actualLen: selOpt ? String(selOpt.value || "").length : 0 };
     }
     if (mode === "richtext") {
-      const cmHost = (this.classList && this.classList.contains("CodeMirror"))
-        ? this
-        : (this.closest && this.closest(".CodeMirror")) || (this.querySelector && this.querySelector(".CodeMirror"));
+      const cmHost = (el.classList && el.classList.contains("CodeMirror"))
+        ? el
+        : (el.closest && el.closest(".CodeMirror")) || (el.querySelector && el.querySelector(".CodeMirror"));
       if (cmHost && cmHost.CodeMirror && typeof cmHost.CodeMirror.getValue === "function") {
         const len = String(cmHost.CodeMirror.getValue() || "").length;
         return { ok: len > 0 || String(spec.value || "").length === 0, actualLen: len };
       }
-      const len = (this.innerText || this.textContent || "").trim().length;
+      const len = (el.innerText || el.textContent || "").trim().length;
       const wantEmpty = String(spec.value || "").trim().length === 0;
       return { ok: wantEmpty || len > 0, actualLen: len };
     }
     if (mode === "combobox") {
       const wantLow = clean(spec.optionLabel || spec.value || "").toLowerCase();
-      const innerInput = (tag !== "INPUT" && tag !== "TEXTAREA" && this.querySelector)
-        ? this.querySelector("input, textarea")
+      const innerInput = (tag !== "INPUT" && tag !== "TEXTAREA" && el.querySelector)
+        ? el.querySelector("input, textarea")
         : null;
-      const widgetRoot = (this.closest && this.closest(".ant-select, .el-select, .arco-select")) || this;
+      const widgetRoot = (el.closest && el.closest(".ant-select, .el-select, .arco-select")) || el;
       const candidateTexts = [
         innerInput ? innerInput.value : "",
-        this.value || "",
-        this.innerText || this.textContent || "",
-        widgetRoot && widgetRoot !== this ? (widgetRoot.innerText || widgetRoot.textContent || "") : ""
+        el.value || "",
+        el.innerText || el.textContent || "",
+        widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : ""
       ].map((t) => clean(t)).filter(Boolean);
       const bestText = candidateTexts.find((t) => wantLow && t.toLowerCase().includes(wantLow)) || candidateTexts[0] || "";
       const ok = wantLow ? bestText.toLowerCase().includes(wantLow) : true;
       return { ok, actualLen: Array.from(bestText).length };
     }
     const expected = String(spec.value || "");
-    const actual = String(this.value || "");
+    const actual = String(el.value || "");
     const ok = spec.clear === false ? actual.endsWith(expected) : (actual === expected);
     return { ok, actualLen: actual.length };
   };
+"##;
 
-  const r1 = await applyOnce();
-  if (r1 && r1.applyError) {
-    return { ok: false, verified: false, retried: false, actualLen: 0, formSelector, error: r1.applyError };
-  }
+const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
+  const findControlByLabel = (rawLabel) => {
+    const needle = String(rawLabel || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!needle) return null;
+    const candidates = Array.from(document.querySelectorAll("input:not([type=hidden]), textarea, select, [contenteditable='true'], [contenteditable=''], .CodeMirror, [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']"));
+    const labelOf = (el) => {
+      if (el.id) {
+        try {
+          const esc = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(el.id) : el.id;
+          const l = document.querySelector('label[for="' + esc + '"]');
+          if (l) { const t = clean(l.innerText || l.textContent).toLowerCase(); if (t) return t; }
+        } catch (_) {}
+      }
+      const wrap = el.closest && el.closest("label");
+      if (wrap) {
+        const c = wrap.cloneNode(true);
+        c.querySelectorAll("input,select,textarea,button").forEach((n) => n.remove());
+        const t = clean(c.innerText || c.textContent).toLowerCase();
+        if (t) return t;
+      }
+      return clean(
+        (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || el.getAttribute("title")))
+        || ""
+      ).toLowerCase();
+    };
+    const exact = candidates.find((el) => labelOf(el) === needle);
+    if (exact) return exact;
+    return candidates.find((el) => labelOf(el).includes(needle)) || null;
+  };
+"##;
+
+/// Async JS function invoked via `Runtime.callFunctionOn(..., awaitPromise: true)` on a single
+/// resolved DOM control (`this`). Supports text/textarea, select, checkbox/radio (with `<label>`
+/// fallback for hidden inputs), richtext (`CodeMirror` / `contenteditable`), and async searchable
+/// `combobox`, plus a 50ms read-back verification and 1 automatic retry. Never echoes plaintext.
+pub fn single_field_fill_function_decl() -> &'static str {
+    static DECL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DECL.get_or_init(|| {
+        format!(
+            r##"async function(spec) {{
+{helpers}
+  const prep = prepareControl(this, spec);
+  if (prep.earlyError) return prep.earlyError;
+  const {{ formSelector, tag, mode }} = prep;
+  const r1 = await applyOnceOn(this, tag, mode, spec);
+  if (r1 && r1.applyError) {{
+    return {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector, error: r1.applyError }};
+  }}
   await sleep(50);
-  let v = verifyOnce();
+  let v = verifyOnceOn(this, tag, mode, spec);
   let retried = false;
-  if (!v.ok) {
+  if (!v.ok) {{
     retried = true;
-    const r2 = await applyOnce();
-    if (r2 && r2.applyError) {
-      return { ok: false, verified: false, retried: true, actualLen: 0, formSelector, error: r2.applyError };
-    }
+    const r2 = await applyOnceOn(this, tag, mode, spec);
+    if (r2 && r2.applyError) {{
+      return {{ ok: false, verified: false, retried: true, actualLen: 0, formSelector, error: r2.applyError }};
+    }}
     await sleep(50);
-    v = verifyOnce();
-  }
-  return {
+    v = verifyOnceOn(this, tag, mode, spec);
+  }}
+  return {{
     ok: v.ok,
     verified: v.ok,
     retried,
@@ -1486,8 +1517,196 @@ pub fn single_field_fill_function_decl() -> &'static str {
     mode,
     formSelector,
     error: v.ok ? null : "Read-back mismatch after retry"
-  };
-}"##
+  }};
+}}"##,
+            helpers = FILL_COMMON_HELPERS_JS
+        )
+    })
+    .as_str()
+}
+
+/// Async JS function for single-round-trip batched form filling + shared 50ms verification +
+/// optional inline post-fill validity/submit-button check. Never echoes plaintext values.
+pub fn batch_fill_form_function_decl() -> &'static str {
+    static DECL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DECL.get_or_init(|| {
+        format!(
+            r##"async function(payload) {{
+  const resolvedEls = Array.prototype.slice.call(arguments, 1);
+{helpers}
+{label_helper}
+{find_submit_js}
+  const items = (payload && Array.isArray(payload.items)) ? payload.items : [];
+  const results = new Array(items.length);
+  const pending = [];
+  for (let i = 0; i < items.length; i++) {{
+    const item = items[i] || {{}};
+    if (item.kind === "error") {{
+      results[i] = {{ ok: false, verified: false, retried: false, error: item.error || "Failed" }};
+      continue;
+    }}
+    let el = null;
+    if (item.kind === "arg") {{
+      el = resolvedEls[item.argIndex || 0] || null;
+      if (!el) {{
+        results[i] = {{ ok: false, verified: false, retried: false, error: item.error || "Failed to resolve DOM node" }};
+        continue;
+      }}
+    }} else if (item.kind === "selector") {{
+      const sel = String(item.selector || "");
+      try {{
+        el = document.querySelector(sel);
+      }} catch (e) {{
+        const msg = String(e && e.message ? e.message : e);
+        results[i] = {{ ok: false, verified: false, retried: false, error: "Invalid CSS selector '" + sel + "': " + msg }};
+        continue;
+      }}
+      if (!el) {{
+        results[i] = {{ ok: false, verified: false, retried: false, notFound: true, error: "No element matched CSS selector '" + sel + "'" }};
+        continue;
+      }}
+    }} else if (item.kind === "label") {{
+      const lbl = String(item.label || "");
+      el = findControlByLabel(lbl);
+      if (!el) {{
+        results[i] = {{ ok: false, verified: false, retried: false, error: "No form control matched label '" + lbl + "'" }};
+        continue;
+      }}
+    }} else {{
+      results[i] = {{ ok: false, verified: false, retried: false, error: "Control requires 'ref', 'selector', or 'label'" }};
+      continue;
+    }}
+    const spec = item.spec || {{}};
+    const prep = prepareControl(el, spec);
+    if (prep.earlyError) {{
+      results[i] = prep.earlyError;
+      continue;
+    }}
+    const r1 = await applyOnceOn(el, prep.tag, prep.mode, spec);
+    if (r1 && r1.applyError) {{
+      results[i] = {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector: prep.formSelector, error: r1.applyError }};
+      continue;
+    }}
+    pending.push({{ idx: i, el, tag: prep.tag, mode: prep.mode, formSelector: prep.formSelector, spec }});
+  }}
+
+  if (pending.length > 0) {{
+    await sleep(50);
+    const retryList = [];
+    for (const p of pending) {{
+      const v = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
+      if (v.ok) {{
+        results[p.idx] = {{
+          ok: true,
+          verified: true,
+          retried: false,
+          actualLen: v.actualLen,
+          mode: p.mode,
+          formSelector: p.formSelector,
+          error: null
+        }};
+      }} else {{
+        retryList.push(p);
+      }}
+    }}
+    if (retryList.length > 0) {{
+      const verifySecond = [];
+      for (const p of retryList) {{
+        const r2 = await applyOnceOn(p.el, p.tag, p.mode, p.spec);
+        if (r2 && r2.applyError) {{
+          results[p.idx] = {{
+            ok: false,
+            verified: false,
+            retried: true,
+            actualLen: 0,
+            formSelector: p.formSelector,
+            error: r2.applyError
+          }};
+        }} else {{
+          verifySecond.push(p);
+        }}
+      }}
+      if (verifySecond.length > 0) {{
+        await sleep(50);
+        for (const p of verifySecond) {{
+          const v2 = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
+          results[p.idx] = {{
+            ok: v2.ok,
+            verified: v2.ok,
+            retried: true,
+            actualLen: v2.actualLen,
+            mode: p.mode,
+            formSelector: p.formSelector,
+            error: v2.ok ? null : "Read-back mismatch after retry"
+          }};
+        }}
+      }}
+    }}
+  }}
+
+  let postCheck = null;
+  if (payload && payload.includePostCheck) {{
+    let formSel = null;
+    for (let i = results.length - 1; i >= 0; i--) {{
+      const fs = results[i] && results[i].formSelector;
+      if (typeof fs === "string" && fs.trim()) {{
+        formSel = fs.trim();
+        break;
+      }}
+    }}
+    const explicitScope = formSel ? document.querySelector(formSel) : null;
+    const scopeEl = explicitScope || document;
+    const invalidFields = [];
+    scopeEl.querySelectorAll("input, textarea, select").forEach((el) => {{
+      if (el.disabled || el.type === "hidden") return;
+      if (!explicitScope && el.closest && el.closest("form")) return;
+      if (typeof el.checkValidity === "function" && !el.checkValidity()) {{
+        const lbl = clean(el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("placeholder") || el.id || el.tagName);
+        invalidFields.push(lbl + ": " + clean(el.validationMessage || "invalid"));
+      }}
+    }});
+    const errNodes = Array.from(scopeEl.querySelectorAll('.el-form-item__error, .ant-form-explain, .ant-form-item-explain-error, .arco-form-message, [aria-invalid="true"], [role="alert"], .error-msg, .invalid-feedback'));
+    if (explicitScope) {{
+      document.querySelectorAll('[role="alert"], .ant-message-error, .el-message--error').forEach((n) => {{
+        if (!errNodes.includes(n)) errNodes.push(n);
+      }});
+    }}
+    const visibleErrors = errNodes
+      .map((n) => clean(n.innerText || n.textContent || n.getAttribute("aria-label") || ""))
+      .filter(Boolean)
+      .slice(0, 10);
+    const submitBtn = findScopedSubmitButton(scopeEl, !explicitScope);
+    if (payload.scrollToSubmit && submitBtn && typeof submitBtn.scrollIntoView === "function") {{
+      try {{ submitBtn.scrollIntoView({{ block: "center" }}); }} catch (_) {{}}
+    }}
+    postCheck = {{
+      invalidFields: invalidFields.slice(0, 10),
+      visibleErrors,
+      submitButtonFound: Boolean(submitBtn),
+      submitButtonLabel: submitBtn ? btnText(submitBtn) : ""
+    }};
+  }}
+
+  return {{ results, postCheck }};
+}}"##,
+            helpers = FILL_COMMON_HELPERS_JS,
+            label_helper = FIND_CONTROL_BY_LABEL_HELPER_JS,
+            find_submit_js = FIND_SUBMIT_BUTTON_JS
+        )
+    })
+    .as_str()
+}
+
+/// Build a single `Runtime.evaluate` expression for batched form filling when no `backendNodeId`
+/// `objectId` arguments are needed (all targets are CSS selectors, `selector_ref_map`, or labels).
+pub fn build_batch_fill_evaluate_expression(payload: &Value) -> Result<String, String> {
+    let payload_json =
+        serde_json::to_string(payload).map_err(|e| format!("Invalid batch payload encoding: {}", e))?;
+    Ok(format!(
+        "({})({})",
+        batch_fill_form_function_decl(),
+        payload_json
+    ))
 }
 
 /// Resolve a control by fuzzy label/name/placeholder when caller passes only `label` without `ref`/`selector`.
@@ -2007,5 +2226,26 @@ mod tests {
         assert!(receipt.contains("- #icp_file: OK (1 file(s): icp.png (verified: icp.png (2048 bytes)))"));
         assert!(receipt.contains("- #home_file: FAILED (Element not found)"));
         assert!(!receipt.contains("/Users/"));
+    }
+
+    #[test]
+    fn batch_fill_js_preserves_security_guards_and_builds_eval_expression() {
+        let batch_js = batch_fill_form_function_decl();
+        assert!(batch_js.contains("setNativeVal"));
+        assert!(batch_js.contains("DOMParser"));
+        assert!(batch_js.contains("findScopedSubmitButton"));
+        assert!(batch_js.contains("findControlByLabel"));
+        assert!(batch_js.contains("dispatchBlur"));
+        assert!(batch_js.contains("notFound: true"));
+        let payload = json!({
+            "items": [
+                {"kind": "selector", "selector": "#email", "spec": {"mode": "text", "value": "u@example.com"}}
+            ],
+            "includePostCheck": true,
+            "scrollToSubmit": false
+        });
+        let expr = build_batch_fill_evaluate_expression(&payload).expect("batch eval expr");
+        assert!(expr.starts_with("(async function(payload)"));
+        assert!(expr.contains("\"#email\""));
     }
 }

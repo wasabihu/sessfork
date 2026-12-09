@@ -397,11 +397,11 @@ def _copy_file_0600(src: Path, dst: Path) -> None:
                 pass
 
 
-def _snapshot_cookie_db(source_db: Path, tmp_db: Path, timeout_seconds: float = 2.0) -> None:
-    """Create a consistent 0600 SQLite snapshot using sqlite3.backup(), with 0600 file fallback.
+def _probe_cookie_db_safety(source_db: Path) -> None:
+    """Validate `source_db` and WAL/SHM/journal sidecars with `O_NOFOLLOW` before SQLite opens them.
 
-    Probes read permissions with `O_NOFOLLOW` first so macOS TCC PermissionError is preserved
-    and symlinked DBs or WAL/SHM/journal sidecars are rejected before SQLite opens them.
+    Preserves macOS TCC `PermissionError` and rejects symlinked DBs, symlinked sidecars, and
+    non-regular files (FIFOs/devices).
     """
     if source_db.is_symlink():
         raise BrowserProfileError(f"Refusing to read symlinked Cookie DB: {source_db}")
@@ -417,6 +417,15 @@ def _snapshot_cookie_db(source_db: Path, tmp_db: Path, timeout_seconds: float = 
             raise BrowserProfileError(f"Refusing non-regular Cookie DB file: {source_db}")
     finally:
         os.close(probe_fd)
+
+
+def _snapshot_cookie_db(source_db: Path, tmp_db: Path, timeout_seconds: float = 2.0) -> None:
+    """Create a consistent 0600 SQLite snapshot using sqlite3.backup(), with 0600 file fallback.
+
+    Probes read permissions with `O_NOFOLLOW` first so macOS TCC PermissionError is preserved
+    and symlinked DBs or WAL/SHM/journal sidecars are rejected before SQLite opens them.
+    """
+    _probe_cookie_db_safety(source_db)
 
     flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(tmp_db), flags, 0o600)
@@ -485,6 +494,92 @@ _COOKIES_QUERY_LEGACY = """
     FROM cookies
 """
 
+_MAX_SQL_DOMAIN_PUSHDOWN = 200
+
+
+def _escape_sql_like(literal: str) -> str:
+    return literal.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_cookies_sql_query(
+    *,
+    has_top_frame_col: bool,
+    normalized_domains: Optional[Sequence[str]],
+    all_domains: bool,
+    include_partitioned: bool,
+    include_expired: bool,
+    now_unix: float,
+) -> tuple[str, List[Any]]:
+    base_sql = _COOKIES_QUERY_WITH_TOP_FRAME if has_top_frame_col else _COOKIES_QUERY_LEGACY
+    clauses: List[str] = []
+    params: List[Any] = []
+
+    if not all_domains and normalized_domains:
+        unique_domains = list(dict.fromkeys(normalized_domains))
+        if len(unique_domains) <= _MAX_SQL_DOMAIN_PUSHDOWN:
+            dom_clauses: List[str] = []
+            for dom in unique_domains:
+                escaped = _escape_sql_like(dom)
+                if _is_ip_or_localhost(dom):
+                    dom_clauses.append("LTRIM(host_key, '.') LIKE ? ESCAPE '\\'")
+                    params.append(escaped)
+                else:
+                    # Zero-allocation ASCII case-insensitive SQLite LIKE covers exact host (`dom`),
+                    # dot-prefixed root (`.dom`, `..dom`), and all subdomains (`sub.dom`, `.sub.dom`).
+                    dom_clauses.append(
+                        "(host_key LIKE ? ESCAPE '\\' OR host_key LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend((escaped, f"%.{escaped}"))
+            clauses.append("(" + " OR ".join(dom_clauses) + ")")
+
+    if not include_partitioned and has_top_frame_col:
+        clauses.append(
+            "(top_frame_site_key = '' OR top_frame_site_key IS NULL "
+            "OR TRIM(top_frame_site_key, ?) = '')"
+        )
+        params.append(" \t\n\r\x0b\x0c")
+
+    if not include_expired:
+        # 1-second conservative margin avoids sub-millisecond boundary drift vs Python `round(..., 3)`.
+        min_expires_utc = int((now_unix - 1.0 + CHROMIUM_EPOCH_DELTA_SECONDS) * 1_000_000)
+        clauses.append(
+            "(has_expires = 0 OR expires_utc <= 0 OR expires_utc > ? "
+            "OR has_expires IS NULL OR expires_utc IS NULL)"
+        )
+        params.append(min_expires_utc)
+
+    if not clauses:
+        return base_sql, params
+    return f"{base_sql} WHERE " + " AND ".join(clauses), params
+
+
+def _execute_cookies_select(
+    conn: sqlite3.Connection,
+    *,
+    normalized_domains: Optional[Sequence[str]],
+    all_domains: bool,
+    include_partitioned: bool,
+    include_expired: bool,
+    now_unix: float,
+) -> tuple[Optional[int], List[Any]]:
+    cur = conn.cursor()
+    cur.execute("PRAGMA case_sensitive_like = OFF")
+    db_version = _read_meta_version(cur)
+    cur.execute("PRAGMA table_info(cookies)")
+    columns = {str(row[1]) for row in cur.fetchall() if len(row) > 1}
+    if not columns:
+        raise sqlite3.OperationalError("no such table: cookies")
+    query_sql, query_params = _build_cookies_sql_query(
+        has_top_frame_col=("top_frame_site_key" in columns),
+        normalized_domains=normalized_domains,
+        all_domains=all_domains,
+        include_partitioned=include_partitioned,
+        include_expired=include_expired,
+        now_unix=now_unix,
+    )
+    cur.execute(query_sql, query_params)
+    return db_version, cur.fetchall()
+
 
 def extract_cookies(
     domains: Iterable[str],
@@ -498,7 +593,7 @@ def extract_cookies(
     include_partitioned: bool = False,
     all_domains: bool = False,
 ) -> tuple[List[CookieDict], Path]:
-    """Snapshot Chromium SQLite DB to an isolated 0700 temp dir and extract Playwright cookies."""
+    """Read Chromium SQLite DB via lock-free RO query (with 0700 snapshot fallback) and extract Playwright cookies."""
     raw_domains = list(domains)
     if all_domains:
         normalized_domains: Optional[List[str]] = None
@@ -510,32 +605,55 @@ def extract_cookies(
         normalized_domains = [normalize_domain_filter(d) for d in raw_domains]
 
     source_db = resolve_cookie_db(browser=browser, profile=profile, db_path=db_path)
-    if source_db.is_symlink():
-        raise BrowserProfileError(f"Refusing to read symlinked Cookie DB: {source_db}")
+    _probe_cookie_db_safety(source_db)
     now = time.time()
 
-    with tempfile.TemporaryDirectory(prefix="sessfork_") as tmp_dir_str:
-        tmp_dir = Path(tmp_dir_str)
-        os.chmod(tmp_dir, 0o700)
-        tmp_db = tmp_dir / "Cookies"
-        _snapshot_cookie_db(source_db, tmp_db)
+    db_version: Optional[int] = None
+    raw_rows: Optional[List[Any]] = None
 
-        try:
-            conn = sqlite3.connect(str(tmp_db))
+    # Fast path: direct read-only SQLite query without copying the entire Cookies DB (5–50 MB).
+    # Falls back automatically to `_snapshot_cookie_db` on live WAL contention or RO-dir SHM errors.
+    ro_conn: Optional[sqlite3.Connection] = None
+    try:
+        ro_conn = sqlite3.connect(f"{source_db.as_uri()}?mode=ro", uri=True, timeout=0.05)
+        db_version, raw_rows = _execute_cookies_select(
+            ro_conn,
+            normalized_domains=normalized_domains,
+            all_domains=all_domains,
+            include_partitioned=include_partitioned,
+            include_expired=include_expired,
+            now_unix=now,
+        )
+    except sqlite3.Error:
+        raw_rows = None
+    finally:
+        if ro_conn is not None:
+            ro_conn.close()
+
+    if raw_rows is None:
+        with tempfile.TemporaryDirectory(prefix="sessfork_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            os.chmod(tmp_dir, 0o700)
+            tmp_db = tmp_dir / "Cookies"
+            _snapshot_cookie_db(source_db, tmp_db)
+
             try:
-                cur = conn.cursor()
-                db_version = _read_meta_version(cur)
-                cur.execute("PRAGMA table_info(cookies)")
-                columns = {str(row[1]) for row in cur.fetchall() if len(row) > 1}
-                if "top_frame_site_key" in columns:
-                    cur.execute(_COOKIES_QUERY_WITH_TOP_FRAME)
-                else:
-                    cur.execute(_COOKIES_QUERY_LEGACY)
-                raw_rows = cur.fetchall()
-            finally:
-                conn.close()
-        except sqlite3.Error as exc:
-            raise BrowserProfileError(f"Failed to read Chromium Cookies SQLite database {source_db}: {exc}") from exc
+                conn = sqlite3.connect(str(tmp_db))
+                try:
+                    db_version, raw_rows = _execute_cookies_select(
+                        conn,
+                        normalized_domains=normalized_domains,
+                        all_domains=all_domains,
+                        include_partitioned=include_partitioned,
+                        include_expired=include_expired,
+                        now_unix=now,
+                    )
+                finally:
+                    conn.close()
+            except sqlite3.Error as exc:
+                raise BrowserProfileError(
+                    f"Failed to read Chromium Cookies SQLite database {source_db}: {exc}"
+                ) from exc
 
     # Deduplicate by (host_key, path, name) with deterministic priority so third-party
     # CHIPS partitioned rows never overwrite primary unpartitioned session cookies.

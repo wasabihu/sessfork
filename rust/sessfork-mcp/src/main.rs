@@ -4,6 +4,7 @@ mod browser;
 mod cdp;
 mod downloads;
 mod forms;
+mod guard;
 mod handoff;
 mod markdown;
 mod mcp;
@@ -13,6 +14,7 @@ mod profile;
 mod proxy;
 mod storage;
 mod table;
+mod trace;
 mod webmcp;
 mod ws_cdp;
 
@@ -141,6 +143,9 @@ fn print_help() {
            --layout                Enable Moli layout engine (required for screenshots)\n\
            --compact               Default to zero-layout distilled snapshots & modal scoping\n\
            --diff                  Default to Action Receipt + delta diff on click/type/press_key\n\
+           --guard-destructive     Block destructive clicks/submits/mutations & isolate browser_evaluate (env: SESSFORK_GUARD_DESTRUCTIVE)\n\
+           --no-guard-destructive  Explicitly disable --guard-destructive (overrides env)\n\
+           --trace-steps <N>       In-memory flight recorder ring size per context (default: 128, range: 1..=1024; env: SESSFORK_TRACE_STEPS)\n\
            -V, --version           Print version\n\
            -h, --help              Print help",
         env!("CARGO_PKG_VERSION")
@@ -149,10 +154,31 @@ fn print_help() {
 
 fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
     let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
-    parse_args_with_env(args, env_idle.as_deref())
+    let env_guard = env::var("SESSFORK_GUARD_DESTRUCTIVE").ok();
+    let env_trace_steps = env::var("SESSFORK_TRACE_STEPS").ok();
+    parse_args_with_all_env(
+        args,
+        env_idle.as_deref(),
+        env_guard.as_deref(),
+        env_trace_steps.as_deref(),
+    )
 }
 
-fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<BrowserConfig, i32> {
+#[cfg(test)]
+fn parse_args_with_env(
+    args: &[String],
+    env_idle: Option<&str>,
+    env_guard: Option<&str>,
+) -> Result<BrowserConfig, i32> {
+    parse_args_with_all_env(args, env_idle, env_guard, None)
+}
+
+fn parse_args_with_all_env(
+    args: &[String],
+    env_idle: Option<&str>,
+    env_guard: Option<&str>,
+    env_trace_steps: Option<&str>,
+) -> Result<BrowserConfig, i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
@@ -168,9 +194,13 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
     let mut enable_layout = false;
     let mut default_compact = false;
     let mut default_diff = false;
+    let mut guard_destructive = false;
+    let mut guard_destructive_cli_set = false;
     let mut headed_browser: Option<PathBuf> = None;
     let mut handoff_enabled = true;
     let mut handoff_timeout = Duration::from_secs(handoff::DEFAULT_HANDOFF_TIMEOUT_SECS);
+    let mut trace_ring_steps: usize = trace::DEFAULT_TRACE_RING_STEPS;
+    let mut trace_steps_cli_set = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -187,6 +217,21 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
             default_compact = true;
         } else if a == "--diff" {
             default_diff = true;
+        } else if a == "--guard-destructive" {
+            guard_destructive = true;
+            guard_destructive_cli_set = true;
+        } else if a == "--no-guard-destructive" {
+            guard_destructive = false;
+            guard_destructive_cli_set = true;
+        } else if let Some(val) = a.strip_prefix("--guard-destructive=") {
+            guard_destructive = match guard::parse_guard_destructive_env(val) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+            guard_destructive_cli_set = true;
         } else if a == "--block-private-networks" {
             block_private_networks = true;
         } else if a == "--no-handoff" {
@@ -354,6 +399,29 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
                 }
             };
             idle_timeout_cli_set = true;
+        } else if let Some(val) = a.strip_prefix("--trace-steps=") {
+            trace_ring_steps = match trace::parse_trace_ring_steps(val) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+            trace_steps_cli_set = true;
+        } else if a == "--trace-steps" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --trace-steps requires a value");
+                return Err(2);
+            }
+            i += 1;
+            trace_ring_steps = match trace::parse_trace_ring_steps(&args[i]) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+            trace_steps_cli_set = true;
         } else {
             eprintln!("sessfork-mcp: unknown argument '{}'", a);
             return Err(2);
@@ -370,6 +438,33 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
                         "sessfork-mcp: invalid SESSFORK_MOLI_IDLE_TIMEOUT_SECS: {}",
                         e
                     );
+                    return Err(2);
+                }
+            };
+        }
+    }
+
+    if !guard_destructive_cli_set {
+        if let Some(raw_guard) = env_guard {
+            guard_destructive = match guard::parse_guard_destructive_env(raw_guard) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!(
+                        "sessfork-mcp error: invalid SESSFORK_GUARD_DESTRUCTIVE: {}",
+                        e
+                    );
+                    return Err(2);
+                }
+            };
+        }
+    }
+
+    if !trace_steps_cli_set {
+        if let Some(raw_steps) = env_trace_steps {
+            trace_ring_steps = match trace::parse_trace_ring_steps(raw_steps) {
+                Ok(n) => n,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: invalid SESSFORK_TRACE_STEPS: {}", e);
                     return Err(2);
                 }
             };
@@ -427,10 +522,12 @@ fn parse_args_with_env(args: &[String], env_idle: Option<&str>) -> Result<Browse
         enable_layout,
         default_compact,
         default_diff,
+        guard_destructive,
         idle_timeout,
         headed_browser,
         handoff_enabled,
         handoff_timeout,
+        trace_ring_steps,
     })
 }
 
@@ -611,7 +708,7 @@ mod tests {
     #[test]
     fn parse_args_with_env_supports_idle_timeout_and_rejects_invalid_values() {
         let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
-        let default_cfg = parse_args_with_env(&base, None).expect("default idle timeout");
+        let default_cfg = parse_args_with_env(&base, None, None).expect("default idle timeout");
         assert_eq!(
             default_cfg.idle_timeout,
             Some(std::time::Duration::from_secs(
@@ -619,7 +716,7 @@ mod tests {
             ))
         );
 
-        let env_cfg = parse_args_with_env(&base, Some("45")).expect("env idle timeout");
+        let env_cfg = parse_args_with_env(&base, Some("45"), None).expect("env idle timeout");
         assert_eq!(
             env_cfg.idle_timeout,
             Some(std::time::Duration::from_secs(45))
@@ -627,7 +724,7 @@ mod tests {
 
         let mut cli_args = base.clone();
         cli_args.push("--idle-timeout-secs=120".to_string());
-        let cli_cfg = parse_args_with_env(&cli_args, Some("45")).expect("cli overrides env");
+        let cli_cfg = parse_args_with_env(&cli_args, Some("45"), None).expect("cli overrides env");
         assert_eq!(
             cli_cfg.idle_timeout,
             Some(std::time::Duration::from_secs(120))
@@ -638,16 +735,17 @@ mod tests {
             "--idle-timeout-secs".to_string(),
             "0".to_string(),
         ];
-        let zero_cfg = parse_args_with_env(&zero_args, None).expect("0 disables idle reaper");
+        let zero_cfg = parse_args_with_env(&zero_args, None, None).expect("0 disables idle reaper");
         assert_eq!(zero_cfg.idle_timeout, None);
 
         for bad in ["", "-1", "86401", "abc"] {
-            assert!(parse_args_with_env(&base, Some(bad)).is_err());
+            assert!(parse_args_with_env(&base, Some(bad), None).is_err());
             assert!(parse_args_with_env(
                 &[
                     "--cdp-url=http://127.0.0.1:9222".to_string(),
                     format!("--idle-timeout-secs={}", bad),
                 ],
+                None,
                 None
             )
             .is_err());
@@ -655,17 +753,17 @@ mod tests {
 
         // CLI override succeeds even when env var is invalid, and --help succeeds too.
         assert_eq!(
-            parse_args_with_env(&cli_args, Some("invalid-env"))
+            parse_args_with_env(&cli_args, Some("invalid-env"), None)
                 .expect("cli overrides invalid env")
                 .idle_timeout,
             Some(std::time::Duration::from_secs(120))
         );
         assert_eq!(
-            parse_args_with_env(&["--help".to_string()], Some("invalid-env")).err(),
+            parse_args_with_env(&["--help".to_string()], Some("invalid-env"), None).err(),
             Some(0)
         );
         assert_eq!(
-            parse_args_with_env(&["--idle-timeout-secs".to_string()], None).err(),
+            parse_args_with_env(&["--idle-timeout-secs".to_string()], None, None).err(),
             Some(2)
         );
     }
@@ -688,7 +786,7 @@ mod tests {
             "--profile=us-qa".to_string(),
             "--block-private-networks".to_string(),
         ];
-        let cfg = parse_args_with_env(&ok_args, None).expect("valid profile args");
+        let cfg = parse_args_with_env(&ok_args, None, None).expect("valid profile args");
         assert_eq!(cfg.default_profile.as_deref(), Some("us-qa"));
         assert!(cfg.block_private_networks);
 
@@ -699,6 +797,7 @@ mod tests {
                     format!("--profiles-dir={}", tmp_root.join("profiles").display()),
                     format!("--profile={}", bad_prof),
                 ],
+                None,
                 None,
             )
             .err();
@@ -720,7 +819,7 @@ mod tests {
             "--no-handoff".to_string(),
             "--handoff-timeout-secs=120".to_string(),
         ];
-        let cfg = parse_args_with_env(&ok_args, None).expect("valid handoff flags");
+        let cfg = parse_args_with_env(&ok_args, None, None).expect("valid handoff flags");
         assert_eq!(cfg.headed_browser.as_deref(), Some(fake_bin.as_path()));
         assert!(!cfg.handoff_enabled);
         assert_eq!(cfg.handoff_timeout, std::time::Duration::from_secs(120));
@@ -738,11 +837,163 @@ mod tests {
                     bad.to_string(),
                 ],
                 None,
+                None,
             )
             .err();
             assert_eq!(err, Some(2), "expected exit 2 for {}", bad);
         }
 
         let _ = std::fs::remove_file(&fake_bin);
+    }
+
+    #[test]
+    fn parse_args_supports_guard_destructive_cli_and_env_fail_closed() {
+        let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
+        assert!(!parse_args_with_env(&base, None, None).unwrap().guard_destructive);
+
+        // Bare flag must NOT swallow the following flag (--compact).
+        let bare = vec![
+            "--cdp-url=http://127.0.0.1:9222".to_string(),
+            "--guard-destructive".to_string(),
+            "--compact".to_string(),
+        ];
+        let bare_cfg = parse_args_with_env(&bare, None, None).expect("bare guard flag");
+        assert!(bare_cfg.guard_destructive);
+        assert!(bare_cfg.default_compact);
+
+        for (flag, expected) in [
+            ("--guard-destructive=true", true),
+            ("--guard-destructive=1", true),
+            ("--guard-destructive=on", true),
+            ("--guard-destructive=yes", true),
+            ("--guard-destructive=false", false),
+            ("--guard-destructive=0", false),
+            ("--guard-destructive=off", false),
+            ("--guard-destructive=no", false),
+            ("--no-guard-destructive", false),
+        ] {
+            let cfg = parse_args_with_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    flag.to_string(),
+                ],
+                None,
+                Some("true"),
+            )
+            .expect("valid flag");
+            assert_eq!(cfg.guard_destructive, expected, "flag={}", flag);
+        }
+
+        assert!(parse_args_with_env(&base, None, Some("yes")).unwrap().guard_destructive);
+        assert!(!parse_args_with_env(&base, None, Some("off")).unwrap().guard_destructive);
+
+        // CLI overrides invalid env var.
+        assert!(
+            parse_args_with_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    "--guard-destructive".to_string(),
+                ],
+                None,
+                Some("invalid-env")
+            )
+            .unwrap()
+            .guard_destructive
+        );
+
+        for bad in ["", "maybe", "2"] {
+            assert_eq!(parse_args_with_env(&base, None, Some(bad)).err(), Some(2));
+            assert_eq!(
+                parse_args_with_env(
+                    &[
+                        "--cdp-url=http://127.0.0.1:9222".to_string(),
+                        format!("--guard-destructive={}", bad),
+                    ],
+                    None,
+                    None
+                )
+                .err(),
+                Some(2)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_supports_trace_steps_cli_and_env_fail_closed() {
+        let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
+        assert_eq!(
+            parse_args_with_all_env(&base, None, None, None)
+                .unwrap()
+                .trace_ring_steps,
+            trace::DEFAULT_TRACE_RING_STEPS
+        );
+        assert_eq!(
+            parse_args_with_all_env(&base, None, None, Some("512"))
+                .unwrap()
+                .trace_ring_steps,
+            512
+        );
+        assert_eq!(
+            parse_args_with_all_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    "--trace-steps=256".to_string(),
+                ],
+                None,
+                None,
+                Some("invalid-env"),
+            )
+            .unwrap()
+            .trace_ring_steps,
+            256
+        );
+        assert_eq!(
+            parse_args_with_all_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    "--trace-steps".to_string(),
+                    "32".to_string(),
+                ],
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .trace_ring_steps,
+            32
+        );
+
+        assert_eq!(
+            parse_args_with_all_env(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    "--trace-steps".to_string(),
+                ],
+                None,
+                None,
+                None,
+            )
+            .err(),
+            Some(2)
+        );
+        for bad in ["", "0", "-1", "1025", "abc"] {
+            assert_eq!(
+                parse_args_with_all_env(&base, None, None, Some(bad)).err(),
+                Some(2)
+            );
+            assert_eq!(
+                parse_args_with_all_env(
+                    &[
+                        "--cdp-url=http://127.0.0.1:9222".to_string(),
+                        format!("--trace-steps={}", bad),
+                    ],
+                    None,
+                    None,
+                    None,
+                )
+                .err(),
+                Some(2)
+            );
+        }
     }
 }

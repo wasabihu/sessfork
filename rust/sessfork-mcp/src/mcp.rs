@@ -3,7 +3,9 @@ use crate::browser::{
     NavigateCallOptions, NavigateExtractMode, NavigationWaitUntil,
 };
 use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
+use crate::trace::parse_trace_call_args_with_max;
 use serde_json::{json, Value};
+use std::time::Instant;
 
 const SERVER_NAME: &str = "sessfork-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -432,10 +434,30 @@ pub fn tools_manifest() -> Value {
                     },
                     "scrollToSubmit": { "type": "boolean", "description": "Scroll target form Submit button into view after prefill (default: true; never clicks Submit)" },
                     "replaceExisting": { "type": "boolean", "description": "On start: cleanly close and replace any existing active handoff window instead of returning an error (default: false; closed windows are reaped automatically)" },
+                    "carryDomState": { "type": "boolean", "description": "On start: automatically carry visible non-secret dirty form fields and staged uploads from the headless tab into the headed window in memory (default: true when 'fields' is omitted or empty; never copies passwords or echoes values)" },
                     "compact": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" }
                 },
                 "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "browser_trace",
+            "description": "Inspect the always-on in-memory redacted flight recorder (default 128 steps, configurable via --trace-steps / SESSFORK_TRACE_STEPS) and same-origin site memory summary for the active context, flush a redacted .jsonl trace to disk on demand (save), or start/stop/clear live trace streaming (auto-seals on idle timeout or browser_close; zero raw passwords, cookies, typed plaintext, or arbitrary path reads).",
+            "annotations": tool_annotations("Inspect or Save Session Trace", false, false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "save", "start", "stop", "clear"],
+                        "description": "Operation: 'summary' (default: show recent steps + site quirks in RAM), 'save' (flush buffered ring to 0600 .jsonl), 'start' (stream long sessions to disk; auto-seals on close/idle), 'stop' (seal active stream), or 'clear' (clear current context ring)"
+                    },
+                    "last": {
+                        "type": "integer",
+                        "description": "Number of recent steps to display in 'summary' mode (1..=configured ring size, default: 20)"
+                    }
+                }
             }
         }),
         json!({
@@ -501,8 +523,17 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let trace_snap = if tool_name != "browser_trace" {
+                Some(browser.begin_tool_trace(tool_name, &args))
+            } else {
+                None
+            };
+            let started = Instant::now();
             let outcome = dispatch_tool(tool_name, &args, browser);
-            if outcome.is_ok() && tool_name != "browser_close" {
+            if let Some(snap) = trace_snap {
+                browser.finish_tool_trace(snap, tool_name, &args, started.elapsed(), &outcome);
+            }
+            if outcome.is_ok() && !matches!(tool_name, "browser_close" | "browser_trace") {
                 browser.touch_activity();
             }
             let (text, is_error) = match outcome {
@@ -917,6 +948,7 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .get("replaceExisting")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let carry_dom_state = args.get("carryDomState").and_then(|v| v.as_bool());
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             browser.tool_handoff(
@@ -929,8 +961,14 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 uploads_val,
                 scroll_to_submit,
                 replace_existing,
+                carry_dom_state,
                 (compact, scope_modal),
             )
+        }
+        "browser_trace" => {
+            let (action, last) =
+                parse_trace_call_args_with_max(args, browser.trace_ring_capacity())?;
+            browser.tool_trace(action, last)
         }
         "browser_close" => browser.tool_close(),
         other => Err(format!("Unknown tool '{}'", other)),
@@ -958,12 +996,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let init = handle_jsonrpc_message(
@@ -1006,7 +1046,8 @@ mod tests {
         assert!(names.contains(&"browser_handoff"));
         assert!(names.contains(&"browser_scout"));
         assert!(names.contains(&"browser_network"));
-        assert_eq!(names.len(), 26);
+        assert!(names.contains(&"browser_trace"));
+        assert_eq!(names.len(), 27);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
@@ -1057,6 +1098,12 @@ mod tests {
                 .pointer("/inputSchema/properties/replaceExisting")
                 .is_some(),
             "browser_handoff missing replaceExisting schema"
+        );
+        assert!(
+            ho_tool
+                .pointer("/inputSchema/properties/carryDomState")
+                .is_some(),
+            "browser_handoff missing carryDomState schema"
         );
         // Verify browser_click exposes opt-in trusted mouse click flag.
         let click_tool = tools
@@ -1121,12 +1168,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let too_many_steps: Vec<Value> = (0..13)
@@ -1255,12 +1304,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         for (req_id, arguments, expected_substr) in [
@@ -1358,12 +1409,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -1410,12 +1463,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         for (req_id, args, substr) in [
@@ -1465,7 +1520,7 @@ mod tests {
     fn tools_manifest_declares_truthful_mcp_annotations_for_all_tools() {
         let manifest = tools_manifest();
         let tools = manifest.as_array().expect("tools manifest array");
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
 
         let expected_read_only = [
             "browser_snapshot",
@@ -1483,6 +1538,7 @@ mod tests {
             "browser_tabs",
             "browser_set_storage_state",
             "browser_take_screenshot",
+            "browser_trace",
             "browser_close",
         ];
         let expected_navigation = ["browser_navigate", "browser_navigate_back", "browser_scout"];
@@ -1551,7 +1607,7 @@ mod tests {
                 assert!(!read_only, "{} must be readOnlyHint=false", name);
                 assert!(!destructive, "{} must be destructiveHint=false", name);
                 assert!(!open_world, "{} must be openWorldHint=false", name);
-                let want_idem = name != "browser_tabs";
+                let want_idem = !matches!(name, "browser_tabs" | "browser_trace");
                 assert_eq!(idempotent, want_idem, "{} idempotentHint mismatch", name);
             } else if expected_navigation.contains(&name) {
                 assert!(!read_only, "{} must be readOnlyHint=false", name);
@@ -1591,12 +1647,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: Some(std::time::Duration::from_secs(300)),
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let resp = handle_jsonrpc_message(
@@ -1639,12 +1697,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: Some(std::time::Duration::from_secs(300)),
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let _ = handle_jsonrpc_message(
@@ -1673,12 +1733,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         for (req_id, bad_arg) in [
@@ -1758,10 +1820,12 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: false,
             handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let resp = handle_jsonrpc_message(
@@ -1797,10 +1861,12 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         for (req_id, tool_name, arguments, expected_substr) in [
@@ -1939,12 +2005,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -2001,12 +2069,14 @@ mod tests {
             enable_layout: false,
             default_compact: false,
             default_diff: false,
+            guard_destructive: false,
             idle_timeout: None,
             headed_browser: None,
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
         });
         let escape_resp = handle_jsonrpc_message(
             &json!({
@@ -2034,4 +2104,261 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
     }
+
+    #[test]
+    fn browser_trace_records_redacted_steps_blocks_path_injection_and_respects_ephemeral_zero_disk() {
+        let sandbox_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp")
+            .join(format!("mcp_trace_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+        let out_dir = sandbox_root.join("playwright-output");
+        let profiles_dir = sandbox_root.join("profiles");
+        std::fs::create_dir_all(&out_dir).expect("mkdir out");
+        std::fs::create_dir_all(&profiles_dir).expect("mkdir profiles");
+
+        let mut mgr = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_trace_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: out_dir.clone(),
+            profiles_dir: profiles_dir.clone(),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        });
+
+        // 1. Trigger a couple of tool calls (including one carrying sensitive text) without spawning Moli.
+        let _ = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_type",
+                    "arguments": {
+                        "selector": "input#pin",
+                        "text": "DO_NOT_ECHO_THIS_PIN_7788"
+                    }
+                }
+            }),
+            &mut mgr,
+        );
+
+        // Zero default disk writes in normal RAM flight-recorder operation.
+        assert!(!sandbox_root.join("traces").exists());
+
+        // 2. Summary displays recorded step + dual anchor selector while redacting typed text,
+        //    and calling browser_trace itself does not pollute the step buffer.
+        let sum_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 302,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_trace",
+                    "arguments": { "action": "summary", "last": 10 }
+                }
+            }),
+            &mut mgr,
+        )
+        .expect("trace summary");
+        assert_eq!(sum_resp["result"]["isError"], false);
+        let sum_txt = sum_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(sum_txt.contains("Buffer: 1/128 step(s) in RAM"), "got: {}", sum_txt);
+        assert!(sum_txt.contains("browser_type"));
+        assert!(sum_txt.contains("sel=input#pin"));
+        assert!(!sum_txt.contains("DO_NOT_ECHO_THIS_PIN_7788"));
+
+        // 3. Reject caller-supplied filesystem paths fail-closed.
+        let bad_path_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 303,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_trace",
+                    "arguments": { "action": "save", "path": "evil.jsonl" }
+                }
+            }),
+            &mut mgr,
+        )
+        .expect("trace path rejection");
+        assert_eq!(bad_path_resp["result"]["isError"], true);
+        assert!(bad_path_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("disallowed"));
+
+        // 4. Start streaming -> browser_close auto-seals stream cleanly.
+        let start_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 304,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_trace",
+                    "arguments": { "action": "start" }
+                }
+            }),
+            &mut mgr,
+        )
+        .expect("trace start");
+        assert_eq!(start_resp["result"]["isError"], false);
+        assert!(sandbox_root.join("traces").join(".metadata_never_index").is_file());
+
+        let _ = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 305,
+                "method": "tools/call",
+                "params": { "name": "browser_close", "arguments": {} }
+            }),
+            &mut mgr,
+        );
+        let after_close = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 306,
+                "method": "tools/call",
+                "params": { "name": "browser_trace", "arguments": { "action": "summary" } }
+            }),
+            &mut mgr,
+        )
+        .expect("summary after close");
+        let after_txt = after_close["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            after_txt.contains("RAM-only"),
+            "browser_close must auto-seal open stream, got: {}",
+            after_txt
+        );
+
+        // 5. Ephemeral default profile strictly refuses disk flush/stream before Moli starts.
+        let ephem_root = sandbox_root.join("ephem_sandbox");
+        let ephem_out = ephem_root.join("playwright-output");
+        let ephem_profs = ephem_root.join("profiles");
+        std::fs::create_dir_all(ephem_profs.join("ghost")).expect("mkdir ghost profile");
+        std::fs::write(
+            ephem_profs.join("ghost").join("profile.json"),
+            r#"{"schemaVersion":1,"name":"ghost","ephemeral":true}"#,
+        )
+        .expect("write ghost profile.json");
+
+        let mut ephem_mgr = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_trace_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: ephem_out,
+            profiles_dir: ephem_profs,
+            default_profile: Some("ghost".to_string()),
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        });
+
+        for act in ["save", "start"] {
+            let r = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 310,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "browser_trace",
+                        "arguments": { "action": act }
+                    }
+                }),
+                &mut ephem_mgr,
+            )
+            .expect("ephemeral refusal");
+            assert_eq!(r["result"]["isError"], true);
+            assert!(r["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ephemeral"));
+        }
+        assert!(!ephem_root.join("traces").exists());
+
+        // 6. Configurable trace ring size (e.g. 16 steps) enforces custom summary & `last` bounds.
+        let mut custom_mgr = BrowserManager::new(crate::browser::BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_trace_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: out_dir,
+            profiles_dir,
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: 16,
+        });
+        let _ = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 320,
+                "method": "tools/call",
+                "params": { "name": "browser_click", "arguments": { "selector": "#ok" } }
+            }),
+            &mut custom_mgr,
+        );
+        let custom_sum = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 321,
+                "method": "tools/call",
+                "params": { "name": "browser_trace", "arguments": { "action": "summary", "last": 16 } }
+            }),
+            &mut custom_mgr,
+        )
+        .expect("custom summary 16");
+        assert_eq!(custom_sum["result"]["isError"], false);
+        assert!(custom_sum["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Buffer: 1/16 step(s) in RAM"));
+        let custom_over = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 322,
+                "method": "tools/call",
+                "params": { "name": "browser_trace", "arguments": { "action": "summary", "last": 17 } }
+            }),
+            &mut custom_mgr,
+        )
+        .expect("custom over bound");
+        assert_eq!(custom_over["result"]["isError"], true);
+
+        let _ = std::fs::remove_dir_all(&sandbox_root);
+    }
 }
+

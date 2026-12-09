@@ -39,6 +39,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -46,12 +48,15 @@ use std::os::windows::process::CommandExt;
 const DEFAULT_MAX_SESSIONS: usize = 16;
 const MAX_CONFIGURABLE_SESSIONS: usize = 64;
 const MAX_CONCURRENT_HTTP_HANDLERS: usize = 16;
+const MAX_KEEPALIVE_REQUESTS_PER_CONN: usize = 64;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const CDP_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_API_IDLE_SECS: u64 = 300;
 const ISOLATED_WORLD_NAME: &str = "__sessfork_ls_isolated";
+#[cfg(unix)]
+const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 250;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(unix)]
@@ -2013,27 +2018,47 @@ fn handle_api_route(
     }
 }
 
-fn write_http_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &Value) {
+fn write_http_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+    keep_alive: bool,
+) -> bool {
     let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"ok\":false}".to_vec());
+    let conn_hdr = if keep_alive {
+        format!(
+            "Connection: keep-alive\r\nKeep-Alive: timeout={}, max={}\r\n\r\n",
+            HTTP_IO_TIMEOUT.as_secs(),
+            MAX_KEEPALIVE_REQUESTS_PER_CONN
+        )
+    } else {
+        "Connection: close\r\n\r\n".to_string()
+    };
     let header = format!(
         "HTTP/1.1 {} {}\r\n\
          Content-Type: application/json; charset=utf-8\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
-         Connection: close\r\n\r\n",
+         X-Frame-Options: DENY\r\n{}",
         status,
         reason,
-        payload.len()
+        payload.len(),
+        conn_hdr
     );
-    let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(&payload);
-    let _ = stream.flush();
-    let _ = stream.shutdown(Shutdown::Both);
+    let mut frame = Vec::with_capacity(header.len() + payload.len());
+    frame.extend_from_slice(header.as_bytes());
+    frame.extend_from_slice(&payload);
+    let ok = stream.write_all(&frame).and_then(|()| stream.flush()).is_ok();
+    if !keep_alive || !ok {
+        let _ = stream.shutdown(Shutdown::Both);
+        return false;
+    }
+    true
 }
 
-fn send_api_error(stream: &mut TcpStream, err: &ApiError) {
+fn send_api_error(stream: &mut TcpStream, err: &ApiError, keep_alive: bool) -> bool {
     let mut obj = serde_json::Map::new();
     obj.insert("ok".to_string(), Value::Bool(false));
     obj.insert("error".to_string(), Value::String(err.message.clone()));
@@ -2042,7 +2067,52 @@ fn send_api_error(stream: &mut TcpStream, err: &ApiError) {
             obj.insert(k.clone(), v.clone());
         }
     }
-    write_http_json_response(stream, err.status, err.reason, &Value::Object(obj));
+    write_http_json_response(stream, err.status, err.reason, &Value::Object(obj), keep_alive)
+}
+
+fn connection_header_allows_keep_alive(proto: &str, connection_hdr: Option<&str>) -> bool {
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    if let Some(raw) = connection_hdr {
+        for tok in raw.split(',') {
+            let t = tok.trim();
+            if t.eq_ignore_ascii_case("close") {
+                saw_close = true;
+            } else if t.eq_ignore_ascii_case("keep-alive") {
+                saw_keep_alive = true;
+            }
+        }
+    }
+    if saw_close {
+        false
+    } else if proto.eq_ignore_ascii_case("HTTP/1.1") {
+        true
+    } else {
+        saw_keep_alive
+    }
+}
+
+#[cfg(unix)]
+fn wait_listener_readable(listener: &TcpListener, timeout_ms: libc::c_int) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack `pollfd` borrowing the live `TcpListener` descriptor.
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 {
+        Ok(true)
+    } else if rc == 0 {
+        Ok(false)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
 }
 
 fn handle_http_connection(
@@ -2051,6 +2121,7 @@ fn handle_http_connection(
     expected_token: &str,
     registry: &Arc<Mutex<SessionRegistry>>,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HTTP_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_IO_TIMEOUT));
 
@@ -2059,206 +2130,244 @@ fn handle_http_connection(
         Err(_) => return,
     };
     let mut reader = BufReader::new(cloned);
+    let expected_ip_host = format!("127.0.0.1:{}", bound_port);
+    let expected_lh_host = format!("localhost:{}", bound_port);
 
-    let mut req_line = String::new();
-    match reader
-        .by_ref()
-        .take((MAX_HTTP_HEADER_BYTES + 1) as u64)
-        .read_line(&mut req_line)
-    {
-        Ok(0) | Err(_) => return,
-        Ok(n) if n > MAX_HTTP_HEADER_BYTES => {
-            send_api_error(
-                &mut stream,
-                &ApiError::new(
-                    431,
-                    "Request Header Fields Too Large",
-                    "Request line too large",
-                ),
-            );
-            return;
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS_PER_CONN {
+        if shutdown_requested() {
+            break;
         }
-        Ok(_) => {}
-    }
-
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_ascii_uppercase();
-    let target = parts.next().unwrap_or("").to_string();
-    let proto = parts.next().unwrap_or("");
-    if method.is_empty() || target.is_empty() || !proto.starts_with("HTTP/1.") {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(400, "Bad Request", "Malformed HTTP request line"),
-        );
-        return;
-    }
-
-    let mut total_hdr_bytes = req_line.len();
-    let mut host_hdr: Option<String> = None;
-    let mut origin_hdr: Option<String> = None;
-    let mut sec_fetch_site: Option<String> = None;
-    let mut auth_hdr: Option<String> = None;
-    let mut content_length: usize = 0;
-    let mut has_chunked = false;
-
-    loop {
-        let mut line = String::new();
+        let mut req_line = String::new();
         match reader
             .by_ref()
             .take((MAX_HTTP_HEADER_BYTES + 1) as u64)
-            .read_line(&mut line)
+            .read_line(&mut req_line)
         {
-            Ok(0) | Err(_) => {
-                send_api_error(
+            Ok(0) | Err(_) => break,
+            Ok(n) if n > MAX_HTTP_HEADER_BYTES => {
+                let _ = send_api_error(
                     &mut stream,
-                    &ApiError::new(400, "Bad Request", "Unexpected EOF reading headers"),
+                    &ApiError::new(
+                        431,
+                        "Request Header Fields Too Large",
+                        "Request line too large",
+                    ),
+                    false,
                 );
                 return;
             }
-            Ok(n) => {
-                total_hdr_bytes += n;
-                if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
-                    send_api_error(
+            Ok(_) => {}
+        }
+
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_ascii_uppercase();
+        let target = parts.next().unwrap_or("").to_string();
+        let proto = parts.next().unwrap_or("");
+        if method.is_empty()
+            || target.is_empty()
+            || !(proto.eq_ignore_ascii_case("HTTP/1.1") || proto.eq_ignore_ascii_case("HTTP/1.0"))
+        {
+            let _ = send_api_error(
+                &mut stream,
+                &ApiError::new(400, "Bad Request", "Malformed HTTP request line"),
+                false,
+            );
+            return;
+        }
+
+        let mut total_hdr_bytes = req_line.len();
+        let mut host_hdr: Option<String> = None;
+        let mut origin_hdr: Option<String> = None;
+        let mut sec_fetch_site: Option<String> = None;
+        let mut auth_hdr: Option<String> = None;
+        let mut connection_hdr: Option<String> = None;
+        let mut content_length: usize = 0;
+        let mut has_chunked = false;
+
+        loop {
+            let mut line = String::new();
+            match reader
+                .by_ref()
+                .take((MAX_HTTP_HEADER_BYTES + 1) as u64)
+                .read_line(&mut line)
+            {
+                Ok(0) | Err(_) => {
+                    let _ = send_api_error(
                         &mut stream,
-                        &ApiError::new(
-                            431,
-                            "Request Header Fields Too Large",
-                            "HTTP headers exceed 16 KiB limit",
-                        ),
+                        &ApiError::new(400, "Bad Request", "Unexpected EOF reading headers"),
+                        false,
                     );
                     return;
                 }
-            }
-        }
-        if line == "\r\n" || line == "\n" {
-            break;
-        }
-        let Some((k, v)) = line.split_once(':') else {
-            send_api_error(
-                &mut stream,
-                &ApiError::new(400, "Bad Request", "Malformed HTTP header"),
-            );
-            return;
-        };
-        let key = k.trim().to_ascii_lowercase();
-        let val = v.trim().to_string();
-        match key.as_str() {
-            "host" => host_hdr = Some(val),
-            "origin" => origin_hdr = Some(val),
-            "sec-fetch-site" => sec_fetch_site = Some(val),
-            "authorization" => auth_hdr = Some(val),
-            "content-length" => {
-                let parsed = match val.parse::<usize>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        send_api_error(
+                Ok(n) => {
+                    total_hdr_bytes += n;
+                    if total_hdr_bytes > MAX_HTTP_HEADER_BYTES {
+                        let _ = send_api_error(
                             &mut stream,
-                            &ApiError::new(400, "Bad Request", "Invalid Content-Length header"),
+                            &ApiError::new(
+                                431,
+                                "Request Header Fields Too Large",
+                                "HTTP headers exceed 16 KiB limit",
+                            ),
+                            false,
                         );
                         return;
                     }
-                };
-                if parsed > MAX_HTTP_BODY_BYTES {
-                    send_api_error(
-                        &mut stream,
-                        &ApiError::new(
-                            413,
-                            "Payload Too Large",
-                            format!("Request body exceeds {} byte limit", MAX_HTTP_BODY_BYTES),
-                        ),
-                    );
-                    return;
                 }
-                content_length = parsed;
             }
-            "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
-                has_chunked = true;
+            if line == "\r\n" || line == "\n" {
+                break;
             }
-            _ => {}
+            let Some((k, v)) = line.split_once(':') else {
+                let _ = send_api_error(
+                    &mut stream,
+                    &ApiError::new(400, "Bad Request", "Malformed HTTP header"),
+                    false,
+                );
+                return;
+            };
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            match key.as_str() {
+                "host" => host_hdr = Some(val),
+                "origin" => origin_hdr = Some(val),
+                "sec-fetch-site" => sec_fetch_site = Some(val),
+                "authorization" => auth_hdr = Some(val),
+                "connection" => {
+                    if let Some(ref mut existing) = connection_hdr {
+                        existing.push(',');
+                        existing.push_str(&val);
+                    } else {
+                        connection_hdr = Some(val);
+                    }
+                }
+                "content-length" => {
+                    let parsed = match val.parse::<usize>() {
+                        Ok(n) => n,
+                        Err(_) => {
+                            let _ = send_api_error(
+                                &mut stream,
+                                &ApiError::new(400, "Bad Request", "Invalid Content-Length header"),
+                                false,
+                            );
+                            return;
+                        }
+                    };
+                    if parsed > MAX_HTTP_BODY_BYTES {
+                        let _ = send_api_error(
+                            &mut stream,
+                            &ApiError::new(
+                                413,
+                                "Payload Too Large",
+                                format!("Request body exceeds {} byte limit", MAX_HTTP_BODY_BYTES),
+                            ),
+                            false,
+                        );
+                        return;
+                    }
+                    content_length = parsed;
+                }
+                "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                    has_chunked = true;
+                }
+                _ => {}
+            }
         }
-    }
 
-    if has_chunked {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(
-                411,
-                "Length Required",
-                "Chunked transfer-encoding is not supported; send Content-Length",
-            ),
-        );
-        return;
-    }
-
-    // 1. Strict Host header anti-DNS-rebinding check
-    let expected_ip_host = format!("127.0.0.1:{}", bound_port);
-    let expected_lh_host = format!("localhost:{}", bound_port);
-    let host_ok = host_hdr.as_deref().is_some_and(|h| {
-        h.eq_ignore_ascii_case(&expected_ip_host) || h.eq_ignore_ascii_case(&expected_lh_host)
-    });
-    if !host_ok {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(
-                403,
-                "Forbidden",
-                "Host header rejected (DNS rebinding guard)",
-            ),
-        );
-        return;
-    }
-
-    // 2. Strict cross-site / browser-CORS rejection
-    if origin_hdr.is_some() {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(403, "Forbidden", "Browser Origin header is not permitted"),
-        );
-        return;
-    }
-    if let Some(ref sfs) = sec_fetch_site {
-        if !sfs.eq_ignore_ascii_case("none") && !sfs.eq_ignore_ascii_case("same-origin") {
-            send_api_error(
+        if has_chunked {
+            let _ = send_api_error(
                 &mut stream,
-                &ApiError::new(403, "Forbidden", "Cross-site request blocked"),
+                &ApiError::new(
+                    411,
+                    "Length Required",
+                    "Chunked transfer-encoding is not supported; send Content-Length",
+                ),
+                false,
             );
             return;
         }
-    }
 
-    // 3. Constant-time Bearer token authentication
-    let presented = auth_hdr
-        .as_deref()
-        .and_then(|h| {
-            let (scheme, tok) = h.split_once(' ')?;
-            if scheme.eq_ignore_ascii_case("bearer") {
-                Some(tok.trim())
-            } else {
-                None
+        // 1. Strict Host header anti-DNS-rebinding check
+        let host_ok = host_hdr.as_deref().is_some_and(|h| {
+            h.eq_ignore_ascii_case(&expected_ip_host) || h.eq_ignore_ascii_case(&expected_lh_host)
+        });
+        if !host_ok {
+            let _ = send_api_error(
+                &mut stream,
+                &ApiError::new(
+                    403,
+                    "Forbidden",
+                    "Host header rejected (DNS rebinding guard)",
+                ),
+                false,
+            );
+            return;
+        }
+
+        // 2. Strict cross-site / browser-CORS rejection
+        if origin_hdr.is_some() {
+            let _ = send_api_error(
+                &mut stream,
+                &ApiError::new(403, "Forbidden", "Browser Origin header is not permitted"),
+                false,
+            );
+            return;
+        }
+        if let Some(ref sfs) = sec_fetch_site {
+            if !sfs.eq_ignore_ascii_case("none") && !sfs.eq_ignore_ascii_case("same-origin") {
+                let _ = send_api_error(
+                    &mut stream,
+                    &ApiError::new(403, "Forbidden", "Cross-site request blocked"),
+                    false,
+                );
+                return;
             }
-        })
-        .unwrap_or("");
-    if !constant_time_eq(presented.as_bytes(), expected_token.as_bytes()) {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(401, "Unauthorized", "Missing or invalid Bearer token"),
-        );
-        return;
-    }
+        }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
-        send_api_error(
-            &mut stream,
-            &ApiError::new(400, "Bad Request", "Truncated HTTP request body"),
-        );
-        return;
-    }
+        // 3. Constant-time Bearer token authentication
+        let presented = auth_hdr
+            .as_deref()
+            .and_then(|h| {
+                let (scheme, tok) = h.split_once(' ')?;
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    Some(tok.trim())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or("");
+        if !constant_time_eq(presented.as_bytes(), expected_token.as_bytes()) {
+            let _ = send_api_error(
+                &mut stream,
+                &ApiError::new(401, "Unauthorized", "Missing or invalid Bearer token"),
+                false,
+            );
+            return;
+        }
 
-    match handle_api_route(registry, &method, &target, &body) {
-        Ok(payload) => write_http_json_response(&mut stream, 200, "OK", &payload),
-        Err(err) => send_api_error(&mut stream, &err),
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            let _ = send_api_error(
+                &mut stream,
+                &ApiError::new(400, "Bad Request", "Truncated HTTP request body"),
+                false,
+            );
+            return;
+        }
+
+        let keep_alive = connection_header_allows_keep_alive(proto, connection_hdr.as_deref())
+            && (req_idx + 1 < MAX_KEEPALIVE_REQUESTS_PER_CONN)
+            && !shutdown_requested();
+
+        let keep_open = match handle_api_route(registry, &method, &target, &body) {
+            Ok(payload) => write_http_json_response(&mut stream, 200, "OK", &payload, keep_alive),
+            Err(err) => send_api_error(&mut stream, &err, keep_alive),
+        };
+        if !keep_open {
+            return;
+        }
     }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 pub fn run_serve_api(args: &[String]) -> i32 {
@@ -2337,14 +2446,16 @@ pub fn run_serve_api(args: &[String]) -> i32 {
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
                 if active_handlers.load(Ordering::Acquire) >= MAX_CONCURRENT_HTTP_HANDLERS {
-                    send_api_error(
+                    let _ = send_api_error(
                         &mut stream,
                         &ApiError::new(
                             503,
                             "Service Unavailable",
                             "Too many concurrent API connections",
                         ),
+                        false,
                     );
                     continue;
                 }
@@ -2358,8 +2469,18 @@ pub fn run_serve_api(args: &[String]) -> i32 {
                 });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(40));
+                #[cfg(unix)]
+                {
+                    if wait_listener_readable(&listener, ACCEPT_POLL_TIMEOUT_MS).is_err() {
+                        break;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -2458,5 +2579,67 @@ mod tests {
         assert_eq!(c1.domain, ".app.example.com");
         assert_eq!(c1.same_site.as_deref(), Some("Lax"));
         assert!(cdp_cookie_to_playwright(&foreign, &allowed).is_none());
+    }
+
+    #[test]
+    fn connection_header_keep_alive_semantics_match_rfc9112() {
+        assert!(connection_header_allows_keep_alive("HTTP/1.1", None));
+        assert!(connection_header_allows_keep_alive("HTTP/1.1", Some("keep-alive")));
+        assert!(!connection_header_allows_keep_alive("HTTP/1.1", Some("close")));
+        assert!(!connection_header_allows_keep_alive("HTTP/1.1", Some("keep-alive, Close")));
+        assert!(!connection_header_allows_keep_alive("HTTP/1.0", None));
+        assert!(connection_header_allows_keep_alive("HTTP/1.0", Some("Keep-Alive")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn http_keep_alive_reuses_single_stream_and_closes_on_close_or_unauth() {
+        use std::os::unix::io::FromRawFd;
+
+        let base = env::temp_dir().join(format!("sf_api_ka_{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let cfg = ServeApiConfig {
+            port: 18999,
+            default_engine: ApiEngine::Moli,
+            moli_bin: None,
+            chrome_bin: None,
+            root_state_path: base.join("state.json"),
+            profiles_dir: base.join("profiles"),
+            output_dir: base.join("out"),
+            sessions_dir: base.join("sessions"),
+            token_file: base.join("token"),
+            max_sessions: 4,
+            idle_timeout: None,
+            block_private_networks: false,
+        };
+        let reg = Arc::new(Mutex::new(SessionRegistry::new(cfg)));
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        // SAFETY: `socketpair` returned two owned stream descriptors.
+        let srv_stream = unsafe { TcpStream::from_raw_fd(fds[0]) };
+        let mut cli_stream = unsafe { TcpStream::from_raw_fd(fds[1]) };
+
+        let reg_bg = Arc::clone(&reg);
+        let srv = thread::spawn(move || {
+            handle_http_connection(srv_stream, 18999, "sfk_test_token", &reg_bg);
+        });
+
+        // Pipeline 2 authenticated HTTP/1.1 requests over 1 connection (2nd asks to close).
+        let reqs = concat!(
+            "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:18999\r\nAuthorization: Bearer sfk_test_token\r\n\r\n",
+            "GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:18999\r\nAuthorization: Bearer sfk_test_token\r\nConnection: close\r\n\r\n"
+        );
+        cli_stream.write_all(reqs.as_bytes()).expect("write pipelined reqs");
+        let mut raw_resp = String::new();
+        cli_stream.read_to_string(&mut raw_resp).expect("read responses until close");
+        srv.join().expect("join server handler");
+
+        assert!(raw_resp.contains("Connection: keep-alive"), "resp={raw_resp}");
+        assert!(raw_resp.contains("Connection: close"), "resp={raw_resp}");
+        assert!(raw_resp.contains("\"activeSessions\":0"), "resp={raw_resp}");
+        assert!(raw_resp.contains("\"sessions\":[]"), "resp={raw_resp}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

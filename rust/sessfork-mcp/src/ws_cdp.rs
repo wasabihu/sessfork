@@ -516,6 +516,21 @@ impl WsFrameWriter {
         self.write_frame(0x1, payload)
     }
 
+    pub(crate) fn send_text_batch(&mut self, payloads: &[Vec<u8>]) -> Result<(), String> {
+        if payloads.is_empty() {
+            return Ok(());
+        }
+        let total_cap: usize = payloads.iter().map(|p| p.len() + 14).sum();
+        let mut batch = Vec::with_capacity(total_cap);
+        for p in payloads {
+            self.append_encoded_frame(0x1, p, &mut batch);
+        }
+        self.stream
+            .write_all(&batch)
+            .and_then(|()| self.stream.flush())
+            .map_err(|e| format!("CDP WebSocket batch write failed: {e}"))
+    }
+
     pub(crate) fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
         let bounded = payload
             .get(..payload.len().min(MAX_WS_CONTROL_PAYLOAD_BYTES))
@@ -552,10 +567,9 @@ impl WsFrameWriter {
         }
     }
 
-    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    fn append_encoded_frame(&self, opcode: u8, payload: &[u8], frame: &mut Vec<u8>) {
         let mask = self.next_mask();
         let len = payload.len();
-        let mut frame = Vec::with_capacity(len + 14);
         frame.push(0x80 | (opcode & 0x0F)); // FIN=1 | opcode
         if len < 126 {
             frame.push(0x80 | (len as u8)); // MASK=1
@@ -571,6 +585,11 @@ impl WsFrameWriter {
             let m = mask[idx & 3];
             frame.push(b ^ m);
         }
+    }
+
+    fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        self.append_encoded_frame(opcode, payload, &mut frame);
         self.stream
             .write_all(&frame)
             .and_then(|()| self.stream.flush())
@@ -677,21 +696,25 @@ pub(crate) fn connect_loopback_ws(
     ))
 }
 
-/// Read the next complete RFC 6455 text/binary message payload (reassembling fragmented frames
-/// and invoking `on_ping` for Ping control frames). Returns `Ok(None)` on clean Close/EOF.
-pub(crate) fn read_next_ws_message(
+/// Read the next complete RFC 6455 text/binary message payload into a caller-owned `out`
+/// buffer (reusing its heap allocation across frames, reassembling fragmented frames, and
+/// invoking `on_ping` for Ping control frames). Returns `Ok(true)` if a message was read into
+/// `out`, or `Ok(false)` on clean Close/EOF.
+pub(crate) fn read_next_ws_message_into(
     reader: &mut BufReader<TcpStream>,
     max_message_bytes: usize,
+    out: &mut Vec<u8>,
     mut on_ping: impl FnMut(&[u8]),
-) -> Result<Option<Vec<u8>>, String> {
-    let mut message = Vec::new();
+) -> Result<bool, String> {
+    out.clear();
     let mut in_fragment = false;
+    let mut ctrl_buf = [0u8; MAX_WS_CONTROL_PAYLOAD_BYTES];
 
     loop {
         let mut head = [0u8; 2];
         match reader.read_exact(&mut head) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(e) => return Err(format!("WebSocket header read failed: {e}")),
         }
 
@@ -732,7 +755,7 @@ pub(crate) fn read_next_ws_message(
                 ));
             }
         } else if payload_len > max_message_bytes
-            || message.len().saturating_add(payload_len) > max_message_bytes
+            || out.len().saturating_add(payload_len) > max_message_bytes
         {
             return Err(format!(
                 "WebSocket CDP message exceeds {max_message_bytes}-byte safety cap"
@@ -749,24 +772,28 @@ pub(crate) fn read_next_ws_message(
             None
         };
 
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            reader
-                .read_exact(&mut payload)
-                .map_err(|e| format!("WebSocket payload read failed: {e}"))?;
-            if let Some(m) = mask_key {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
+        if is_control {
+            let ctrl = &mut ctrl_buf[..payload_len];
+            if payload_len > 0 {
+                reader
+                    .read_exact(ctrl)
+                    .map_err(|e| format!("WebSocket control payload read failed: {e}"))?;
+                if let Some(m) = mask_key {
+                    for (i, b) in ctrl.iter_mut().enumerate() {
+                        *b ^= m[i & 3];
+                    }
                 }
             }
+            match opcode {
+                0x8 => return Ok(false), // Close
+                0x9 => on_ping(ctrl),    // Ping
+                0xA => {}                // Pong
+                other => return Err(format!("Unexpected WebSocket opcode 0x{other:x}")),
+            }
+            continue;
         }
 
         match opcode {
-            // Control frames may be interleaved mid-fragment per RFC 6455 §5.4 and do NOT
-            // count against the fragmented data message size cap.
-            0x8 => return Ok(None),   // Close
-            0x9 => on_ping(&payload), // Ping
-            0xA => {}                 // Pong
             0x1 | 0x2 => {
                 if in_fragment {
                     return Err(
@@ -774,23 +801,60 @@ pub(crate) fn read_next_ws_message(
                             .to_string(),
                     );
                 }
-                if fin {
-                    // Fast zero-copy path for normal unfragmented CDP messages.
-                    return Ok(Some(payload));
+                if payload_len > 0 {
+                    out.resize(payload_len, 0);
+                    reader
+                        .read_exact(out)
+                        .map_err(|e| format!("WebSocket payload read failed: {e}"))?;
+                    if let Some(m) = mask_key {
+                        for (i, b) in out.iter_mut().enumerate() {
+                            *b ^= m[i & 3];
+                        }
+                    }
                 }
-                message = payload;
+                if fin {
+                    return Ok(true);
+                }
                 in_fragment = true;
             }
             0x0 if in_fragment => {
-                message.extend_from_slice(&payload);
+                if payload_len > 0 {
+                    let prev_len = out.len();
+                    out.resize(prev_len + payload_len, 0);
+                    let dst = &mut out[prev_len..];
+                    reader
+                        .read_exact(dst)
+                        .map_err(|e| format!("WebSocket payload read failed: {e}"))?;
+                    if let Some(m) = mask_key {
+                        for (i, b) in dst.iter_mut().enumerate() {
+                            *b ^= m[i & 3];
+                        }
+                    }
+                }
                 if fin {
-                    return Ok(Some(message));
+                    return Ok(true);
                 }
             }
             other => {
                 return Err(format!("Unexpected WebSocket opcode 0x{other:x}"));
             }
         }
+    }
+}
+
+/// Read the next complete RFC 6455 text/binary message payload (reassembling fragmented frames
+/// and invoking `on_ping` for Ping control frames). Returns `Ok(None)` on clean Close/EOF.
+#[cfg(test)]
+pub(crate) fn read_next_ws_message(
+    reader: &mut BufReader<TcpStream>,
+    max_message_bytes: usize,
+    on_ping: impl FnMut(&[u8]),
+) -> Result<Option<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    if read_next_ws_message_into(reader, max_message_bytes, &mut out, on_ping)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
     }
 }
 
@@ -878,7 +942,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -1036,6 +1100,63 @@ mod tests {
         let err = read_next_ws_message(&mut ws_reader, 1024, |_| {}).unwrap_err();
         assert!(err.contains("RSV"));
         srv.join().expect("server thread");
+    }
+
+    #[test]
+    fn read_next_ws_message_into_reuses_caller_buffer_across_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(sock.try_clone().expect("clone"));
+            let mut key = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("line") == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("Sec-WebSocket-Key") {
+                        key = v.trim().to_string();
+                    }
+                }
+            }
+            let accept = compute_ws_accept(&key);
+            write!(
+                sock,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .expect("101");
+            let big = "x".repeat(4096);
+            let mut hdr = vec![0x81u8, 126u8];
+            hdr.extend_from_slice(&(big.len() as u16).to_be_bytes());
+            sock.write_all(&hdr).expect("hdr1");
+            sock.write_all(big.as_bytes()).expect("body1");
+            // Second small frame
+            sock.write_all(&[0x81u8, 5u8]).expect("hdr2");
+            sock.write_all(b"small").expect("body2");
+            // Close frame
+            sock.write_all(&[0x88u8, 0u8]).expect("close");
+            sock.flush().expect("flush");
+        });
+
+        let (mut ws_reader, _ws_writer) =
+            connect_loopback_ws(port, "/devtools/browser/reuse").expect("ws connect");
+        let mut reusable = Vec::with_capacity(64);
+        assert!(read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f1"));
+        assert_eq!(reusable.len(), 4096);
+        let cap_after_big = reusable.capacity();
+        assert!(cap_after_big >= 4096);
+
+        assert!(read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f2"));
+        assert_eq!(&reusable, b"small");
+        assert_eq!(
+            reusable.capacity(),
+            cap_after_big,
+            "buffer capacity must be reused across frames"
+        );
+        assert!(!read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("eof"));
+        srv.join().expect("join");
     }
 
     #[test]

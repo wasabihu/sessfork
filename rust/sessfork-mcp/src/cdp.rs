@@ -9,7 +9,7 @@ use crate::webmcp::WebMcpTool;
 use crate::ws_cdp::Win32JobGuard;
 use crate::ws_cdp::{
     connect_loopback_ws, parse_loopback_cdp_endpoint, read_moli_bound_port_from_stderr,
-    read_next_ws_message, resolve_loopback_cdp_ws, wait_for_ws_debugger_path, WsFrameWriter,
+    read_next_ws_message_into, resolve_loopback_cdp_ws, wait_for_ws_debugger_path, WsFrameWriter,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -87,6 +87,25 @@ pub enum WebMcpResponseWait {
     Closed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavProbeOutcome {
+    Loaded,
+    NavStarted,
+    Idle,
+}
+
+#[derive(Default, Clone, Copy)]
+struct LoadNavSeq {
+    load: u64,
+    nav_start: u64,
+}
+
+#[derive(Default, Clone, Copy)]
+struct DomMutSeq {
+    dom: u64,
+    mutation: u64,
+}
+
 const MAX_PENDING_AUTH_IDS: usize = 64;
 
 #[derive(Default)]
@@ -95,6 +114,7 @@ struct NetworkSessionState {
     entries: HashMap<Arc<str>, NetworkEntry>,
     order: VecDeque<Arc<str>>,
     pending_auth_ids: VecDeque<Arc<str>>,
+    inflight_ids: HashSet<Arc<str>>,
 }
 
 impl NetworkSessionState {
@@ -121,12 +141,16 @@ struct NetworkResponseUpdate<'a> {
     safe_headers: Vec<(String, String)>,
 }
 
+type IsolatedWorldMap = HashMap<String, HashMap<(String, String), i64>>;
+
 struct SharedState {
     pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
-    load_seq: Mutex<HashMap<String, u64>>,
+    load_seq: Mutex<HashMap<String, LoadNavSeq>>,
     load_cv: Condvar,
-    dom_seq: Mutex<HashMap<String, u64>>,
+    dom_seq: Mutex<HashMap<String, DomMutSeq>>,
     dom_cv: Condvar,
+    isolated_worlds: Mutex<IsolatedWorldMap>,
+    top_frames: Mutex<HashMap<String, (String, String)>>,
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
     network_logs: Mutex<HashMap<String, NetworkSessionState>>,
     webmcp: Mutex<HashMap<String, WebMcpSessionState>>,
@@ -144,6 +168,8 @@ impl SharedState {
             load_cv: Condvar::new(),
             dom_seq: Mutex::new(HashMap::new()),
             dom_cv: Condvar::new(),
+            isolated_worlds: Mutex::new(HashMap::new()),
+            top_frames: Mutex::new(HashMap::new()),
             console_logs: Mutex::new(HashMap::new()),
             network_logs: Mutex::new(HashMap::new()),
             webmcp: Mutex::new(HashMap::new()),
@@ -181,22 +207,33 @@ impl SharedState {
 
     fn bump_load(&self, session_id: &str) {
         if let Ok(mut map) = self.load_seq.lock() {
-            if let Some(entry) = map.get_mut(session_id) {
-                *entry += 1;
-            } else {
-                map.insert(session_id.to_string(), 1);
-            }
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.load = entry.load.saturating_add(1);
+            self.load_cv.notify_all();
+        }
+    }
+
+    fn bump_nav_start(&self, session_id: &str) {
+        if let Ok(mut map) = self.load_seq.lock() {
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.nav_start = entry.nav_start.saturating_add(1);
             self.load_cv.notify_all();
         }
     }
 
     fn bump_dom(&self, session_id: &str) {
         if let Ok(mut map) = self.dom_seq.lock() {
-            if let Some(entry) = map.get_mut(session_id) {
-                *entry += 1;
-            } else {
-                map.insert(session_id.to_string(), 1);
-            }
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.dom = entry.dom.saturating_add(1);
+            entry.mutation = entry.mutation.saturating_add(1);
+            self.dom_cv.notify_all();
+        }
+    }
+
+    fn bump_mutation(&self, session_id: &str) {
+        if let Ok(mut map) = self.dom_seq.lock() {
+            let entry = map.entry(session_id.to_string()).or_default();
+            entry.mutation = entry.mutation.saturating_add(1);
             self.dom_cv.notify_all();
         }
     }
@@ -205,7 +242,15 @@ impl SharedState {
         self.load_seq
             .lock()
             .ok()
-            .and_then(|m| m.get(session_id).copied())
+            .and_then(|m| m.get(session_id).map(|s| s.load))
+            .unwrap_or(0)
+    }
+
+    fn current_nav_start_seq(&self, session_id: &str) -> u64 {
+        self.load_seq
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|s| s.nav_start))
             .unwrap_or(0)
     }
 
@@ -213,7 +258,15 @@ impl SharedState {
         self.dom_seq
             .lock()
             .ok()
-            .and_then(|m| m.get(session_id).copied())
+            .and_then(|m| m.get(session_id).map(|s| s.dom))
+            .unwrap_or(0)
+    }
+
+    fn current_mutation_seq(&self, session_id: &str) -> u64 {
+        self.dom_seq
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|s| s.mutation))
             .unwrap_or(0)
     }
 
@@ -405,7 +458,7 @@ impl SharedState {
             return false;
         };
         loop {
-            if map.get(session_id).copied().unwrap_or(0) > after_seq {
+            if map.get(session_id).map(|s| s.load).unwrap_or(0) > after_seq {
                 return true;
             }
             if self.is_closed() {
@@ -423,13 +476,50 @@ impl SharedState {
         }
     }
 
+    fn wait_for_nav_or_load(
+        &self,
+        session_id: &str,
+        after_load_seq: u64,
+        after_nav_start_seq: u64,
+        timeout: Duration,
+    ) -> NavProbeOutcome {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut map) = self.load_seq.lock() else {
+            return NavProbeOutcome::Idle;
+        };
+        loop {
+            let (cur_load, cur_nav) = map
+                .get(session_id)
+                .map(|s| (s.load, s.nav_start))
+                .unwrap_or((0, 0));
+            if cur_load > after_load_seq {
+                return NavProbeOutcome::Loaded;
+            }
+            if cur_nav > after_nav_start_seq {
+                return NavProbeOutcome::NavStarted;
+            }
+            if self.is_closed() {
+                return NavProbeOutcome::Idle;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return NavProbeOutcome::Idle;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            match self.load_cv.wait_timeout(map, wait_for) {
+                Ok((guard, _)) => map = guard,
+                Err(_) => return NavProbeOutcome::Idle,
+            }
+        }
+    }
+
     fn wait_for_dom_advance(&self, session_id: &str, after_seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let Ok(mut map) = self.dom_seq.lock() else {
             return false;
         };
         loop {
-            if map.get(session_id).copied().unwrap_or(0) > after_seq {
+            if map.get(session_id).map(|s| s.dom).unwrap_or(0) > after_seq {
                 return true;
             }
             if self.is_closed() {
@@ -444,6 +534,159 @@ impl SharedState {
                 Ok((guard, _)) => map = guard,
                 Err(_) => return false,
             }
+        }
+    }
+
+    fn wait_for_mutation_advance(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut map) = self.dom_seq.lock() else {
+            return false;
+        };
+        loop {
+            if map.get(session_id).map(|s| s.mutation).unwrap_or(0) > after_seq {
+                return true;
+            }
+            if self.is_closed() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            match self.dom_cv.wait_timeout(map, wait_for) {
+                Ok((guard, _)) => map = guard,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn get_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+    ) -> Option<i64> {
+        let map = self.isolated_worlds.lock().ok()?;
+        let sess = map.get(session_id)?;
+        sess.get(&(frame_id.to_string(), world_name.to_string()))
+            .copied()
+    }
+
+    fn set_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+        ctx_id: i64,
+    ) {
+        if session_id.is_empty() || frame_id.is_empty() || world_name.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            let sess = map.entry(session_id.to_string()).or_default();
+            if sess.len() >= 64 && !sess.contains_key(&(frame_id.to_string(), world_name.to_string()))
+            {
+                sess.clear();
+            }
+            sess.insert((frame_id.to_string(), world_name.to_string()), ctx_id);
+        }
+    }
+
+    fn invalidate_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+        stale_ctx_id: i64,
+    ) {
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            if let Some(sess) = map.get_mut(session_id) {
+                let key = (frame_id.to_string(), world_name.to_string());
+                if sess.get(&key).copied() == Some(stale_ctx_id) {
+                    sess.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn clear_isolated_worlds_for_frame(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        is_top_level: bool,
+    ) {
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            if is_top_level {
+                map.remove(session_id);
+            } else if let Some(sess) = map.get_mut(session_id) {
+                sess.retain(|(fid, _), _| fid != frame_id);
+            }
+        }
+    }
+
+    fn remove_isolated_world_by_ctx_id(&self, session_id: &str, ctx_id: i64) {
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            if let Some(sess) = map.get_mut(session_id) {
+                sess.retain(|_, v| *v != ctx_id);
+            }
+        }
+    }
+
+    fn clear_all_isolated_worlds(&self, session_id: &str) {
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            map.remove(session_id);
+        }
+    }
+
+    fn get_top_frame(&self, session_id: &str) -> Option<(String, String)> {
+        self.top_frames
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())
+    }
+
+    fn set_top_frame(&self, session_id: &str, frame_id: &str, url: &str) {
+        if session_id.is_empty() || frame_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.top_frames.lock() {
+            map.insert(
+                session_id.to_string(),
+                (frame_id.to_string(), url.to_string()),
+            );
+        }
+    }
+
+    fn update_top_frame_url_if_matches(&self, session_id: &str, frame_id: &str, url: &str) {
+        if let Ok(mut map) = self.top_frames.lock() {
+            if let Some(entry) = map.get_mut(session_id) {
+                if entry.0 == frame_id {
+                    entry.1 = url.to_string();
+                }
+            }
+        }
+    }
+
+    fn is_top_or_unknown_frame(&self, session_id: &str, frame_id: &str) -> bool {
+        if frame_id.is_empty() {
+            return true;
+        }
+        self.top_frames
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|(top_fid, _)| top_fid == frame_id))
+            .unwrap_or(true)
+    }
+
+    fn clear_top_frame(&self, session_id: &str) {
+        if let Ok(mut map) = self.top_frames.lock() {
+            map.remove(session_id);
         }
     }
 
@@ -728,6 +971,10 @@ impl SharedState {
                 map.entry(session_id.to_string()).or_default()
             };
             let early_auth = st.take_pending_auth(clean_id.as_ref());
+            let track_inflight = matches!(
+                clean_type.as_str(),
+                "Fetch" | "XHR" | "Document"
+            );
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !method.is_empty() {
                     entry.method = clean_method;
@@ -739,15 +986,22 @@ impl SharedState {
                     entry.resource_type = clean_type;
                 }
                 entry.request_had_auth |= had_auth || early_auth;
+                if track_inflight && !entry.failed && entry.encoded_data_length.is_none() {
+                    st.inflight_ids.insert(Arc::clone(&entry.request_id));
+                }
             } else {
                 while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
                     if let Some(old) = st.order.pop_front() {
+                        st.inflight_ids.remove(&old);
                         st.entries.remove(&old);
                     }
                 }
                 st.next_seq = st.next_seq.saturating_add(1);
                 let seq = st.next_seq;
                 let req_key: Arc<str> = Arc::from(clean_id.as_ref());
+                if track_inflight {
+                    st.inflight_ids.insert(Arc::clone(&req_key));
+                }
                 st.order.push_back(Arc::clone(&req_key));
                 st.entries.insert(
                     Arc::clone(&req_key),
@@ -875,6 +1129,7 @@ impl SharedState {
         let clean_id = sanitize_inline_cow(request_id, 128);
         if let Ok(mut map) = self.network_logs.lock() {
             if let Some(st) = map.get_mut(session_id) {
+                st.inflight_ids.remove(clean_id.as_ref());
                 if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                     if encoded_data_length.is_some() {
                         entry.encoded_data_length = encoded_data_length;
@@ -892,6 +1147,7 @@ impl SharedState {
         let clean_err = redact_text(raw_error, 256);
         if let Ok(mut map) = self.network_logs.lock() {
             if let Some(st) = map.get_mut(session_id) {
+                st.inflight_ids.remove(clean_id.as_ref());
                 if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                     entry.failed = true;
                     if !clean_err.is_empty() {
@@ -900,6 +1156,14 @@ impl SharedState {
                 }
             }
         }
+    }
+
+    fn has_inflight_network(&self, session_id: &str) -> bool {
+        self.network_logs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|st| !st.inflight_ids.is_empty()))
+            .unwrap_or(false)
     }
 
     fn get_network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
@@ -924,6 +1188,7 @@ impl SharedState {
             st.entries.clear();
             st.order.clear();
             st.pending_auth_ids.clear();
+            st.inflight_ids.clear();
             count
         } else {
             0
@@ -935,6 +1200,12 @@ impl SharedState {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.dom_seq.lock() {
+            map.remove(session_id);
+        }
+        if let Ok(mut map) = self.isolated_worlds.lock() {
+            map.remove(session_id);
+        }
+        if let Ok(mut map) = self.top_frames.lock() {
             map.remove(session_id);
         }
         if let Ok(mut map) = self.console_logs.lock() {
@@ -967,6 +1238,26 @@ impl CdpWriter {
                     .map_err(|e| format!("CDP pipe write failed: {e}"))
             }
             Self::WebSocket(ws) => ws.send_text(json_bytes),
+        }
+    }
+
+    fn send_json_batch(&mut self, frames: &[Vec<u8>]) -> Result<(), String> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        match self {
+            #[cfg(unix)]
+            Self::Pipe(f) => {
+                let total: usize = frames.iter().map(|b| b.len() + 1).sum();
+                let mut framed = Vec::with_capacity(total);
+                for b in frames {
+                    framed.extend_from_slice(b);
+                    framed.push(0);
+                }
+                f.write_all(&framed)
+                    .map_err(|e| format!("CDP pipe batch write failed: {e}"))
+            }
+            Self::WebSocket(ws) => ws.send_text_batch(frames),
         }
     }
 
@@ -1404,8 +1695,140 @@ impl CdpPipeClient {
         }
     }
 
+    /// Serialize and transmit multiple independent CDP commands in a single pipe/WebSocket write
+    /// batch, then collect each command's CDP response (preserving per-command CDP protocol errors
+    /// inside `Ok(Vec<Result<Value, String>>)` while failing fast on transport/timeout errors).
+    pub fn call_pipelined(
+        &self,
+        calls: &[(&str, Value, Option<&str>)],
+        timeout: Duration,
+    ) -> Result<Vec<Result<Value, String>>, String> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        if calls.len() == 1 {
+            let (method, ref params, sid) = calls[0];
+            return Ok(vec![self.call(method, params.clone(), sid, timeout)]);
+        }
+
+        let mut ids = Vec::with_capacity(calls.len());
+        let mut rxs = Vec::with_capacity(calls.len());
+        let mut txs = Vec::with_capacity(calls.len());
+        let mut encoded_frames = Vec::with_capacity(calls.len());
+
+        for &(method, ref params, session_id) in calls {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel();
+            let mut payload = json!({
+                "id": id,
+                "method": method,
+                "params": params,
+            });
+            if let Some(sid) = session_id {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
+                }
+            }
+            let enc =
+                serde_json::to_vec(&payload).map_err(|e| format!("CDP encode error: {}", e))?;
+            ids.push(id);
+            txs.push((id, tx));
+            rxs.push((id, method, rx));
+            encoded_frames.push(enc);
+        }
+
+        {
+            let mut pending = self
+                .shared
+                .pending
+                .lock()
+                .map_err(|_| "CDP pending map poisoned".to_string())?;
+            if self.shared.is_closed() {
+                return Err("CDP pipe is closed".to_string());
+            }
+            for (id, tx) in txs {
+                pending.insert(id, tx);
+            }
+        }
+
+        {
+            let mut guard = self
+                .writer
+                .lock()
+                .map_err(|_| "CDP writer lock poisoned".to_string())?;
+            let Some(ref mut w) = *guard else {
+                if let Ok(mut pending) = self.shared.pending.lock() {
+                    for id in &ids {
+                        pending.remove(id);
+                    }
+                }
+                return Err("CDP transport is closed".to_string());
+            };
+            if let Err(e) = w.send_json_batch(&encoded_frames) {
+                if let Ok(mut pending) = self.shared.pending.lock() {
+                    for id in &ids {
+                        pending.remove(id);
+                    }
+                }
+                return Err(format!("CDP batch write failed: {}", e));
+            }
+        }
+
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::with_capacity(rxs.len());
+        for (idx, (_id, method, rx)) in rxs.iter().enumerate() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(rem) {
+                Ok(msg) => {
+                    if let Some(err) = msg.get("error") {
+                        let err_msg = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown CDP error");
+                        out.push(Err(format!("CDP {} error: {}", method, err_msg)));
+                    } else {
+                        out.push(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut pending) = self.shared.pending.lock() {
+                        for &(rem_id, _, _) in &rxs[idx..] {
+                            pending.remove(&rem_id);
+                        }
+                    }
+                    return Err(format!(
+                        "CDP {} timed out after {}ms",
+                        method,
+                        timeout.as_millis()
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(all(unix, test))]
+    pub(crate) fn from_pipe_files_for_test(read_file: File, write_file: File) -> Self {
+        let shared = Arc::new(SharedState::new());
+        let reader_shared = Arc::clone(&shared);
+        let reader_thread = thread::spawn(move || {
+            reader_loop(read_file, reader_shared);
+        });
+        Self {
+            child: None,
+            writer: Arc::new(Mutex::new(Some(CdpWriter::Pipe(write_file)))),
+            next_id: AtomicU64::new(1),
+            shared,
+            reader_thread: Some(reader_thread),
+        }
+    }
+
     pub fn current_load_seq(&self, session_id: &str) -> u64 {
         self.shared.current_load_seq(session_id)
+    }
+
+    pub fn current_nav_start_seq(&self, session_id: &str) -> u64 {
+        self.shared.current_nav_start_seq(session_id)
     }
 
     pub fn wait_for_load_advance(
@@ -1416,6 +1839,17 @@ impl CdpPipeClient {
     ) -> bool {
         self.shared
             .wait_for_load_advance(session_id, after_seq, timeout)
+    }
+
+    pub fn wait_for_nav_or_load(
+        &self,
+        session_id: &str,
+        after_load_seq: u64,
+        after_nav_start_seq: u64,
+        timeout: Duration,
+    ) -> NavProbeOutcome {
+        self.shared
+            .wait_for_nav_or_load(session_id, after_load_seq, after_nav_start_seq, timeout)
     }
 
     pub fn current_dom_seq(&self, session_id: &str) -> u64 {
@@ -1430,6 +1864,68 @@ impl CdpPipeClient {
     ) -> bool {
         self.shared
             .wait_for_dom_advance(session_id, after_seq, timeout)
+    }
+
+    pub fn current_mutation_seq(&self, session_id: &str) -> u64 {
+        self.shared.current_mutation_seq(session_id)
+    }
+
+    pub fn wait_for_mutation_advance(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+        timeout: Duration,
+    ) -> bool {
+        self.shared
+            .wait_for_mutation_advance(session_id, after_seq, timeout)
+    }
+
+    pub fn has_inflight_network(&self, session_id: &str) -> bool {
+        self.shared.has_inflight_network(session_id)
+    }
+
+    pub fn get_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+    ) -> Option<i64> {
+        self.shared
+            .get_isolated_world(session_id, frame_id, world_name)
+    }
+
+    pub fn set_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+        ctx_id: i64,
+    ) {
+        self.shared
+            .set_isolated_world(session_id, frame_id, world_name, ctx_id);
+    }
+
+    pub fn invalidate_isolated_world(
+        &self,
+        session_id: &str,
+        frame_id: &str,
+        world_name: &str,
+        stale_ctx_id: i64,
+    ) {
+        self.shared
+            .invalidate_isolated_world(session_id, frame_id, world_name, stale_ctx_id);
+    }
+
+    pub fn cached_top_frame(&self, session_id: &str) -> Option<(String, String)> {
+        self.shared.get_top_frame(session_id)
+    }
+
+    pub fn cache_top_frame(&self, session_id: &str, frame_id: &str, url: &str) {
+        self.shared.set_top_frame(session_id, frame_id, url);
+    }
+
+    pub fn clear_cached_top_frame(&self, session_id: &str) {
+        self.shared.clear_top_frame(session_id);
     }
 
     pub fn console_logs(&self, session_id: &str) -> Vec<String> {
@@ -1513,9 +2009,20 @@ impl CdpPipeClient {
     }
 }
 
+const FRAME_BUF_INIT_CAP: usize = 64 * 1024;
+const FRAME_BUF_SHRINK_CAP: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn reset_frame_buf(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > FRAME_BUF_SHRINK_CAP {
+        buf.shrink_to(FRAME_BUF_SHRINK_CAP);
+    }
+}
+
 #[cfg(unix)]
 fn reader_loop(mut reader: File, shared: Arc<SharedState>) {
-    let mut buf = Vec::<u8>::with_capacity(65536);
+    let mut buf = Vec::<u8>::with_capacity(FRAME_BUF_INIT_CAP);
     let mut chunk = [0u8; 65536];
     let mut dropping_oversized = false;
     loop {
@@ -1535,28 +2042,30 @@ fn reader_loop(mut reader: File, shared: Arc<SharedState>) {
                     }
                     if let Some(rel) = slice[offset..].iter().position(|&b| b == 0) {
                         let end = offset + rel;
-                        if buf.len().saturating_add(end - offset) <= MAX_CDP_FRAME_BYTES {
+                        if buf.is_empty() {
+                            // Zero-copy fast path for frames contained within a single read chunk.
+                            let frame = &slice[offset..end];
+                            if !frame.is_empty() && frame.len() <= MAX_CDP_FRAME_BYTES {
+                                if let Ok(msg) = serde_json::from_slice::<Value>(frame) {
+                                    dispatch_cdp_message(msg, &shared);
+                                }
+                            }
+                        } else if buf.len().saturating_add(end - offset) <= MAX_CDP_FRAME_BYTES {
                             buf.extend_from_slice(&slice[offset..end]);
                             if !buf.is_empty() {
                                 if let Ok(msg) = serde_json::from_slice::<Value>(&buf) {
                                     dispatch_cdp_message(msg, &shared);
                                 }
-                                buf.clear();
-                                if buf.capacity() > 1024 * 1024 {
-                                    buf.shrink_to(65536);
-                                }
+                                reset_frame_buf(&mut buf);
                             }
                         } else {
-                            buf.clear();
-                            if buf.capacity() > 1024 * 1024 {
-                                buf.shrink_to(65536);
-                            }
+                            reset_frame_buf(&mut buf);
                         }
                         offset = end + 1;
                     } else {
                         let remaining = &slice[offset..];
                         if buf.len().saturating_add(remaining.len()) > MAX_CDP_FRAME_BYTES {
-                            buf.clear();
+                            reset_frame_buf(&mut buf);
                             dropping_oversized = true;
                         } else {
                             buf.extend_from_slice(remaining);
@@ -1577,21 +2086,28 @@ fn ws_reader_loop(
     shared: Arc<SharedState>,
     writer: Arc<Mutex<Option<CdpWriter>>>,
 ) {
+    let mut ws_buf = Vec::<u8>::with_capacity(FRAME_BUF_INIT_CAP);
     loop {
-        let next = read_next_ws_message(&mut reader, MAX_CDP_FRAME_BYTES, |ping_payload| {
-            if let Ok(mut guard) = writer.lock() {
-                if let Some(ref mut w) = *guard {
-                    w.send_pong(ping_payload);
+        let next = read_next_ws_message_into(
+            &mut reader,
+            MAX_CDP_FRAME_BYTES,
+            &mut ws_buf,
+            |ping_payload| {
+                if let Ok(mut guard) = writer.lock() {
+                    if let Some(ref mut w) = *guard {
+                        w.send_pong(ping_payload);
+                    }
                 }
-            }
-        });
+            },
+        );
         match next {
-            Ok(Some(bytes)) => {
-                if let Ok(msg) = serde_json::from_slice::<Value>(&bytes) {
+            Ok(true) => {
+                if let Ok(msg) = serde_json::from_slice::<Value>(&ws_buf) {
                     dispatch_cdp_message(msg, &shared);
                 }
+                reset_frame_buf(&mut ws_buf);
             }
-            Ok(None) | Err(_) => break,
+            Ok(false) | Err(_) => break,
         }
     }
     shared.mark_closed();
@@ -1610,6 +2126,30 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let session_id = msg.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
     match method {
+        "Page.frameStartedLoading" if !session_id.is_empty() => {
+            let fid = msg
+                .pointer("/params/frameId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if shared.is_top_or_unknown_frame(session_id, fid) {
+                shared.clear_top_frame(session_id);
+                shared.bump_nav_start(session_id);
+            }
+        }
+        "Page.navigatedWithinDocument" if !session_id.is_empty() => {
+            let fid = msg
+                .pointer("/params/frameId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let url = msg
+                .pointer("/params/url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !fid.is_empty() && !url.is_empty() {
+                shared.update_top_frame_url_if_matches(session_id, fid, url);
+            }
+            shared.bump_mutation(session_id);
+        }
         "Page.domContentEventFired" if !session_id.is_empty() => {
             shared.bump_dom(session_id);
         }
@@ -1619,6 +2159,27 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
         }
         "Page.frameStoppedLoading" if !session_id.is_empty() => {
             shared.bump_load(session_id);
+        }
+        "DOM.documentUpdated"
+        | "DOM.childNodeCountUpdated"
+        | "DOM.childNodeInserted"
+        | "DOM.childNodeRemoved"
+        | "DOM.attributeModified"
+        | "DOM.characterDataModified"
+            if !session_id.is_empty() =>
+        {
+            shared.bump_mutation(session_id);
+        }
+        "Runtime.executionContextsCleared" if !session_id.is_empty() => {
+            shared.clear_all_isolated_worlds(session_id);
+        }
+        "Runtime.executionContextDestroyed" if !session_id.is_empty() => {
+            if let Some(ctx_id) = msg
+                .pointer("/params/executionContextId")
+                .and_then(|v| v.as_i64())
+            {
+                shared.remove_isolated_world_by_ctx_id(session_id, ctx_id);
+            }
         }
         "Runtime.consoleAPICalled" if !session_id.is_empty() => {
             let level = msg
@@ -1693,12 +2254,21 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                         .and_then(|v| v.as_str())
                         .is_none_or(str::is_empty);
                     shared.webmcp_clear_frame(session_id, fid, is_top_level);
+                    shared.clear_isolated_worlds_for_frame(session_id, fid, is_top_level);
+                    if is_top_level {
+                        if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
+                            shared.set_top_frame(session_id, fid, url);
+                        }
+                        shared.bump_nav_start(session_id);
+                        shared.bump_mutation(session_id);
+                    }
                 }
             }
         }
         "Page.frameDetached" if !session_id.is_empty() => {
             if let Some(fid) = msg.pointer("/params/frameId").and_then(|v| v.as_str()) {
                 shared.webmcp_clear_frame(session_id, fid, false);
+                shared.clear_isolated_worlds_for_frame(session_id, fid, false);
             }
         }
         "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
@@ -1768,6 +2338,16 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                     .pointer("/params/request/headers")
                     .and_then(|v| v.as_object())
                     .is_some_and(headers_contain_auth);
+                if resource_type.eq_ignore_ascii_case("Document") {
+                    let fid = msg
+                        .pointer("/params/frameId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if shared.is_top_or_unknown_frame(session_id, fid) {
+                        shared.clear_top_frame(session_id);
+                        shared.bump_nav_start(session_id);
+                    }
+                }
                 shared.record_network_request(
                     session_id,
                     request_id,
@@ -1844,6 +2424,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .map(|v| v as u64);
             shared.record_network_finished(session_id, request_id, encoded);
+            shared.bump_mutation(session_id);
         }
         "Network.loadingFailed" if !session_id.is_empty() => {
             let request_id = msg
@@ -1855,6 +2436,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("request failed");
             shared.record_network_failed(session_id, request_id, err_text);
+            shared.bump_mutation(session_id);
         }
         _ => {}
     }
@@ -2301,6 +2883,57 @@ mod tests {
         assert_eq!(logs, vec!["[log] split_ok", "[log] after_giant_ok"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reset_frame_buf_reuses_multi_mb_capacity_up_to_cap_and_shrinks_above() {
+        let mut buf = Vec::with_capacity(2 * 1024 * 1024);
+        buf.extend_from_slice(b"hello");
+        reset_frame_buf(&mut buf);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() >= 2 * 1024 * 1024,
+            "2 MiB buffer should be retained without shrinking"
+        );
+
+        let mut giant = Vec::with_capacity(8 * 1024 * 1024);
+        giant.extend_from_slice(b"world");
+        reset_frame_buf(&mut giant);
+        assert!(giant.is_empty());
+        assert!(
+            giant.capacity() <= FRAME_BUF_SHRINK_CAP + 4096,
+            "oversized buffer capacity {} should shrink down near 4 MiB cap",
+            giant.capacity()
+        );
+
+        // Pipe multi-frame >1 MiB flow verification
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe()` returned two owned file descriptors.
+        let reader = unsafe { File::from_raw_fd(fds[0]) };
+        let mut writer = unsafe { File::from_raw_fd(fds[1]) };
+        let shared = Arc::new(SharedState::new());
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || reader_loop(reader, shared_bg));
+
+        let big_pad = "x".repeat(1_200_000);
+        for tag in ["big_1", "big_2"] {
+            let payload = serde_json::to_vec(&json!({
+                "method": "Runtime.consoleAPICalled",
+                "sessionId": "BIG",
+                "params": { "type": "log", "args": [{ "value": format!("{tag}:{big_pad}") }] }
+            }))
+            .expect("encode big frame");
+            writer.write_all(&payload).expect("write big");
+            writer.write_all(&[0]).expect("write nul");
+        }
+        drop(writer);
+        handle.join().expect("join big reader");
+        let big_logs = shared.get_console("BIG");
+        assert_eq!(big_logs.len(), 2);
+        assert!(big_logs[0].starts_with("[log] big_1:"));
+        assert!(big_logs[1].starts_with("[log] big_2:"));
+    }
+
     #[test]
     fn network_events_record_redacted_entries_and_clear_with_session() {
         let shared = Arc::new(SharedState::new());
@@ -2596,5 +3229,199 @@ mod tests {
                 ws_50_ms / 50.0
             );
         }
+    }
+
+    #[test]
+    fn tracks_isolated_world_cache_invalidation_nav_probe_and_inflight_network() {
+        let shared = Arc::new(SharedState::new());
+        let sid = "S_CACHE";
+
+        shared.set_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated", 41);
+        shared.set_isolated_world(sid, "F_SUB", "__sessfork_ls_isolated", 42);
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated"),
+            Some(41)
+        );
+
+        // Child-frame navigation invalidates only F_SUB, keeping F_TOP intact.
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Page.frameNavigated",
+                "params": { "frame": { "id": "F_SUB", "parentId": "F_TOP", "url": "https://sub.example/" } }
+            }),
+            &shared,
+        );
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_SUB", "__sessfork_ls_isolated"),
+            None
+        );
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated"),
+            Some(41)
+        );
+
+        // Runtime.executionContextDestroyed removes matching context ID cleanly.
+        shared.set_isolated_world(sid, "F_SUB", "__sessfork_ls_isolated", 43);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Runtime.executionContextDestroyed",
+                "params": { "executionContextId": 43 }
+            }),
+            &shared,
+        );
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_SUB", "__sessfork_ls_isolated"),
+            None
+        );
+
+        // Top-level frameNavigated caches authoritative top frame URL and clears all worlds.
+        let load0 = shared.current_load_seq(sid);
+        let nav0 = shared.current_nav_start_seq(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Page.frameNavigated",
+                "params": { "frame": { "id": "F_TOP", "url": "https://app.example/home" } }
+            }),
+            &shared,
+        );
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated"),
+            None
+        );
+        assert_eq!(
+            shared.get_top_frame(sid),
+            Some(("F_TOP".to_string(), "https://app.example/home".to_string()))
+        );
+        assert_eq!(
+            shared.wait_for_nav_or_load(sid, load0, nav0, Duration::from_millis(10)),
+            NavProbeOutcome::NavStarted
+        );
+
+        // Same-document SPA pushState updates top frame URL and bumps mutation_seq without clearing world!
+        shared.set_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated", 55);
+        let mut0 = shared.current_mutation_seq(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Page.navigatedWithinDocument",
+                "params": { "frameId": "F_TOP", "url": "https://app.example/orders" }
+            }),
+            &shared,
+        );
+        assert_eq!(
+            shared.get_top_frame(sid),
+            Some(("F_TOP".to_string(), "https://app.example/orders".to_string()))
+        );
+        assert_eq!(
+            shared.get_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated"),
+            Some(55)
+        );
+        assert!(shared.wait_for_mutation_advance(sid, mut0, Duration::ZERO));
+
+        // Inflight Fetch tracking wakes mutation waiter upon Network.loadingFinished.
+        assert!(!shared.has_inflight_network(sid));
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Network.requestWillBeSent",
+                "params": {
+                    "requestId": "xhr-1",
+                    "type": "Fetch",
+                    "request": { "method": "GET", "url": "https://app.example/api/orders", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        assert!(shared.has_inflight_network(sid));
+        let mut1 = shared.current_mutation_seq(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Network.loadingFinished",
+                "params": { "requestId": "xhr-1", "encodedDataLength": 128.0 }
+            }),
+            &shared,
+        );
+        assert!(!shared.has_inflight_network(sid));
+        assert!(shared.wait_for_mutation_advance(sid, mut1, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_pipelined_batches_commands_and_collects_out_of_order_results() {
+        let mut c2s = [0 as libc::c_int; 2];
+        let mut s2c = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(c2s.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(s2c.as_mut_ptr()) }, 0);
+
+        // SAFETY: Both `pipe()` calls succeeded and returned distinct owned descriptors.
+        let srv_read = unsafe { File::from_raw_fd(c2s[0]) };
+        let cli_write = unsafe { File::from_raw_fd(c2s[1]) };
+        let cli_read = unsafe { File::from_raw_fd(s2c[0]) };
+        let mut srv_write = unsafe { File::from_raw_fd(s2c[1]) };
+
+        let srv = thread::spawn(move || {
+            let mut r = srv_read;
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            while all.iter().filter(|&&b| b == 0).count() < 3 {
+                let n = r.read(&mut buf).expect("srv read");
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+            }
+            let msgs: Vec<Value> = all
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| serde_json::from_slice(s).expect("json"))
+                .collect();
+            assert_eq!(msgs.len(), 3);
+            // Reply out of order (3, 1, 2) with 1 intentional CDP error on #2!
+            let id1 = msgs[0]["id"].as_u64().expect("id1");
+            let id2 = msgs[1]["id"].as_u64().expect("id2");
+            let id3 = msgs[2]["id"].as_u64().expect("id3");
+            for resp in [
+                json!({ "id": id3, "result": { "identifier": "scr-1" } }),
+                json!({ "id": id1, "result": {} }),
+                json!({ "id": id2, "error": { "message": "WebMCP not supported" } }),
+            ] {
+                let bytes = serde_json::to_vec(&resp).expect("enc");
+                srv_write.write_all(&bytes).expect("write");
+                srv_write.write_all(&[0]).expect("nul");
+            }
+            srv_write.flush().expect("flush");
+        });
+
+        let client = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let results = client
+            .call_pipelined(
+                &[
+                    ("Page.enable", json!({}), Some("S1")),
+                    ("WebMCP.enable", json!({}), Some("S1")),
+                    (
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": "1" }),
+                        Some("S1"),
+                    ),
+                ],
+                Duration::from_secs(2),
+            )
+            .expect("pipelined batch");
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok());
+        assert!(results[1]
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("WebMCP not supported")));
+        assert_eq!(
+            results[2].as_ref().expect("r3")["identifier"].as_str(),
+            Some("scr-1")
+        );
+        drop(client);
+        srv.join().expect("srv join");
     }
 }

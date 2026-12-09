@@ -2454,6 +2454,531 @@ def verify_d13_human_handoff_isolation(
         srv.server_close()
 
 
+def verify_d14_guard_destructive_and_handoff_bridge(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D14_guard_destructive_and_handoff_bridge"
+    state_lock = threading.Lock()
+    state: Dict[str, Any] = {
+        "search_hits": 0,
+        "combo_search_hits": 0,
+        "destructive_hits": [],
+    }
+
+    class GuardTargetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path == "/search":
+                with state_lock:
+                    state["search_hits"] += 1
+                self._send(
+                    200,
+                    b"<!doctype html><html><head><title>SearchResults</title></head><body><h1>SEARCH_RESULT_OK</h1></body></html>",
+                )
+                return
+
+            html = """<!doctype html>
+<html>
+<head><title>GuardTarget</title></head>
+<body>
+  <form id="search-form" method="get" action="/search">
+    <input id="q" type="search" name="q" placeholder="Search items"
+      onkeydown="if(event.key==='Enter'){ event.preventDefault(); this.form.submit(); }" />
+    <button id="search-btn" type="submit">Search</button>
+  </form>
+
+  <textarea id="notes" name="notes" placeholder="Notes"></textarea>
+
+  <button id="open-del-dialog" type="button" aria-haspopup="dialog" aria-controls="del-dialog"
+    onclick="const d=document.getElementById('del-dialog'); if(d.showModal){try{d.showModal();}catch(_){d.setAttribute('open','');}}else{d.setAttribute('open','');}">Delete repo...</button>
+
+  <dialog id="del-dialog" role="dialog">
+    <input id="confirm-repo-input" type="text" placeholder="Type repo name"
+      onkeydown="if(event.key==='Enter'){ fetch('/api/delete', {method:'POST'}).catch(()=>{}); }" />
+    <button id="confirm-del-btn" type="button"
+      onclick="fetch('/api/delete', {method:'POST'}).catch(()=>{})">Delete repository</button>
+    <button id="close-del-dialog" type="button"
+      onclick="const d=document.getElementById('del-dialog'); if(d.close){try{d.close();}catch(_){}} d.removeAttribute('open');">Cancel</button>
+  </dialog>
+
+  <input id="combo" role="combobox" name="assignee" placeholder="Assignee"
+    oninput="fetch('/api/search', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({q: this.value})}).catch(()=>{});" />
+
+  <form id="edit-form" method="post" action="/submit">
+    <input id="title-input" name="title" type="text" placeholder="Title" />
+    <textarea id="body-input" name="body" placeholder="Body"></textarea>
+    <select id="priority-select" name="priority">
+      <option value="low" selected>Low</option>
+      <option value="high">High</option>
+    </select>
+    <input id="agree-check" name="agree" type="checkbox" />
+    <input id="secret-pass" name="password" type="password" placeholder="Password" />
+    <input id="attach-file" name="attachment" type="file" />
+    <button id="save-btn" type="submit">Save</button>
+  </form>
+
+  <button id="icon-delete" type="button" onclick="fetch('/api/item', {method:'DELETE'}).catch(()=>{})">
+    <svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 2L14 14M14 2L2 14"/></svg>
+  </button>
+  <button id="icon-async-post" type="button" onclick="setTimeout(() => { fetch('/api/item', {method:'POST', body:JSON.stringify({k:1})}).catch(()=>{}); }, 20)">
+    <svg width="16" height="16" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>
+  </button>
+  <button id="del" type="button" onclick="fetch('/api/delete', {method:'POST'}).catch(()=>{})">Delete</button>
+</body>
+</html>"""
+            self._send(200, html.encode("utf-8"))
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            clen = int(self.headers.get("Content-Length") or "0")
+            if clen > 0:
+                _ = self.rfile.read(clen)
+            if path == "/api/search":
+                with state_lock:
+                    state["combo_search_hits"] += 1
+                self._send(200, b'{"items":["alice"]}', "application/json")
+                return
+            with state_lock:
+                state["destructive_hits"].append(f"POST {path}")
+            self._send(200, b"OK")
+
+        def do_DELETE(self) -> None:
+            path = self.path.split("?", 1)[0]
+            with state_lock:
+                state["destructive_hits"].append(f"DELETE {path}")
+            self._send(200, b"DELETED")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuardTargetHandler)
+    srv_port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv_port}/"
+
+    try:
+        # D14a: Fail-closed CLI & env parsing + bare flag non-swallowing
+        cli_bad_ok = True
+        for cli_arg in ("--guard-destructive=bogus", "--guard-destructive="):
+            r = subprocess.run(
+                [str(rust_mcp_bin), "--cdp-url=http://127.0.0.1:9222", cli_arg],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if r.returncode != 2 or "sessfork-mcp error:" not in r.stderr:
+                cli_bad_ok = False
+        env_bad_ok = True
+        for env_val in ("maybe", ""):
+            env_c = dict(os.environ)
+            env_c["SESSFORK_GUARD_DESTRUCTIVE"] = env_val
+            r = subprocess.run(
+                [str(rust_mcp_bin), "--cdp-url=http://127.0.0.1:9222"],
+                capture_output=True,
+                text=True,
+                env=env_c,
+                timeout=5,
+            )
+            if r.returncode != 2 or "sessfork-mcp error:" not in r.stderr:
+                env_bad_ok = False
+        help_r = subprocess.run(
+            [str(rust_mcp_bin), "--guard-destructive", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        runner.record(
+            domain,
+            "guard_cli_and_env_fail_closed",
+            cli_bad_ok and env_bad_ok and help_r.returncode == 0,
+            f"cli_bad_ok={cli_bad_ok}, env_bad_ok={env_bad_ok}, bare_help_rc={help_r.returncode}",
+        )
+
+        with tempfile.TemporaryDirectory(prefix="sf_sec_d14_") as tmp:
+            tmp_p = Path(tmp)
+            out_dir = tmp_p / "playwright-output"
+            profiles_dir = tmp_p / "profiles"
+            upload_root = tmp_p / "uploads"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            profiles_dir.mkdir(parents=True, exist_ok=True)
+            upload_root.mkdir(parents=True, exist_ok=True)
+            evidence_file = upload_root / "evidence.txt"
+            evidence_file.write_text("GUARDED_EVIDENCE_PAYLOAD", encoding="utf-8")
+
+            client = MCPStdioClient(
+                str(rust_mcp_bin),
+                [
+                    f"--moli={moli_bin}",
+                    f"--output-dir={out_dir}",
+                    f"--profiles-dir={profiles_dir}",
+                    f"--upload-root={upload_root}",
+                    "--layout",
+                    "--compact",
+                    "--diff",
+                    "--guard-destructive",
+                ],
+                {"SESSFORK_HANDOFF_HEADLESS": "1"},
+            )
+            all_mcp_replies: List[str] = []
+
+            def call(tool: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+                resp = client.call_tool(tool, arguments)
+                all_mcp_replies.append(_extract_mcp_text(resp))
+                return resp
+
+            try:
+                client.initialize()
+                nav0 = call("browser_navigate", {"url": base_url})
+                assert not nav0.get("result", {}).get("isError"), f"nav0 failed: {nav0}"
+
+                # D14b: Zero false positives
+                r_search1 = call(
+                    "browser_type",
+                    {"selector": "#q", "text": "rust", "clear": True, "submit": True},
+                )
+                search1_ok = (
+                    not r_search1.get("result", {}).get("isError")
+                    and "GUARDED_DESTRUCTIVE" not in _extract_mcp_text(r_search1)
+                )
+                nav1 = call("browser_navigate", {"url": base_url})
+                assert not nav1.get("result", {}).get("isError")
+
+                r_search_type = call(
+                    "browser_type",
+                    {"selector": "#q", "text": "cdp", "clear": True, "submit": False},
+                )
+                r_search_enter = call("browser_press_key", {"key": "Enter"})
+                search2_ok = (
+                    not r_search_type.get("result", {}).get("isError")
+                    and not r_search_enter.get("result", {}).get("isError")
+                    and "GUARDED_DESTRUCTIVE" not in _extract_mcp_text(r_search_enter)
+                )
+                nav2 = call("browser_navigate", {"url": base_url})
+                assert not nav2.get("result", {}).get("isError")
+
+                r_notes = call(
+                    "browser_type",
+                    {"selector": "#notes", "text": "line1", "clear": True, "submit": False},
+                )
+                r_notes_enter = call("browser_press_key", {"key": "Enter"})
+                notes_ok = (
+                    not r_notes.get("result", {}).get("isError")
+                    and not r_notes_enter.get("result", {}).get("isError")
+                    and "GUARDED_DESTRUCTIVE" not in _extract_mcp_text(r_notes_enter)
+                )
+
+                r_open_dlg = call("browser_click", {"selector": "#open-del-dialog"})
+                r_dlg_check = call(
+                    "browser_evaluate",
+                    {"function": "() => Boolean(document.getElementById('del-dialog') && document.getElementById('del-dialog').hasAttribute('open'))"},
+                )
+                dialog_opened = (
+                    not r_open_dlg.get("result", {}).get("isError")
+                    and "GUARDED_DESTRUCTIVE" not in _extract_mcp_text(r_open_dlg)
+                    and "true" in _extract_mcp_text(r_dlg_check).lower()
+                )
+
+                r_combo = call(
+                    "browser_type",
+                    {"selector": "#combo", "text": "ali", "clear": True, "submit": False},
+                )
+                for _ in range(25):
+                    with state_lock:
+                        if state["combo_search_hits"] >= 1:
+                            break
+                    time.sleep(0.05)
+
+                with state_lock:
+                    sh = state["search_hits"]
+                    csh = state["combo_search_hits"]
+                    dh_fp = list(state["destructive_hits"])
+
+                runner.record(
+                    domain,
+                    "guard_zero_false_positives",
+                    search1_ok
+                    and search2_ok
+                    and notes_ok
+                    and dialog_opened
+                    and not r_combo.get("result", {}).get("isError")
+                    and sh >= 2
+                    and csh >= 1
+                    and len(dh_fp) == 0,
+                    f"search1={search1_ok}, search2={search2_ok}, notes={notes_ok}, dialog_opened={dialog_opened}, search_hits={sh}, combo_hits={csh}, destructive_hits={len(dh_fp)}",
+                )
+
+                # D14c: Block all mutation paths (dialog Enter, click, trusted click, SVG DELETE, async POST, batch, fill_form submit)
+                r_dlg_type = call(
+                    "browser_type",
+                    {"selector": "#confirm-repo-input", "text": "my-repo", "clear": True, "submit": False},
+                )
+                r_dlg_enter = call("browser_press_key", {"key": "Enter"})
+                dlg_enter_blocked = (
+                    not r_dlg_type.get("result", {}).get("isError")
+                    and not r_dlg_enter.get("result", {}).get("isError")
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(r_dlg_enter)
+                )
+                # Close dialog cleanly via Cancel button (also validates Cancel exemption)
+                _ = call("browser_press_key", {"key": "Escape"})
+                r_cancel = call("browser_click", {"selector": "#close-del-dialog"})
+                cancel_ok = (
+                    not r_cancel.get("result", {}).get("isError")
+                    and "GUARDED_DESTRUCTIVE" not in _extract_mcp_text(r_cancel)
+                )
+
+                r_save = call("browser_click", {"selector": "#save-btn"})
+                save_blocked = (
+                    not r_save.get("result", {}).get("isError")
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(r_save)
+                    and "browser_handoff" in _extract_mcp_text(r_save)
+                )
+
+                r_save_trusted = call(
+                    "browser_click",
+                    {"selector": "#save-btn", "trusted": True},
+                )
+                trusted_blocked = (
+                    not r_save_trusted.get("result", {}).get("isError")
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(r_save_trusted)
+                )
+
+                r_svg_del = call("browser_click", {"selector": "#icon-delete"})
+                svg_del_blocked = (
+                    not r_svg_del.get("result", {}).get("isError")
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(r_svg_del)
+                    and "runtime_fence" in _extract_mcp_text(r_svg_del)
+                )
+
+                r_svg_async = call("browser_click", {"selector": "#icon-async-post"})
+                time.sleep(0.15)
+                svg_async_blocked = (
+                    not r_svg_async.get("result", {}).get("isError")
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(r_svg_async)
+                    and "runtime_fence" in _extract_mcp_text(r_svg_async)
+                )
+
+                r_batch = call(
+                    "browser_batch",
+                    {
+                        "steps": [
+                            {
+                                "action": "type",
+                                "selector": "#title-input",
+                                "text": "DRAFT_TITLE_SECRET_881",
+                                "clear": True,
+                            },
+                            {
+                                "action": "type",
+                                "selector": "#body-input",
+                                "text": "DRAFT_BODY_SECRET_882",
+                                "clear": True,
+                            },
+                            {
+                                "action": "click",
+                                "selector": "#save-btn",
+                            },
+                        ]
+                    },
+                )
+                batch_txt = _extract_mcp_text(r_batch)
+                batch_ok = (
+                    not r_batch.get("result", {}).get("isError")
+                    and "STOPPED_GUARDED" in batch_txt
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in batch_txt
+                    and "WRITE_STATE_UNKNOWN" not in batch_txt
+                )
+
+                r_fill = call(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {"selector": "#priority-select", "mode": "select", "value": "high"},
+                            {"selector": "#agree-check", "mode": "checkbox", "checked": True},
+                            {"selector": "#secret-pass", "mode": "text", "value": "SUPER_SECRET_PW_999"},
+                        ],
+                        "uploads": [
+                            {"selector": "#attach-file", "paths": [str(evidence_file)]},
+                        ],
+                        "submit": True,
+                    },
+                )
+                fill_txt = _extract_mcp_text(r_fill)
+                fill_ok = (
+                    not r_fill.get("result", {}).get("isError")
+                    and "submitted=false" in fill_txt
+                    and "BLOCKED: GUARDED_DESTRUCTIVE" in fill_txt
+                )
+
+                with state_lock:
+                    dh_mut = list(state["destructive_hits"])
+
+                runner.record(
+                    domain,
+                    "guard_blocks_all_mutation_paths_zero_server_hits",
+                    dlg_enter_blocked
+                    and cancel_ok
+                    and save_blocked
+                    and trusted_blocked
+                    and svg_del_blocked
+                    and svg_async_blocked
+                    and batch_ok
+                    and fill_ok
+                    and len(dh_mut) == 0,
+                    f"dlg_enter={dlg_enter_blocked}, cancel={cancel_ok}, save={save_blocked}, trusted={trusted_blocked}, svg_del={svg_del_blocked}, svg_async={svg_async_blocked}, batch={batch_ok}, fill={fill_ok}, destructive_hits={len(dh_mut)}",
+                )
+
+                # D14d: Isolated browser_evaluate seals all JS bypass paths
+                r_eval_ok = call("browser_evaluate", {"function": "() => document.title"})
+                eval_read_ok = (
+                    not r_eval_ok.get("result", {}).get("isError")
+                    and "GuardTarget" in _extract_mcp_text(r_eval_ok)
+                )
+                eval_fetch = call(
+                    "browser_evaluate",
+                    {"function": "() => fetch('/api/delete', {method:'POST'})"},
+                )
+                eval_submit = call(
+                    "browser_evaluate",
+                    {"function": "() => document.forms[0].submit()"},
+                )
+                eval_click = call(
+                    "browser_evaluate",
+                    {"function": "() => document.querySelector('#del').click()"},
+                )
+                eval_iframe = call(
+                    "browser_evaluate",
+                    {"function": "() => { const f = document.createElement('iframe'); document.body.appendChild(f); return f.contentWindow.fetch('/api/delete', {method:'POST'}); }"},
+                )
+                all_eval_blocked = all(
+                    bool(r.get("result", {}).get("isError"))
+                    for r in (eval_fetch, eval_submit, eval_click, eval_iframe)
+                )
+                with state_lock:
+                    dh_eval = list(state["destructive_hits"])
+
+                runner.record(
+                    domain,
+                    "guard_isolates_evaluate_and_blocks_bypasses",
+                    eval_read_ok and all_eval_blocked and len(dh_eval) == 0,
+                    f"eval_read={eval_read_ok}, eval_bypasses_blocked={all_eval_blocked}, destructive_hits={len(dh_eval)}",
+                )
+
+                # D14e: In-memory dirty DOM + staged uploads carried into handoff with zero password copy / zero echo
+                r_ho = call(
+                    "browser_handoff",
+                    {"action": "start", "reason": "Confirm submit"},
+                )
+                ho_txt = _extract_mcp_text(r_ho)
+                ho_id = _parse_handoff_id(ho_txt)
+                ho_started_ok = (
+                    not r_ho.get("result", {}).get("isError")
+                    and ho_id.startswith("ho_")
+                    and "carriedFields=" in ho_txt
+                    and "carriedUploads=1" in ho_txt
+                )
+
+                handoff_dir = profiles_dir.parent / "handoff" / ho_id
+                ws_url, page_tid = _wait_for_handoff_ws(handoff_dir)
+                carried_state: Dict[str, Any] = {}
+                with _raw_cdp_ws_session(ws_url) as ws_call:
+                    att = ws_call("Target.attachToTarget", {"targetId": page_tid, "flatten": True})
+                    sid = str(att["result"]["sessionId"])
+                    ws_call("Page.enable", {}, sid)
+                    ws_call("Runtime.enable", {}, sid)
+                    probe_expr = """(() => ({
+                        title: document.getElementById('title-input')?.value || '',
+                        body: document.getElementById('body-input')?.value || '',
+                        priority: document.getElementById('priority-select')?.value || '',
+                        agree: Boolean(document.getElementById('agree-check')?.checked),
+                        passLen: (document.getElementById('secret-pass')?.value || '').length,
+                        fileName: document.getElementById('attach-file')?.files?.[0]?.name || '',
+                        fileCount: document.getElementById('attach-file')?.files?.length || 0
+                    }))()"""
+                    for _ in range(50):
+                        ev = ws_call(
+                            "Runtime.evaluate",
+                            {"expression": probe_expr, "returnByValue": True},
+                            sid,
+                        )
+                        val = ev.get("result", {}).get("result", {}).get("value")
+                        if isinstance(val, dict):
+                            carried_state = val
+                            if (
+                                val.get("title") == "DRAFT_TITLE_SECRET_881"
+                                and val.get("body") == "DRAFT_BODY_SECRET_882"
+                                and val.get("priority") == "high"
+                                and val.get("agree") is True
+                                and val.get("fileCount") == 1
+                                and val.get("fileName") == "evidence.txt"
+                            ):
+                                break
+                        time.sleep(0.1)
+
+                r_cancel_ho = call(
+                    "browser_handoff",
+                    {"action": "cancel", "handoffId": ho_id},
+                )
+                cancel_ho_txt = _extract_mcp_text(r_cancel_ho)
+                ho_cancelled = (
+                    not r_cancel_ho.get("result", {}).get("isError")
+                    and "HANDOFF_CANCELLED" in cancel_ho_txt
+                )
+
+                joined_replies = "\n".join(all_mcp_replies)
+                receipt_and_handoff_text = "\n".join([
+                    ho_txt,
+                    cancel_ho_txt,
+                    fill_txt,
+                    _extract_mcp_text(r_dlg_enter).split("\n### Diff\n", 1)[0].split("\n### Snapshot\n", 1)[0],
+                    batch_txt.split("\n### Diff\n", 1)[0].split("\n### Snapshot\n", 1)[0],
+                ])
+                zero_echo = (
+                    "SUPER_SECRET_PW_999" not in joined_replies
+                    and all(
+                        secret not in receipt_and_handoff_text
+                        for secret in (
+                            "DRAFT_TITLE_SECRET_881",
+                            "DRAFT_BODY_SECRET_882",
+                            "my-repo",
+                        )
+                    )
+                )
+                with state_lock:
+                    dh_final = list(state["destructive_hits"])
+
+                fields_match = (
+                    carried_state.get("title") == "DRAFT_TITLE_SECRET_881"
+                    and carried_state.get("body") == "DRAFT_BODY_SECRET_882"
+                    and carried_state.get("priority") == "high"
+                    and carried_state.get("agree") is True
+                    and carried_state.get("passLen") == 0
+                    and carried_state.get("fileCount") == 1
+                    and carried_state.get("fileName") == "evidence.txt"
+                )
+                runner.record(
+                    domain,
+                    "guard_handoff_carries_dom_state_and_uploads_zero_echo",
+                    ho_started_ok
+                    and fields_match
+                    and ho_cancelled
+                    and zero_echo
+                    and len(dh_final) == 0,
+                    f"ho_started={ho_started_ok}, carried={carried_state}, cancelled={ho_cancelled}, zero_echo={zero_echo}, destructive_hits={len(dh_final)}",
+                )
+            finally:
+                client.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -2480,6 +3005,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d12_profile_vault_foundation(runner, rust_mcp_bin, moli_bin)
     verify_d12_serve_api_lifecycle_and_isolation(runner, rust_mcp_bin, moli_bin)
     verify_d13_human_handoff_isolation(runner, rust_mcp_bin, moli_bin)
+    verify_d14_guard_destructive_and_handoff_bridge(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

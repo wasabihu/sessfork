@@ -213,6 +213,20 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="MB",
         help="Max single-file size in MiB (1..10240) configured on sessfork-moli",
     )
+    guard_group = parser.add_mutually_exclusive_group()
+    guard_group.add_argument(
+        "--guard-destructive",
+        action="store_true",
+        dest="guard_destructive",
+        default=None,
+        help="Enable --guard-destructive on sessfork-moli to intercept high-risk clicks/submits/mutations",
+    )
+    guard_group.add_argument(
+        "--no-guard-destructive",
+        action="store_false",
+        dest="guard_destructive",
+        help="Disable --guard-destructive on sessfork-moli during setup/refresh",
+    )
     parser.add_argument(
         "--status",
         action="store_true",
@@ -665,7 +679,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         has_upload_setup_flag = bool(
-            args.upload_roots or args.replace_upload_roots or args.max_upload_mb is not None
+            args.upload_roots
+            or args.replace_upload_roots
+            or args.max_upload_mb is not None
+            or args.guard_destructive is not None
         )
         req_upload_roots = [Path(p) for p in args.upload_roots] if args.upload_roots else None
         if args.setup or (
@@ -680,6 +697,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 upload_roots=req_upload_roots,
                 max_upload_mb=args.max_upload_mb,
                 replace_upload_roots=args.replace_upload_roots,
+                guard_destructive=args.guard_destructive,
             )
             installed_skills = install_agent_skills()
             did_work = True
@@ -718,6 +736,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     upload_roots=req_upload_roots,
                     max_upload_mb=args.max_upload_mb,
                     replace_upload_roots=args.replace_upload_roots,
+                    guard_destructive=args.guard_destructive,
                 )
                 for p in more_mcp:
                     if p not in updated_mcp:

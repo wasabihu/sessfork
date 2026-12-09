@@ -250,6 +250,7 @@ def build_managed_moli_mcp_entry(
     platform: Optional[str] = None,
     upload_roots: Optional[Sequence[Path]] = None,
     max_upload_mb: Optional[int] = None,
+    guard_destructive: bool = False,
 ) -> Dict[str, Any]:
     """Build a zero-daemon managed Moli MCP entry.
 
@@ -269,6 +270,9 @@ def build_managed_moli_mcp_entry(
     output_dir = resolved_state.parent / PLAYWRIGHT_OUTPUT_DIRNAME
     plat = (platform or sys.platform).lower()
 
+    if not isinstance(guard_destructive, bool):
+        raise ValueError("guard_destructive must be a boolean")
+
     resolved_rust_mcp = find_rust_mcp_binary(rust_mcp_bin, home=home)
     if resolved_rust_mcp is not None:
         args = [
@@ -278,6 +282,8 @@ def build_managed_moli_mcp_entry(
             "--compact",
             "--diff",
         ]
+        if guard_destructive:
+            args.append("--guard-destructive")
         if upload_roots is not None:
             if isinstance(upload_roots, (str, bytes, os.PathLike)):
                 raise ValueError("upload_roots must be a sequence of directory paths, not a single string/path")
@@ -551,6 +557,43 @@ def _extract_existing_moli_upload_opts(cfg_path: Path) -> Tuple[List[Path], Opti
                 roots.append(resolved)
         i += 1
     return roots, max_mb
+
+
+def _extract_existing_moli_guard_destructive(cfg_path: Path) -> bool:
+    """Read existing `--guard-destructive` state from `sessfork-moli` (or native `sessfork-browser`)."""
+    doc = _load_mcp_doc(cfg_path)
+    if doc is None:
+        return False
+    servers = _get_servers_dict(doc, cfg_path)
+    if servers is None:
+        return False
+
+    candidate: Optional[Dict[str, Any]] = None
+    moli_entry = servers.get(MCP_MOLI_SERVER_NAME)
+    if isinstance(moli_entry, dict):
+        candidate = moli_entry
+    else:
+        primary_entry = servers.get(MCP_SERVER_NAME)
+        if isinstance(primary_entry, dict) and _is_native_rust_mcp_entry(primary_entry):
+            candidate = primary_entry
+
+    if candidate is None:
+        return False
+
+    _, args = _extract_entry_command_and_args(candidate)
+    enabled = False
+    for a in args:
+        if a == "--guard-destructive":
+            enabled = True
+        elif a == "--no-guard-destructive":
+            enabled = False
+        elif a.startswith("--guard-destructive="):
+            raw_val = a.split("=", 1)[1].strip().lower()
+            if raw_val in ("1", "true", "on", "yes"):
+                enabled = True
+            elif raw_val in ("0", "false", "off", "no"):
+                enabled = False
+    return enabled
 
 
 def _merge_upload_roots(
@@ -848,6 +891,7 @@ def ensure_mcp_configured(
     upload_roots: Optional[Sequence[Path]] = None,
     max_upload_mb: Optional[int] = None,
     replace_upload_roots: bool = False,
+    guard_destructive: Optional[bool] = None,
 ) -> List[Path]:
     """Idempotently register `sessfork-browser` (and `sessfork-moli` in `dual` mode)."""
     if engine is not None and engine not in VALID_ENGINES:
@@ -862,6 +906,8 @@ def ensure_mcp_configured(
         raise ValueError("max_upload_mb must be an integer between 1 and 10240")
     if upload_roots is not None:
         _merge_upload_roots([], upload_roots, True)
+    if guard_destructive is not None and not isinstance(guard_destructive, bool):
+        raise ValueError("guard_destructive must be a boolean or None")
 
     # Validate explicit or env CDP endpoint before touching any files
     if cdp_endpoint is not None:
@@ -896,6 +942,7 @@ def ensure_mcp_configured(
         custom_cdp: Optional[str] = None,
         eff_upload_roots: Optional[Sequence[Path]] = None,
         eff_max_upload_mb: Optional[int] = None,
+        eff_guard_destructive: bool = False,
     ) -> Dict[str, Optional[Dict[str, Any]]]:
         if mode == "moli":
             moli_entry = build_managed_moli_mcp_entry(
@@ -906,6 +953,7 @@ def ensure_mcp_configured(
                 home=home,
                 upload_roots=eff_upload_roots,
                 max_upload_mb=eff_max_upload_mb,
+                guard_destructive=eff_guard_destructive,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -922,6 +970,7 @@ def ensure_mcp_configured(
                 home=home,
                 upload_roots=eff_upload_roots,
                 max_upload_mb=eff_max_upload_mb,
+                guard_destructive=eff_guard_destructive,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:
@@ -962,6 +1011,11 @@ def ensure_mcp_configured(
             eff_roots = _merge_upload_roots(existing_roots, upload_roots, replace_upload_roots)
             eff_max_mb = max_upload_mb if max_upload_mb is not None else existing_max_mb
             roots_arg = eff_roots if eff_roots else None
+            eff_guard = (
+                guard_destructive
+                if guard_destructive is not None
+                else _extract_existing_moli_guard_destructive(cfg_path)
+            )
 
             if explicit_mode is not None:
                 updates = _build_updates_for_mode(
@@ -969,6 +1023,7 @@ def ensure_mcp_configured(
                     explicit_mode[1],
                     eff_upload_roots=roots_arg,
                     eff_max_upload_mb=eff_max_mb,
+                    eff_guard_destructive=eff_guard,
                 )
             elif preserve_existing_cdp:
                 existing_mode, existing_cdp = _detect_existing_config_mode(cfg_path)
@@ -977,6 +1032,7 @@ def ensure_mcp_configured(
                         existing_mode,
                         eff_upload_roots=roots_arg,
                         eff_max_upload_mb=eff_max_mb,
+                        eff_guard_destructive=eff_guard,
                     )
                 elif existing_mode == "cdp" and existing_cdp:
                     updates = _build_updates_for_mode("cdp", existing_cdp)
@@ -991,6 +1047,7 @@ def ensure_mcp_configured(
                         "dual",
                         eff_upload_roots=roots_arg,
                         eff_max_upload_mb=eff_max_mb,
+                        eff_guard_destructive=eff_guard,
                     )
                 else:
                     updates = _build_updates_for_mode("chrome")

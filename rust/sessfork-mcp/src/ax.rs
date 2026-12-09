@@ -82,14 +82,37 @@ impl RefRegistry {
         self.next_ref = 1;
     }
 
+    #[cfg(test)]
     pub fn get_or_assign(&mut self, backend_id: i64) -> String {
-        if let Some(existing) = self.backend_to_ref.get(&backend_id) {
-            return existing.clone();
+        self.get_or_assign_str(backend_id).to_string()
+    }
+
+    pub(crate) fn get_or_assign_str(&mut self, backend_id: i64) -> &str {
+        use std::collections::hash_map::Entry;
+        match self.backend_to_ref.entry(backend_id) {
+            Entry::Occupied(e) => e.into_mut().as_str(),
+            Entry::Vacant(e) => {
+                let mut n = self.next_ref;
+                self.next_ref += 1;
+                let mut buf = [0u8; 24];
+                let mut pos = buf.len();
+                if n == 0 {
+                    pos -= 1;
+                    buf[pos] = b'0';
+                } else {
+                    while n > 0 {
+                        pos -= 1;
+                        buf[pos] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                    }
+                }
+                pos -= 1;
+                buf[pos] = b'e';
+                // SAFETY: `buf[pos..]` contains only ASCII `'e'` and `'0'..='9'`.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
+                e.insert(s.to_owned()).as_str()
+            }
         }
-        let ref_id = format!("e{}", self.next_ref);
-        self.next_ref += 1;
-        self.backend_to_ref.insert(backend_id, ref_id.clone());
-        ref_id
     }
 
     /// Garbage-collect detached DOM node IDs when a long-lived SPA exceeds `MAX_PERSISTENT_REFS`,
@@ -103,18 +126,70 @@ impl RefRegistry {
 }
 
 #[derive(Default, Clone, Copy)]
-struct NodeProps {
-    hidden: bool,
-    focusable_or_clickable: bool,
-    modal: bool,
-    disabled: bool,
-    readonly: bool,
-    required: bool,
-    checked: bool,
-    selected: bool,
-    expanded: bool,
-    pressed: bool,
-    invalid: bool,
+struct NodeProps(u16);
+
+impl NodeProps {
+    const HIDDEN: u16 = 1 << 0;
+    const FOCUSABLE_OR_CLICKABLE: u16 = 1 << 1;
+    const MODAL: u16 = 1 << 2;
+    const DISABLED: u16 = 1 << 3;
+    const READONLY: u16 = 1 << 4;
+    const REQUIRED: u16 = 1 << 5;
+    const CHECKED: u16 = 1 << 6;
+    const SELECTED: u16 = 1 << 7;
+    const EXPANDED: u16 = 1 << 8;
+    const PRESSED: u16 = 1 << 9;
+    const INVALID: u16 = 1 << 10;
+
+    #[inline]
+    fn hidden(self) -> bool {
+        (self.0 & Self::HIDDEN) != 0
+    }
+    #[inline]
+    fn focusable_or_clickable(self) -> bool {
+        (self.0 & Self::FOCUSABLE_OR_CLICKABLE) != 0
+    }
+    #[inline]
+    fn modal(self) -> bool {
+        (self.0 & Self::MODAL) != 0
+    }
+    #[inline]
+    fn disabled(self) -> bool {
+        (self.0 & Self::DISABLED) != 0
+    }
+    #[inline]
+    fn readonly(self) -> bool {
+        (self.0 & Self::READONLY) != 0
+    }
+    #[inline]
+    fn required(self) -> bool {
+        (self.0 & Self::REQUIRED) != 0
+    }
+    #[inline]
+    fn checked(self) -> bool {
+        (self.0 & Self::CHECKED) != 0
+    }
+    #[inline]
+    fn selected(self) -> bool {
+        (self.0 & Self::SELECTED) != 0
+    }
+    #[inline]
+    fn expanded(self) -> bool {
+        (self.0 & Self::EXPANDED) != 0
+    }
+    #[inline]
+    fn pressed(self) -> bool {
+        (self.0 & Self::PRESSED) != 0
+    }
+    #[inline]
+    fn invalid(self) -> bool {
+        (self.0 & Self::INVALID) != 0
+    }
+}
+
+#[inline]
+fn json_nested_value<'a>(v: &'a Value, k1: &str, k2: &str) -> Option<&'a Value> {
+    v.get(k1).and_then(|o| o.get(k2))
 }
 
 fn value_is_truthy_prop(val: Option<&Value>) -> bool {
@@ -131,49 +206,99 @@ fn value_is_truthy_prop(val: Option<&Value>) -> bool {
 }
 
 /// Extract all relevant ARIA / AX properties in a single pass over `node.properties`
-/// with zero heap allocation.
-fn parse_node_props(node: &Value) -> NodeProps {
-    let mut out = NodeProps::default();
-    let Some(props) = node.get("properties").and_then(|v| v.as_array()) else {
-        return out;
-    };
+/// with zero heap allocation and compact bitmask packing.
+#[inline]
+fn parse_props_array(props: &[Value]) -> NodeProps {
+    let mut bits: u16 = 0;
     for p in props {
-        let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+        let Some(name) = p.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let val = p.pointer("/value/value");
+        let val = json_nested_value(p, "value", "value");
         match name {
-            "hidden" => out.hidden |= value_is_truthy_prop(val),
-            "focusable" | "clickable" => {
-                out.focusable_or_clickable |= val.and_then(|v| v.as_bool()) == Some(true);
+            "hidden" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::HIDDEN;
+                }
             }
-            "modal" => out.modal |= value_is_truthy_prop(val),
-            "disabled" => out.disabled |= value_is_truthy_prop(val),
-            "readonly" => out.readonly |= value_is_truthy_prop(val),
-            "required" => out.required |= value_is_truthy_prop(val),
-            "checked" => out.checked |= value_is_truthy_prop(val),
-            "selected" => out.selected |= value_is_truthy_prop(val),
-            "expanded" => out.expanded |= value_is_truthy_prop(val),
-            "pressed" => out.pressed |= value_is_truthy_prop(val),
-            "invalid" => out.invalid |= value_is_truthy_prop(val),
+            "focusable" | "clickable" => {
+                if val.and_then(Value::as_bool) == Some(true) {
+                    bits |= NodeProps::FOCUSABLE_OR_CLICKABLE;
+                }
+            }
+            "modal" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::MODAL;
+                }
+            }
+            "disabled" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::DISABLED;
+                }
+            }
+            "readonly" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::READONLY;
+                }
+            }
+            "required" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::REQUIRED;
+                }
+            }
+            "checked" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::CHECKED;
+                }
+            }
+            "selected" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::SELECTED;
+                }
+            }
+            "expanded" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::EXPANDED;
+                }
+            }
+            "pressed" => {
+                if value_is_truthy_prop(val) {
+                    bits |= NodeProps::PRESSED;
+                }
+            }
+            "invalid" if value_is_truthy_prop(val) => {
+                bits |= NodeProps::INVALID;
+            }
             _ => {}
         }
     }
-    out
+    NodeProps(bits)
 }
 
 fn is_loading_placeholder_text(s: &str) -> bool {
-    let low = s.trim().to_ascii_lowercase();
-    if low.is_empty() {
+    let t = s.trim();
+    if t.is_empty() {
         return false;
     }
-    low == "loading"
-        || low == "loading..."
-        || low == "loading…"
-        || low.starts_with("loading…")
-        || low.starts_with("loading...")
-        || s.contains("加载中")
-        || s.contains("正在加载")
+    if t.len() >= 7 && t.is_ascii() {
+        let b = t.as_bytes();
+        if b[..7].eq_ignore_ascii_case(b"loading") {
+            let rest = &t[7..];
+            if rest.is_empty() || rest.starts_with("...") {
+                return true;
+            }
+        }
+    } else if t.len() >= 7 {
+        if let Some(prefix) = t.get(..7) {
+            if prefix.eq_ignore_ascii_case("loading") {
+                let rest = &t[7..];
+                if rest.is_empty() || rest.starts_with("...") || rest.starts_with('…') {
+                    return true;
+                }
+            }
+        }
+    }
+    t.contains("加载中") || t.contains("正在加载")
 }
 
 fn is_interactive_role(role: &str) -> bool {
@@ -244,7 +369,7 @@ fn is_structural_noise(role: &str) -> bool {
 }
 
 fn is_modal_dialog_node(props: NodeProps, role: &str) -> bool {
-    role == "alertdialog" || (role == "dialog" && props.modal)
+    role == "alertdialog" || (role == "dialog" && props.modal())
 }
 
 fn is_chrome_landmark_role(role: &str) -> bool {
@@ -254,6 +379,7 @@ fn is_chrome_landmark_role(role: &str) -> bool {
     )
 }
 
+#[inline]
 fn is_pua_icon_char(ch: char) -> bool {
     matches!(
         ch,
@@ -261,8 +387,55 @@ fn is_pua_icon_char(ch: char) -> bool {
     )
 }
 
-fn clean_inline_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(200));
+#[inline]
+fn has_non_empty_inline_text(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.is_ascii() {
+        return s.bytes().any(|b| !b.is_ascii_whitespace());
+    }
+    s.chars()
+        .any(|ch| !ch.is_whitespace() && !is_pua_icon_char(ch))
+}
+
+#[inline]
+fn clean_inline_text_into(out: &mut String, s: &str) {
+    out.clear();
+    if s.is_ascii() && s.len() < 180 {
+        let bytes = s.as_bytes();
+        let mut start = 0usize;
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        let mut end = bytes.len();
+        while end > start && bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let trimmed = &bytes[start..end];
+        let mut clean_ascii = true;
+        let mut prev_space = false;
+        for &b in trimmed {
+            if b == b' ' {
+                if prev_space {
+                    clean_ascii = false;
+                    break;
+                }
+                prev_space = true;
+            } else if b.is_ascii_whitespace() {
+                clean_ascii = false;
+                break;
+            } else {
+                prev_space = false;
+            }
+        }
+        if clean_ascii {
+            // SAFETY: `trimmed` is a slice of valid ASCII bytes (`s`).
+            let sub = unsafe { std::str::from_utf8_unchecked(trimmed) };
+            out.push_str(sub);
+            return;
+        }
+    }
     let mut prev_ws = false;
     for ch in s.chars() {
         if ch.is_whitespace() || is_pua_icon_char(ch) {
@@ -279,25 +452,22 @@ fn clean_inline_text(s: &str) -> String {
             break;
         }
     }
-    out.trim().to_string()
+    if out.ends_with(' ') {
+        out.pop();
+    }
 }
 
-fn effective_node_name(node: &Value) -> String {
-    let primary = node
-        .pointer("/name/value")
-        .and_then(|v| v.as_str())
-        .map(clean_inline_text)
-        .unwrap_or_default();
-    if !primary.is_empty() {
-        return primary;
-    }
-    node.pointer("/description/value")
-        .and_then(|v| v.as_str())
-        .map(clean_inline_text)
-        .unwrap_or_default()
+fn clean_inline_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(200));
+    clean_inline_text_into(&mut out, s);
+    out
 }
 
 fn push_escaped_yaml_quote(out: &mut String, s: &str) {
+    if !s.contains(['\\', '"']) {
+        out.push_str(s);
+        return;
+    }
     for ch in s.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
@@ -307,22 +477,255 @@ fn push_escaped_yaml_quote(out: &mut String, s: &str) {
     }
 }
 
-fn raw_non_empty_name(node: &Value) -> bool {
-    !effective_node_name(node).is_empty()
-}
-
-fn node_is_actionable(node: &Value, role: &str, props: NodeProps, has_name: bool) -> bool {
-    if node
-        .get("backendDOMNodeId")
-        .and_then(|v| v.as_i64())
-        .is_none()
-    {
+#[inline]
+fn compute_node_is_actionable(
+    backend_id: Option<i64>,
+    role: &str,
+    props: NodeProps,
+    has_name: bool,
+) -> bool {
+    if backend_id.is_none() {
         return false;
     }
     if is_interactive_role(role) {
         return true;
     }
-    props.focusable_or_clickable && !is_non_actionable_focus_container(role) && has_name
+    props.focusable_or_clickable() && !is_non_actionable_focus_container(role) && has_name
+}
+
+enum NodeIdIndex<'a> {
+    Dense(Vec<u32>),
+    Map(HashMap<&'a str, usize>),
+}
+
+impl<'a> NodeIdIndex<'a> {
+    #[inline]
+    fn parse_dense_id(id: &str, cap: usize) -> Option<usize> {
+        let bytes = id.as_bytes();
+        if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in bytes {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            n = n.checked_mul(10)?.checked_add((b - b'0') as usize)?;
+            if n > cap {
+                return None;
+            }
+        }
+        Some(n)
+    }
+
+    fn build(nodes: &'a [Value]) -> Self {
+        let dense_cap = nodes.len().saturating_mul(4).saturating_add(64);
+        let mut vec = vec![u32::MAX; nodes.len().saturating_add(16)];
+        for (idx, node) in nodes.iter().enumerate() {
+            if let Some(id) = node.get("nodeId").and_then(Value::as_str) {
+                if let Some(num) = Self::parse_dense_id(id, dense_cap) {
+                    if num >= vec.len() {
+                        vec.resize(num + 1, u32::MAX);
+                    }
+                    vec[num] = idx as u32;
+                    continue;
+                }
+                let mut map = HashMap::with_capacity(nodes.len());
+                for (j, n) in nodes.iter().enumerate() {
+                    if let Some(nid) = n.get("nodeId").and_then(Value::as_str) {
+                        map.insert(nid, j);
+                    }
+                }
+                return Self::Map(map);
+            }
+        }
+        Self::Dense(vec)
+    }
+
+    #[inline]
+    fn get(&self, id: &str) -> Option<usize> {
+        match self {
+            Self::Dense(vec) => {
+                let num = Self::parse_dense_id(id, vec.len().saturating_sub(1))?;
+                let v = *vec.get(num)?;
+                if v != u32::MAX {
+                    Some(v as usize)
+                } else {
+                    None
+                }
+            }
+            Self::Map(map) => map.get(id).copied(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParsedNode<'a> {
+    props: NodeProps,
+    ignored: bool,
+    role: &'a str,
+    raw_name: Option<&'a str>,
+    raw_value: Option<&'a str>,
+    backend_id: Option<i64>,
+    is_actionable: bool,
+    child_start: u32,
+    child_len: u32,
+}
+
+struct ParsedAxTree<'a> {
+    nodes: &'a [Value],
+    id_index: NodeIdIndex<'a>,
+    parsed: Vec<Option<ParsedNode<'a>>>,
+    /// Child node indices stored in reverse DOM order so `stack.extend(children)` pushes
+    /// them in reverse (yielding forward DOM order when popped).
+    child_indices_rev: Vec<u32>,
+    visited_epoch: Vec<u32>,
+    epoch: u32,
+}
+
+impl<'a> ParsedAxTree<'a> {
+    fn new(nodes: &'a [Value]) -> Self {
+        Self {
+            nodes,
+            id_index: NodeIdIndex::build(nodes),
+            parsed: vec![None; nodes.len()],
+            child_indices_rev: Vec::with_capacity(nodes.len()),
+            visited_epoch: vec![0; nodes.len()],
+            epoch: 0,
+        }
+    }
+
+    fn next_epoch(&mut self) -> u32 {
+        if self.epoch == u32::MAX {
+            self.visited_epoch.fill(0);
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+        self.epoch
+    }
+
+    #[inline]
+    fn get_or_parse(&mut self, idx: usize) -> Option<ParsedNode<'a>> {
+        if idx >= self.nodes.len() {
+            return None;
+        }
+        if let Some(p) = self.parsed[idx] {
+            return Some(p);
+        }
+        let node = &self.nodes[idx];
+        let mut props = NodeProps(0);
+        let mut ignored = false;
+        let mut role: &'a str = "none";
+        let mut name_cand: Option<&'a str> = None;
+        let mut desc_cand: Option<&'a str> = None;
+        let mut raw_value: Option<&'a str> = None;
+        let mut backend_id: Option<i64> = None;
+        let mut child_ids_val: Option<&'a [Value]> = None;
+
+        if let Some(obj) = node.as_object() {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "properties" => {
+                        if let Some(arr) = v.as_array() {
+                            props = parse_props_array(arr);
+                            if props.hidden() {
+                                let p = ParsedNode {
+                                    props,
+                                    ignored: true,
+                                    role: "none",
+                                    raw_name: None,
+                                    raw_value: None,
+                                    backend_id: None,
+                                    is_actionable: false,
+                                    child_start: 0,
+                                    child_len: 0,
+                                };
+                                self.parsed[idx] = Some(p);
+                                return Some(p);
+                            }
+                        }
+                    }
+                    "ignored" => {
+                        ignored = v.as_bool().unwrap_or(false);
+                    }
+                    "childIds" => {
+                        child_ids_val = v.as_array().map(Vec::as_slice);
+                    }
+                    "role" => {
+                        if let Some(r) = v.get("value").and_then(Value::as_str) {
+                            role = r;
+                        }
+                    }
+                    "name" => {
+                        name_cand = v.get("value").and_then(Value::as_str);
+                    }
+                    "description" => {
+                        desc_cand = v.get("value").and_then(Value::as_str);
+                    }
+                    "value" => {
+                        raw_value = v.get("value").and_then(Value::as_str);
+                    }
+                    "backendDOMNodeId" => {
+                        backend_id = v.as_i64();
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let child_start = self.child_indices_rev.len() as u32;
+        if let Some(children) = child_ids_val {
+            for cid in children.iter().rev() {
+                if let Some(cid_str) = cid.as_str() {
+                    if let Some(c_idx) = self.id_index.get(cid_str) {
+                        self.child_indices_rev.push(c_idx as u32);
+                    }
+                }
+            }
+        }
+        let child_len = (self.child_indices_rev.len() as u32) - child_start;
+
+        let p = if ignored {
+            ParsedNode {
+                props,
+                ignored: true,
+                role: "none",
+                raw_name: None,
+                raw_value: None,
+                backend_id: None,
+                is_actionable: false,
+                child_start,
+                child_len,
+            }
+        } else {
+            let raw_name = name_cand
+                .filter(|s| has_non_empty_inline_text(s))
+                .or_else(|| desc_cand.filter(|s| has_non_empty_inline_text(s)));
+            let is_actionable =
+                compute_node_is_actionable(backend_id, role, props, raw_name.is_some());
+            ParsedNode {
+                props,
+                ignored: false,
+                role,
+                raw_name,
+                raw_value,
+                backend_id,
+                is_actionable,
+                child_start,
+                child_len,
+            }
+        };
+        self.parsed[idx] = Some(p);
+        Some(p)
+    }
+
+    #[inline]
+    fn children_rev(&self, p: &ParsedNode<'a>) -> &[u32] {
+        let start = p.child_start as usize;
+        let end = start + (p.child_len as usize);
+        &self.child_indices_rev[start..end]
+    }
 }
 
 struct SubtreeSummary {
@@ -331,13 +734,9 @@ struct SubtreeSummary {
     first_heading: Option<String>,
 }
 
-fn summarize_subtree(
-    nodes: &[Value],
-    id_to_idx: &HashMap<&str, usize>,
-    root_idx: usize,
-) -> SubtreeSummary {
+fn summarize_subtree(tree: &mut ParsedAxTree<'_>, root_idx: usize) -> SubtreeSummary {
     let mut stack: Vec<usize> = Vec::with_capacity(32);
-    let mut visited = vec![false; nodes.len()];
+    let epoch = tree.next_epoch();
     let mut summary = SubtreeSummary {
         interactive_count: 0,
         has_visible_content: false,
@@ -346,51 +745,35 @@ fn summarize_subtree(
     stack.push(root_idx);
 
     while let Some(idx) = stack.pop() {
-        if idx >= nodes.len() || visited[idx] {
+        if idx >= tree.nodes.len() || tree.visited_epoch[idx] == epoch {
             continue;
         }
-        visited[idx] = true;
-        let Some(node) = nodes.get(idx) else {
+        tree.visited_epoch[idx] = epoch;
+        let Some(p) = tree.get_or_parse(idx) else {
             continue;
         };
-        let props = parse_node_props(node);
-        if props.hidden {
+        if p.props.hidden() {
             continue;
         }
-        let ignored = node
-            .get("ignored")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if !ignored && idx != root_idx {
-            let role = node
-                .pointer("/role/value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("none");
-            let has_name = raw_non_empty_name(node);
-
-            if role == "heading" && has_name && summary.first_heading.is_none() {
-                let cleaned = effective_node_name(node);
-                if !cleaned.is_empty() {
-                    summary.first_heading = Some(cleaned);
-                }
-            }
-            if node_is_actionable(node, role, props, has_name) {
-                summary.interactive_count += 1;
-                summary.has_visible_content = true;
-            } else if role == "StaticText" && has_name {
-                summary.has_visible_content = true;
-            }
-        }
-
-        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
-            // Push in reverse so iterative DFS visits children in visual/DOM order.
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push(c_idx);
+        if !p.ignored && idx != root_idx {
+            let has_name = p.raw_name.is_some();
+            if p.role == "heading" && summary.first_heading.is_none() {
+                if let Some(rn) = p.raw_name {
+                    let cleaned = clean_inline_text(rn);
+                    if !cleaned.is_empty() {
+                        summary.first_heading = Some(cleaned);
                     }
                 }
             }
+            if p.is_actionable {
+                summary.interactive_count += 1;
+                summary.has_visible_content = true;
+            } else if p.role == "StaticText" && has_name {
+                summary.has_visible_content = true;
+            }
+        }
+        for &c_idx in tree.children_rev(&p) {
+            stack.push(c_idx as usize);
         }
     }
 
@@ -409,81 +792,67 @@ struct ModalDetection {
     has_non_chrome_content: bool,
 }
 
-fn detect_topmost_modal(nodes: &[Value], id_to_idx: &HashMap<&str, usize>) -> ModalDetection {
+fn detect_topmost_modal(tree: &mut ParsedAxTree<'_>) -> ModalDetection {
     let mut stack: Vec<(usize, bool)> = Vec::with_capacity(64);
-    let mut visited = vec![false; nodes.len()];
+    let epoch = tree.next_epoch();
     let mut total_interactive: usize = 0;
     let mut modal_candidates: Vec<usize> = Vec::new();
     let mut has_non_chrome_content = false;
 
-    if !nodes.is_empty() {
+    if !tree.nodes.is_empty() {
         stack.push((0, false));
     }
 
     while let Some((idx, in_chrome)) = stack.pop() {
-        if idx >= nodes.len() || visited[idx] {
+        if idx >= tree.nodes.len() || tree.visited_epoch[idx] == epoch {
             continue;
         }
-        visited[idx] = true;
-        let Some(node) = nodes.get(idx) else {
+        tree.visited_epoch[idx] = epoch;
+        let Some(p) = tree.get_or_parse(idx) else {
             continue;
         };
-        let props = parse_node_props(node);
-        if props.hidden {
+        if p.props.hidden() {
             continue;
         }
-        let ignored = node
-            .get("ignored")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let mut next_in_chrome = in_chrome;
-        if !ignored {
-            let role = node
-                .pointer("/role/value")
-                .and_then(|v| v.as_str())
-                .unwrap_or("none");
-            let has_name = raw_non_empty_name(node);
-            if is_chrome_landmark_role(role) {
+        if !p.ignored {
+            let has_name = p.raw_name.is_some();
+            if is_chrome_landmark_role(p.role) {
                 next_in_chrome = true;
             }
 
-            if node_is_actionable(node, role, props, has_name) {
+            if p.is_actionable {
                 total_interactive += 1;
                 if !next_in_chrome {
                     has_non_chrome_content = true;
                 }
             } else if !next_in_chrome
                 && !matches!(
-                    role,
+                    p.role,
                     "RootWebArea" | "document" | "WebArea" | "InlineTextBox"
                 )
-                && (has_name || !is_structural_noise(role))
+                && (has_name || !is_structural_noise(p.role))
             {
                 has_non_chrome_content = true;
             }
-            if is_modal_dialog_node(props, role) {
+            if is_modal_dialog_node(p.props, p.role) {
                 modal_candidates.push(idx);
             }
         }
 
-        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push((c_idx, next_in_chrome));
-                    }
-                }
-            }
+        for &c_idx in tree.children_rev(&p) {
+            stack.push((c_idx as usize, next_in_chrome));
         }
     }
 
     // Pick the last (topmost in DOM stacking order) modal that actually has visible descendants.
     for modal_idx in modal_candidates.into_iter().rev() {
-        let summary = summarize_subtree(nodes, id_to_idx, modal_idx);
+        let summary = summarize_subtree(tree, modal_idx);
         if summary.has_visible_content {
-            let direct_name = nodes
-                .get(modal_idx)
-                .map(effective_node_name)
+            let direct_name = tree
+                .get_or_parse(modal_idx)
+                .and_then(|p| p.raw_name)
+                .map(clean_inline_text)
                 .filter(|s| !s.is_empty());
             let title = direct_name
                 .or(summary.first_heading)
@@ -515,6 +884,58 @@ pub fn format_ax_tree(nodes: &[Value], max_chars: usize) -> AxSnapshot {
     format_ax_tree_with_options(nodes, max_chars, SnapshotOptions::default(), &mut reg)
 }
 
+#[inline]
+fn write_formatted_ax_key(
+    key: &mut String,
+    role: &str,
+    name: &str,
+    val_str: &str,
+    props: NodeProps,
+) {
+    key.clear();
+    if role == "StaticText" && !name.is_empty() {
+        key.push_str("text: \"");
+        push_escaped_yaml_quote(key, name);
+        key.push('"');
+    } else {
+        key.push_str(role);
+        if !name.is_empty() {
+            key.push_str(" \"");
+            push_escaped_yaml_quote(key, name);
+            key.push('"');
+        }
+        if !val_str.is_empty() && val_str != name {
+            key.push_str(" value=\"");
+            push_escaped_yaml_quote(key, val_str);
+            key.push('"');
+        }
+        if props.required() {
+            key.push_str(" [required]");
+        }
+        if props.disabled() {
+            key.push_str(" [disabled]");
+        }
+        if props.readonly() {
+            key.push_str(" [readonly]");
+        }
+        if props.checked() {
+            key.push_str(" [checked]");
+        }
+        if props.selected() {
+            key.push_str(" [selected]");
+        }
+        if props.expanded() {
+            key.push_str(" [expanded]");
+        }
+        if props.pressed() {
+            key.push_str(" [pressed]");
+        }
+        if props.invalid() {
+            key.push_str(" [invalid]");
+        }
+    }
+}
+
 /// Convert CDP `Accessibility.getFullAXTree` `nodes` with zero-layout distillation, optional
 /// active-modal scoping, and stable per-document `[ref=eN]` assignment.
 /// Uses strictly iterative DFS (zero recursion) so deeply nested adversarial DOMs cannot
@@ -539,14 +960,8 @@ pub fn format_ax_tree_with_options(
         };
     }
 
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for (idx, node) in nodes.iter().enumerate() {
-        if let Some(id) = node.get("nodeId").and_then(|v| v.as_str()) {
-            id_to_idx.insert(id, idx);
-        }
-    }
-
-    let detection = detect_topmost_modal(nodes, &id_to_idx);
+    let mut tree = ParsedAxTree::new(nodes);
+    let detection = detect_topmost_modal(&mut tree);
     let (walk_root, active_modal, modal_scoped, obscured_interactive_count) = match detection.modal
     {
         Some(m) if opts.scope_modal => (
@@ -563,9 +978,16 @@ pub fn format_ax_tree_with_options(
     let should_collapse_chrome =
         opts.collapse_chrome && !modal_scoped && detection.has_non_chrome_content;
 
-    let mut yaml = String::with_capacity(4096);
-    let mut ref_map: HashMap<String, i64> = HashMap::new();
-    let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(64);
+    let mut yaml = String::with_capacity(max_chars.min(nodes.len().saturating_mul(24)).max(4096));
+    let mut ref_map: HashMap<String, i64> = HashMap::with_capacity((nodes.len() / 5).min(1024));
+    let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(
+        if opts.interactive_only {
+            nodes.len() / 4
+        } else {
+            nodes.len() / 2
+        }
+        .clamp(64, 4096),
+    );
     let mut collapsed_chrome: Vec<String> = Vec::new();
     let mut content_lines: usize = 0;
     // Count raw visible content nodes BEFORE `interactive_only` filtering so plain-text pages
@@ -574,6 +996,9 @@ pub fn format_ax_tree_with_options(
     let mut saw_loading_placeholder = false;
     let mut truncated = false;
     let mut visited = vec![false; nodes.len()];
+    let mut name_buf = String::with_capacity(128);
+    let mut val_buf = String::with_capacity(128);
+    let mut key_buf = String::with_capacity(128);
 
     // Iterative DFS frame: (node_idx, indent_depth, in_callout, suppress_redundant_text)
     let mut stack: Vec<(usize, usize, bool, bool)> = Vec::with_capacity(64);
@@ -585,45 +1010,36 @@ pub fn format_ax_tree_with_options(
         }
         visited[idx] = true;
 
-        let Some(node) = nodes.get(idx) else {
+        let Some(p) = tree.get_or_parse(idx) else {
             continue;
         };
-        let props = parse_node_props(node);
-        if props.hidden {
+        if p.props.hidden() {
             continue;
         }
-        let ignored = node
-            .get("ignored")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let role = node
-            .pointer("/role/value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("none");
-        let has_name = raw_non_empty_name(node);
-        let backend_id = node.get("backendDOMNodeId").and_then(|v| v.as_i64());
-        let is_actionable = !ignored && node_is_actionable(node, role, props, has_name);
 
-        if should_collapse_chrome && !ignored && is_chrome_landmark_role(role) {
-            let summary = summarize_subtree(nodes, &id_to_idx, idx);
+        if should_collapse_chrome && !p.ignored && is_chrome_landmark_role(p.role) {
+            let summary = summarize_subtree(&mut tree, idx);
             if summary.has_visible_content {
-                let mut label = effective_node_name(node);
-                if label.is_empty() {
+                name_buf.clear();
+                if let Some(rn) = p.raw_name {
+                    clean_inline_text_into(&mut name_buf, rn);
+                }
+                if name_buf.is_empty() {
                     if let Some(h) = summary.first_heading {
-                        label = h;
+                        name_buf = h;
                     }
                 }
-                let line = if label.is_empty() {
+                let line = if name_buf.is_empty() {
                     format!(
                         "{} ({} controls collapsed; pass includeChrome=true or use browser_find)",
-                        role, summary.interactive_count
+                        p.role, summary.interactive_count
                     )
                 } else {
-                    let mut escaped = String::with_capacity(label.len());
-                    push_escaped_yaml_quote(&mut escaped, &label);
+                    let mut escaped = String::with_capacity(name_buf.len());
+                    push_escaped_yaml_quote(&mut escaped, &name_buf);
                     format!(
                         "{} \"{}\" ({} controls collapsed; pass includeChrome=true or use browser_find)",
-                        role, escaped, summary.interactive_count
+                        p.role, escaped, summary.interactive_count
                     )
                 };
                 collapsed_chrome.push(line);
@@ -632,116 +1048,75 @@ pub fn format_ax_tree_with_options(
             continue;
         }
 
-        if !ignored
-            && role != "InlineTextBox"
-            && !matches!(role, "RootWebArea" | "document" | "WebArea")
-            && (is_actionable || has_name || !is_structural_noise(role))
-        {
-            raw_content_nodes += 1;
-            if has_name {
-                let eff_n = effective_node_name(node);
-                if is_loading_placeholder_text(&eff_n) {
-                    saw_loading_placeholder = true;
-                }
-            }
-        }
-
-        let next_in_callout = in_callout || (!ignored && is_semantic_callout_role(role));
+        let has_name = p.raw_name.is_some();
+        let next_in_callout = in_callout || (!p.ignored && is_semantic_callout_role(p.role));
         // Inside compact mode, interactive controls and headings already carry their accessible
         // label, so repeating their immediate child StaticText wastes tokens.
         let next_suppress_text = suppress_redundant_text
             || (opts.interactive_only
-                && !ignored
+                && !p.ignored
                 && has_name
-                && (is_actionable || role == "heading"));
+                && (p.is_actionable || p.role == "heading"));
 
-        let emit = if ignored || role == "InlineTextBox" {
+        let emit = if p.ignored || p.role == "InlineTextBox" {
             false
         } else if opts.interactive_only {
-            is_actionable
-                || (is_semantic_anchor_role(role) && has_name)
-                || (role == "StaticText" && has_name && in_callout && !suppress_redundant_text)
+            p.is_actionable
+                || (is_semantic_anchor_role(p.role) && has_name)
+                || (p.role == "StaticText" && has_name && in_callout && !suppress_redundant_text)
         } else {
-            !is_structural_noise(role)
+            !is_structural_noise(p.role)
                 || has_name
-                || (props.focusable_or_clickable && !is_non_actionable_focus_container(role))
+                || (p.props.focusable_or_clickable() && !is_non_actionable_focus_container(p.role))
         };
 
-        let child_depth = if emit {
-            let name = effective_node_name(node);
-            let val_str = node
-                .pointer("/value/value")
-                .and_then(|v| v.as_str())
-                .map(clean_inline_text)
-                .unwrap_or_default();
+        let is_root_doc = matches!(p.role, "RootWebArea" | "document" | "WebArea");
+        let count_raw = !p.ignored
+            && p.role != "InlineTextBox"
+            && !is_root_doc
+            && (p.is_actionable || has_name || !is_structural_noise(p.role));
+        if count_raw {
+            raw_content_nodes += 1;
+        }
 
-            if !matches!(role, "RootWebArea" | "document" | "WebArea") {
+        let child_depth = if emit {
+            name_buf.clear();
+            if let Some(rn) = p.raw_name {
+                clean_inline_text_into(&mut name_buf, rn);
+            }
+            val_buf.clear();
+            if let Some(rv) = p.raw_value {
+                clean_inline_text_into(&mut val_buf, rv);
+            }
+
+            if !is_root_doc {
                 content_lines += 1;
-                if is_loading_placeholder_text(&name) {
+                if is_loading_placeholder_text(&name_buf) {
                     saw_loading_placeholder = true;
                 }
             }
 
-            let mut key = String::with_capacity(96);
-            if role == "StaticText" && !name.is_empty() {
-                key.push_str("text: \"");
-                push_escaped_yaml_quote(&mut key, &name);
-                key.push('"');
+            write_formatted_ax_key(&mut key_buf, p.role, &name_buf, &val_buf, p.props);
+
+            let ref_str_opt = if p.is_actionable {
+                p.backend_id.map(|bid| {
+                    let ref_id = registry.get_or_assign_str(bid);
+                    if !ref_map.contains_key(ref_id) {
+                        ref_map.insert(ref_id.to_string(), bid);
+                    }
+                    ref_id
+                })
             } else {
-                key.push_str(role);
-                if !name.is_empty() {
-                    key.push_str(" \"");
-                    push_escaped_yaml_quote(&mut key, &name);
-                    key.push('"');
-                }
-                if !val_str.is_empty() && val_str != name {
-                    key.push_str(" value=\"");
-                    push_escaped_yaml_quote(&mut key, &val_str);
-                    key.push('"');
-                }
-                if props.required {
-                    key.push_str(" [required]");
-                }
-                if props.disabled {
-                    key.push_str(" [disabled]");
-                }
-                if props.readonly {
-                    key.push_str(" [readonly]");
-                }
-                if props.checked {
-                    key.push_str(" [checked]");
-                }
-                if props.selected {
-                    key.push_str(" [selected]");
-                }
-                if props.expanded {
-                    key.push_str(" [expanded]");
-                }
-                if props.pressed {
-                    key.push_str(" [pressed]");
-                }
-                if props.invalid {
-                    key.push_str(" [invalid]");
-                }
-            }
+                None
+            };
 
-            let mut rendered = key.clone();
-            if is_actionable {
-                if let Some(bid) = backend_id {
-                    let ref_id = registry.get_or_assign(bid);
-                    ref_map.insert(ref_id.clone(), bid);
-                    rendered.push_str(" [ref=");
-                    rendered.push_str(&ref_id);
-                    rendered.push(']');
-                }
-            }
-
+            let ref_extra_len = ref_str_opt.map(|r| 7 + r.len()).unwrap_or(0);
             let indent = if opts.interactive_only {
                 0
             } else {
                 depth.min(MAX_YAML_INDENT)
             };
-            let needed = indent * 2 + 2 + rendered.len() + 1;
+            let needed = indent * 2 + 2 + key_buf.len() + ref_extra_len + 1;
             if yaml.len() + needed > max_chars {
                 truncated = true;
                 break;
@@ -750,11 +1125,31 @@ pub fn format_ax_tree_with_options(
                 yaml.push_str("  ");
             }
             yaml.push_str("- ");
-            yaml.push_str(&rendered);
+            yaml.push_str(&key_buf);
+            if let Some(ref_id) = ref_str_opt {
+                yaml.push_str(" [ref=");
+                yaml.push_str(ref_id);
+                yaml.push(']');
+            }
             yaml.push('\n');
 
-            if !matches!(role, "RootWebArea" | "document" | "WebArea") {
-                entries.push(SnapshotEntry { key, rendered });
+            if !is_root_doc {
+                if let Some(ref_id) = ref_str_opt {
+                    let mut rendered = String::with_capacity(key_buf.len() + 7 + ref_id.len());
+                    rendered.push_str(&key_buf);
+                    rendered.push_str(" [ref=");
+                    rendered.push_str(ref_id);
+                    rendered.push(']');
+                    entries.push(SnapshotEntry {
+                        key: key_buf.clone(),
+                        rendered,
+                    });
+                } else {
+                    entries.push(SnapshotEntry {
+                        key: key_buf.clone(),
+                        rendered: key_buf.clone(),
+                    });
+                }
             }
 
             if opts.interactive_only {
@@ -763,17 +1158,28 @@ pub fn format_ax_tree_with_options(
                 (depth + 1).min(MAX_YAML_INDENT)
             }
         } else {
-            depth
-        };
-
-        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push((c_idx, child_depth, next_in_callout, next_suppress_text));
+            if count_raw {
+                if let Some(rn) = p.raw_name {
+                    if !saw_loading_placeholder
+                        && (rn.contains(['l', 'L']) || rn.contains("加载"))
+                    {
+                        clean_inline_text_into(&mut name_buf, rn);
+                        if is_loading_placeholder_text(&name_buf) {
+                            saw_loading_placeholder = true;
+                        }
                     }
                 }
             }
+            depth
+        };
+
+        for &c_idx in tree.children_rev(&p) {
+            stack.push((
+                c_idx as usize,
+                child_depth,
+                next_in_callout,
+                next_suppress_text,
+            ));
         }
     }
 
@@ -911,10 +1317,10 @@ pub struct AxFindResult {
     pub total_matches: usize,
 }
 
-struct FlatAxItem {
-    ancestor_path: String,
-    role: String,
-    key: String,
+struct FlatAxItem<'a> {
+    node_idx: usize,
+    ancestor_path_id: usize,
+    role: &'a str,
     backend_id: Option<i64>,
     is_actionable: bool,
 }
@@ -938,6 +1344,27 @@ fn is_landmark_context_role(role: &str) -> bool {
     )
 }
 
+#[inline]
+fn contains_ignore_ascii_or_unicode(hay: &str, needle_lower: &str, hay_low_buf: &mut String) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let hb = hay.as_bytes();
+        let nb = needle_lower.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    if hay_low_buf.is_empty() {
+        *hay_low_buf = hay.to_lowercase();
+    }
+    hay_low_buf.contains(needle_lower)
+}
+
 /// Search the entire visible AX tree (including collapsed chrome landmarks) by text,
 /// multi-branch `any_of`, and/or ARIA role, returning compact context snippets with `[ref=eN]`.
 pub fn find_in_ax_tree(
@@ -955,130 +1382,85 @@ pub fn find_in_ax_tree(
         };
     }
 
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for (idx, node) in nodes.iter().enumerate() {
-        if let Some(id) = node.get("nodeId").and_then(|v| v.as_str()) {
-            id_to_idx.insert(id, idx);
-        }
+    let mut tree = ParsedAxTree::new(nodes);
+    let mut items: Vec<FlatAxItem<'_>> = Vec::with_capacity((nodes.len() / 2).clamp(64, 4096));
+    let mut visited = vec![false; nodes.len()];
+    let mut path_pool: Vec<String> = vec!["page".to_string()];
+    let mut landmark_stack: Vec<(usize, usize)> = Vec::with_capacity(8); // (depth_len, path_id)
+    landmark_stack.push((0, 0));
+
+    enum FindStep {
+        Visit(usize),
+        PopLandmark,
     }
 
-    let mut items: Vec<FlatAxItem> = Vec::with_capacity(nodes.len().min(256));
-    let mut visited = vec![false; nodes.len()];
-    let mut stack: Vec<(usize, Vec<String>)> = Vec::with_capacity(64);
-    stack.push((0, Vec::new()));
+    let mut stack: Vec<FindStep> = Vec::with_capacity(64);
+    stack.push(FindStep::Visit(0));
+    let mut active_segs: Vec<String> = Vec::with_capacity(4);
+    let mut name_buf = String::with_capacity(128);
+    let mut val_buf = String::with_capacity(128);
 
-    while let Some((idx, path)) = stack.pop() {
+    while let Some(step) = stack.pop() {
+        let idx = match step {
+            FindStep::PopLandmark => {
+                if !active_segs.is_empty() {
+                    active_segs.pop();
+                    landmark_stack.pop();
+                }
+                continue;
+            }
+            FindStep::Visit(i) => i,
+        };
+
         if idx >= nodes.len() || visited[idx] {
             continue;
         }
         visited[idx] = true;
-        let Some(node) = nodes.get(idx) else {
+        let Some(p) = tree.get_or_parse(idx) else {
             continue;
         };
-        let props = parse_node_props(node);
-        if props.hidden {
+        if p.props.hidden() {
             continue;
         }
-        let ignored = node
-            .get("ignored")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let role = node
-            .pointer("/role/value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("none");
-        let name = effective_node_name(node);
-        let has_name = !name.is_empty();
-        let backend_id = node.get("backendDOMNodeId").and_then(|v| v.as_i64());
-        let is_actionable = !ignored && node_is_actionable(node, role, props, has_name);
 
-        let mut next_path = path.clone();
-        if !ignored && is_landmark_context_role(role) {
-            let seg = if name.is_empty() {
-                role.to_string()
-            } else {
-                format!("{} \"{}\"", role, name)
-            };
-            if next_path.len() < 4 {
-                next_path.push(seg);
-            }
-        }
+        let cur_path_id = landmark_stack.last().map(|&(_, pid)| pid).unwrap_or(0);
+        let has_name = p.raw_name.is_some();
+        let is_landmark = !p.ignored && is_landmark_context_role(p.role) && active_segs.len() < 4;
 
-        let emit = !ignored
-            && role != "InlineTextBox"
-            && !matches!(role, "RootWebArea" | "document" | "WebArea")
-            && (is_actionable || has_name || !is_structural_noise(role));
+        let emit = !p.ignored
+            && p.role != "InlineTextBox"
+            && !matches!(p.role, "RootWebArea" | "document" | "WebArea")
+            && (p.is_actionable || has_name || !is_structural_noise(p.role));
 
         if emit {
-            let val_str = node
-                .pointer("/value/value")
-                .and_then(|v| v.as_str())
-                .map(clean_inline_text)
-                .unwrap_or_default();
-            let mut key = String::with_capacity(96);
-            if role == "StaticText" && !name.is_empty() {
-                key.push_str("text: \"");
-                push_escaped_yaml_quote(&mut key, &name);
-                key.push('"');
-            } else {
-                key.push_str(role);
-                if !name.is_empty() {
-                    key.push_str(" \"");
-                    push_escaped_yaml_quote(&mut key, &name);
-                    key.push('"');
-                }
-                if !val_str.is_empty() && val_str != name {
-                    key.push_str(" value=\"");
-                    push_escaped_yaml_quote(&mut key, &val_str);
-                    key.push('"');
-                }
-                if props.required {
-                    key.push_str(" [required]");
-                }
-                if props.disabled {
-                    key.push_str(" [disabled]");
-                }
-                if props.readonly {
-                    key.push_str(" [readonly]");
-                }
-                if props.checked {
-                    key.push_str(" [checked]");
-                }
-                if props.selected {
-                    key.push_str(" [selected]");
-                }
-                if props.expanded {
-                    key.push_str(" [expanded]");
-                }
-                if props.pressed {
-                    key.push_str(" [pressed]");
-                }
-                if props.invalid {
-                    key.push_str(" [invalid]");
-                }
-            }
-            let ancestor_path = if path.is_empty() {
-                "page".to_string()
-            } else {
-                path.join(" > ")
-            };
             items.push(FlatAxItem {
-                ancestor_path,
-                role: role.to_string(),
-                key,
-                backend_id,
-                is_actionable,
+                node_idx: idx,
+                ancestor_path_id: cur_path_id,
+                role: p.role,
+                backend_id: p.backend_id,
+                is_actionable: p.is_actionable,
             });
         }
 
-        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push((c_idx, next_path.clone()));
-                    }
-                }
+        if is_landmark {
+            name_buf.clear();
+            if let Some(rn) = p.raw_name {
+                clean_inline_text_into(&mut name_buf, rn);
             }
+            let seg = if name_buf.is_empty() {
+                p.role.to_string()
+            } else {
+                format!("{} \"{}\"", p.role, name_buf)
+            };
+            active_segs.push(seg);
+            let new_path_id = path_pool.len();
+            path_pool.push(active_segs.join(" > "));
+            landmark_stack.push((active_segs.len(), new_path_id));
+            stack.push(FindStep::PopLandmark);
+        }
+
+        for &c_idx in tree.children_rev(&p) {
+            stack.push(FindStep::Visit(c_idx as usize));
         }
     }
 
@@ -1096,20 +1478,42 @@ pub fn find_in_ax_tree(
     let role_needle = query.role.map(str::trim).filter(|s| !s.is_empty());
 
     let mut matched_indices: Vec<usize> = Vec::new();
+    let need_hay = text_needle.is_some() || !any_needles.is_empty();
+    let mut key_buf = String::with_capacity(128);
+    let mut hay_low_buf = String::with_capacity(128);
+
     for (idx, item) in items.iter().enumerate() {
         if let Some(rn) = role_needle {
             if !item.role.eq_ignore_ascii_case(rn) {
                 continue;
             }
         }
-        let hay_low = item.key.to_lowercase();
-        if let Some(ref tn) = text_needle {
-            if !hay_low.contains(tn) {
+        if need_hay {
+            let Some(p) = tree.get_or_parse(item.node_idx) else {
+                continue;
+            };
+            name_buf.clear();
+            if let Some(rn) = p.raw_name {
+                clean_inline_text_into(&mut name_buf, rn);
+            }
+            val_buf.clear();
+            if let Some(rv) = p.raw_value {
+                clean_inline_text_into(&mut val_buf, rv);
+            }
+            write_formatted_ax_key(&mut key_buf, p.role, &name_buf, &val_buf, p.props);
+            hay_low_buf.clear();
+            if let Some(ref tn) = text_needle {
+                if !contains_ignore_ascii_or_unicode(&key_buf, tn, &mut hay_low_buf) {
+                    continue;
+                }
+            }
+            if !any_needles.is_empty()
+                && !any_needles
+                    .iter()
+                    .any(|n| contains_ignore_ascii_or_unicode(&key_buf, n, &mut hay_low_buf))
+            {
                 continue;
             }
-        }
-        if !any_needles.is_empty() && !any_needles.iter().any(|n| hay_low.contains(n)) {
-            continue;
         }
         matched_indices.push(idx);
     }
@@ -1136,7 +1540,7 @@ pub fn find_in_ax_tree(
         let header = format!(
             "### Match {} (path: {})\n",
             m_no + 1,
-            matched_item.ancestor_path
+            path_pool[matched_item.ancestor_path_id]
         );
         if out.len() + header.len() > MAX_FIND_CHARS {
             out.push_str("... (results truncated)\n");
@@ -1150,23 +1554,46 @@ pub fn find_in_ax_tree(
             let Some(item) = items.get(ctx_idx) else {
                 continue;
             };
-            let mut rendered = item.key.clone();
-            if item.is_actionable {
-                if let Some(bid) = item.backend_id {
-                    let ref_id = registry.get_or_assign(bid);
-                    ref_map.insert(ref_id.clone(), bid);
-                    rendered.push_str(" [ref=");
-                    rendered.push_str(&ref_id);
-                    rendered.push(']');
-                }
+            let Some(p) = tree.get_or_parse(item.node_idx) else {
+                continue;
+            };
+            name_buf.clear();
+            if let Some(rn) = p.raw_name {
+                clean_inline_text_into(&mut name_buf, rn);
             }
+            val_buf.clear();
+            if let Some(rv) = p.raw_value {
+                clean_inline_text_into(&mut val_buf, rv);
+            }
+            write_formatted_ax_key(&mut key_buf, p.role, &name_buf, &val_buf, p.props);
+
             let prefix = if ctx_idx == m_idx { "> " } else { "  " };
-            let line = format!("{}{}\n", prefix, rendered);
-            if out.len() + line.len() > MAX_FIND_CHARS {
+            let ref_extra = if item.is_actionable {
+                item.backend_id
+                    .map(|bid| 7 + registry.get_or_assign_str(bid).len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let line_len = prefix.len() + key_buf.len() + ref_extra + 1;
+            if out.len() + line_len > MAX_FIND_CHARS {
                 out.push_str("... (results truncated)\n");
                 break;
             }
-            out.push_str(&line);
+            out.push_str(prefix);
+            out.push_str(&key_buf);
+            if item.is_actionable {
+                if let Some(bid) = item.backend_id {
+                    let ref_id = registry.get_or_assign_str(bid);
+                    if !ref_map.contains_key(ref_id) {
+                        ref_map.insert(ref_id.to_string(), bid);
+                    }
+                    out.push_str(" [ref=");
+                    out.push_str(ref_id);
+                    out.push(']');
+                }
+            }
+            out.push('\n');
         }
         out.push('\n');
     }
@@ -1201,15 +1628,10 @@ pub fn resolve_ax_target_backend_id(
         return None;
     }
 
-    let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(nodes.len());
-    for (idx, node) in nodes.iter().enumerate() {
-        if let Some(id) = node.get("nodeId").and_then(|v| v.as_str()) {
-            id_to_idx.insert(id, idx);
-        }
-    }
+    let mut tree = ParsedAxTree::new(nodes);
 
     // Scope to topmost active modal dialog when present (prevents clicking obscured background buttons).
-    let detection = detect_topmost_modal(nodes, &id_to_idx);
+    let detection = detect_topmost_modal(&mut tree);
     let walk_root = match detection.modal {
         Some(ref m) if m.interactive_count > 0 => m.root_idx,
         _ => 0,
@@ -1223,47 +1645,40 @@ pub fn resolve_ax_target_backend_id(
     }
 
     let mut cands: Vec<Cand> = Vec::with_capacity(16);
-    let mut visited = vec![false; nodes.len()];
+    let epoch = tree.next_epoch();
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     stack.push(walk_root);
+    let mut name_buf = String::with_capacity(128);
 
     while let Some(idx) = stack.pop() {
-        if idx >= nodes.len() || visited[idx] {
+        if idx >= nodes.len() || tree.visited_epoch[idx] == epoch {
             continue;
         }
-        visited[idx] = true;
-        let Some(node) = nodes.get(idx) else {
+        tree.visited_epoch[idx] = epoch;
+        let Some(p) = tree.get_or_parse(idx) else {
             continue;
         };
-        let props = parse_node_props(node);
-        if props.hidden {
+        if p.props.hidden() {
             continue;
         }
-        let ignored = node
-            .get("ignored")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let node_role = node
-            .pointer("/role/value")
-            .and_then(|v| v.as_str())
-            .unwrap_or("none");
 
-        if !ignored {
-            if let Some(bid) = node.get("backendDOMNodeId").and_then(|v| v.as_i64()) {
+        if !p.ignored {
+            if let Some(bid) = p.backend_id {
                 let role_ok = match role_want {
-                    Some(rw) => node_role.eq_ignore_ascii_case(rw),
+                    Some(rw) => p.role.eq_ignore_ascii_case(rw),
                     None => !matches!(
-                        node_role,
+                        p.role,
                         "RootWebArea" | "document" | "WebArea" | "InlineTextBox" | "StaticText"
                     ),
                 };
                 if role_ok {
-                    // Only allocate node name after role & backendDOMNodeId filter passes.
-                    let name = effective_node_name(node);
-                    let has_name = !name.is_empty();
+                    name_buf.clear();
+                    if let Some(rn) = p.raw_name {
+                        clean_inline_text_into(&mut name_buf, rn);
+                    }
                     let (text_ok, exact_text) = match text_want {
                         Some(ref tw) => {
-                            let low = name.to_lowercase();
+                            let low = name_buf.to_lowercase();
                             if low == *tw {
                                 (true, true)
                             } else if low.contains(tw) {
@@ -1275,11 +1690,10 @@ pub fn resolve_ax_target_backend_id(
                         None => (true, true),
                     };
                     if text_ok {
-                        let actionable = node_is_actionable(node, node_role, props, has_name);
                         cands.push(Cand {
                             backend_id: bid,
-                            actionable,
-                            disabled: props.disabled,
+                            actionable: p.is_actionable,
+                            disabled: p.props.disabled(),
                             exact_text,
                         });
                     }
@@ -1287,14 +1701,8 @@ pub fn resolve_ax_target_backend_id(
             }
         }
 
-        if let Some(children) = node.get("childIds").and_then(|v| v.as_array()) {
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(&c_idx) = id_to_idx.get(cid_str) {
-                        stack.push(c_idx);
-                    }
-                }
-            }
+        for &c_idx in tree.children_rev(&p) {
+            stack.push(c_idx as usize);
         }
     }
 
@@ -2151,6 +2559,305 @@ mod tests {
         assert_eq!(
             resolve_ax_target_backend_id(&modal_nodes, Some("button"), Some("删除"), 0),
             Some(99)
+        );
+    }
+
+    fn make_synthetic_5000_ax_nodes() -> Vec<Value> {
+        // Deterministic 5,000+ node complex SPA AXTree mixing:
+        // - collapsed chrome landmarks (`navigation`, `banner`)
+        // - hidden subtrees (`properties: hidden=true`)
+        // - ignored generic wrappers
+        // - interactive controls, StaticText, headings, and an optional active modal
+        let mut nodes: Vec<Value> = Vec::with_capacity(5120);
+        let mut root_children: Vec<String> = Vec::new();
+        nodes.push(json!({
+            "nodeId": "0",
+            "ignored": false,
+            "role": {"value": "RootWebArea"},
+            "name": {"value": "Complex SPA"},
+            "childIds": []
+        }));
+
+        let mut next_id: usize = 1;
+        let alloc_id = |nid: &mut usize| -> String {
+            let s = nid.to_string();
+            *nid += 1;
+            s
+        };
+
+        // Chrome navigation with 300 items
+        let nav_idx = nodes.len();
+        let nav_id = alloc_id(&mut next_id);
+        nodes.push(json!({
+            "nodeId": nav_id,
+            "ignored": false,
+            "role": {"value": "navigation"},
+            "name": {"value": "Primary Nav"},
+            "childIds": []
+        }));
+        root_children.push(nav_id);
+        let mut nav_kids = Vec::with_capacity(300);
+        for i in 0..300 {
+            let id = alloc_id(&mut next_id);
+            let bid = (10_000 + i) as i64;
+            nodes.push(json!({
+                "nodeId": id,
+                "backendDOMNodeId": bid,
+                "ignored": false,
+                "role": {"value": "link"},
+                "name": {"value": format!("Nav Link {}", i)},
+                "childIds": []
+            }));
+            nav_kids.push(Value::String(id));
+        }
+        nodes[nav_idx]["childIds"] = Value::Array(nav_kids);
+
+        // Hidden subtree with 1,000 nodes (must be pruned early)
+        let hid_idx = nodes.len();
+        let hid_id = alloc_id(&mut next_id);
+        nodes.push(json!({
+            "nodeId": hid_id,
+            "ignored": false,
+            "role": {"value": "generic"},
+            "properties": [{"name": "hidden", "value": {"value": true}}],
+            "childIds": []
+        }));
+        root_children.push(hid_id);
+        let mut hid_kids = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": id,
+                "backendDOMNodeId": (20_000 + i) as i64,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": format!("Hidden Btn {}", i)},
+                "childIds": []
+            }));
+            hid_kids.push(Value::String(id));
+        }
+        nodes[hid_idx]["childIds"] = Value::Array(hid_kids);
+
+        // Main region with nested generic wrappers + rows (~3,700 nodes)
+        let main_idx = nodes.len();
+        let main_id = alloc_id(&mut next_id);
+        nodes.push(json!({
+            "nodeId": main_id,
+            "ignored": false,
+            "role": {"value": "main"},
+            "name": {"value": "Dashboard"},
+            "childIds": []
+        }));
+        root_children.push(main_id);
+        let mut main_kids = Vec::new();
+        for row in 0..740 {
+            let wrap_idx = nodes.len();
+            let wrap_id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": wrap_id,
+                "ignored": true,
+                "role": {"value": "GenericContainer"},
+                "childIds": []
+            }));
+            main_kids.push(Value::String(wrap_id));
+
+            let h_id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": h_id,
+                "ignored": false,
+                "role": {"value": if row % 20 == 0 { "heading" } else { "generic" }},
+                "name": {"value": format!("Section {}", row)},
+                "childIds": []
+            }));
+            let b_id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": b_id,
+                "backendDOMNodeId": (30_000 + row * 2) as i64,
+                "ignored": false,
+                "role": {"value": if row % 3 == 0 { "textbox" } else { "button" }},
+                "name": {"value": format!("Action Item {} \u{E001}", row)},
+                "properties": [
+                    {"name": "focusable", "value": {"value": true}},
+                    {"name": "disabled", "value": {"value": row % 17 == 0}}
+                ],
+                "childIds": []
+            }));
+            let t_id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": t_id,
+                "ignored": false,
+                "role": {"value": "StaticText"},
+                "name": {"value": format!("Label {}", row)},
+                "childIds": []
+            }));
+            let i_id = alloc_id(&mut next_id);
+            nodes.push(json!({
+                "nodeId": i_id,
+                "ignored": false,
+                "role": {"value": "InlineTextBox"},
+                "name": {"value": format!("Label {}", row)},
+                "childIds": []
+            }));
+            nodes[wrap_idx]["childIds"] = json!([h_id, b_id, t_id, i_id]);
+        }
+        nodes[main_idx]["childIds"] = Value::Array(main_kids);
+        nodes[0]["childIds"] = Value::Array(root_children.into_iter().map(Value::String).collect());
+        nodes
+    }
+
+    fn fnv1a_hash(s: &str) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in s.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    #[test]
+    fn optimized_ax_5000_nodes_matches_pre_p2_golden_byte_for_byte() {
+        let nodes = make_synthetic_5000_ax_nodes();
+        let mut reg_c = RefRegistry::new();
+        let snap_c = format_ax_tree_with_options(
+            &nodes,
+            200_000,
+            SnapshotOptions {
+                interactive_only: true,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg_c,
+        );
+        assert_eq!(snap_c.yaml.len(), 29612);
+        assert_eq!(fnv1a_hash(&snap_c.yaml), 0xc3e3_8fb1_6d9f_d397);
+
+        let mut reg_f = RefRegistry::new();
+        let snap_f = format_ax_tree_with_options(
+            &nodes,
+            200_000,
+            SnapshotOptions {
+                interactive_only: false,
+                scope_modal: false,
+                collapse_chrome: false,
+            },
+            &mut reg_f,
+        );
+        assert_eq!(snap_f.yaml.len(), 80962);
+        assert_eq!(fnv1a_hash(&snap_f.yaml), 0x05ff_0b26_6ab4_e1f9);
+
+        let mut reg_find = RefRegistry::new();
+        let found = find_in_ax_tree(
+            &nodes,
+            &AxFindQuery {
+                text: Some("Action Item 500"),
+                any_of: &[],
+                role: Some("button"),
+                max_results: 5,
+                context_siblings: 2,
+            },
+            &mut reg_find,
+        );
+        assert_eq!(fnv1a_hash(&found.formatted), 0x6e20_a448_aae3_eb34);
+        assert_eq!(
+            resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0),
+            Some(31000)
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_ax_5000_nodes() {
+        let nodes = make_synthetic_5000_ax_nodes();
+        assert!(nodes.len() >= 5000, "nodes={}", nodes.len());
+
+        let opts_compact = SnapshotOptions {
+            interactive_only: true,
+            scope_modal: true,
+            collapse_chrome: true,
+        };
+        let opts_full = SnapshotOptions {
+            interactive_only: false,
+            scope_modal: false,
+            collapse_chrome: false,
+        };
+
+        // Golden hash check
+        let mut reg_c = RefRegistry::new();
+        let snap_c = format_ax_tree_with_options(&nodes, 200_000, opts_compact, &mut reg_c);
+        let mut reg_f = RefRegistry::new();
+        let snap_f = format_ax_tree_with_options(&nodes, 200_000, opts_full, &mut reg_f);
+        let mut reg_find = RefRegistry::new();
+        let found = find_in_ax_tree(
+            &nodes,
+            &AxFindQuery {
+                text: Some("Action Item 500"),
+                any_of: &[],
+                role: Some("button"),
+                max_results: 5,
+                context_siblings: 2,
+            },
+            &mut reg_find,
+        );
+        let resolved = resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
+        println!(
+            "GOLDEN nodes={} compact_hash={:016x} compact_len={} full_hash={:016x} full_len={} find_hash={:016x} resolved={:?}",
+            nodes.len(),
+            fnv1a_hash(&snap_c.yaml),
+            snap_c.yaml.len(),
+            fnv1a_hash(&snap_f.yaml),
+            snap_f.yaml.len(),
+            fnv1a_hash(&found.formatted),
+            resolved
+        );
+
+        let measure = |mut f: Box<dyn FnMut()>| -> (f64, f64) {
+            for _ in 0..5 {
+                f();
+            }
+            let mut times_us = Vec::with_capacity(40);
+            for _ in 0..40 {
+                let t0 = std::time::Instant::now();
+                f();
+                times_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            }
+            times_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p50 = times_us[times_us.len() / 2];
+            let p95 = times_us[(times_us.len() * 95) / 100];
+            (p50, p95)
+        };
+
+        let (c_p50, c_p95) = measure(Box::new(|| {
+            let mut r = RefRegistry::new();
+            let s = format_ax_tree_with_options(&nodes, 200_000, opts_compact, &mut r);
+            std::hint::black_box(s.yaml.len());
+        }));
+        let (f_p50, f_p95) = measure(Box::new(|| {
+            let mut r = RefRegistry::new();
+            let s = format_ax_tree_with_options(&nodes, 200_000, opts_full, &mut r);
+            std::hint::black_box(s.yaml.len());
+        }));
+        let (find_p50, find_p95) = measure(Box::new(|| {
+            let mut r = RefRegistry::new();
+            let res = find_in_ax_tree(
+                &nodes,
+                &AxFindQuery {
+                    text: Some("Action Item 500"),
+                    any_of: &[],
+                    role: Some("button"),
+                    max_results: 5,
+                    context_siblings: 2,
+                },
+                &mut r,
+            );
+            std::hint::black_box(res.formatted.len());
+        }));
+        let (res_p50, res_p95) = measure(Box::new(|| {
+            let id = resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
+            std::hint::black_box(id);
+        }));
+        println!(
+            "BENCH compact_us=({:.1},{:.1}) full_us=({:.1},{:.1}) find_us=({:.1},{:.1}) resolve_us=({:.1},{:.1})",
+            c_p50, c_p95, f_p50, f_p95, find_p50, find_p95, res_p50, res_p95
         );
     }
 }

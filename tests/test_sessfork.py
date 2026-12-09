@@ -2409,6 +2409,231 @@ class SessforkTestSuite(unittest.TestCase):
                 ])
                 self.assertEqual(bad_rc, 1)
 
+    def test_guard_destructive_setup_and_idempotent_preservation(self) -> None:
+        from sessfork.cli import main
+        from sessfork.mcp_setup import build_managed_moli_mcp_entry, ensure_mcp_configured
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            sandbox_home = tmp_path / "home"
+            sandbox_home.mkdir()
+            fake_bin_dir = tmp_path / "bin"
+            fake_bin_dir.mkdir()
+            fake_moli = fake_bin_dir / "moli"
+            fake_moli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            fake_rust = sandbox_home / ".local" / "bin" / "sessfork-mcp"
+            fake_rust.parent.mkdir(parents=True, exist_ok=True)
+            fake_rust.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_rust.chmod(0o755)
+
+            state_path = sandbox_home / ".sessfork" / "state.json"
+            entry_off = build_managed_moli_mcp_entry(
+                state_path=state_path,
+                moli_bin=fake_moli,
+                rust_mcp_bin=fake_rust,
+                home=sandbox_home,
+                guard_destructive=False,
+            )
+            self.assertNotIn("--guard-destructive", entry_off["args"])
+
+            entry_on = build_managed_moli_mcp_entry(
+                state_path=state_path,
+                moli_bin=fake_moli,
+                rust_mcp_bin=fake_rust,
+                home=sandbox_home,
+                guard_destructive=True,
+            )
+            self.assertIn("--guard-destructive", entry_on["args"])
+
+            # 1. Enable --guard-destructive via ensure_mcp_configured
+            cfg_paths = ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                guard_destructive=True,
+            )
+            cfg_path = cfg_paths[0]
+            args1 = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertIn("--guard-destructive", args1)
+
+            # 2. Re-running with guard_destructive=None preserves --guard-destructive
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                engine="dual",
+            )
+            args2 = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertIn("--guard-destructive", args2)
+
+            # 3. Passing guard_destructive=False clears it
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                guard_destructive=False,
+            )
+            args3 = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+            self.assertNotIn("--guard-destructive", args3)
+
+            # 4. CLI --setup --guard-destructive & --no-guard-destructive
+            with (
+                mock.patch("sessfork.mcp_setup.real_user_home", return_value=sandbox_home),
+                mock.patch("sessfork.mcp_setup.find_moli_binary", return_value=fake_moli),
+                mock.patch("sessfork.mcp_setup.find_rust_mcp_binary", return_value=fake_rust),
+                mock.patch("sessfork.mcp_setup.find_playwright_headless_shell", return_value=None),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "HOME": str(sandbox_home),
+                        "PATH": f"{fake_bin_dir}:{os.environ.get('PATH', '')}",
+                        "SESSFORK_MOLI_PATH": str(fake_moli),
+                    },
+                ),
+            ):
+                rc_on = main([
+                    "--setup",
+                    "--target", "antigravity",
+                    "--state-file", str(state_path),
+                    "--guard-destructive",
+                ])
+                self.assertEqual(rc_on, 0)
+                cli_on = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+                self.assertIn("--guard-destructive", cli_on)
+
+                rc_off = main([
+                    "--setup",
+                    "--target", "antigravity",
+                    "--state-file", str(state_path),
+                    "--no-guard-destructive",
+                ])
+                self.assertEqual(rc_off, 0)
+                cli_off = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]["args"]
+                self.assertNotIn("--guard-destructive", cli_off)
+
+    def test_cookie_sql_pushdown_ro_fastpath_and_snapshot_fallback(self) -> None:
+        from sessfork import chrome as chrome_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "Cookies"
+            now = time.time()
+            future_exp = _unix_to_chromium_us(now + 7200)
+            past_exp = _unix_to_chromium_us(now - 7200)
+
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+                conn.execute("INSERT INTO meta VALUES ('version', '24');")
+                conn.execute(
+                    """
+                    CREATE TABLE cookies (
+                        host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+                        path TEXT, expires_utc INTEGER, is_secure INTEGER,
+                        is_httponly INTEGER, has_expires INTEGER, samesite INTEGER,
+                        top_frame_site_key TEXT
+                    );
+                    """
+                )
+                rows = [
+                    # Standard lowercase + dot-prefixed + uppercase + multi-dot subdomain
+                    ("github.com", "host_only", "v_host", b"", "/", future_exp, 1, 1, 1, 2, ""),
+                    (".github.com", "root_dot", "v_root", b"", "/", future_exp, 1, 0, 1, 1, ""),
+                    (".Gist.GitHub.COM", "upper_sub", "v_upper", b"", "/", 0, 1, 0, 0, 1, "  \t "),
+                    ("badgithub.com", "lookalike", "v_bad", b"", "/", future_exp, 1, 0, 1, 1, ""),
+                    # IP and localhost exact match (no subdomain bleed)
+                    ("localhost", "lh_ok", "v_lh", b"", "/", future_exp, 0, 0, 1, 1, ""),
+                    (".LOCALHOST", "lh_dot", "v_lh_dot", b"", "/", future_exp, 0, 0, 1, 1, ""),
+                    ("sub.localhost", "lh_sub", "v_lh_sub", b"", "/", future_exp, 0, 0, 1, 1, ""),
+                    ("127.0.0.1", "ip_ok", "v_ip", b"", "/", future_exp, 0, 0, 1, 1, ""),
+                    # Partitioned & expired rows
+                    (".github.com", "chips_only", "v_chips", b"", "/", future_exp, 1, 0, 1, 0, "https://embed.example"),
+                    (".github.com", "expired_c", "v_exp", b"", "/", past_exp, 1, 0, 1, 1, ""),
+                ]
+                conn.executemany(
+                    "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # 1. Uncontended RO fast path should NOT copy the DB via _snapshot_cookie_db.
+            with mock.patch.object(
+                chrome_mod,
+                "_snapshot_cookie_db",
+                wraps=chrome_mod._snapshot_cookie_db,
+            ) as spy_snap:
+                gh_cookies, _ = extract_cookies(["github.com"], db_path=db_path)
+                self.assertEqual(spy_snap.call_count, 0)
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in gh_cookies},
+                    {"host_only": "v_host", "root_dot": "v_root", "upper_sub": "v_upper"},
+                )
+
+                lh_cookies, _ = extract_cookies(["localhost", "127.0.0.1"], db_path=db_path)
+                self.assertEqual(spy_snap.call_count, 0)
+                self.assertEqual(
+                    {c["name"]: c["value"] for c in lh_cookies},
+                    {"lh_ok": "v_lh", "lh_dot": "v_lh_dot", "ip_ok": "v_ip"},
+                )
+
+                gh_part, _ = extract_cookies(
+                    ["github.com"], db_path=db_path, include_partitioned=True
+                )
+                self.assertIn("chips_only", {c["name"] for c in gh_part})
+
+                gh_exp, _ = extract_cookies(
+                    ["github.com"], db_path=db_path, include_expired=True
+                )
+                self.assertIn("expired_c", {c["name"] for c in gh_exp})
+
+            # 2. Symlinked sidecar must still be rejected BEFORE direct RO sqlite3.connect!
+            outside = tmp_path / "outside_wal"
+            outside.write_bytes(b"SECRET")
+            wal_link = Path(str(db_path) + "-wal")
+            os.symlink(outside, wal_link)
+            try:
+                with self.assertRaises(BrowserProfileError):
+                    extract_cookies(["github.com"], db_path=db_path)
+            finally:
+                wal_link.unlink()
+
+            # 3. Simulated SQLite lock contention on direct RO open must fall back to _snapshot_cookie_db.
+            real_connect = chrome_mod.sqlite3.connect
+            ro_calls = {"n": 0}
+
+            def flaky_ro_connect(dsn: str, *args: object, **kwargs: object) -> sqlite3.Connection:
+                if "mode=ro" in str(dsn) and ro_calls["n"] == 0:
+                    ro_calls["n"] += 1
+                    raise sqlite3.OperationalError("database is locked")
+                return real_connect(dsn, *args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(chrome_mod.sqlite3, "connect", side_effect=flaky_ro_connect),
+                mock.patch.object(
+                    chrome_mod,
+                    "_snapshot_cookie_db",
+                    wraps=chrome_mod._snapshot_cookie_db,
+                ) as spy_fallback,
+            ):
+                fb_cookies, _ = extract_cookies(["github.com"], db_path=db_path)
+                self.assertEqual(spy_fallback.call_count, 1)
+                self.assertEqual(
+                    {c["name"] for c in fb_cookies},
+                    {"host_only", "root_dot", "upper_sub"},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

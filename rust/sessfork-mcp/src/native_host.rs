@@ -1400,15 +1400,28 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         .join("playwright-output");
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_mb: Option<u64> = None;
+    let mut guard_destructive = false;
 
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "-h" || a == "--help" {
             println!(
-                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>]"
+                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>] [--guard-destructive]"
             );
             return 0;
+        } else if a == "--guard-destructive" {
+            guard_destructive = true;
+        } else if a == "--no-guard-destructive" {
+            guard_destructive = false;
+        } else if let Some(val) = a.strip_prefix("--guard-destructive=") {
+            guard_destructive = match crate::guard::parse_guard_destructive_env(val) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {e}");
+                    return 2;
+                }
+            };
         } else if let Some(val) = a.strip_prefix("--mcp-file=") {
             mcp_file = Some(PathBuf::from(val));
         } else if a == "--mcp-file" && i + 1 < args.len() {
@@ -1508,6 +1521,9 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     }
     if let Some(mb) = max_upload_mb {
         srv_args.push(format!("--max-upload-mb={mb}"));
+    }
+    if guard_destructive {
+        srv_args.push("--guard-destructive".to_string());
     }
     if let Some(moli) = moli_arg {
         srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
@@ -1813,6 +1829,7 @@ mod tests {
             upload_dir.display().to_string(),
             "--max-upload-mb".into(),
             "250".into(),
+            "--guard-destructive".into(),
         ]);
         assert_eq!(rc_std, 0);
         let std_doc: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
@@ -1823,6 +1840,9 @@ mod tests {
             .expect("args array");
         assert!(std_args.iter().any(|v| v.as_str() == Some("--compact")));
         assert!(std_args.iter().any(|v| v.as_str() == Some("--diff")));
+        assert!(std_args
+            .iter()
+            .any(|v| v.as_str() == Some("--guard-destructive")));
         assert!(std_args
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("--upload-root=")));
@@ -1845,6 +1865,7 @@ mod tests {
             state_path.display().to_string(),
             "--output-dir".into(),
             output_dir.display().to_string(),
+            "--guard-destructive=yes".into(),
         ]);
         assert_eq!(rc_oc, 0);
         let oc_doc: Value = serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
@@ -1859,6 +1880,9 @@ mod tests {
         assert!(cmd_arr.len() >= 5);
         assert!(cmd_arr.iter().any(|v| v.as_str() == Some("--compact")));
         assert!(cmd_arr.iter().any(|v| v.as_str() == Some("--diff")));
+        assert!(cmd_arr
+            .iter()
+            .any(|v| v.as_str() == Some("--guard-destructive")));
         assert!(cmd_arr
             .iter()
             .any(|v| v.as_str().unwrap_or("").starts_with("--storage-state=")));
@@ -1883,7 +1907,15 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&custom_oc).unwrap()).unwrap();
         assert_eq!(custom_doc["mcp"]["sessfork-moli"]["type"], "local");
 
-        // 4. Fail-closed on invalid --format, non-object `mcp`, and JSONC comments
+        // 4. Fail-closed on invalid --format, invalid --guard-destructive, non-object `mcp`, and JSONC comments
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                custom_oc.display().to_string(),
+                "--guard-destructive=invalid".into(),
+            ]),
+            2
+        );
         assert_eq!(
             run_setup_mcp(&[
                 "--mcp-file".into(),
