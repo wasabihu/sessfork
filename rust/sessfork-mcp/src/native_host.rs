@@ -1388,6 +1388,164 @@ impl McpConfigFormat {
     }
 }
 
+#[derive(Default)]
+struct ExistingMcpCustomizations {
+    upload_roots: Vec<PathBuf>,
+    max_upload_mb: Option<u64>,
+    guard_destructive: Option<bool>,
+    explicit_no_guard: bool,
+    extra_args: Vec<String>,
+    env_map: serde_json::Map<String, Value>,
+}
+
+fn extract_existing_mcp_customizations(
+    root: &Value,
+    cfg_format: McpConfigFormat,
+    server_name: &str,
+) -> ExistingMcpCustomizations {
+    let mut out = ExistingMcpCustomizations::default();
+    let entry_opt = match cfg_format {
+        McpConfigFormat::Standard => root
+            .get("mcpServers")
+            .and_then(|s| s.get(server_name))
+            .and_then(Value::as_object),
+        McpConfigFormat::OpenCode => root
+            .get("mcp")
+            .and_then(|s| s.get(server_name))
+            .and_then(Value::as_object),
+    };
+    let Some(entry) = entry_opt else {
+        return out;
+    };
+
+    let env_key = match cfg_format {
+        McpConfigFormat::Standard => "env",
+        McpConfigFormat::OpenCode => "environment",
+    };
+    if let Some(env_obj) = entry.get(env_key).and_then(Value::as_object) {
+        out.env_map = env_obj.clone();
+        if let Some(raw_guard) = env_obj
+            .get("SESSFORK_GUARD_DESTRUCTIVE")
+            .and_then(Value::as_str)
+        {
+            if let Ok(b) = crate::guard::parse_guard_destructive_env(raw_guard) {
+                out.guard_destructive = Some(b);
+            }
+        }
+    }
+
+    let raw_args: Vec<String> = match cfg_format {
+        McpConfigFormat::Standard => entry
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        McpConfigFormat::OpenCode => entry
+            .get("command")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .skip(1)
+                    .filter_map(Value::as_str)
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let a = raw_args[i].as_str();
+        if matches!(a, "--moli" | "--storage-state" | "--output-dir") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with("--moli=")
+            || a.starts_with("--storage-state=")
+            || a.starts_with("--output-dir=")
+            || matches!(a, "--compact" | "--diff")
+        {
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--upload-root=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                out.upload_roots.push(PathBuf::from(trimmed));
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--upload-root" && i + 1 < raw_args.len() {
+            let trimmed = raw_args[i + 1].trim();
+            if !trimmed.is_empty() {
+                out.upload_roots.push(PathBuf::from(trimmed));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--max-upload-mb=") {
+            if let Ok((mb, _)) = crate::storage::parse_max_upload_mb(val) {
+                out.max_upload_mb = Some(mb);
+            }
+            i += 1;
+            continue;
+        }
+        if a == "--max-upload-mb" && i + 1 < raw_args.len() {
+            if let Ok((mb, _)) = crate::storage::parse_max_upload_mb(&raw_args[i + 1]) {
+                out.max_upload_mb = Some(mb);
+            }
+            i += 2;
+            continue;
+        }
+        if a == "--guard-destructive" {
+            out.guard_destructive = Some(true);
+            out.explicit_no_guard = false;
+            i += 1;
+            continue;
+        }
+        if a == "--no-guard-destructive" {
+            out.guard_destructive = Some(false);
+            out.explicit_no_guard = true;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = a.strip_prefix("--guard-destructive=") {
+            if let Ok(b) = crate::guard::parse_guard_destructive_env(val) {
+                out.guard_destructive = Some(b);
+                out.explicit_no_guard = !b;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(
+            a,
+            "--trace-steps"
+                | "--idle-timeout-secs"
+                | "--handoff-timeout-secs"
+                | "--headed-browser"
+                | "--profile"
+                | "--profiles-dir"
+                | "--cdp-url"
+        ) && i + 1 < raw_args.len()
+        {
+            out.extra_args.push(raw_args[i].clone());
+            out.extra_args.push(raw_args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        out.extra_args.push(raw_args[i].clone());
+        i += 1;
+    }
+
+    out
+}
+
 /// Zero-Python MCP client wiring helper (`sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode]`).
 pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     let mut mcp_file: Option<PathBuf> = None;
@@ -1400,7 +1558,7 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         .join("playwright-output");
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_mb: Option<u64> = None;
-    let mut guard_destructive = false;
+    let mut guard_cli: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1411,12 +1569,12 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
             );
             return 0;
         } else if a == "--guard-destructive" {
-            guard_destructive = true;
+            guard_cli = Some(true);
         } else if a == "--no-guard-destructive" {
-            guard_destructive = false;
+            guard_cli = Some(false);
         } else if let Some(val) = a.strip_prefix("--guard-destructive=") {
-            guard_destructive = match crate::guard::parse_guard_destructive_env(val) {
-                Ok(b) => b,
+            guard_cli = match crate::guard::parse_guard_destructive_env(val) {
+                Ok(b) => Some(b),
                 Err(e) => {
                     eprintln!("sessfork-mcp error: {e}");
                     return 2;
@@ -1507,28 +1665,6 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         .map(|p| canonicalize_clean(&p))
         .unwrap_or_else(|| PathBuf::from("sessfork-mcp"));
 
-    let mut srv_args = vec![
-        "--compact".to_string(),
-        "--diff".to_string(),
-        format!("--storage-state={}", state_path.display()),
-        format!("--output-dir={}", output_dir.display()),
-    ];
-    for root in upload_roots {
-        srv_args.push(format!(
-            "--upload-root={}",
-            canonicalize_clean(&root).display()
-        ));
-    }
-    if let Some(mb) = max_upload_mb {
-        srv_args.push(format!("--max-upload-mb={mb}"));
-    }
-    if guard_destructive {
-        srv_args.push("--guard-destructive".to_string());
-    }
-    if let Some(moli) = moli_arg {
-        srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
-    }
-
     let mut root: Value = if target_file.is_file() {
         match fs::read_to_string(&target_file)
             .map_err(|e| format!("Failed to read '{}': {e}", target_file.display()))
@@ -1551,6 +1687,44 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         json!({})
     };
 
+    let mut existing = extract_existing_mcp_customizations(&root, cfg_format, &server_name);
+    let mut merged_roots: Vec<PathBuf> = Vec::new();
+    for r in existing.upload_roots.into_iter().chain(upload_roots) {
+        let canon = canonicalize_clean(&r);
+        if !merged_roots.contains(&canon) {
+            merged_roots.push(canon);
+        }
+    }
+    let eff_max_upload_mb = max_upload_mb.or(existing.max_upload_mb);
+    let eff_guard = guard_cli.unwrap_or_else(|| existing.guard_destructive.unwrap_or(false));
+    let eff_no_guard =
+        guard_cli == Some(false) || (guard_cli.is_none() && existing.explicit_no_guard);
+    if eff_no_guard {
+        existing.env_map.remove("SESSFORK_GUARD_DESTRUCTIVE");
+    }
+
+    let mut srv_args = vec![
+        "--compact".to_string(),
+        "--diff".to_string(),
+        format!("--storage-state={}", state_path.display()),
+        format!("--output-dir={}", output_dir.display()),
+    ];
+    for root_dir in merged_roots {
+        srv_args.push(format!("--upload-root={}", root_dir.display()));
+    }
+    if let Some(mb) = eff_max_upload_mb {
+        srv_args.push(format!("--max-upload-mb={mb}"));
+    }
+    if eff_guard {
+        srv_args.push("--guard-destructive".to_string());
+    } else if eff_no_guard {
+        srv_args.push("--no-guard-destructive".to_string());
+    }
+    srv_args.extend(existing.extra_args);
+    if let Some(moli) = moli_arg {
+        srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
+    }
+
     let Some(obj) = root.as_object_mut() else {
         eprintln!(
             "sessfork-mcp setup error: expected JSON object in '{}'",
@@ -1565,13 +1739,16 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
                 eprintln!("sessfork-mcp setup error: 'mcpServers' is not an object");
                 return 1;
             };
-            srv_map.insert(
-                server_name.clone(),
-                json!({
-                    "command": self_bin.display().to_string(),
-                    "args": srv_args,
-                }),
-            );
+            let mut new_entry = json!({
+                "command": self_bin.display().to_string(),
+                "args": srv_args,
+            });
+            if !existing.env_map.is_empty() {
+                if let Some(m) = new_entry.as_object_mut() {
+                    m.insert("env".to_string(), Value::Object(existing.env_map));
+                }
+            }
+            srv_map.insert(server_name.clone(), new_entry);
         }
         McpConfigFormat::OpenCode => {
             obj.entry("$schema")
@@ -1584,14 +1761,17 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
             let mut full_cmd = Vec::with_capacity(1 + srv_args.len());
             full_cmd.push(self_bin.display().to_string());
             full_cmd.extend(srv_args);
-            srv_map.insert(
-                server_name.clone(),
-                json!({
-                    "type": "local",
-                    "command": full_cmd,
-                    "enabled": true,
-                }),
-            );
+            let mut new_entry = json!({
+                "type": "local",
+                "command": full_cmd,
+                "enabled": true,
+            });
+            if !existing.env_map.is_empty() {
+                if let Some(m) = new_entry.as_object_mut() {
+                    m.insert("environment".to_string(), Value::Object(existing.env_map));
+                }
+            }
+            srv_map.insert(server_name.clone(), new_entry);
         }
     }
 
@@ -1850,6 +2030,44 @@ mod tests {
             .iter()
             .any(|v| v.as_str() == Some("--max-upload-mb=250")));
         assert!(std_doc.get("mcp").is_none());
+
+        // 1b. Re-running setup preserves existing guard/upload flags and user extra args + env!
+        let mut seeded_doc = std_doc.clone();
+        seeded_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array_mut()
+            .unwrap()
+            .extend([
+                json!("--trace-steps"),
+                json!("256"),
+                json!("--block-private-networks"),
+            ]);
+        seeded_doc["mcpServers"]["sessfork-moli"]["env"] = json!({
+            "CUSTOM_USER_VAR": "kept_ok"
+        });
+        fs::write(&std_cfg, serde_json::to_string_pretty(&seeded_doc).unwrap()).unwrap();
+        let rc_rerun = run_setup_mcp(&[
+            "--mcp-file".into(),
+            std_cfg.display().to_string(),
+            "--storage-state".into(),
+            state_path.display().to_string(),
+            "--output-dir".into(),
+            output_dir.display().to_string(),
+        ]);
+        assert_eq!(rc_rerun, 0);
+        let rerun_doc: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
+        let rerun_args = rerun_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("rerun args");
+        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--guard-destructive")));
+        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--max-upload-mb=250")));
+        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--block-private-networks")));
+        assert!(rerun_args.windows(2).any(|w| {
+            w[0].as_str() == Some("--trace-steps") && w[1].as_str() == Some("256")
+        }));
+        assert_eq!(
+            rerun_doc["mcpServers"]["sessfork-moli"]["env"]["CUSTOM_USER_VAR"],
+            "kept_ok"
+        );
 
         // 2. Auto-detected OpenCode config (`opencode.json`) writes `mcp` + `type: "local"` + `command` array
         let oc_cfg = dir.join("opencode.json");

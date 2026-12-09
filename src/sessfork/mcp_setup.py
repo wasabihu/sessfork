@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 try:
@@ -251,6 +251,9 @@ def build_managed_moli_mcp_entry(
     upload_roots: Optional[Sequence[Path]] = None,
     max_upload_mb: Optional[int] = None,
     guard_destructive: bool = False,
+    explicit_no_guard: bool = False,
+    extra_args: Optional[Sequence[str]] = None,
+    extra_env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Build a zero-daemon managed Moli MCP entry.
 
@@ -284,6 +287,8 @@ def build_managed_moli_mcp_entry(
         ]
         if guard_destructive:
             args.append("--guard-destructive")
+        elif explicit_no_guard:
+            args.append("--no-guard-destructive")
         if upload_roots is not None:
             if isinstance(upload_roots, (str, bytes, os.PathLike)):
                 raise ValueError("upload_roots must be a sequence of directory paths, not a single string/path")
@@ -296,12 +301,25 @@ def build_managed_moli_mcp_entry(
             if isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240):
                 raise ValueError("max_upload_mb must be an integer between 1 and 10240")
             args.append(f"--max-upload-mb={max_upload_mb}")
-        env_map = _build_mcp_env(str(resolved_rust_mcp), platform=plat, extra_bins=(str(resolved_moli),))
-        env_map["SESSFORK_MOLI_PATH"] = str(resolved_moli)
+        if extra_args:
+            args.extend(str(item) for item in extra_args)
+
+        merged_env: Dict[str, str] = {}
+        if extra_env:
+            for k, v in extra_env.items():
+                ks = str(k)
+                if ks in ("PATH", "SESSFORK_MOLI_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
+                    continue
+                if explicit_no_guard and ks == "SESSFORK_GUARD_DESTRUCTIVE":
+                    continue
+                merged_env[ks] = str(v)
+        base_env = _build_mcp_env(str(resolved_rust_mcp), platform=plat, extra_bins=(str(resolved_moli),))
+        merged_env.update(base_env)
+        merged_env["SESSFORK_MOLI_PATH"] = str(resolved_moli)
         return {
             "command": str(resolved_rust_mcp),
             "args": args,
-            "env": env_map,
+            "env": merged_env,
         }
 
     cmd = sessfork_cmd or resolve_sessfork_command()
@@ -559,14 +577,58 @@ def _extract_existing_moli_upload_opts(cfg_path: Path) -> Tuple[List[Path], Opti
     return roots, max_mb
 
 
-def _extract_existing_moli_guard_destructive(cfg_path: Path) -> bool:
-    """Read existing `--guard-destructive` state from `sessfork-moli` (or native `sessfork-browser`)."""
+_MANAGED_VALUE_FLAGS = frozenset({
+    "--moli",
+    "--storage-state",
+    "--output-dir",
+    "--upload-root",
+    "--max-upload-mb",
+})
+_MANAGED_BOOL_FLAGS = frozenset({
+    "--compact",
+    "--diff",
+    "--guard-destructive",
+    "--no-guard-destructive",
+})
+_MANAGED_PREFIX_FLAGS = (
+    "--moli=",
+    "--storage-state=",
+    "--output-dir=",
+    "--upload-root=",
+    "--max-upload-mb=",
+)
+_KNOWN_UNMANAGED_VALUE_FLAGS = frozenset({
+    "--trace-steps",
+    "--idle-timeout-secs",
+    "--handoff-timeout-secs",
+    "--headed-browser",
+    "--profile",
+    "--profiles-dir",
+    "--cdp-url",
+})
+
+
+def _parse_guard_bool_str(raw: str, source: str) -> bool:
+    low = raw.strip().lower()
+    if low in ("1", "true", "on", "yes"):
+        return True
+    if low in ("0", "false", "off", "no"):
+        return False
+    raise BrowserProfileError(
+        f"Invalid {source} boolean {raw!r} (expected 1/true/on/yes or 0/false/off/no)"
+    )
+
+
+def _extract_existing_moli_customizations(
+    cfg_path: Path,
+) -> Tuple[Optional[bool], bool, List[str], Dict[str, str]]:
+    """Read existing guard state, explicit --no-guard, custom args, and custom env from `sessfork-moli`."""
     doc = _load_mcp_doc(cfg_path)
     if doc is None:
-        return False
+        return None, False, [], {}
     servers = _get_servers_dict(doc, cfg_path)
     if servers is None:
-        return False
+        return None, False, [], {}
 
     candidate: Optional[Dict[str, Any]] = None
     moli_entry = servers.get(MCP_MOLI_SERVER_NAME)
@@ -578,22 +640,69 @@ def _extract_existing_moli_guard_destructive(cfg_path: Path) -> bool:
             candidate = primary_entry
 
     if candidate is None:
-        return False
+        return None, False, [], {}
+
+    raw_env_obj = (
+        candidate.get("environment")
+        if _is_opencode_config_path(cfg_path) and isinstance(candidate.get("environment"), dict)
+        else candidate.get("env")
+    )
+    extra_env: Dict[str, str] = {}
+    guard_state: Optional[bool] = None
+    if isinstance(raw_env_obj, dict):
+        for k, v in raw_env_obj.items():
+            ks, vs = str(k), str(v)
+            if ks == "SESSFORK_GUARD_DESTRUCTIVE":
+                guard_state = _parse_guard_bool_str(vs, "SESSFORK_GUARD_DESTRUCTIVE")
+            if ks not in ("PATH", "SESSFORK_MOLI_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
+                extra_env[ks] = vs
 
     _, args = _extract_entry_command_and_args(candidate)
-    enabled = False
-    for a in args:
+    explicit_no_guard = False
+    extra_args: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _MANAGED_VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith(_MANAGED_PREFIX_FLAGS):
+            i += 1
+            continue
         if a == "--guard-destructive":
-            enabled = True
-        elif a == "--no-guard-destructive":
-            enabled = False
-        elif a.startswith("--guard-destructive="):
-            raw_val = a.split("=", 1)[1].strip().lower()
-            if raw_val in ("1", "true", "on", "yes"):
-                enabled = True
-            elif raw_val in ("0", "false", "off", "no"):
-                enabled = False
-    return enabled
+            guard_state = True
+            explicit_no_guard = False
+            i += 1
+            continue
+        if a == "--no-guard-destructive":
+            guard_state = False
+            explicit_no_guard = True
+            i += 1
+            continue
+        if a.startswith("--guard-destructive="):
+            raw_val = a.split("=", 1)[1]
+            guard_state = _parse_guard_bool_str(raw_val, "--guard-destructive")
+            explicit_no_guard = not guard_state
+            i += 1
+            continue
+        if a in _MANAGED_BOOL_FLAGS:
+            i += 1
+            continue
+        if a in _KNOWN_UNMANAGED_VALUE_FLAGS and i + 1 < len(args):
+            extra_args.append(a)
+            extra_args.append(args[i + 1])
+            i += 2
+            continue
+        extra_args.append(a)
+        i += 1
+
+    return guard_state, explicit_no_guard, extra_args, extra_env
+
+
+def _extract_existing_moli_guard_destructive(cfg_path: Path) -> bool:
+    """Read existing `--guard-destructive` state from `sessfork-moli` (or native `sessfork-browser`)."""
+    guard_state, _, _, _ = _extract_existing_moli_customizations(cfg_path)
+    return bool(guard_state) if guard_state is not None else False
 
 
 def _merge_upload_roots(
@@ -943,6 +1052,9 @@ def ensure_mcp_configured(
         eff_upload_roots: Optional[Sequence[Path]] = None,
         eff_max_upload_mb: Optional[int] = None,
         eff_guard_destructive: bool = False,
+        eff_explicit_no_guard: bool = False,
+        eff_extra_args: Optional[Sequence[str]] = None,
+        eff_extra_env: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Optional[Dict[str, Any]]]:
         if mode == "moli":
             moli_entry = build_managed_moli_mcp_entry(
@@ -954,6 +1066,9 @@ def ensure_mcp_configured(
                 upload_roots=eff_upload_roots,
                 max_upload_mb=eff_max_upload_mb,
                 guard_destructive=eff_guard_destructive,
+                explicit_no_guard=eff_explicit_no_guard,
+                extra_args=eff_extra_args,
+                extra_env=eff_extra_env,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -971,6 +1086,9 @@ def ensure_mcp_configured(
                 upload_roots=eff_upload_roots,
                 max_upload_mb=eff_max_upload_mb,
                 guard_destructive=eff_guard_destructive,
+                explicit_no_guard=eff_explicit_no_guard,
+                extra_args=eff_extra_args,
+                extra_env=eff_extra_env,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:
@@ -1011,11 +1129,15 @@ def ensure_mcp_configured(
             eff_roots = _merge_upload_roots(existing_roots, upload_roots, replace_upload_roots)
             eff_max_mb = max_upload_mb if max_upload_mb is not None else existing_max_mb
             roots_arg = eff_roots if eff_roots else None
-            eff_guard = (
-                guard_destructive
-                if guard_destructive is not None
-                else _extract_existing_moli_guard_destructive(cfg_path)
+            existing_guard, existing_no_guard, extra_args, extra_env = (
+                _extract_existing_moli_customizations(cfg_path)
             )
+            if guard_destructive is not None:
+                eff_guard = guard_destructive
+                eff_no_guard = not guard_destructive
+            else:
+                eff_guard = bool(existing_guard) if existing_guard is not None else False
+                eff_no_guard = existing_no_guard
 
             if explicit_mode is not None:
                 updates = _build_updates_for_mode(
@@ -1024,6 +1146,9 @@ def ensure_mcp_configured(
                     eff_upload_roots=roots_arg,
                     eff_max_upload_mb=eff_max_mb,
                     eff_guard_destructive=eff_guard,
+                    eff_explicit_no_guard=eff_no_guard,
+                    eff_extra_args=extra_args,
+                    eff_extra_env=extra_env,
                 )
             elif preserve_existing_cdp:
                 existing_mode, existing_cdp = _detect_existing_config_mode(cfg_path)
@@ -1033,6 +1158,9 @@ def ensure_mcp_configured(
                         eff_upload_roots=roots_arg,
                         eff_max_upload_mb=eff_max_mb,
                         eff_guard_destructive=eff_guard,
+                        eff_explicit_no_guard=eff_no_guard,
+                        eff_extra_args=extra_args,
+                        eff_extra_env=extra_env,
                     )
                 elif existing_mode == "cdp" and existing_cdp:
                     updates = _build_updates_for_mode("cdp", existing_cdp)
@@ -1048,6 +1176,9 @@ def ensure_mcp_configured(
                         eff_upload_roots=roots_arg,
                         eff_max_upload_mb=eff_max_mb,
                         eff_guard_destructive=eff_guard,
+                        eff_explicit_no_guard=eff_no_guard,
+                        eff_extra_args=extra_args,
+                        eff_extra_env=extra_env,
                     )
                 else:
                     updates = _build_updates_for_mode("chrome")

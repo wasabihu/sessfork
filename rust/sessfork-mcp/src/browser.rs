@@ -15,10 +15,11 @@ use crate::forms::{
     FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField, MAX_FORM_FILL_FIELDS,
 };
 use crate::guard::{
-    build_click_function_decl, build_dirty_dom_collect_js, build_form_submit_guard_check_js,
-    build_guard_disarm_js, build_guard_drain_js, build_press_key_precheck_js,
-    build_runtime_fence_init_js, build_trusted_click_prep_decl, build_type_function_decl,
-    format_guard_receipt, generate_guard_token, guard_eval_isolated_init_js, is_activation_key,
+    build_click_function_decl, build_dirty_dom_collect_js_for_origin,
+    build_form_submit_guard_check_js, build_guard_arm_js, build_guard_disarm_js,
+    build_guard_drain_js, build_press_key_precheck_js, build_runtime_fence_init_js,
+    build_trusted_click_prep_decl, build_type_function_decl, format_guard_receipt,
+    generate_guard_token, guard_eval_isolated_init_js, is_activation_key,
     parse_guard_intercept_value, sanitize_guard_text, ActionBlock, GuardIntercept,
     GUARD_DEFAULT_WINDOW_MS, GUARD_EVAL_ISOLATED_WORLD_NAME,
 };
@@ -1065,6 +1066,13 @@ struct LastSnapshotState {
     truncated: bool,
 }
 
+#[derive(Debug, Clone)]
+struct StagedUpload {
+    origin: String,
+    selector: String,
+    paths: Vec<PathBuf>,
+}
+
 struct TabState {
     target_id: String,
     session_id: String,
@@ -1078,7 +1086,7 @@ struct TabState {
     last_snapshot: Option<LastSnapshotState>,
     fresh_meta: Option<((u64, u64), String, String, String)>,
     webmcp_error: Option<String>,
-    staged_uploads: Vec<(String, Vec<PathBuf>)>,
+    staged_uploads: Vec<StagedUpload>,
 }
 
 pub struct BrowserConfig {
@@ -1207,6 +1215,7 @@ impl BrowserManager {
         }
         // Auto-seal any open streaming trace files before idle browser teardown.
         self.trace_recorder.seal_all_streams();
+        self.trace_recorder.purge_ephemeral_rings();
         // Close managed Moli cleanly while preserving `active_default_storage_state`
         // so the next tool call transparently respawns with the active auth state.
         self.cdp.take();
@@ -1853,12 +1862,18 @@ impl BrowserManager {
         Ok((top, map))
     }
 
-    fn is_stale_context_error(err: &str) -> bool {
+    fn is_missing_context_before_exec_error(err: &str) -> bool {
         let low = err.to_ascii_lowercase();
         low.contains("cannot find context")
-            || low.contains("execution context")
             || low.contains("frame with the given id")
-            || low.contains("-32000")
+            || low.contains("no frame for given id")
+    }
+
+    fn is_destroyed_during_exec_error(err: &str) -> bool {
+        let low = err.to_ascii_lowercase();
+        low.contains("execution context was destroyed")
+            || low.contains("inspected target navigated")
+            || (low.contains("execution context") && !low.contains("cannot find context"))
     }
 
     fn eval_in_isolated_world_named_on_cdp(
@@ -1898,8 +1913,12 @@ impl BrowserManager {
                 timeout,
             ) {
                 Ok(val) => return Ok(val),
-                Err(err) if Self::is_stale_context_error(&err) => {
+                Err(err) if Self::is_missing_context_before_exec_error(&err) => {
                     cdp.invalidate_isolated_world(sid, frame_id, world_name, cached_ctx_id);
+                }
+                Err(err) if Self::is_destroyed_during_exec_error(&err) => {
+                    cdp.invalidate_isolated_world(sid, frame_id, world_name, cached_ctx_id);
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -1972,13 +1991,22 @@ impl BrowserManager {
                 timeout,
             ) {
                 Ok(val) => return Ok(val),
-                Err(err) if Self::is_stale_context_error(&err) => {
+                Err(err) if Self::is_missing_context_before_exec_error(&err) => {
                     cdp.invalidate_isolated_world(
                         sid,
                         frame_id,
                         GUARD_EVAL_ISOLATED_WORLD_NAME,
                         cached_ctx_id,
                     );
+                }
+                Err(err) if Self::is_destroyed_during_exec_error(&err) => {
+                    cdp.invalidate_isolated_world(
+                        sid,
+                        frame_id,
+                        GUARD_EVAL_ISOLATED_WORLD_NAME,
+                        cached_ctx_id,
+                    );
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             }
@@ -2034,6 +2062,21 @@ impl BrowserManager {
         )
     }
 
+    fn arm_guard_fence(&self, sid: &str, window_ms: u64) {
+        if !self.cfg.guard_destructive {
+            return;
+        }
+        if let Ok(cdp) = self.cdp() {
+            let expr = build_guard_arm_js(&self.guard_token, window_ms);
+            let _ = cdp.call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            );
+        }
+    }
+
     fn disarm_guard_fence(&self, sid: &str) {
         if !self.cfg.guard_destructive {
             return;
@@ -2080,6 +2123,27 @@ impl BrowserManager {
         ref_id: Option<&str>,
         paths: &[PathBuf],
     ) {
+        let is_top_doc = self
+            .cdp()
+            .ok()
+            .and_then(|cdp| {
+                cdp.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": obj_id,
+                        "functionDeclaration": "function() { return Boolean(this && this.ownerDocument === window.document); }",
+                        "returnByValue": true,
+                    }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )
+                .ok()
+            })
+            .and_then(|r| r.pointer("/result/value").and_then(|v| v.as_bool()));
+        if is_top_doc == Some(false) {
+            return;
+        }
+
         let computed_sel = self.cdp().ok().and_then(|cdp| {
             let res = cdp
                 .call(
@@ -2112,17 +2176,39 @@ impl BrowserManager {
             })
             .unwrap_or_else(|| "input[type='file']".to_string());
 
+        let origin = self
+            .query_frame_tree(sid)
+            .ok()
+            .map(|(top, _)| normalize_origin(&top.origin))
+            .filter(|o| !o.is_empty())
+            .or_else(|| {
+                self.tabs
+                    .get(self.current_tab)
+                    .map(|t| normalize_origin(&t.url))
+                    .filter(|o| !o.is_empty())
+            })
+            .unwrap_or_default();
+
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             if paths.is_empty() {
-                tab.staged_uploads.retain(|(s, _)| {
-                    s != &selector
-                        && explicit_selector.is_none_or(|es| s != es.trim())
+                tab.staged_uploads.retain(|u| {
+                    !(u.origin == origin
+                        && (u.selector == selector
+                            || explicit_selector.is_some_and(|es| u.selector == es.trim())))
                 });
-            } else {
-                if let Some(slot) = tab.staged_uploads.iter_mut().find(|(s, _)| s == &selector) {
-                    slot.1 = paths.to_vec();
+            } else if !origin.is_empty() {
+                if let Some(slot) = tab
+                    .staged_uploads
+                    .iter_mut()
+                    .find(|u| u.origin == origin && u.selector == selector)
+                {
+                    slot.paths = paths.to_vec();
                 } else if tab.staged_uploads.len() < crate::forms::MAX_HANDOFF_UPLOADS {
-                    tab.staged_uploads.push((selector, paths.to_vec()));
+                    tab.staged_uploads.push(StagedUpload {
+                        origin,
+                        selector,
+                        paths: paths.to_vec(),
+                    });
                 }
             }
         }
@@ -2583,7 +2669,9 @@ impl BrowserManager {
                     .unwrap_or_else(|| Err("missing pipelined AXTree response".to_string()));
 
                 if let Err(ref e) = ev_res {
-                    if Self::is_stale_context_error(e) {
+                    if Self::is_missing_context_before_exec_error(e)
+                        || Self::is_destroyed_during_exec_error(e)
+                    {
                         if let Ok(c) = self.cdp() {
                             c.invalidate_isolated_world(
                                 &sid,
@@ -3296,7 +3384,13 @@ impl BrowserManager {
                         .iter()
                         .any(|t| t.context_name == removed.context_name)
                 {
-                    let _ = self.trace_recorder.stop_stream(&removed.context_name);
+                    let (was_ephem, _) =
+                        self.resolve_context_ephemeral_and_profile(&removed.context_name);
+                    if was_ephem {
+                        let _ = self.trace_recorder.clear_context(&removed.context_name);
+                    } else {
+                        let _ = self.trace_recorder.stop_stream(&removed.context_name);
+                    }
                 }
                 if self.tabs.is_empty() {
                     let _ = self.open_tab_in_context("default")?;
@@ -4336,7 +4430,10 @@ impl BrowserManager {
             trimmed
         );
 
-        let ev = if let Some(fid) = target_frame_id {
+        if self.cfg.guard_destructive {
+            self.arm_guard_fence(&sid, 15_000);
+        }
+        let ev_res = if let Some(fid) = target_frame_id {
             let (top_frame, frame_map) = self.query_frame_tree(&sid)?;
             let target = authorize_frame_evaluate(
                 fid,
@@ -4358,7 +4455,7 @@ impl BrowserManager {
                         &target.frame_id,
                         &top_expr,
                         DEFAULT_CDP_TIMEOUT,
-                    )?
+                    )
                 } else {
                     self.cdp()?.call(
                         "Runtime.evaluate",
@@ -4369,7 +4466,7 @@ impl BrowserManager {
                         }),
                         Some(&sid),
                         DEFAULT_CDP_TIMEOUT,
-                    )?
+                    )
                 }
             } else {
                 // Fail-closed: NEVER fall back to top-document Runtime.evaluate if creating
@@ -4385,7 +4482,7 @@ impl BrowserManager {
                         &target.frame_id,
                         &guarded_expr,
                         DEFAULT_CDP_TIMEOUT,
-                    )?
+                    )
                 } else {
                     Self::eval_in_isolated_world_named_on_cdp(
                         self.cdp()?,
@@ -4395,7 +4492,7 @@ impl BrowserManager {
                         &guarded_expr,
                         true,
                         DEFAULT_CDP_TIMEOUT,
-                    )?
+                    )
                 }
             }
         } else {
@@ -4412,7 +4509,7 @@ impl BrowserManager {
                     &top_frame.frame_id,
                     &root_expr,
                     DEFAULT_CDP_TIMEOUT,
-                )?
+                )
             } else {
                 self.cdp()?.call(
                     "Runtime.evaluate",
@@ -4423,9 +4520,20 @@ impl BrowserManager {
                     }),
                     Some(&sid),
                     DEFAULT_CDP_TIMEOUT,
-                )?
+                )
             }
         };
+        if self.cfg.guard_destructive {
+            self.disarm_guard_fence(&sid);
+            if let Some(intercept) = self.drain_guard_fence(&sid, 0) {
+                return Err(format_guard_receipt(
+                    "browser_evaluate",
+                    &intercept,
+                    self.cfg.handoff_enabled,
+                ));
+            }
+        }
+        let ev = ev_res?;
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("JavaScript exception: {}", exc));
         }
@@ -7275,101 +7383,151 @@ impl BrowserManager {
             ));
         }
 
+        if self.cfg.guard_destructive {
+            self.arm_guard_fence(&sid, timeout_ms.clamp(300, 30_000));
+        }
+
         let nav_gen = self.cdp()?.current_webmcp_nav_gen(&sid);
-        let inv = self.cdp()?.call(
-            "WebMCP.invokeTool",
-            json!({
-                "frameId": tool.frame_id,
-                "toolName": tool.name,
-                "input": arguments,
-            }),
-            Some(&sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        let invocation_id = inv
-            .get("invocationId")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "CDP WebMCP.invokeTool returned no invocationId".to_string())?
-            .to_string();
+        let invoke_outcome: Result<String, String> = (|| {
+            let inv = self.cdp()?.call(
+                "WebMCP.invokeTool",
+                json!({
+                    "frameId": tool.frame_id,
+                    "toolName": tool.name,
+                    "input": arguments,
+                }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            let invocation_id = inv
+                .get("invocationId")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "CDP WebMCP.invokeTool returned no invocationId".to_string())?
+                .to_string();
 
-        let timeout = Duration::from_millis(timeout_ms);
-        let deadline = Instant::now() + timeout;
+            let timeout = Duration::from_millis(timeout_ms);
+            let deadline = Instant::now() + timeout;
 
-        if tool.requires_manual_confirmation() {
-            if let Some(backend_node_id) = tool.backend_node_id {
-                let wait_cap = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_secs(5));
-                match self.cdp()?.wait_for_webmcp_invoked_or_responded(
-                    &sid,
-                    &invocation_id,
-                    nav_gen,
-                    wait_cap,
-                ) {
-                    WebMcpInvokeWait::Responded(resp) => {
-                        return format_invocation_outcome(&tool.name, &resp);
-                    }
-                    WebMcpInvokeWait::Invoked => {
-                        if let Err(err) =
-                            self.confirm_declarative_webmcp_form(&sid, backend_node_id)
-                        {
-                            // A response may have arrived concurrently (e.g. page auto-completed
-                            // right before submit); deliver it instead of discarding it.
-                            if let Some(resp) =
-                                self.cdp()?.take_webmcp_response(&sid, &invocation_id)
-                            {
-                                return format_invocation_outcome(&tool.name, &resp);
-                            }
-                            self.cancel_webmcp_best_effort(&sid, &invocation_id);
-                            return Err(err);
+            if tool.requires_manual_confirmation() {
+                if let Some(backend_node_id) = tool.backend_node_id {
+                    let wait_cap = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(5));
+                    match self.cdp()?.wait_for_webmcp_invoked_or_responded(
+                        &sid,
+                        &invocation_id,
+                        nav_gen,
+                        wait_cap,
+                    ) {
+                        WebMcpInvokeWait::Responded(resp) => {
+                            return format_invocation_outcome(&tool.name, &resp);
                         }
-                    }
-                    WebMcpInvokeWait::Navigated => {
-                        return Err(format!(
-                            "Page navigated away while declarative WebMCP form '{}' was pending",
-                            tool.name
-                        ));
-                    }
-                    WebMcpInvokeWait::TimedOut => {
-                        self.cancel_webmcp_best_effort(&sid, &invocation_id);
-                        return Err(format!(
-                            "Timed out waiting for declarative WebMCP form '{}' to activate",
-                            tool.name
-                        ));
-                    }
-                    WebMcpInvokeWait::Closed => {
-                        return Err(
-                            "CDP pipe closed while waiting for WebMCP form activation".to_string()
-                        );
+                        WebMcpInvokeWait::Invoked => {
+                            if let Err(err) =
+                                self.confirm_declarative_webmcp_form(&sid, backend_node_id)
+                            {
+                                // A response may have arrived concurrently (e.g. page auto-completed
+                                // right before submit); deliver it instead of discarding it.
+                                if let Some(resp) =
+                                    self.cdp()?.take_webmcp_response(&sid, &invocation_id)
+                                {
+                                    return format_invocation_outcome(&tool.name, &resp);
+                                }
+                                self.cancel_webmcp_best_effort(&sid, &invocation_id);
+                                return Err(err);
+                            }
+                        }
+                        WebMcpInvokeWait::Navigated => {
+                            return Err(format!(
+                                "Page navigated away while declarative WebMCP form '{}' was pending",
+                                tool.name
+                            ));
+                        }
+                        WebMcpInvokeWait::TimedOut => {
+                            self.cancel_webmcp_best_effort(&sid, &invocation_id);
+                            return Err(format!(
+                                "Timed out waiting for declarative WebMCP form '{}' to activate",
+                                tool.name
+                            ));
+                        }
+                        WebMcpInvokeWait::Closed => {
+                            return Err(
+                                "CDP pipe closed while waiting for WebMCP form activation"
+                                    .to_string(),
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match self
-            .cdp()?
-            .wait_for_webmcp_response(&sid, &invocation_id, nav_gen, remaining)
-        {
-            WebMcpResponseWait::Responded(resp) => format_invocation_outcome(&tool.name, &resp),
-            WebMcpResponseWait::Navigated => Err(format!(
-                "Page navigated away while WebMCP tool '{}' was running",
-                tool.name
-            )),
-            WebMcpResponseWait::TimedOut => {
-                self.cancel_webmcp_best_effort(&sid, &invocation_id);
-                Err(format!(
-                    "WebMCP tool '{}' invocation '{}' timed out after {}ms",
-                    tool.name,
-                    invocation_id,
-                    timeout.as_millis()
-                ))
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self
+                .cdp()?
+                .wait_for_webmcp_response(&sid, &invocation_id, nav_gen, remaining)
+            {
+                WebMcpResponseWait::Responded(resp) => format_invocation_outcome(&tool.name, &resp),
+                WebMcpResponseWait::Navigated => Err(format!(
+                    "Page navigated away while WebMCP tool '{}' was running",
+                    tool.name
+                )),
+                WebMcpResponseWait::TimedOut => {
+                    self.cancel_webmcp_best_effort(&sid, &invocation_id);
+                    Err(format!(
+                        "WebMCP tool '{}' invocation '{}' timed out after {}ms",
+                        tool.name,
+                        invocation_id,
+                        timeout.as_millis()
+                    ))
+                }
+                WebMcpResponseWait::Closed => {
+                    Err("CDP pipe closed while waiting for WebMCP tool response".to_string())
+                }
             }
-            WebMcpResponseWait::Closed => {
-                Err("CDP pipe closed while waiting for WebMCP tool response".to_string())
+        })();
+
+        if self.cfg.guard_destructive {
+            self.disarm_guard_fence(&sid);
+            if let Some(intercept) = self.drain_guard_fence(&sid, 0) {
+                return Ok(format!(
+                    "### Receipt\n{}\n",
+                    format_guard_receipt(
+                        &format!("browser_webmcp_call({})", tool.name),
+                        &intercept,
+                        self.cfg.handoff_enabled,
+                    )
+                ));
             }
         }
+        invoke_outcome
+    }
+
+    fn resolve_handoff_upload_selector(
+        &self,
+        sid: Option<&str>,
+        explicit_selector: Option<&str>,
+        ref_id: Option<&str>,
+    ) -> Result<String, String> {
+        if let Some(sel) = explicit_selector.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(sel.to_string());
+        }
+        if let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(tab) = self.tabs.get(self.current_tab) {
+                if let Some(mapped) = tab.selector_ref_map.get(r) {
+                    return Ok(mapped.clone());
+                }
+            }
+            if let Some(s) = sid {
+                if let Some(computed) = self.export_portable_selector_from_current_tab(s, r) {
+                    return Ok(computed);
+                }
+            }
+            return Err(format!(
+                "Upload target ref '{}' could not be mapped to a CSS selector; pass explicit 'selector'",
+                r
+            ));
+        }
+        Ok("input[type='file']".to_string())
     }
 
     fn apply_handoff_prefill_and_uploads(
@@ -7377,6 +7535,7 @@ impl BrowserManager {
         resolved_fields: &[ResolvedFormField],
         validated_uploads: &[(String, Vec<String>, Vec<String>)],
         scroll_to_submit: bool,
+        expected_origin: Option<&str>,
     ) -> Result<String, String> {
         let cdp = ho
             .cdp
@@ -7384,6 +7543,18 @@ impl BrowserManager {
             .filter(|c| !c.is_closed())
             .ok_or_else(|| "Handoff browser CDP connection is closed".to_string())?;
         let sid = ho.cdp_session_id.as_str();
+
+        if let Some(exp) = expected_origin.map(str::trim).filter(|s| !s.is_empty()) {
+            let (top, _) = Self::query_frame_tree_on_cdp(cdp, sid, Duration::from_secs(3))?;
+            let landed_orig = normalize_origin(&top.origin);
+            if landed_orig.is_empty() || landed_orig != exp {
+                return Err(format!(
+                    "Skipped prefill/uploads because headed window navigated cross-origin (expected '{}', landed on '{}')",
+                    exp,
+                    if landed_orig.is_empty() { "(opaque)" } else { &landed_orig }
+                ));
+            }
+        }
 
         // Briefly wait up to 3s for SPA/CSR form controls to mount in the headed Chrome tab.
         let mut probe_selectors: Vec<&str> = resolved_fields
@@ -7632,6 +7803,12 @@ impl BrowserManager {
                 let sid = tab.session_id.clone();
                 let src_context_name = tab.context_name.clone();
 
+                let (top_frame, _) = self.query_frame_tree(&sid)?;
+                let start_url = validate_http_handoff_url(&top_frame.url)?;
+                let start_host = origin_host(&start_url)
+                    .ok_or_else(|| "Unable to determine active tab host".to_string())?;
+                let live_origin = crate::storage::normalize_origin(&start_url);
+
                 // Map Moli `eN`/`fN`/`tN` refs to portable CSS selectors before opening headed Chrome.
                 for rf in &mut resolved_fields {
                     if rf.selector.is_none() {
@@ -7643,14 +7820,11 @@ impl BrowserManager {
                 let mut validated_uploads: Vec<(String, Vec<String>, Vec<String>)> =
                     Vec::with_capacity(validated_uploads_raw.len());
                 for item in validated_uploads_raw {
-                    let eff_sel = item
-                        .selector
-                        .or_else(|| {
-                            item.ref_id
-                                .as_deref()
-                                .and_then(|r| self.export_portable_selector_from_current_tab(&sid, r))
-                        })
-                        .unwrap_or_else(|| "input[type='file']".to_string());
+                    let eff_sel = self.resolve_handoff_upload_selector(
+                        Some(&sid),
+                        item.selector.as_deref(),
+                        item.ref_id.as_deref(),
+                    )?;
                     validated_uploads.push((eff_sel, item.canon, item.names));
                 }
 
@@ -7658,7 +7832,7 @@ impl BrowserManager {
                 let mut carried_fields_count = 0usize;
                 let mut carried_uploads_count = 0usize;
                 if should_carry_dom && resolved_fields.len() < MAX_FORM_FILL_FIELDS {
-                    let collect_js = build_dirty_dom_collect_js();
+                    let collect_js = build_dirty_dom_collect_js_for_origin(Some(&live_origin));
                     if let Ok(ev) = self.cdp()?.call(
                         "Runtime.evaluate",
                         json!({ "expression": collect_js, "returnByValue": true }),
@@ -7730,24 +7904,27 @@ impl BrowserManager {
                         .get(self.current_tab)
                         .map(|t| t.staged_uploads.clone())
                         .unwrap_or_default();
-                    for (sel, paths) in staged {
+                    for st_item in staged {
                         if validated_uploads.len() >= crate::forms::MAX_HANDOFF_UPLOADS {
                             break;
                         }
-                        if validated_uploads.iter().any(|(s, _, _)| s == &sel) {
+                        if st_item.origin.is_empty() || st_item.origin != live_origin {
                             continue;
                         }
-                        if let Ok((canon, names)) = self.validate_upload_paths_against_roots(&paths) {
-                            validated_uploads.push((sel, canon, names));
+                        if validated_uploads
+                            .iter()
+                            .any(|(s, _, _)| s == &st_item.selector)
+                        {
+                            continue;
+                        }
+                        if let Ok((canon, names)) =
+                            self.validate_upload_paths_against_roots(&st_item.paths)
+                        {
+                            validated_uploads.push((st_item.selector, canon, names));
                             carried_uploads_count += 1;
                         }
                     }
                 }
-
-                let (top_frame, _) = self.query_frame_tree(&sid)?;
-                let start_url = validate_http_handoff_url(&top_frame.url)?;
-                let start_host = origin_host(&start_url)
-                    .ok_or_else(|| "Unable to determine active tab host".to_string())?;
 
                 let mut start_allowed = vec![start_host];
                 for d in &extra_allow {
@@ -7795,7 +7972,6 @@ impl BrowserManager {
 
                 // Also carry live runtime `window.localStorage` (e.g. OAuth PKCE verifiers or
                 // nonces written dynamically before hitting 2FA/SSO) into the handoff window.
-                let live_origin = crate::storage::normalize_origin(&start_url);
                 let live_origin_json =
                     serde_json::to_string(&live_origin).unwrap_or_else(|_| "\"\"".to_string());
                 let ls_read_expr = format!(
@@ -7834,7 +8010,7 @@ impl BrowserManager {
                                     }
                                 } else {
                                     scoped_origins.push(OriginState {
-                                        origin: live_origin,
+                                        origin: live_origin.clone(),
                                         local_storage: live_items,
                                     });
                                 }
@@ -7881,9 +8057,14 @@ impl BrowserManager {
                         &resolved_fields,
                         &validated_uploads,
                         scroll_to_submit,
+                        Some(&live_origin),
                     ) {
                         Ok(r) => Some(r),
-                        Err(err) => Some(format!("Prefill warning (window kept open for manual retry via browser_handoff action=\"fill\"): {}", err)),
+                        Err(err) => {
+                            carried_fields_count = 0;
+                            carried_uploads_count = 0;
+                            Some(format!("Prefill warning (window kept open for manual retry via browser_handoff action=\"fill\"): {}", err))
+                        }
                     }
                 } else {
                     None
@@ -7937,13 +8118,15 @@ impl BrowserManager {
                 if resolved_fields.is_empty() && parsed_uploads.is_empty() {
                     return Err("browser_handoff action='fill' requires non-empty 'fields' or 'uploads'".to_string());
                 }
+                let active_sid = self.tabs.get(self.current_tab).map(|t| t.session_id.clone());
                 let mut validated_uploads = Vec::with_capacity(parsed_uploads.len());
                 for u in &parsed_uploads {
                     let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
-                    let eff_sel = u
-                        .selector
-                        .clone()
-                        .unwrap_or_else(|| "input[type='file']".to_string());
+                    let eff_sel = self.resolve_handoff_upload_selector(
+                        active_sid.as_deref(),
+                        u.selector.as_deref(),
+                        u.ref_id.as_deref(),
+                    )?;
                     validated_uploads.push((eff_sel, canon, names));
                 }
 
@@ -7972,6 +8155,7 @@ impl BrowserManager {
                     &resolved_fields,
                     &validated_uploads,
                     scroll_to_submit,
+                    None,
                 )?;
                 let sanitized = sanitize_url_for_receipt(&cur_url);
                 Ok(format!(
@@ -8498,6 +8682,7 @@ impl BrowserManager {
 
     pub fn tool_close(&mut self) -> Result<String, String> {
         self.trace_recorder.seal_all_streams();
+        self.trace_recorder.purge_ephemeral_rings();
         if let Some(mut ho) = self.active_handoff.take() {
             ho.cleanup();
         }
@@ -9300,5 +9485,63 @@ mod tests {
         for bad in ["!", "Zm9@", "Zm9\0", "中文"] {
             assert!(decode_base64(bad).is_err(), "must reject invalid '{bad}'");
         }
+    }
+
+    #[test]
+    fn isolated_world_error_classifier_does_not_retry_destroyed_in_flight_context() {
+        assert!(BrowserManager::is_missing_context_before_exec_error(
+            "CDP error -32000: Cannot find context with specified id"
+        ));
+        assert!(BrowserManager::is_missing_context_before_exec_error(
+            "Frame with the given id was not found"
+        ));
+        assert!(!BrowserManager::is_missing_context_before_exec_error(
+            "Execution context was destroyed."
+        ));
+        assert!(BrowserManager::is_destroyed_during_exec_error(
+            "Execution context was destroyed."
+        ));
+        assert!(BrowserManager::is_destroyed_during_exec_error(
+            "Inspected target navigated or closed"
+        ));
+    }
+
+    #[test]
+    fn resolve_handoff_upload_selector_rejects_unmapped_ref_instead_of_falling_back() {
+        let base = std::env::temp_dir().join(format!("sf_up_sel_{}", std::process::id()));
+        let mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+        });
+
+        let err = mgr
+            .resolve_handoff_upload_selector(None, None, Some("e99"))
+            .expect_err("unmapped upload ref must fail closed");
+        assert!(err.contains("e99"), "got: {}", err);
+        assert_eq!(
+            mgr.resolve_handoff_upload_selector(None, None, None).unwrap(),
+            "input[type='file']"
+        );
+        assert_eq!(
+            mgr.resolve_handoff_upload_selector(None, Some("#id-card"), Some("e99"))
+                .unwrap(),
+            "#id-card"
+        );
     }
 }

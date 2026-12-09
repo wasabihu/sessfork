@@ -783,16 +783,50 @@ pub fn redact_tool_args(tool_name: &str, raw_args: &Value) -> Value {
 }
 
 /// Extract structured `(outcome, receipt_line, ax_diff_lines)` from a tool's `Result<String, String>`.
-pub fn summarize_tool_output(result: &Result<String, String>) -> (String, String, Vec<String>) {
+pub fn summarize_tool_output(
+    tool_name: &str,
+    result: &Result<String, String>,
+) -> (String, String, Vec<String>) {
     match result {
-        Err(err) => (
-            "ERROR".to_string(),
-            scrub_urls_and_secrets_in_line(err, 220),
-            Vec::new(),
-        ),
+        Err(err) => {
+            if err.contains("GUARDED_DESTRUCTIVE") {
+                return (
+                    "GUARDED".to_string(),
+                    scrub_urls_and_secrets_in_line(err, 220),
+                    Vec::new(),
+                );
+            }
+            if tool_name == "browser_evaluate" && err.starts_with("JavaScript exception:") {
+                return (
+                    "ERROR".to_string(),
+                    "JavaScript exception (details omitted from trace)".to_string(),
+                    Vec::new(),
+                );
+            }
+            (
+                "ERROR".to_string(),
+                scrub_urls_and_secrets_in_line(err, 220),
+                Vec::new(),
+            )
+        }
         Ok(text) => {
-            let receipt_raw = if let Some(pos) = text.find("### Receipt\n") {
+            let receipt_owned: String;
+            let receipt_raw: &str = if let Some(pos) = text.find("### Receipt\n") {
                 text[pos + 12..].lines().next().unwrap_or("OK")
+            } else if matches!(
+                tool_name,
+                "browser_evaluate"
+                    | "browser_webmcp_call"
+                    | "browser_extract_markdown"
+                    | "browser_extract_table"
+                    | "browser_console_messages"
+                    | "browser_find"
+                    | "browser_inspect_forms"
+                    | "browser_snapshot"
+                    | "browser_network"
+            ) {
+                receipt_owned = format!("OK ({} chars)", text.chars().count());
+                &receipt_owned
             } else {
                 text.lines()
                     .find(|l| {
@@ -938,7 +972,7 @@ impl TraceRecorder {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
 
-        let (outcome, receipt, ax_diff) = summarize_tool_output(result);
+        let (outcome, receipt, ax_diff) = summarize_tool_output(tool_name, result);
         let net_alerts: Vec<String> = raw_net_alerts
             .into_iter()
             .take(MAX_NET_ALERTS)
@@ -986,6 +1020,10 @@ impl TraceRecorder {
             .rings
             .entry(context_name.to_string())
             .or_insert_with(|| VecDeque::with_capacity(self.ring_capacity.min(256)));
+        if ring.back().is_some_and(|prev| prev.ephemeral != ephemeral) {
+            // Never mix ephemeral and persistent steps if a context name is reused across lifetimes.
+            ring.clear();
+        }
         while ring.len() >= self.ring_capacity {
             ring.pop_front();
         }
@@ -1060,18 +1098,19 @@ impl TraceRecorder {
             ));
         }
         let ring = self.rings.get(context_name);
-        let step_count = ring.map_or(0, VecDeque::len);
         let (path, mut file) = self.open_new_trace_file()?;
+        let mut step_count = 0usize;
         let mut total_bytes = 0usize;
 
         if let Some(events) = ring {
-            for ev in events {
+            for ev in events.iter().filter(|ev| !ev.ephemeral) {
                 let mut line = serde_json::to_vec(ev)
                     .map_err(|e| format!("Failed to serialize trace event: {}", e))?;
                 line.push(b'\n');
                 file.write_all(&line).map_err(|e| {
                     format!("Failed to write trace file '{}': {}", path.display(), e)
                 })?;
+                step_count += 1;
                 total_bytes += line.len();
             }
         }
@@ -1112,7 +1151,7 @@ impl TraceRecorder {
             saturated: false,
         };
         if let Some(ring) = self.rings.get(context_name) {
-            for ev in ring {
+            for ev in ring.iter().filter(|ev| !ev.ephemeral) {
                 Self::write_event_to_stream(&mut stream, ev)?;
             }
         }
@@ -1150,6 +1189,13 @@ impl TraceRecorder {
             let _ = stream.file.flush();
         }
         count
+    }
+
+    pub fn purge_ephemeral_rings(&mut self) {
+        self.rings
+            .retain(|_, ring| !ring.iter().any(|ev| ev.ephemeral));
+        self.context_order
+            .retain(|ctx| self.rings.contains_key(ctx));
     }
 
     pub fn clear_context(&mut self, context_name: &str) -> String {
@@ -1984,13 +2030,38 @@ mod tests {
         assert!(!shot_args.to_string().contains("private_dir"));
         assert_eq!(shot_args.get("filename"), Some(&json!("shot.png")));
 
-        let (_, _, diffs) = summarize_tool_output(&Ok(
-            "### Page\n\n### Receipt\nOK\n\n### Diff\n```diff\n+ textbox \"Note\" value=\"RAW_AX_VAL\"\n```\n"
-                .to_string(),
-        ));
+        let (_, _, diffs) = summarize_tool_output(
+            "browser_type",
+            &Ok(
+                "### Page\n\n### Receipt\nOK\n\n### Diff\n```diff\n+ textbox \"Note\" value=\"RAW_AX_VAL\"\n```\n"
+                    .to_string(),
+            ),
+        );
         assert_eq!(diffs.len(), 1);
         assert!(!diffs[0].contains("RAW_AX_VAL"));
         assert!(diffs[0].contains("value=\"[REDACTED]\""));
+
+        let (eval_out, eval_rcpt, _) = summarize_tool_output(
+            "browser_evaluate",
+            &Ok("\"OPAQUE_COOKIE_VALUE_XYZ\"".to_string()),
+        );
+        assert_eq!(eval_out, "OK");
+        assert!(!eval_rcpt.contains("OPAQUE_COOKIE_VALUE_XYZ"));
+        assert!(eval_rcpt.starts_with("OK ("));
+
+        let (eval_err_out, eval_err_rcpt, _) = summarize_tool_output(
+            "browser_evaluate",
+            &Err("JavaScript exception: SyntaxError SECRET_SNIPPET".to_string()),
+        );
+        assert_eq!(eval_err_out, "ERROR");
+        assert!(!eval_err_rcpt.contains("SECRET_SNIPPET"));
+
+        let (md_out, md_rcpt, _) = summarize_tool_output(
+            "browser_extract_markdown",
+            &Ok("Private first line from page body".to_string()),
+        );
+        assert_eq!(md_out, "OK");
+        assert!(!md_rcpt.contains("Private first line"));
 
         let (role, name) = parse_role_and_name_from_ax_key("button \"Confirm\" [focused]");
         assert_eq!(role.as_deref(), Some("button"));
@@ -2283,6 +2354,65 @@ mod tests {
         let _ = fs::remove_dir_all(&root4);
         let _ = fs::remove_dir_all(&root5);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ephemeral_steps_never_leak_to_disk_on_context_reuse_or_purge() {
+        let root = temp_root("ephemeral_reuse");
+        let mut rec = TraceRecorder::new(root.clone());
+        let app_url = ["https:", "", "ephem.example.com", "secret"].join("/");
+
+        rec.record_step(
+            "reused_ctx",
+            true,
+            "browser_navigate",
+            10,
+            "about:blank",
+            &app_url,
+            None,
+            &json!({ "url": app_url }),
+            &Ok("OK".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(rec.buffered_len("reused_ctx"), 1);
+
+        // Even before purge, reusing the same context name in non-ephemeral mode must wipe old ephemeral steps.
+        rec.record_step(
+            "reused_ctx",
+            false,
+            "browser_click",
+            5,
+            &app_url,
+            &app_url,
+            None,
+            &json!({ "selector": "#ok" }),
+            &Ok("### Page\n\n### Receipt\nOK\n".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(rec.buffered_len("reused_ctx"), 1);
+
+        let save_msg = rec.save_ring_to_disk("reused_ctx", false).expect("save");
+        assert!(save_msg.contains("Saved 1 redacted step(s)"), "got: {}", save_msg);
+
+        // And purge_ephemeral_rings clears any ephemeral context completely.
+        rec.record_step(
+            "eph_only",
+            true,
+            "browser_click",
+            5,
+            &app_url,
+            &app_url,
+            None,
+            &json!({}),
+            &Ok("OK".to_string()),
+            Vec::new(),
+        );
+        assert_eq!(rec.buffered_len("eph_only"), 1);
+        rec.purge_ephemeral_rings();
+        assert_eq!(rec.buffered_len("eph_only"), 0);
+        assert_eq!(rec.buffered_len("reused_ctx"), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

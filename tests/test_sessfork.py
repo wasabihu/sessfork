@@ -2634,6 +2634,101 @@ class SessforkTestSuite(unittest.TestCase):
                     {"host_only", "root_dot", "upper_sub"},
                 )
 
+    def test_refresh_preserves_custom_args_env_and_explicit_no_guard(self) -> None:
+        from sessfork.chrome import BrowserProfileError
+        from sessfork.mcp_setup import ensure_mcp_configured
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox_home = Path(tmp) / "home"
+            bin_dir = sandbox_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_moli = bin_dir / "moli"
+            fake_moli.write_text("#!/bin/sh\necho 'moli 1.1.27'\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            fake_rust = bin_dir / "sessfork-mcp"
+            fake_rust.write_text("#!/bin/sh\necho 'sessfork-mcp 0.5.1'\n", encoding="utf-8")
+            fake_rust.chmod(0o755)
+
+            state_path = sandbox_home / ".sessfork" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+
+            cfg_path = sandbox_home / ".gemini" / "config" / "mcp_config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "sessfork-moli": {
+                                "command": str(fake_rust),
+                                "args": [
+                                    f"--moli={fake_moli}",
+                                    f"--storage-state={state_path}",
+                                    "--compact",
+                                    "--diff",
+                                    "--block-private-networks",
+                                    "--trace-steps",
+                                    "256",
+                                ],
+                                "env": {
+                                    "SESSFORK_GUARD_DESTRUCTIVE": "1",
+                                    "SESSFORK_TRACE_STEPS": "256",
+                                    "USER_CUSTOM_FLAG": "keep_me",
+                                },
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+            )
+            refreshed = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertIn("--guard-destructive", refreshed["args"])
+            self.assertIn("--block-private-networks", refreshed["args"])
+            idx = refreshed["args"].index("--trace-steps")
+            self.assertEqual(refreshed["args"][idx + 1], "256")
+            self.assertEqual(refreshed["env"].get("SESSFORK_TRACE_STEPS"), "256")
+            self.assertEqual(refreshed["env"].get("USER_CUSTOM_FLAG"), "keep_me")
+            self.assertEqual(refreshed["env"].get("SESSFORK_GUARD_DESTRUCTIVE"), "1")
+
+            # Explicit guard_destructive=False writes --no-guard-destructive & drops env toggle
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                guard_destructive=False,
+            )
+            disabled = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertNotIn("--guard-destructive", disabled["args"])
+            self.assertIn("--no-guard-destructive", disabled["args"])
+            self.assertNotIn("SESSFORK_GUARD_DESTRUCTIVE", disabled["env"])
+            self.assertIn("--block-private-networks", disabled["args"])
+
+            # Invalid guard boolean in existing config fails closed instead of silently disabling
+            bad_doc = json.loads(cfg_path.read_text(encoding="utf-8"))
+            bad_doc["mcpServers"]["sessfork-moli"]["args"].append("--guard-destructive=enabled")
+            cfg_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+            with self.assertRaises(BrowserProfileError):
+                ensure_mcp_configured(
+                    ["antigravity"],
+                    state_path=state_path,
+                    home=sandbox_home,
+                    npx_cmd="npx",
+                    sessfork_cmd="sessfork",
+                    moli_bin=fake_moli,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

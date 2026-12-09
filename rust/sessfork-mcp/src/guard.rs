@@ -236,11 +236,12 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
   const isSecretControl = (el, ctrlType) => {
     if (ctrlType === "password") return true;
     const ac = String((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();
-    if (/password|cc-|one-time-code/.test(ac)) return true;
+    if (/password|cc-|one-time-code|transaction-amount/.test(ac)) return true;
     const nm = String((el.getAttribute && el.getAttribute("name")) || "")
       + " " + String(el.id || "")
-      + " " + String((el.getAttribute && el.getAttribute("aria-label")) || "");
-    return /(?:password|passwd|secret|token|csrf)/i.test(nm);
+      + " " + String((el.getAttribute && el.getAttribute("aria-label")) || "")
+      + " " + String((el.getAttribute && el.getAttribute("placeholder")) || "");
+    return /(?:password|passwd|passcode|secret|token|csrf|api[-_]?key|private[-_]?key|access[-_]?key|client[-_]?secret|\botp\b|one[-_]?time|\btotp\b|\b2fa\b|\bmfa\b|verif(?:y|ication)[-_ ]?code|auth[-_ ]?code|sms[-_ ]?code|security[-_ ]?code|\bcvv\b|\bcvc\b|\bcsc\b|card[-_ ]?num(?:ber)?|cc[-_ ]?num(?:ber)?|\biban\b|\bssn\b|\bpin\b|pin[-_ ]?code|密码|口令|验证码|动态码|安全码|卡号|私钥|密钥)/i.test(nm);
   };
 
   const isDisabledEl = (el) => Boolean(
@@ -337,8 +338,9 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
     return (el.closest && el.closest("form")) || null;
   };
 
-  const DESTRUCTIVE_WORDS_RE = /\b(?:delete|remove|destroy|revoke|merge|deploy|pay|checkout|purchase|transfer|purge|wipe|drop|terminate|uninstall|deactivate|refund|charge)\b|(?:删除|移除|销毁|撤销|注销|合并|部署|支付|付款|下单|转账|清空|彻底删除|永久删除)/i;
-  const SUBMIT_WORDS_RE = /\b(?:submit|publish|send|save|confirm)\b|(?:提交|发布|发送|保存|确认)/i;
+  const normalizeActionLabel = (s) => cleanText(s, 80).replace(/([\u4E00-\u9FFF])\s+(?=[\u4E00-\u9FFF])/g, "$1");
+  const DESTRUCTIVE_WORDS_RE = /\b(?:delete|remove|destroy|revoke|merge|deploy|pay|checkout|purchase|transfer|withdraw|purge|wipe|drop|terminate|uninstall|deactivate|refund|charge)\b|(?:删除|移除|销毁|撤销|注销|合并|部署|支付|付款|下单|转账|购买|充值|提现|解绑|停用|禁用|清空|彻底删除|永久删除)/i;
+  const SUBMIT_WORDS_RE = /\b(?:submit|publish|send|save|confirm|approve|authorize)\b|(?:提交|发布|发送|保存|确认|确定|同意|授权)/i;
   const SEARCH_SEMANTIC_RE = /\b(?:search|find|filter|query|lookup)\b|(?:搜索|检索|查询|筛选|查找)/i;
   const EXEMPT_NAV_WORDS_RE = /^(?:cancel|close|back|dismiss|preview|prev|previous|previous\s+page|next\s+page|取消|关闭|返回|上一步|上一页|下一页|预览)$/i;
   const EXEMPT_NAV_PREFIX_RE = /^\s*(?:cancel|close|back|dismiss|preview|previous\s+page|next\s+page|取消|关闭|返回|上一步|上一页|下一页|预览)(?:\b|$)/i;
@@ -371,8 +373,8 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
     if (form.querySelectorAll) {
       const btns = form.querySelectorAll('button, input[type="submit"], input[type="image"]');
       for (const b of btns) {
-        const bTxt = getControlLabel(b);
-        if (bTxt && (DESTRUCTIVE_WORDS_RE.test(bTxt) || /\b(?:submit|publish|send|save|confirm)\b|(?:发布|发送|保存|确认)/i.test(bTxt))) {
+        const bTxt = normalizeActionLabel(getControlLabel(b));
+        if (bTxt && (DESTRUCTIVE_WORDS_RE.test(bTxt) || /\b(?:submit|publish|send|save|confirm|approve|authorize)\b|(?:发布|发送|保存|确认|确定|同意|授权)/i.test(bTxt))) {
           return false;
         }
         if (!submitBtnLabel && bTxt) submitBtnLabel = bTxt;
@@ -453,6 +455,7 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
     const ownerForm = findOwningForm(el);
     const writeAttr = findExplicitWriteAttr(el);
     const label = getControlLabel(el);
+    const normLabel = normalizeActionLabel(label);
     const isNativeNonSearchSubmit = (
       (tag === "BUTTON" && effectiveBtnType === "submit")
       || (tag === "INPUT" && (inputType === "submit" || inputType === "image"))
@@ -469,7 +472,7 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
     if (!writeAttr && isLocalDialogOrMenuTrigger(el, explicitType, tag, inputType)) {
       return null;
     }
-    if (!writeAttr && !isNativeNonSearchSubmit && label && (EXEMPT_NAV_WORDS_RE.test(label) || EXEMPT_NAV_PREFIX_RE.test(label))) {
+    if (!writeAttr && !isNativeNonSearchSubmit && normLabel && (EXEMPT_NAV_WORDS_RE.test(normLabel) || EXEMPT_NAV_PREFIX_RE.test(normLabel))) {
       return null;
     }
     if (!writeAttr && ownerForm && isReadOnlySearchForm(el)) {
@@ -495,8 +498,8 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
         dirtyControls: countDirtyControls()
       };
     }
-    if (label) {
-      if (DESTRUCTIVE_WORDS_RE.test(label)) {
+    if (normLabel) {
+      if (DESTRUCTIVE_WORDS_RE.test(normLabel)) {
         return {
           layer: "pre_gate",
           kind: "destructive",
@@ -505,7 +508,7 @@ const GUARD_CLASSIFY_HELPERS_JS: &str = r##"
           dirtyControls: countDirtyControls()
         };
       }
-      if (SUBMIT_WORDS_RE.test(label)) {
+      if (SUBMIT_WORDS_RE.test(normLabel)) {
         return {
           layer: "pre_gate",
           kind: "submit",
@@ -1103,7 +1106,7 @@ __HELPERS__
     arm(tok, ms) {
       if (tok !== __auth) return false;
       intercepts = [];
-      const clamped = Math.max(0, Math.min(Number(ms || 300), 2000));
+      const clamped = Math.max(0, Math.min(Number(ms || 300), 30000));
       armedUntil = _now() + clamped;
       return true;
     },
@@ -1130,6 +1133,18 @@ __HELPERS__
     tpl.replace("__HELPERS__", GUARD_CLASSIFY_HELPERS_JS)
         .replace("__SYM__", &sym_expr)
         .replace("__AUTH__", &auth_json)
+}
+
+pub fn build_guard_arm_js(guard_token: &str, window_ms: u64) -> String {
+    let (key_part, auth_part) = token_halves(guard_token);
+    let sym_expr = guard_symbol_expr(key_part);
+    let auth_json = serde_json::to_string(auth_part).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(() => {{ try {{ const ctl = globalThis[{sym}]; if (ctl && typeof ctl.arm === 'function') return ctl.arm({auth}, {ms}); }} catch (_) {{}} return false; }})()",
+        sym = sym_expr,
+        auth = auth_json,
+        ms = window_ms
+    )
 }
 
 pub fn build_guard_disarm_js(guard_token: &str) -> String {
@@ -1277,6 +1292,149 @@ __HELPERS__
   sealGetter(globalThis, "frames");
   sealGetter(globalThis, "opener");
 
+  const containsScriptNode = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (String(node.tagName || "").toUpperCase() === "SCRIPT") return true;
+    return Boolean(node.querySelector && node.querySelector("script"));
+  };
+
+  if (typeof Document !== "undefined" && Document.prototype) {
+    for (const m of ["createElement", "createElementNS"]) {
+      const orig = Document.prototype[m];
+      if (typeof orig === "function") {
+        try {
+          Object.defineProperty(Document.prototype, m, {
+            value: function() {
+              const nameArg = m === "createElementNS" ? arguments[1] : arguments[0];
+              if (String(nameArg || "").toLowerCase().includes("script")) {
+                throw blockError(m + "('script')");
+              }
+              return orig.apply(this, arguments);
+            },
+            writable: false,
+            configurable: false
+          });
+        } catch (_) {}
+      }
+    }
+    for (const m of ["write", "writeln"]) {
+      try {
+        Object.defineProperty(Document.prototype, m, {
+          value: function() { throw blockError("document." + m + "()"); },
+          writable: false,
+          configurable: false
+        });
+      } catch (_) {}
+    }
+  }
+
+  if (typeof Node !== "undefined" && Node.prototype) {
+    for (const m of ["appendChild", "insertBefore", "replaceChild"]) {
+      const orig = Node.prototype[m];
+      if (typeof orig === "function") {
+        try {
+          Object.defineProperty(Node.prototype, m, {
+            value: function() {
+              if (containsScriptNode(arguments[0])) {
+                throw blockError("script DOM injection via " + m);
+              }
+              return orig.apply(this, arguments);
+            },
+            writable: false,
+            configurable: false
+          });
+        } catch (_) {}
+      }
+    }
+  }
+
+  if (typeof Element !== "undefined" && Element.prototype) {
+    for (const m of ["append", "prepend", "before", "after", "replaceWith"]) {
+      const orig = Element.prototype[m];
+      if (typeof orig === "function") {
+        try {
+          Object.defineProperty(Element.prototype, m, {
+            value: function() {
+              for (let k = 0; k < arguments.length; k++) {
+                const arg = arguments[k];
+                if (containsScriptNode(arg) || (typeof arg === "string" && /<script[\s>\/]/i.test(arg))) {
+                  throw blockError("script DOM injection via " + m);
+                }
+              }
+              return orig.apply(this, arguments);
+            },
+            writable: false,
+            configurable: false
+          });
+        } catch (_) {}
+      }
+    }
+    const origIae = Element.prototype.insertAdjacentElement;
+    if (typeof origIae === "function") {
+      try {
+        Object.defineProperty(Element.prototype, "insertAdjacentElement", {
+          value: function(pos, el) {
+            if (containsScriptNode(el)) throw blockError("script DOM injection via insertAdjacentElement");
+            return origIae.apply(this, arguments);
+          },
+          writable: false,
+          configurable: false
+        });
+      } catch (_) {}
+    }
+    const origIah = Element.prototype.insertAdjacentHTML;
+    if (typeof origIah === "function") {
+      try {
+        Object.defineProperty(Element.prototype, "insertAdjacentHTML", {
+          value: function(pos, html) {
+            if (/<script[\s>\/]/i.test(String(html || ""))) {
+              throw blockError("innerHTML <script> injection");
+            }
+            return origIah.apply(this, arguments);
+          },
+          writable: false,
+          configurable: false
+        });
+      } catch (_) {}
+    }
+  }
+
+  for (const proto of [
+    typeof Element !== "undefined" ? Element.prototype : null,
+    typeof ShadowRoot !== "undefined" ? ShadowRoot.prototype : null,
+  ]) {
+    if (!proto) continue;
+    for (const prop of ["innerHTML", "outerHTML"]) {
+      const desc = Object.getOwnPropertyDescriptor(proto, prop);
+      if (desc && typeof desc.set === "function") {
+        try {
+          Object.defineProperty(proto, prop, {
+            get: desc.get,
+            set(v) {
+              if (/<script[\s>\/]/i.test(String(v || ""))) {
+                throw blockError(prop + " <script> injection");
+              }
+              return desc.set.call(this, v);
+            },
+            configurable: false
+          });
+        } catch (_) {}
+      }
+    }
+  }
+
+  if (typeof Location !== "undefined" && Location.prototype) {
+    for (const m of ["assign", "replace"]) {
+      try {
+        Object.defineProperty(Location.prototype, m, {
+          value: function() { throw blockError("location." + m + "()"); },
+          writable: false,
+          configurable: false
+        });
+      } catch (_) {}
+    }
+  }
+
   try {
     Object.defineProperty(globalThis, __initSym, {
       value: true,
@@ -1295,8 +1453,22 @@ __HELPERS__
 /// Collect up to `MAX_FORM_FILL_FIELDS` visible, enabled, non-readonly, non-secret dirty
 /// form controls from the active headless tab so `browser_handoff` can transfer drafts
 /// in Rust memory without echoing input values in MCP responses.
+#[cfg(test)]
 pub fn build_dirty_dom_collect_js() -> String {
+    build_dirty_dom_collect_js_for_origin(None)
+}
+
+pub fn build_dirty_dom_collect_js_for_origin(expected_origin: Option<&str>) -> String {
+    let origin_json = expected_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| serde_json::to_string(s).ok())
+        .unwrap_or_else(|| "null".to_string());
     let tpl = r##"(() => {
+  const __expOrigin = __EXP_ORIGIN__;
+  if (__expOrigin && (typeof location === "undefined" || String(location.origin || "").toLowerCase() !== String(__expOrigin).toLowerCase())) {
+    return [];
+  }
 __HELPERS__
   const cssEscape = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function")
     ? CSS.escape(v)
@@ -1406,6 +1578,7 @@ __HELPERS__
 })()"##;
     tpl.replace("__HELPERS__", GUARD_CLASSIFY_HELPERS_JS)
         .replace("__MAX_FIELDS__", &MAX_FORM_FILL_FIELDS.to_string())
+        .replace("__EXP_ORIGIN__", &origin_json)
 }
 
 #[cfg(test)]
@@ -1508,10 +1681,18 @@ mod tests {
         let eval_init = guard_eval_isolated_init_js();
         assert!(eval_init.contains("__sessfork_guard_eval") || eval_init.contains("__sf_guard_eval_init"));
         assert!(eval_init.contains("contentWindow"));
+        assert!(eval_init.contains("createElement"));
+        assert!(eval_init.contains("innerHTML"));
         assert!(!eval_init.contains("__HELPERS__"));
+
+        let arm_js = build_guard_arm_js(tok, 15_000);
+        assert!(arm_js.contains("ctl.arm"));
+        assert!(arm_js.contains("15000"));
 
         let click_fn = build_click_function_decl(tok, 300);
         assert!(click_fn.contains("classifyClickTarget"));
+        assert!(click_fn.contains("normalizeActionLabel"));
+        assert!(click_fn.contains("确定"));
         assert!(!click_fn.contains("__WINDOW_MS__"));
 
         let key_js = build_press_key_precheck_js("Enter", tok, 300);
@@ -1520,6 +1701,12 @@ mod tests {
 
         let collect_js = build_dirty_dom_collect_js();
         assert!(collect_js.contains("isSecretControl"));
+        assert!(collect_js.contains("cvv"));
+        assert!(collect_js.contains("验证码"));
         assert!(!collect_js.contains("__MAX_FIELDS__"));
+        assert!(!collect_js.contains("__EXP_ORIGIN__"));
+
+        let scoped_collect = build_dirty_dom_collect_js_for_origin(Some("https://app.example.com"));
+        assert!(scoped_collect.contains("https://app.example.com"));
     }
 }
