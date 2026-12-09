@@ -1160,8 +1160,7 @@ pub fn format_ax_tree_with_options(
         } else {
             if count_raw {
                 if let Some(rn) = p.raw_name {
-                    if !saw_loading_placeholder
-                        && (rn.contains(['l', 'L']) || rn.contains("加载"))
+                    if !saw_loading_placeholder && (rn.contains(['l', 'L']) || rn.contains("加载"))
                     {
                         clean_inline_text_into(&mut name_buf, rn);
                         if is_loading_placeholder_text(&name_buf) {
@@ -1345,7 +1344,11 @@ fn is_landmark_context_role(role: &str) -> bool {
 }
 
 #[inline]
-fn contains_ignore_ascii_or_unicode(hay: &str, needle_lower: &str, hay_low_buf: &mut String) -> bool {
+fn contains_ignore_ascii_or_unicode(
+    hay: &str,
+    needle_lower: &str,
+    hay_low_buf: &mut String,
+) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
@@ -1355,9 +1358,7 @@ fn contains_ignore_ascii_or_unicode(hay: &str, needle_lower: &str, hay_low_buf: 
         if nb.len() > hb.len() {
             return false;
         }
-        return hb
-            .windows(nb.len())
-            .any(|w| w.eq_ignore_ascii_case(nb));
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
     }
     if hay_low_buf.is_empty() {
         *hay_low_buf = hay.to_lowercase();
@@ -2798,7 +2799,8 @@ mod tests {
             },
             &mut reg_find,
         );
-        let resolved = resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
+        let resolved =
+            resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
         println!(
             "GOLDEN nodes={} compact_hash={:016x} compact_len={} full_hash={:016x} full_len={} find_hash={:016x} resolved={:?}",
             nodes.len(),
@@ -2852,7 +2854,8 @@ mod tests {
             std::hint::black_box(res.formatted.len());
         }));
         let (res_p50, res_p95) = measure(Box::new(|| {
-            let id = resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
+            let id =
+                resolve_ax_target_backend_id(&nodes, Some("button"), Some("Action Item 500"), 0);
             std::hint::black_box(id);
         }));
         println!(

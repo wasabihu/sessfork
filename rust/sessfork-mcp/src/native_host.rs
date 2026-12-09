@@ -2054,16 +2054,23 @@ mod tests {
             output_dir.display().to_string(),
         ]);
         assert_eq!(rc_rerun, 0);
-        let rerun_doc: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
+        let rerun_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
         let rerun_args = rerun_doc["mcpServers"]["sessfork-moli"]["args"]
             .as_array()
             .expect("rerun args");
-        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--guard-destructive")));
-        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--max-upload-mb=250")));
-        assert!(rerun_args.iter().any(|v| v.as_str() == Some("--block-private-networks")));
-        assert!(rerun_args.windows(2).any(|w| {
-            w[0].as_str() == Some("--trace-steps") && w[1].as_str() == Some("256")
-        }));
+        assert!(rerun_args
+            .iter()
+            .any(|v| v.as_str() == Some("--guard-destructive")));
+        assert!(rerun_args
+            .iter()
+            .any(|v| v.as_str() == Some("--max-upload-mb=250")));
+        assert!(rerun_args
+            .iter()
+            .any(|v| v.as_str() == Some("--block-private-networks")));
+        assert!(rerun_args
+            .windows(2)
+            .any(|w| { w[0].as_str() == Some("--trace-steps") && w[1].as_str() == Some("256") }));
         assert_eq!(
             rerun_doc["mcpServers"]["sessfork-moli"]["env"]["CUSTOM_USER_VAR"],
             "kept_ok"

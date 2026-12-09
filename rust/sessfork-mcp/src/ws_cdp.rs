@@ -1143,19 +1143,25 @@ mod tests {
         let (mut ws_reader, _ws_writer) =
             connect_loopback_ws(port, "/devtools/browser/reuse").expect("ws connect");
         let mut reusable = Vec::with_capacity(64);
-        assert!(read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f1"));
+        assert!(
+            read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f1")
+        );
         assert_eq!(reusable.len(), 4096);
         let cap_after_big = reusable.capacity();
         assert!(cap_after_big >= 4096);
 
-        assert!(read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f2"));
+        assert!(
+            read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("f2")
+        );
         assert_eq!(&reusable, b"small");
         assert_eq!(
             reusable.capacity(),
             cap_after_big,
             "buffer capacity must be reused across frames"
         );
-        assert!(!read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("eof"));
+        assert!(
+            !read_next_ws_message_into(&mut ws_reader, 65536, &mut reusable, |_| {}).expect("eof")
+        );
         srv.join().expect("join");
     }
 

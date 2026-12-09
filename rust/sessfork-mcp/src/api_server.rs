@@ -2050,7 +2050,10 @@ fn write_http_json_response(
     let mut frame = Vec::with_capacity(header.len() + payload.len());
     frame.extend_from_slice(header.as_bytes());
     frame.extend_from_slice(&payload);
-    let ok = stream.write_all(&frame).and_then(|()| stream.flush()).is_ok();
+    let ok = stream
+        .write_all(&frame)
+        .and_then(|()| stream.flush())
+        .is_ok();
     if !keep_alive || !ok {
         let _ = stream.shutdown(Shutdown::Both);
         return false;
@@ -2067,7 +2070,13 @@ fn send_api_error(stream: &mut TcpStream, err: &ApiError, keep_alive: bool) -> b
             obj.insert(k.clone(), v.clone());
         }
     }
-    write_http_json_response(stream, err.status, err.reason, &Value::Object(obj), keep_alive)
+    write_http_json_response(
+        stream,
+        err.status,
+        err.reason,
+        &Value::Object(obj),
+        keep_alive,
+    )
 }
 
 fn connection_header_allows_keep_alive(proto: &str, connection_hdr: Option<&str>) -> bool {
@@ -2093,7 +2102,10 @@ fn connection_header_allows_keep_alive(proto: &str, connection_hdr: Option<&str>
 }
 
 #[cfg(unix)]
-fn wait_listener_readable(listener: &TcpListener, timeout_ms: libc::c_int) -> std::io::Result<bool> {
+fn wait_listener_readable(
+    listener: &TcpListener,
+    timeout_ms: libc::c_int,
+) -> std::io::Result<bool> {
     let mut pfd = libc::pollfd {
         fd: listener.as_raw_fd(),
         events: libc::POLLIN,
@@ -2584,11 +2596,23 @@ mod tests {
     #[test]
     fn connection_header_keep_alive_semantics_match_rfc9112() {
         assert!(connection_header_allows_keep_alive("HTTP/1.1", None));
-        assert!(connection_header_allows_keep_alive("HTTP/1.1", Some("keep-alive")));
-        assert!(!connection_header_allows_keep_alive("HTTP/1.1", Some("close")));
-        assert!(!connection_header_allows_keep_alive("HTTP/1.1", Some("keep-alive, Close")));
+        assert!(connection_header_allows_keep_alive(
+            "HTTP/1.1",
+            Some("keep-alive")
+        ));
+        assert!(!connection_header_allows_keep_alive(
+            "HTTP/1.1",
+            Some("close")
+        ));
+        assert!(!connection_header_allows_keep_alive(
+            "HTTP/1.1",
+            Some("keep-alive, Close")
+        ));
         assert!(!connection_header_allows_keep_alive("HTTP/1.0", None));
-        assert!(connection_header_allows_keep_alive("HTTP/1.0", Some("Keep-Alive")));
+        assert!(connection_header_allows_keep_alive(
+            "HTTP/1.0",
+            Some("Keep-Alive")
+        ));
     }
 
     #[cfg(unix)]
@@ -2615,7 +2639,10 @@ mod tests {
         let reg = Arc::new(Mutex::new(SessionRegistry::new(cfg)));
 
         let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
+            0
+        );
         // SAFETY: `socketpair` returned two owned stream descriptors.
         let srv_stream = unsafe { TcpStream::from_raw_fd(fds[0]) };
         let mut cli_stream = unsafe { TcpStream::from_raw_fd(fds[1]) };
@@ -2630,12 +2657,19 @@ mod tests {
             "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1:18999\r\nAuthorization: Bearer sfk_test_token\r\n\r\n",
             "GET /v1/sessions HTTP/1.1\r\nHost: 127.0.0.1:18999\r\nAuthorization: Bearer sfk_test_token\r\nConnection: close\r\n\r\n"
         );
-        cli_stream.write_all(reqs.as_bytes()).expect("write pipelined reqs");
+        cli_stream
+            .write_all(reqs.as_bytes())
+            .expect("write pipelined reqs");
         let mut raw_resp = String::new();
-        cli_stream.read_to_string(&mut raw_resp).expect("read responses until close");
+        cli_stream
+            .read_to_string(&mut raw_resp)
+            .expect("read responses until close");
         srv.join().expect("join server handler");
 
-        assert!(raw_resp.contains("Connection: keep-alive"), "resp={raw_resp}");
+        assert!(
+            raw_resp.contains("Connection: keep-alive"),
+            "resp={raw_resp}"
+        );
         assert!(raw_resp.contains("Connection: close"), "resp={raw_resp}");
         assert!(raw_resp.contains("\"activeSessions\":0"), "resp={raw_resp}");
         assert!(raw_resp.contains("\"sessions\":[]"), "resp={raw_resp}");

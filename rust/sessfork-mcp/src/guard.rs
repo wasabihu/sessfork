@@ -127,7 +127,10 @@ pub fn parse_guard_intercept_value(
         summary_clean
     };
 
-    let signal_raw = obj.get("signal").and_then(Value::as_str).unwrap_or("guarded");
+    let signal_raw = obj
+        .get("signal")
+        .and_then(Value::as_str)
+        .unwrap_or("guarded");
     let signal_clean = sanitize_guard_text(signal_raw, MAX_SIGNAL_CHARS);
     let signal = if signal_clean.is_empty() {
         "guarded".to_string()
@@ -195,8 +198,8 @@ fn token_halves(guard_token: &str) -> (&str, &str) {
 }
 
 fn guard_symbol_expr(key_part: &str) -> String {
-    let key_json =
-        serde_json::to_string(&format!("__sf_gd_{}", key_part)).unwrap_or_else(|_| "\"__sf_gd_\"".to_string());
+    let key_json = serde_json::to_string(&format!("__sf_gd_{}", key_part))
+        .unwrap_or_else(|_| "\"__sf_gd_\"".to_string());
     format!("Symbol.for({})", key_json)
 }
 
@@ -650,7 +653,8 @@ pub fn build_type_function_decl(guard_destructive: bool, guard_token: &str) -> S
                 }
             }
             return { blocked: null };
-        }"#.to_string();
+        }"#
+        .to_string();
     }
 
     let (key_part, auth_part) = token_halves(guard_token);
@@ -1620,7 +1624,11 @@ mod tests {
             assert!(is_activation_key(k), "expected activation key for {:?}", k);
         }
         for k in ["Tab", "Escape", "ArrowDown", "a", "Backspace", ""] {
-            assert!(!is_activation_key(k), "unexpected activation key for {:?}", k);
+            assert!(
+                !is_activation_key(k),
+                "unexpected activation key for {:?}",
+                k
+            );
         }
     }
 
@@ -1661,7 +1669,8 @@ mod tests {
         assert!(with_ho.contains("BLOCKED: GUARDED_DESTRUCTIVE"));
         assert!(with_ho.contains("runtime_fence"));
         assert!(with_ho.contains("dirtyControls=2"));
-        assert!(with_ho.contains("Do NOT retry with trusted=true, browser_press_key, or browser_evaluate"));
+        assert!(with_ho
+            .contains("Do NOT retry with trusted=true, browser_press_key, or browser_evaluate"));
         assert!(with_ho.contains("browser_handoff(action=\"start\""));
 
         let without_ho = format_guard_receipt("browser_click(e4)", &intercept, false);
@@ -1679,7 +1688,10 @@ mod tests {
         assert!(!fence.contains("__SYM__"));
 
         let eval_init = guard_eval_isolated_init_js();
-        assert!(eval_init.contains("__sessfork_guard_eval") || eval_init.contains("__sf_guard_eval_init"));
+        assert!(
+            eval_init.contains("__sessfork_guard_eval")
+                || eval_init.contains("__sf_guard_eval_init")
+        );
         assert!(eval_init.contains("contentWindow"));
         assert!(eval_init.contains("createElement"));
         assert!(eval_init.contains("innerHTML"));

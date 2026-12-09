@@ -578,19 +578,14 @@ impl SharedState {
             .copied()
     }
 
-    fn set_isolated_world(
-        &self,
-        session_id: &str,
-        frame_id: &str,
-        world_name: &str,
-        ctx_id: i64,
-    ) {
+    fn set_isolated_world(&self, session_id: &str, frame_id: &str, world_name: &str, ctx_id: i64) {
         if session_id.is_empty() || frame_id.is_empty() || world_name.is_empty() {
             return;
         }
         if let Ok(mut map) = self.isolated_worlds.lock() {
             let sess = map.entry(session_id.to_string()).or_default();
-            if sess.len() >= 64 && !sess.contains_key(&(frame_id.to_string(), world_name.to_string()))
+            if sess.len() >= 64
+                && !sess.contains_key(&(frame_id.to_string(), world_name.to_string()))
             {
                 sess.clear();
             }
@@ -971,10 +966,7 @@ impl SharedState {
                 map.entry(session_id.to_string()).or_default()
             };
             let early_auth = st.take_pending_auth(clean_id.as_ref());
-            let track_inflight = matches!(
-                clean_type.as_str(),
-                "Fetch" | "XHR" | "Document"
-            );
+            let track_inflight = matches!(clean_type.as_str(), "Fetch" | "XHR" | "Document");
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !method.is_empty() {
                     entry.method = clean_method;
@@ -3389,7 +3381,10 @@ mod tests {
         );
         assert_eq!(
             shared.get_top_frame(sid),
-            Some(("F_TOP".to_string(), "https://app.example/orders".to_string()))
+            Some((
+                "F_TOP".to_string(),
+                "https://app.example/orders".to_string()
+            ))
         );
         assert_eq!(
             shared.get_isolated_world(sid, "F_TOP", "__sessfork_ls_isolated"),

@@ -849,7 +849,11 @@ mod tests {
     #[test]
     fn parse_args_supports_guard_destructive_cli_and_env_fail_closed() {
         let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
-        assert!(!parse_args_with_env(&base, None, None).unwrap().guard_destructive);
+        assert!(
+            !parse_args_with_env(&base, None, None)
+                .unwrap()
+                .guard_destructive
+        );
 
         // Bare flag must NOT swallow the following flag (--compact).
         let bare = vec![
@@ -884,8 +888,16 @@ mod tests {
             assert_eq!(cfg.guard_destructive, expected, "flag={}", flag);
         }
 
-        assert!(parse_args_with_env(&base, None, Some("yes")).unwrap().guard_destructive);
-        assert!(!parse_args_with_env(&base, None, Some("off")).unwrap().guard_destructive);
+        assert!(
+            parse_args_with_env(&base, None, Some("yes"))
+                .unwrap()
+                .guard_destructive
+        );
+        assert!(
+            !parse_args_with_env(&base, None, Some("off"))
+                .unwrap()
+                .guard_destructive
+        );
 
         // CLI overrides invalid env var.
         assert!(
