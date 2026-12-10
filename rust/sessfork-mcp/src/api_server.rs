@@ -4,6 +4,7 @@
 use crate::browser::parse_idle_timeout_secs;
 use crate::cdp::CdpPipeClient;
 use crate::find_moli_binary;
+use crate::launcher::{launch_profile_session, terminate_process_group, LaunchedSession};
 use crate::native_host::{
     default_home_dir, ensure_dir_no_symlink, host_matches_domain, load_existing_state_strict,
     normalize_same_site, sanitize_cookie_domain, save_state_and_mirror, write_file_atomic,
@@ -12,7 +13,8 @@ use crate::native_host::{
 use crate::profile::{
     delete_named_profile, list_profiles_redacted, load_named_profile,
     profile_hot_reload_mirror_path, resolve_profiles_dir, save_named_profile_from_json,
-    summarize_default_profile, summarize_named_profile, validate_profile_name, LoadedProfile,
+    summarize_default_profile, summarize_named_profile, validate_profile_name, EmulationMode,
+    LoadedProfile,
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
@@ -30,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -143,7 +145,7 @@ pub struct ServeApiConfig {
 struct ManagedApiSession {
     session_id: String,
     profile_name: String,
-    engine: ApiEngine,
+    engine_label: String,
     cdp_http_url: String,
     cdp_ws_url: String,
     cdp: Option<CdpPipeClient>,
@@ -158,7 +160,8 @@ struct ManagedApiSession {
     state_path: PathBuf,
     hot_reload_mirror: Option<PathBuf>,
     temp_user_data_dir: Option<PathBuf>,
-    child: Child,
+    child: Option<Child>,
+    launched: Option<LaunchedSession>,
     reaped: bool,
     terminated: bool,
     #[cfg(windows)]
@@ -175,20 +178,13 @@ impl ManagedApiSession {
         }
         self.terminated = true;
         drop(self.cdp.take());
+        if let Some(mut launched) = self.launched.take() {
+            launched.cleanup();
+        }
         if !self.reaped {
-            #[cfg(unix)]
-            {
-                let pid = self.child.id() as libc::pid_t;
-                if pid > 0 {
-                    // SAFETY: Each spawned child is placed in its own process group (`setpgid(0, 0)`)
-                    // and has not yet been reaped (`!self.reaped`), pinning `pid` in the kernel.
-                    unsafe {
-                        let _ = libc::killpg(pid, libc::SIGKILL);
-                    }
-                }
+            if let Some(ref mut child) = self.child {
+                terminate_process_group(child, Duration::ZERO);
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
             self.reaped = true;
         }
         if let Some(ref dir) = self.temp_user_data_dir {
@@ -207,7 +203,7 @@ impl ManagedApiSession {
         json!({
             "sessionId": self.session_id,
             "profile": self.profile_name,
-            "engine": self.engine.as_str(),
+            "engine": self.engine_label,
             "cdpHttpUrl": self.cdp_http_url,
             "cdpWsUrl": self.cdp_ws_url,
             "browserContextId": self.browser_context_id,
@@ -375,7 +371,15 @@ impl SessionRegistry {
         let mut to_remove = Vec::new();
         let now = Instant::now();
         for (sid, sess) in &mut self.sessions {
-            if let Ok(Some(_)) = sess.child.try_wait() {
+            let child_exited = sess
+                .child
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
+            let launched_exited = sess
+                .launched
+                .as_mut()
+                .is_some_and(LaunchedSession::has_exited);
+            if child_exited || launched_exited {
                 sess.reaped = true;
                 to_remove.push(sid.clone());
                 continue;
@@ -389,9 +393,12 @@ impl SessionRegistry {
                     }
                 }
             }
-            if let Some(timeout) = self.cfg.idle_timeout {
-                if now.duration_since(sess.last_activity) >= timeout {
-                    to_remove.push(sid.clone());
+            let allow_idle_reap = sess.launched.as_ref().is_none_or(|l| l.reap_on_idle);
+            if allow_idle_reap {
+                if let Some(timeout) = self.cfg.idle_timeout {
+                    if now.duration_since(sess.last_activity) >= timeout {
+                        to_remove.push(sid.clone());
+                    }
                 }
             }
         }
@@ -1175,7 +1182,9 @@ fn hydrate_and_emulate_session(
     state: Option<&StorageState>,
     profile: Option<&LoadedProfile>,
 ) -> Result<(), String> {
-    let resolved_ua = if profile.and_then(|p| p.config.accept_language.as_ref()).is_some() {
+    let resolved_ua = if profile.is_some_and(|p| {
+        p.config.emulation == EmulationMode::Standard && p.config.accept_language.is_some()
+    }) {
         Some(
             cdp.call("Browser.getVersion", json!({}), None, CDP_IO_TIMEOUT)
                 .ok()
@@ -1229,41 +1238,43 @@ fn hydrate_and_emulate_session(
     }
 
     if let Some(p) = profile {
-        if let Some(ref tz) = p.config.timezone {
-            batch.push((
-                "Emulation.setTimezoneOverride",
-                json!({ "timezoneId": tz }),
-                Some(session_id),
-            ));
-            must_succeed.push(true);
-        }
-        if let Some(ref loc) = p.config.locale {
-            batch.push((
-                "Emulation.setLocaleOverride",
-                json!({ "locale": loc }),
-                Some(session_id),
-            ));
-            must_succeed.push(true);
-        }
-        if let (Some(ref lang), Some(ua)) = (&p.config.accept_language, resolved_ua) {
-            batch.push((
-                "Emulation.setUserAgentOverride",
-                json!({ "userAgent": ua, "acceptLanguage": lang }),
-                Some(session_id),
-            ));
-            must_succeed.push(true);
-        }
-        if let Some(ref geo) = p.config.geolocation {
-            batch.push((
-                "Emulation.setGeolocationOverride",
-                json!({
-                    "latitude": geo.latitude,
-                    "longitude": geo.longitude,
-                    "accuracy": geo.accuracy.unwrap_or(50.0),
-                }),
-                Some(session_id),
-            ));
-            must_succeed.push(true);
+        if p.config.emulation == EmulationMode::Standard {
+            if let Some(ref tz) = p.config.timezone {
+                batch.push((
+                    "Emulation.setTimezoneOverride",
+                    json!({ "timezoneId": tz }),
+                    Some(session_id),
+                ));
+                must_succeed.push(true);
+            }
+            if let Some(ref loc) = p.config.locale {
+                batch.push((
+                    "Emulation.setLocaleOverride",
+                    json!({ "locale": loc }),
+                    Some(session_id),
+                ));
+                must_succeed.push(true);
+            }
+            if let (Some(ref lang), Some(ua)) = (&p.config.accept_language, resolved_ua) {
+                batch.push((
+                    "Emulation.setUserAgentOverride",
+                    json!({ "userAgent": ua, "acceptLanguage": lang }),
+                    Some(session_id),
+                ));
+                must_succeed.push(true);
+            }
+            if let Some(ref geo) = p.config.geolocation {
+                batch.push((
+                    "Emulation.setGeolocationOverride",
+                    json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy.unwrap_or(50.0),
+                    }),
+                    Some(session_id),
+                ));
+                must_succeed.push(true);
+            }
         }
     }
 
@@ -1457,7 +1468,7 @@ fn persist_session_cookies(sess: &ManagedApiSession) -> Result<(usize, usize), A
     let cdp_ref: &CdpPipeClient = match sess.cdp.as_ref().filter(|c| !c.is_closed()) {
         Some(existing) => existing,
         None => {
-            owned_cdp = CdpPipeClient::connect_external_cdp(&sess.cdp_http_url).map_err(|e| {
+            owned_cdp = CdpPipeClient::connect_external_cdp(&sess.cdp_ws_url).map_err(|e| {
                 ApiError::new(
                     502,
                     "Bad Gateway",
@@ -1816,13 +1827,14 @@ fn start_profile_session(
             None
         };
 
-        let chosen_engine = match req_engine {
-            Some(e) => e,
+        let chosen_engine: Option<ApiEngine> = match req_engine {
+            Some(e) => Some(e),
+            None if loaded.as_ref().is_some_and(|p| p.config.launcher.is_some()) => None,
             None => match loaded.as_ref().and_then(|p| p.config.engine.as_deref()) {
                 Some(raw) => {
-                    ApiEngine::parse(raw).map_err(|e| ApiError::new(400, "Bad Request", e))?
+                    Some(ApiEngine::parse(raw).map_err(|e| ApiError::new(400, "Bad Request", e))?)
                 }
-                None => reg.cfg.default_engine,
+                None => Some(reg.cfg.default_engine),
             },
         };
         let block_private = req_block_private.unwrap_or(reg.cfg.block_private_networks);
@@ -1830,8 +1842,9 @@ fn start_profile_session(
         let has_lang = loaded
             .as_ref()
             .is_some_and(|p| p.config.locale.is_some() || p.config.accept_language.is_some());
-        let warm_worker = if !layout && !has_proxy && !has_lang {
-            reg.pop_compatible_warm_worker(chosen_engine, block_private)
+        let has_launcher = loaded.as_ref().is_some_and(|p| p.config.launcher.is_some());
+        let warm_worker = if !layout && !has_proxy && !has_lang && !has_launcher {
+            chosen_engine.and_then(|eng| reg.pop_compatible_warm_worker(eng, block_private))
         } else {
             None
         };
@@ -1892,18 +1905,22 @@ fn start_profile_session(
         })
     });
 
+    struct ReadyApiSessionParts {
+        child: Option<Child>,
+        launched: Option<LaunchedSession>,
+        job: Option<Win32JobGuardPlaceholder>,
+        temp_user_data_dir: Option<PathBuf>,
+        cdp_http_url: String,
+        cdp_ws_url: String,
+        cdp: CdpPipeClient,
+        browser_context_id: Option<String>,
+        target_id: String,
+        cdp_session_id: String,
+        engine_label: String,
+    }
+
     // Fast Path: hydrate an isolated pre-warmed standby worker (1-process-per-session preserved).
-    let mut warm_hydrated: Option<(
-        Child,
-        Option<Win32JobGuardPlaceholder>,
-        Option<PathBuf>,
-        String,
-        String,
-        CdpPipeClient,
-        Option<String>,
-        String,
-        String,
-    )> = None;
+    let mut warm_hydrated: Option<ReadyApiSessionParts> = None;
 
     if let Some(parts) = warm_candidate.and_then(WarmStandbyWorker::into_parts) {
         let ExtractedWarmParts {
@@ -1943,17 +1960,23 @@ fn start_profile_session(
 
         match warm_res {
             Ok(()) => {
-                warm_hydrated = Some((
-                    child,
+                let eng_lbl = chosen_engine
+                    .map(ApiEngine::as_str)
+                    .unwrap_or("moli")
+                    .to_string();
+                warm_hydrated = Some(ReadyApiSessionParts {
+                    child: Some(child),
+                    launched: None,
                     job,
                     temp_user_data_dir,
                     cdp_http_url,
                     cdp_ws_url,
                     cdp,
-                    None,
+                    browser_context_id: None,
                     target_id,
                     cdp_session_id,
-                ));
+                    engine_label: eng_lbl,
+                });
             }
             Err(err) => {
                 let transport_died = cdp.is_closed();
@@ -1966,22 +1989,49 @@ fn start_profile_session(
         }
     }
 
-    let (
-        child,
+    const HTTP_SCHEME: &str = "http";
+    const WS_SCHEME: &str = "ws";
+
+    struct BackendHandles {
+        child: Option<Child>,
+        job: Option<Win32JobGuardPlaceholder>,
+        cdp_http_url: String,
+        cdp_ws_url: String,
+        cdp_addr: SocketAddr,
+        ws_path: String,
+        temp_user_data_dir: Option<PathBuf>,
+        launched: Option<LaunchedSession>,
+        engine_label: String,
+    }
+
+    let ReadyApiSessionParts {
+        child: child_opt,
+        launched: launched_opt,
         job,
         temp_user_data_dir,
         cdp_http_url,
         cdp_ws_url,
-        cdp_client,
+        cdp: cdp_client,
         browser_context_id,
         target_id,
         cdp_session_id,
-    ) = if let Some(ready) = warm_hydrated {
+        engine_label,
+    } = if let Some(ready) = warm_hydrated {
         ready
     } else {
-        // Phase 2: spawn isolated browser process outside the registry lock.
-        let (child, job, bound_port, ws_path, temp_user_data_dir) = match chosen_engine {
-            ApiEngine::Moli => {
+        // Phase 2: spawn or launch isolated browser process outside the registry lock.
+        let BackendHandles {
+            child: mut child_opt,
+            job,
+            cdp_http_url,
+            cdp_ws_url,
+            cdp_addr,
+            ws_path,
+            temp_user_data_dir,
+            launched: mut launched_opt,
+            engine_label,
+        } = match chosen_engine {
+            Some(ApiEngine::Moli) => {
                 let moli_bin = moli_opt
                     .or_else(|| find_moli_binary(None).ok())
                     .ok_or_else(|| {
@@ -1999,9 +2049,19 @@ fn start_profile_session(
                     proxy_ref,
                 )
                 .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-                (child, job, port, ws_path, None)
+                BackendHandles {
+                    child: Some(child),
+                    job,
+                    cdp_http_url: format!("{HTTP_SCHEME}://127.0.0.1:{port}"),
+                    cdp_ws_url: format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}"),
+                    cdp_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                    ws_path,
+                    temp_user_data_dir: None,
+                    launched: None,
+                    engine_label: ApiEngine::Moli.as_str().to_string(),
+                }
             }
-            ApiEngine::Chrome => {
+            Some(ApiEngine::Chrome) => {
                 let chrome_bin = chrome_opt
                     .or_else(|| find_headless_chrome_binary(None).ok())
                     .ok_or_else(|| {
@@ -2017,18 +2077,52 @@ fn start_profile_session(
                 let (child, job, port, ws_path) =
                     spawn_chrome_loopback_process(&chrome_bin, &tmp_dir, chrome_lang, proxy_ref)
                         .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-                (child, job, port, ws_path, Some(tmp_dir))
+                BackendHandles {
+                    child: Some(child),
+                    job,
+                    cdp_http_url: format!("{HTTP_SCHEME}://127.0.0.1:{port}"),
+                    cdp_ws_url: format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}"),
+                    cdp_addr: SocketAddr::from(([127, 0, 0, 1], port)),
+                    ws_path,
+                    temp_user_data_dir: Some(tmp_dir),
+                    launched: None,
+                    engine_label: ApiEngine::Chrome.as_str().to_string(),
+                }
+            }
+            None => {
+                let loaded_prof = loaded_opt.as_ref().ok_or_else(|| {
+                    ApiError::new(
+                        500,
+                        "Internal Server Error",
+                        "Missing profile metadata for launcher startup",
+                    )
+                })?;
+                let launched = launch_profile_session(loaded_prof, &sessions_dir)
+                    .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+                let cdp_addr = launched.cdp_addr;
+                let ws_path = launched.ws_path.clone();
+                let cdp_http_url = launched.http_url.clone();
+                let cdp_ws_url = launched.ws_url.clone();
+                let engine_label = launched.driver.to_string();
+                BackendHandles {
+                    child: None,
+                    job: None,
+                    cdp_http_url,
+                    cdp_ws_url,
+                    cdp_addr,
+                    ws_path,
+                    temp_user_data_dir: None,
+                    launched: Some(launched),
+                    engine_label,
+                }
             }
         };
-
-        let cdp_http_url = format!("http://127.0.0.1:{}", bound_port);
-        let cdp_ws_url = format!("ws://127.0.0.1:{}{}", bound_port, ws_path);
 
         // Phase 3: hydrate cookies/LocalStorage, apply Emulation, and run optional preflight over
         // internal loopback CDP, keeping `cdp` alive inside ManagedApiSession so target-scoped
         // Emulation overrides and Page.addScriptToEvaluateOnNewDocument persist for external clients.
         let setup_res: Result<(CdpPipeClient, Option<String>, String, String), ApiError> = (|| {
-            let cdp = CdpPipeClient::connect_external_cdp_ws(bound_port, &ws_path).map_err(|e| {
+            let cdp = CdpPipeClient::connect_external_cdp_addr(cdp_addr, &ws_path).map_err(|e| {
                 ApiError::new(
                     502,
                     "Bad Gateway",
@@ -2098,19 +2192,30 @@ fn start_profile_session(
         })();
 
         match setup_res {
-            Ok((cdp, ctx_id, tid, sid_cdp)) => (
-                child,
+            Ok((cdp, ctx_id, tid, sid_cdp)) => ReadyApiSessionParts {
+                child: child_opt,
+                launched: launched_opt,
                 job,
                 temp_user_data_dir,
                 cdp_http_url,
                 cdp_ws_url,
                 cdp,
-                ctx_id,
-                tid,
-                sid_cdp,
-            ),
+                browser_context_id: ctx_id,
+                target_id: tid,
+                cdp_session_id: sid_cdp,
+                engine_label,
+            },
             Err(err) => {
-                terminate_raw_child(child, job, temp_user_data_dir);
+                if let Some(mut launched) = launched_opt.take() {
+                    launched.cleanup();
+                }
+                if let Some(ref mut child) = child_opt {
+                    terminate_process_group(child, Duration::ZERO);
+                }
+                let _ = job;
+                if let Some(ref dir) = temp_user_data_dir {
+                    let _ = fs::remove_dir_all(dir);
+                }
                 return Err(err);
             }
         }
@@ -2122,7 +2227,7 @@ fn start_profile_session(
     let mut session = ManagedApiSession {
         session_id: session_id.clone(),
         profile_name: profile_name.clone(),
-        engine: chosen_engine,
+        engine_label,
         cdp_http_url: cdp_http_url.clone(),
         cdp_ws_url: cdp_ws_url.clone(),
         cdp: Some(cdp_client),
@@ -2140,7 +2245,8 @@ fn start_profile_session(
         state_path,
         hot_reload_mirror,
         temp_user_data_dir,
-        child,
+        child: child_opt,
+        launched: launched_opt,
         reaped: false,
         terminated: false,
         #[cfg(windows)]
@@ -2183,7 +2289,7 @@ fn start_profile_session(
         "ok": true,
         "sessionId": session.session_id,
         "profile": session.profile_name,
-        "engine": session.engine.as_str(),
+        "engine": session.engine_label,
         "cdpHttpUrl": session.cdp_http_url,
         "cdpWsUrl": session.cdp_ws_url,
         "browserContextId": session.browser_context_id,

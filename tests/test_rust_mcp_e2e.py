@@ -1509,6 +1509,246 @@ class RustMcpE2ETestSuite(unittest.TestCase):
             finally:
                 c3.close()
 
+    def test_10_http_launcher_e2e_and_api_profile_auth_redaction(self) -> None:
+        from sessfork.profiles import create_or_update_profile
+
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        vendor_secret = "SF_E2E_VENDOR_SECRET_TOKEN_4291"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            moli_port = int(sock.getsockname()[1])
+
+        moli_proc = subprocess.Popen(
+            [str(MOLI_BIN), "serve", "--host", "127.0.0.1", "--port", str(moli_port)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        vendor_srv: Optional[http.server.ThreadingHTTPServer] = None
+        api_proc: Optional[subprocess.Popen[str]] = None
+        mcp_client: Optional[_MCPClient] = None
+
+        try:
+            moli_ws_url = ""
+            for _ in range(80):
+                try:
+                    with opener.open(f"http://127.0.0.1:{moli_port}/json/version", timeout=0.5) as resp:
+                        if resp.status == 200:
+                            ver = json.loads(resp.read().decode("utf-8"))
+                            moli_ws_url = str(ver.get("webSocketDebuggerUrl") or "")
+                            if moli_ws_url:
+                                break
+                except Exception:
+                    time.sleep(0.05)
+            self.assertTrue(moli_ws_url.startswith("ws://127.0.0.1:"), f"Bad moli ws url: {moli_ws_url!r}")
+
+            vendor_counts = {"start": 0, "stop": 0}
+            counts_lock = threading.Lock()
+
+            class _MockVendorHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    if length > 0:
+                        _ = self.rfile.read(length)
+                    if self.headers.get("Authorization") != f"Bearer {vendor_secret}":
+                        payload = json.dumps({"ok": False, "error": "unauthorized"}).encode("utf-8")
+                        self.send_response(401)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+
+                    if self.path == "/profiles/fp1/start":
+                        with counts_lock:
+                            vendor_counts["start"] += 1
+                        payload = json.dumps({"cdp": {"web_socket_debugger_url": moli_ws_url}}).encode("utf-8")
+                    elif self.path == "/profiles/fp1/stop":
+                        with counts_lock:
+                            vendor_counts["stop"] += 1
+                        payload = json.dumps({"ok": True}).encode("utf-8")
+                    else:
+                        payload = json.dumps({"ok": False, "error": "not found"}).encode("utf-8")
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            vendor_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockVendorHandler)
+            vendor_srv.daemon_threads = True
+            vendor_port = int(vendor_srv.server_address[1])
+            threading.Thread(target=vendor_srv.serve_forever, daemon=True).start()
+
+            with tempfile.TemporaryDirectory(prefix="sessfork_e2e_http_launcher_") as td:
+                tmp_p = Path(td)
+                out_dir = tmp_p / "playwright-output"
+                prof_dir = tmp_p / "profiles"
+                state_file = tmp_p / "state.json"
+                token_file = tmp_p / "api-token"
+                out_dir.mkdir(mode=0o700)
+                prof_dir.mkdir(mode=0o700)
+
+                create_or_update_profile(
+                    "fp-http-e2e",
+                    profiles_dir=prof_dir,
+                    emulation="passthrough",
+                    vendor="shardbrowser",
+                    external_id="fp1",
+                    launcher={
+                        "driver": "http",
+                        "start": {
+                            "method": "POST",
+                            "url": f"http://127.0.0.1:{vendor_port}/profiles/fp1/start",
+                            "headers": {"Authorization": f"Bearer {vendor_secret}"},
+                            "body": {"headless": True},
+                        },
+                        "wsPointer": "/cdp/web_socket_debugger_url",
+                        "stop": {
+                            "method": "POST",
+                            "url": f"http://127.0.0.1:{vendor_port}/profiles/fp1/stop",
+                            "headers": {"Authorization": f"Bearer {vendor_secret}"},
+                            "body": {},
+                        },
+                        "closeOnExit": True,
+                    },
+                )
+
+                # Part A: Stdio MCP with `--profile=fp-http-e2e` (without `--moli`)
+                mcp_client = _MCPClient(
+                    RUST_MCP_BIN,
+                    [
+                        "--profile=fp-http-e2e",
+                        f"--profiles-dir={prof_dir}",
+                        f"--output-dir={out_dir}",
+                    ],
+                )
+                mcp_client.initialize()
+                is_err, nav = mcp_client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, nav)
+                self.assertTrue(_page_title(nav).startswith("WHOAMI:"), nav)
+                with counts_lock:
+                    self.assertEqual(vendor_counts, {"start": 1, "stop": 0})
+
+                is_err, close_txt = mcp_client.call_tool("browser_close")
+                self.assertFalse(is_err, close_txt)
+                with counts_lock:
+                    self.assertEqual(vendor_counts, {"start": 1, "stop": 1})
+                mcp_client.close()
+                mcp_client = None
+
+                # Part B: `serve-api` `/v1/profiles` zero-leak redaction + `/start` & `/stop` lifecycle
+                api_proc = subprocess.Popen(
+                    [
+                        str(RUST_MCP_BIN),
+                        "serve-api",
+                        "--port",
+                        "0",
+                        f"--moli={MOLI_BIN}",
+                        f"--state-file={state_file}",
+                        f"--profiles-dir={prof_dir}",
+                        f"--output-dir={out_dir}",
+                        f"--token-file={token_file}",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                assert api_proc.stderr is not None
+                base_url = ""
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    line = api_proc.stderr.readline()
+                    if not line:
+                        break
+                    s = line.strip()
+                    if s.startswith("{"):
+                        info = json.loads(s)
+                        if info.get("ready"):
+                            base_url = str(info["baseUrl"])
+                            break
+                self.assertTrue(base_url.startswith("http://127.0.0.1:"), f"serve-api failed to report ready: {base_url!r}")
+                api_token = token_file.read_text(encoding="utf-8").strip()
+                self.assertTrue(api_token.startswith("sfk_"))
+
+                def _api_call(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> tuple[str, Dict[str, Any]]:
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    req = urllib.request.Request(
+                        f"{base_url}{path}",
+                        data=data,
+                        method=method,
+                        headers={
+                            "Authorization": f"Bearer {api_token}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with opener.open(req, timeout=10) as resp:
+                        raw = resp.read().decode("utf-8")
+                        return raw, json.loads(raw)
+
+                raw_list, data_list = _api_call("GET", "/v1/profiles")
+                self.assertNotIn(vendor_secret, raw_list)
+                self.assertNotIn("Authorization", raw_list)
+                matching = [p for p in data_list["profiles"] if p.get("name") == "fp-http-e2e"]
+                self.assertEqual(len(matching), 1)
+                self.assertEqual(matching[0].get("launcherDriver"), "http")
+                self.assertTrue(matching[0].get("hasLauncherAuth"))
+                self.assertEqual(matching[0].get("emulation"), "passthrough")
+
+                raw_one, data_one = _api_call("GET", "/v1/profiles/fp-http-e2e")
+                self.assertNotIn(vendor_secret, raw_one)
+                self.assertNotIn("Authorization", raw_one)
+                self.assertEqual(data_one["profile"].get("launcherDriver"), "http")
+                self.assertTrue(data_one["profile"].get("hasLauncherAuth"))
+
+                _, started = _api_call("POST", "/v1/profiles/fp-http-e2e/start", {})
+                self.assertTrue(started.get("ok"))
+                self.assertEqual(started.get("engine"), "http")
+                self.assertTrue(str(started.get("cdpWsUrl") or "").startswith("ws://127.0.0.1:"))
+                with counts_lock:
+                    self.assertEqual(vendor_counts, {"start": 2, "stop": 1})
+
+                _, stopped = _api_call("POST", "/v1/profiles/fp-http-e2e/stop", {})
+                self.assertTrue(stopped.get("ok"))
+                with counts_lock:
+                    self.assertEqual(vendor_counts, {"start": 2, "stop": 2})
+        finally:
+            if mcp_client is not None:
+                mcp_client.close()
+            if api_proc is not None:
+                if api_proc.poll() is None:
+                    api_proc.terminate()
+                    try:
+                        api_proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        api_proc.kill()
+                        api_proc.wait(timeout=2)
+                if api_proc.stderr is not None:
+                    api_proc.stderr.close()
+            if vendor_srv is not None:
+                vendor_srv.shutdown()
+                vendor_srv.server_close()
+            if moli_proc.poll() is None:
+                moli_proc.terminate()
+                try:
+                    moli_proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    moli_proc.kill()
+                    moli_proc.wait(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,7 @@ mod downloads;
 mod forms;
 mod guard;
 mod handoff;
+mod launcher;
 mod markdown;
 mod mcp;
 mod native_host;
@@ -153,7 +154,9 @@ fn print_help() {
     );
 }
 
-fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
+fn parse_args_with_profile(
+    args: &[String],
+) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
     let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
     let env_guard = env::var("SESSFORK_GUARD_DESTRUCTIVE").ok();
     let env_trace_steps = env::var("SESSFORK_TRACE_STEPS").ok();
@@ -168,12 +171,17 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
 }
 
 #[cfg(test)]
+fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
+    parse_args_with_profile(args).map(|(cfg, _)| cfg)
+}
+
+#[cfg(test)]
 fn parse_args_with_env(
     args: &[String],
     env_idle: Option<&str>,
     env_guard: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
-    parse_args_with_all_env_ext(args, env_idle, env_guard, None, None)
+    parse_args_with_all_env_ext(args, env_idle, env_guard, None, None).map(|(cfg, _)| cfg)
 }
 
 #[cfg(test)]
@@ -184,6 +192,7 @@ fn parse_args_with_all_env(
     env_trace_steps: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
     parse_args_with_all_env_ext(args, env_idle, env_guard, env_trace_steps, None)
+        .map(|(cfg, _)| cfg)
 }
 
 fn parse_args_with_all_env_ext(
@@ -192,7 +201,7 @@ fn parse_args_with_all_env_ext(
     env_guard: Option<&str>,
     env_trace_steps: Option<&str>,
     env_toolset: Option<&str>,
-) -> Result<BrowserConfig, i32> {
+) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
@@ -529,18 +538,6 @@ fn parse_args_with_all_env_ext(
         }
     }
 
-    let moli_bin = if cdp_url_arg.is_some() {
-        None
-    } else {
-        match find_moli_binary(moli_arg.as_deref()) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("sessfork-mcp error: {}", e);
-                return Err(1);
-            }
-        }
-    };
-
     let default_home = default_home_dir();
     let out_dir = output_dir.unwrap_or_else(|| {
         if let Some(ref st) = state_arg {
@@ -553,34 +550,60 @@ fn parse_args_with_all_env_ext(
     });
     let profiles_dir = profile::resolve_profiles_dir(profiles_dir_arg, &out_dir, &default_home);
 
-    if let Some(ref prof_name) = default_profile_arg {
-        if let Err(e) = profile::load_named_profile(&profiles_dir, prof_name) {
-            eprintln!("sessfork-mcp error: {}", e);
-            return Err(2);
+    let preloaded_profile = if let Some(ref prof_name) = default_profile_arg {
+        match profile::load_named_profile(&profiles_dir, prof_name) {
+            Ok(loaded) => Some(loaded),
+            Err(e) => {
+                eprintln!("sessfork-mcp error: {}", e);
+                return Err(2);
+            }
         }
-    }
+    } else {
+        None
+    };
+    let default_profile_has_launcher = preloaded_profile
+        .as_ref()
+        .is_some_and(|p| p.config.launcher.is_some());
 
-    Ok(BrowserConfig {
-        moli_bin,
-        cdp_url: cdp_url_arg,
-        initial_storage_state: state_arg,
-        output_dir: out_dir,
-        profiles_dir,
-        default_profile: default_profile_arg,
-        block_private_networks,
-        upload_roots,
-        max_upload_bytes,
-        enable_layout,
-        default_compact,
-        default_diff,
-        guard_destructive,
-        idle_timeout,
-        headed_browser,
-        handoff_enabled,
-        handoff_timeout,
-        trace_ring_steps,
-        toolset,
-    })
+    let moli_bin = if cdp_url_arg.is_some() {
+        None
+    } else if default_profile_has_launcher && moli_arg.is_none() {
+        // Profile declares its own `attach`/`spawn`/`http` launcher; Moli is optional.
+        find_moli_binary(None).ok()
+    } else {
+        match find_moli_binary(moli_arg.as_deref()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("sessfork-mcp error: {}", e);
+                return Err(1);
+            }
+        }
+    };
+
+    Ok((
+        BrowserConfig {
+            moli_bin,
+            cdp_url: cdp_url_arg,
+            initial_storage_state: state_arg,
+            output_dir: out_dir,
+            profiles_dir,
+            default_profile: default_profile_arg,
+            block_private_networks,
+            upload_roots,
+            max_upload_bytes,
+            enable_layout,
+            default_compact,
+            default_diff,
+            guard_destructive,
+            idle_timeout,
+            headed_browser,
+            handoff_enabled,
+            handoff_timeout,
+            trace_ring_steps,
+            toolset,
+        },
+        preloaded_profile,
+    ))
 }
 
 enum StdinEvent {
@@ -613,12 +636,12 @@ fn main() {
         }
     }
 
-    let cfg = match parse_args(&args) {
-        Ok(c) => c,
+    let (cfg, preloaded_profile) = match parse_args_with_profile(&args) {
+        Ok(pair) => pair,
         Err(code) => process::exit(code),
     };
 
-    let mut manager = BrowserManager::new(cfg);
+    let mut manager = BrowserManager::new_with_default_profile(cfg, preloaded_profile);
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
@@ -1067,12 +1090,14 @@ mod tests {
         assert_eq!(
             parse_args_with_all_env_ext(&base, None, None, None, None)
                 .unwrap()
+                .0
                 .toolset,
             ToolsetMode::Full
         );
         assert_eq!(
             parse_args_with_all_env_ext(&base, None, None, None, Some("core"))
                 .unwrap()
+                .0
                 .toolset,
             ToolsetMode::Core
         );
@@ -1088,6 +1113,7 @@ mod tests {
                 Some("invalid-env"),
             )
             .unwrap()
+            .0
             .toolset,
             ToolsetMode::Core
         );
@@ -1095,5 +1121,38 @@ mod tests {
             parse_args_with_all_env_ext(&base, None, None, None, Some("bogus")).err(),
             Some(2)
         );
+    }
+
+    #[test]
+    fn parse_args_allows_launcher_profile_without_cdp_url_or_explicit_moli() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sessfork_main_launcher_profile_{}",
+            std::process::id()
+        ));
+        let pdir = tmp_root.join("profiles").join("fp-demo");
+        std::fs::create_dir_all(&pdir).expect("mkdir profile");
+        std::fs::write(
+            pdir.join("profile.json"),
+            r#"{
+              "schemaVersion": 1,
+              "name": "fp-demo",
+              "emulation": "passthrough",
+              "launcher": { "driver": "attach", "cdpUrl": "http://127.0.0.1:9222" }
+            }"#,
+        )
+        .expect("write launcher profile.json");
+
+        let cfg = parse_args_with_env(
+            &[
+                format!("--profiles-dir={}", tmp_root.join("profiles").display()),
+                "--profile=fp-demo".to_string(),
+            ],
+            None,
+            None,
+        )
+        .expect("launcher profile parses without --cdp-url");
+        assert_eq!(cfg.default_profile.as_deref(), Some("fp-demo"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

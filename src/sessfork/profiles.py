@@ -28,17 +28,27 @@ PROFILE_SCHEMA_VERSION = 1
 PROFILES_DIRNAME = "profiles"
 PROFILE_CONFIG_FILENAME = "profile.json"
 PROFILE_STATE_FILENAME = "state.json"
+PROFILE_USER_DATA_DIRNAME = "user-data"
 MAX_PROFILE_NAME_LEN = 48
 MAX_PROFILE_JSON_BYTES = 256 * 1024
+MAX_FINGERPRINT_SEED = 2_147_483_647
 ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h", "socks4", "socks4a"})
-VALID_PROFILE_ENGINES = frozenset({"moli", "chrome"})
+VALID_PROFILE_ENGINES = frozenset({"moli", "chrome", "attach", "spawn", "http"})
+VALID_EMULATION_MODES = frozenset({"standard", "passthrough"})
+VALID_LAUNCHER_DRIVERS = frozenset({"attach", "spawn", "http"})
+VALID_HTTP_STEP_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH"})
+ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+FORBIDDEN_OVERRIDE_HEADERS = frozenset({"host", "content-length", "transfer-encoding", "connection"})
 
 _PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_VENDOR_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _TIMEZONE_RE = re.compile(r"^[A-Za-z0-9/_+\-.]{1,64}$")
 _LOCALE_RE = re.compile(r"^[A-Za-z0-9\-_]{2,32}$")
 _ACCEPT_LANG_RE = re.compile(r"^[A-Za-z0-9\-_,;=.\s*]{2,128}$")
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _BYPASS_ENTRY_RE = re.compile(r"^[A-Za-z0-9.\-_:/\*\[\]]+$")
+_HTTP_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 
 
 def _has_forbidden_ctl_or_space(raw: str) -> bool:
@@ -209,6 +219,303 @@ def validate_accept_language(raw: str) -> str:
     return trimmed
 
 
+def validate_emulation_mode(raw: Optional[str]) -> str:
+    if raw is None or not str(raw).strip():
+        return "standard"
+    mode = str(raw).strip().lower()
+    if mode not in VALID_EMULATION_MODES:
+        raise BrowserProfileError(
+            f"Invalid emulation mode {raw!r}: expected 'standard' or 'passthrough'"
+        )
+    return mode
+
+
+def validate_vendor_slug(raw: str) -> str:
+    trimmed = raw.strip().lower()
+    if not trimmed or len(trimmed) > 32 or ".." in trimmed or not _VENDOR_SLUG_RE.match(trimmed):
+        raise BrowserProfileError(
+            f"Invalid vendor identifier {raw!r}: expected 1..=32 lowercase alphanumeric/._- chars"
+        )
+    return trimmed
+
+
+def validate_external_id(raw: str) -> str:
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 128 or any(ord(c) < 0x20 or ord(c) == 0x7F for c in trimmed):
+        raise BrowserProfileError("Invalid externalId: expected 1..=128 printable characters")
+    return trimmed
+
+
+def validate_fingerprint_seed(seed: Any) -> int:
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise BrowserProfileError("Fingerprint seed must be a 32-bit positive integer")
+    if seed < 1 or seed > MAX_FINGERPRINT_SEED:
+        raise BrowserProfileError(
+            f"Fingerprint seed {seed} out of bounds: expected 1..={MAX_FINGERPRINT_SEED}"
+        )
+    return seed
+
+
+def _is_secret_header_name(name: str) -> bool:
+    low = name.strip().lower()
+    return any(tok in low for tok in ("auth", "token", "key", "secret", "cookie", "password"))
+
+
+def _is_restricted_spawn_env_key(key: str) -> bool:
+    up = key.upper()
+    return (
+        up.endswith("_PRELOAD")
+        or "INSERT_LIBRARIES" in up
+        or up.endswith("_LIBRARY_PATH")
+        or up in ("NODE_OPTIONS", "PYTHONSTARTUP")
+    )
+
+
+def validate_loopback_endpoint_url(raw: str, *, allow_ws: bool, label: str = "URL") -> str:
+    """Strictly enforce plain http/ws loopback endpoints on 127.0.0.1, localhost, or [::1]."""
+    if not isinstance(raw, str):
+        raise BrowserProfileError(f"{label} must be a string")
+    trimmed = raw.strip()
+    if not trimmed or len(trimmed) > 1024:
+        raise BrowserProfileError(f"{label} must be 1..=1024 characters")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        raise BrowserProfileError(f"{label} contains whitespace or control characters")
+    if "#" in trimmed:
+        raise BrowserProfileError(f"{label} must not contain a '#' fragment")
+    if "://" not in trimmed:
+        raise BrowserProfileError(f"{label} must include an explicit scheme")
+    scheme, rest = trimmed.split("://", 1)
+    allowed_schemes = ("http", "ws") if allow_ws else ("http",)
+    if scheme not in allowed_schemes:
+        expected = "http or ws" if allow_ws else "http"
+        raise BrowserProfileError(f"{label} uses unsupported scheme {scheme!r} (expected {expected})")
+
+    authority = rest.split("/", 1)[0].split("?", 1)[0]
+    if not authority or "@" in authority:
+        raise BrowserProfileError(f"{label} must not contain userinfo ('@') or empty authority")
+
+    if authority.startswith("["):
+        end_idx = authority.find("]")
+        if end_idx < 0:
+            raise BrowserProfileError(f"{label} has malformed IPv6 authority")
+        host = authority[1:end_idx].lower()
+        after = authority[end_idx + 1 :]
+        if not after.startswith(":"):
+            raise BrowserProfileError(f"{label} requires an explicit :port")
+        port_raw = after[1:]
+    else:
+        if ":" not in authority:
+            raise BrowserProfileError(f"{label} requires an explicit :port")
+        host_raw, port_raw = authority.rsplit(":", 1)
+        if ":" in host_raw:
+            raise BrowserProfileError(f"{label} IPv6 host must be bracketed ([::1]:port)")
+        host = host_raw.lower()
+
+    if host not in ALLOWED_LOOPBACK_HOSTS:
+        raise BrowserProfileError(
+            f"{label} host {host!r} rejected: only 127.0.0.1, localhost, or [::1] loopback endpoints are permitted"
+        )
+    if not port_raw.isdigit():
+        raise BrowserProfileError(f"{label} port must be an integer in 1..=65535")
+    port = int(port_raw)
+    if port < 1 or port > 65535:
+        raise BrowserProfileError(f"{label} port {port} out of range (expected 1..=65535)")
+    return trimmed
+
+
+def validate_http_step(step: Any, label: str = "httpStep") -> Dict[str, Any]:
+    if not isinstance(step, dict):
+        raise BrowserProfileError(f"{label} must be a JSON object")
+    raw_method = step.get("method", "GET")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        raise BrowserProfileError(f"{label}.method must be a non-empty HTTP method")
+    method = raw_method.strip().upper()
+    if method not in VALID_HTTP_STEP_METHODS:
+        raise BrowserProfileError(
+            f"Invalid HTTP method {raw_method!r} in {label}: expected GET, POST, PUT, DELETE, or PATCH"
+        )
+    url = validate_loopback_endpoint_url(step.get("url"), allow_ws=False, label=f"{label}.url")
+
+    raw_headers = step.get("headers") or {}
+    if not isinstance(raw_headers, dict):
+        raise BrowserProfileError(f"{label}.headers must be a JSON object")
+    if len(raw_headers) > 32:
+        raise BrowserProfileError(f"Too many HTTP headers in {label} (max 32)")
+    clean_headers: Dict[str, str] = {}
+    for k, v in raw_headers.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise BrowserProfileError(f"{label}.headers keys and values must be strings")
+        kt = k.strip()
+        if not _HTTP_HEADER_NAME_RE.match(kt):
+            raise BrowserProfileError(f"Invalid HTTP header name {k!r} in {label}")
+        if kt.lower() in FORBIDDEN_OVERRIDE_HEADERS:
+            raise BrowserProfileError(f"Refusing framing/host header override {kt!r} in {label}")
+        if len(v.encode("utf-8")) > 4096 or any(
+            ch in ("\r", "\n", "\x00") or (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
+            for ch in v
+        ):
+            raise BrowserProfileError(
+                f"HTTP header {kt!r} in {label} contains control/CRLF bytes or exceeds 4096 bytes"
+            )
+        clean_headers[kt] = v
+
+    out: Dict[str, Any] = {"method": method, "url": url}
+    if clean_headers:
+        out["headers"] = clean_headers
+    if "body" in step and step["body"] is not None:
+        try:
+            encoded_body = json.dumps(step["body"], ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise BrowserProfileError(f"Failed to encode JSON body in {label}") from exc
+        if len(encoded_body) > 64 * 1024:
+            raise BrowserProfileError(f"HTTP body in {label} exceeds 64 KiB limit")
+        out["body"] = step["body"]
+    return out
+
+
+def validate_launcher_config(raw: Any) -> Dict[str, Any]:
+    """Validate and normalize a 3-primitive launcher config (`attach` | `spawn` | `http`)."""
+    if not isinstance(raw, dict):
+        raise BrowserProfileError("launcher must be a JSON object")
+    raw_driver = raw.get("driver")
+    if not isinstance(raw_driver, str) or raw_driver.strip().lower() not in VALID_LAUNCHER_DRIVERS:
+        raise BrowserProfileError(
+            f"Invalid launcher.driver {raw_driver!r}: expected 'attach', 'spawn', or 'http'"
+        )
+    driver = raw_driver.strip().lower()
+
+    if driver == "attach":
+        cdp_raw = raw.get("cdpUrl") if "cdpUrl" in raw else raw.get("cdp_url")
+        cdp_url = validate_loopback_endpoint_url(cdp_raw, allow_ws=True, label="launcher.cdpUrl")
+        return {"driver": "attach", "cdpUrl": cdp_url}
+
+    if driver == "spawn":
+        exe_raw = raw.get("executable")
+        if not isinstance(exe_raw, str):
+            raise BrowserProfileError("launcher.executable must be a non-empty string")
+        exe = exe_raw.strip()
+        if (
+            not exe
+            or len(exe.encode("utf-8")) > 1024
+            or any(ch in exe for ch in ("\x00", "\r", "\n"))
+        ):
+            raise BrowserProfileError(
+                "launcher.executable must be a non-empty path without NUL/CRLF (<= 1024 bytes)"
+            )
+        raw_args = raw.get("args") or []
+        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+            raise BrowserProfileError("launcher.args must be a list of strings")
+        if len(raw_args) > 128:
+            raise BrowserProfileError("launcher.args exceeds 128 arguments limit")
+
+        seed_val: Optional[int] = None
+        if raw.get("seed") is not None:
+            seed_val = validate_fingerprint_seed(raw["seed"])
+
+        clean_args: List[str] = []
+        for a in raw_args:
+            if len(a.encode("utf-8")) > 2048 or any(ch in a for ch in ("\x00", "\r", "\n")):
+                raise BrowserProfileError(
+                    "launcher.args entry contains NUL/CRLF or exceeds 2048 bytes"
+                )
+            if "{seed}" in a and seed_val is None:
+                raise BrowserProfileError(
+                    "launcher.args references '{seed}' but launcher.seed is not set"
+                )
+            clean_args.append(a)
+
+        raw_env = raw.get("env") or {}
+        if not isinstance(raw_env, dict):
+            raise BrowserProfileError("launcher.env must be a JSON object")
+        if len(raw_env) > 64:
+            raise BrowserProfileError("launcher.env exceeds 64 variables limit")
+        clean_env: Dict[str, str] = {}
+        for k, v in raw_env.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                raise BrowserProfileError("launcher.env keys and values must be strings")
+            kt = k.strip()
+            if not _ENV_VAR_NAME_RE.match(kt):
+                raise BrowserProfileError(f"Invalid launcher.env variable name {k!r}")
+            if _is_restricted_spawn_env_key(kt):
+                raise BrowserProfileError(
+                    f"Refusing restricted environment variable {kt!r} in launcher.env"
+                )
+            if len(v.encode("utf-8")) > 2048 or any(ch in v for ch in ("\x00", "\r", "\n")):
+                raise BrowserProfileError(
+                    f"launcher.env[{kt!r}] contains NUL/CRLF or exceeds 2048 bytes"
+                )
+            clean_env[kt] = v
+
+        udir_raw = raw.get("userDataDir") if "userDataDir" in raw else raw.get("user_data_dir")
+        clean_udir: Optional[str] = None
+        if udir_raw is not None:
+            if not isinstance(udir_raw, str):
+                raise BrowserProfileError("launcher.userDataDir must be a string")
+            trimmed_udir = udir_raw.strip()
+            if (
+                not trimmed_udir
+                or len(trimmed_udir.encode("utf-8")) > 1024
+                or any(ch in trimmed_udir for ch in ("\x00", "\r", "\n"))
+            ):
+                raise BrowserProfileError(
+                    "launcher.userDataDir must be a non-empty path without NUL/CRLF"
+                )
+            clean_udir = trimmed_udir
+
+        out_spawn: Dict[str, Any] = {"driver": "spawn", "executable": exe}
+        if clean_args:
+            out_spawn["args"] = clean_args
+        if clean_env:
+            out_spawn["env"] = clean_env
+        if seed_val is not None:
+            out_spawn["seed"] = seed_val
+        if clean_udir is not None:
+            out_spawn["userDataDir"] = clean_udir
+        return out_spawn
+
+    start_step = validate_http_step(raw.get("start"), "launcher.start")
+    ws_ptr_raw = raw.get("wsPointer") if "wsPointer" in raw else raw.get("ws_pointer")
+    if not isinstance(ws_ptr_raw, str):
+        raise BrowserProfileError("launcher.wsPointer must be an RFC 6901 JSON Pointer string")
+    ws_ptr = ws_ptr_raw.strip()
+    if (
+        not ws_ptr
+        or len(ws_ptr) > 256
+        or not ws_ptr.startswith("/")
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ws_ptr)
+    ):
+        raise BrowserProfileError(
+            "launcher.wsPointer must be a non-empty JSON Pointer starting with '/' (e.g. '/data/ws')"
+        )
+    stop_raw = raw.get("stop")
+    stop_step = validate_http_step(stop_raw, "launcher.stop") if stop_raw is not None else None
+    close_raw = raw.get("closeOnExit", raw.get("close_on_exit", True))
+    if not isinstance(close_raw, bool):
+        raise BrowserProfileError("launcher.closeOnExit must be a boolean")
+
+    out_http: Dict[str, Any] = {
+        "driver": "http",
+        "start": start_step,
+        "wsPointer": ws_ptr,
+        "closeOnExit": close_raw,
+    }
+    if stop_step is not None:
+        out_http["stop"] = stop_step
+    return out_http
+
+
+def launcher_has_secret_headers(launcher: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(launcher, dict) or launcher.get("driver") != "http":
+        return False
+    for step_key in ("start", "stop"):
+        step = launcher.get(step_key)
+        if isinstance(step, dict):
+            headers = step.get("headers")
+            if isinstance(headers, dict) and any(_is_secret_header_name(str(k)) for k in headers):
+                return True
+    return False
+
+
 def default_profiles_dir(state_path: Path = DEFAULT_STATE_PATH) -> Path:
     """Resolve `<sessfork_root>/profiles` from the active state path parent."""
     raw = state_path.expanduser()
@@ -304,10 +611,25 @@ def load_profile(name: str, profiles_dir: Optional[Path] = None) -> Dict[str, An
             data["engine"] = None
         elif norm_eng not in VALID_PROFILE_ENGINES:
             raise BrowserProfileError(
-                f"Profile '{slug}' has invalid engine {raw_eng!r} (expected 'moli' or 'chrome')"
+                f"Profile '{slug}' has invalid engine {raw_eng!r} (expected one of {', '.join(sorted(VALID_PROFILE_ENGINES))})"
             )
         else:
             data["engine"] = norm_eng
+    data["emulation"] = validate_emulation_mode(data.get("emulation"))
+    if data.get("launcher") is not None:
+        data["launcher"] = validate_launcher_config(data["launcher"])
+    elif data.get("engine") in VALID_LAUNCHER_DRIVERS:
+        raise BrowserProfileError(
+            f"Profile '{slug}' sets engine={data['engine']!r} without a matching launcher block"
+        )
+    if data.get("vendor") is not None:
+        if not isinstance(data["vendor"], str):
+            raise BrowserProfileError(f"Profile '{slug}' vendor must be a string")
+        data["vendor"] = validate_vendor_slug(data["vendor"])
+    if data.get("externalId") is not None:
+        if not isinstance(data["externalId"], str):
+            raise BrowserProfileError(f"Profile '{slug}' externalId must be a string")
+        data["externalId"] = validate_external_id(data["externalId"])
     raw_domains = data.get("domains", [])
     if not isinstance(raw_domains, list) or not all(isinstance(d, str) for d in raw_domains):
         raise BrowserProfileError(f"Profile '{slug}' domains must be a list of strings")
@@ -350,6 +672,10 @@ def create_or_update_profile(
     locale: Optional[str] = None,
     accept_language: Optional[str] = None,
     engine: Optional[str] = None,
+    emulation: Optional[str] = None,
+    launcher: Optional[Dict[str, Any]] = None,
+    vendor: Optional[str] = None,
+    external_id: Optional[str] = None,
     ephemeral: bool = False,
 ) -> Tuple[Path, Dict[str, Any]]:
     """Create or update a named profile config atomically with 0700/0600 permissions."""
@@ -397,12 +723,24 @@ def create_or_update_profile(
         if accept_language is not None and accept_language.strip()
         else None
     )
+    clean_launcher = validate_launcher_config(launcher) if launcher is not None else None
+    clean_emulation = validate_emulation_mode(emulation)
+    clean_vendor = validate_vendor_slug(vendor) if vendor is not None and vendor.strip() else None
+    clean_ext_id = (
+        validate_external_id(external_id)
+        if external_id is not None and external_id.strip()
+        else None
+    )
     clean_engine: Optional[str] = None
     if engine is not None and engine.strip():
         eng = engine.strip().lower()
         if eng not in VALID_PROFILE_ENGINES:
             raise BrowserProfileError(
                 f"Invalid profile engine {engine!r}: expected one of {', '.join(sorted(VALID_PROFILE_ENGINES))}"
+            )
+        if eng in VALID_LAUNCHER_DRIVERS and clean_launcher is None:
+            raise BrowserProfileError(
+                f"Engine {eng!r} requires a configured launcher block"
             )
         clean_engine = eng
 
@@ -412,6 +750,7 @@ def create_or_update_profile(
         "name": slug,
         "domains": norm_domains,
         "requireProxy": bool(require_proxy),
+        "emulation": clean_emulation,
         "ephemeral": bool(ephemeral),
         "encryption": "none",
         "createdAt": existing_created or now_iso,
@@ -433,6 +772,12 @@ def create_or_update_profile(
         record["acceptLanguage"] = clean_lang
     if clean_engine is not None:
         record["engine"] = clean_engine
+    if clean_launcher is not None:
+        record["launcher"] = clean_launcher
+    if clean_vendor is not None:
+        record["vendor"] = clean_vendor
+    if clean_ext_id is not None:
+        record["externalId"] = clean_ext_id
 
     # If profile is ephemeral, remove any stale disk state or mirror immediately.
     if ephemeral:
@@ -451,7 +796,7 @@ def create_or_update_profile(
 
 
 def redact_profile_record(cfg: Dict[str, Any], profiles_dir: Optional[Path] = None) -> Dict[str, Any]:
-    """Return strictly redacted profile summary (never emits raw proxy credentials or cookies)."""
+    """Return strictly redacted profile summary (never emits raw proxy credentials, API tokens, or cookies)."""
     slug = str(cfg.get("name", ""))
     raw_proxy = cfg.get("proxy")
     has_auth = False
@@ -459,6 +804,15 @@ def redact_profile_record(cfg: Dict[str, Any], profiles_dir: Optional[Path] = No
     if isinstance(raw_proxy, str) and raw_proxy.strip():
         _, _, _, has_auth = _parse_proxy_parts(raw_proxy)
         proxy_redacted = redact_proxy_url(raw_proxy)
+
+    raw_launcher = cfg.get("launcher")
+    launcher_driver = raw_launcher.get("driver") if isinstance(raw_launcher, dict) else None
+    has_launcher_auth = launcher_has_secret_headers(raw_launcher if isinstance(raw_launcher, dict) else None)
+    launcher_seed = (
+        raw_launcher.get("seed")
+        if isinstance(raw_launcher, dict) and raw_launcher.get("driver") == "spawn"
+        else None
+    )
 
     ephemeral = bool(cfg.get("ephemeral", False))
     st_path = profile_state_path(slug, profiles_dir)
@@ -487,6 +841,12 @@ def redact_profile_record(cfg: Dict[str, Any], profiles_dir: Optional[Path] = No
         "locale": cfg.get("locale"),
         "accept_language": cfg.get("acceptLanguage"),
         "engine": cfg.get("engine"),
+        "emulation": cfg.get("emulation", "standard"),
+        "vendor": cfg.get("vendor"),
+        "external_id": cfg.get("externalId"),
+        "launcher_driver": launcher_driver,
+        "has_launcher_auth": has_launcher_auth,
+        "launcher_seed": launcher_seed,
         "ephemeral": ephemeral,
         "encryption": cfg.get("encryption", "none"),
         "cookie_count": cookie_count,
@@ -519,6 +879,19 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     return out
 
 
+def assert_no_symlinks_recursive(target_dir: Path, label: str) -> None:
+    """Recursively verify `target_dir` and all nested entries contain zero symlinks."""
+    _reject_symlink(target_dir, label)
+    if not target_dir.exists():
+        return
+    for cur_root, dirnames, filenames in os.walk(target_dir, followlinks=False):
+        cur_path = Path(cur_root)
+        for d in dirnames:
+            _reject_symlink(cur_path / d, f"{label} subdirectory")
+        for f in filenames:
+            _reject_symlink(cur_path / f, f"{label} file")
+
+
 def delete_profile(name: str, profiles_dir: Optional[Path] = None) -> bool:
     """Safely delete a named profile directory and its hot-reload mirror without following symlinks."""
     slug = validate_profile_name(name)
@@ -528,8 +901,7 @@ def delete_profile(name: str, profiles_dir: Optional[Path] = None) -> bool:
     _reject_symlink(pdir, f"profile '{slug}' directory")
     if not pdir.exists():
         return False
-    for entry in pdir.iterdir():
-        _reject_symlink(entry, f"profile '{slug}' entry")
+    assert_no_symlinks_recursive(pdir, f"profile '{slug}'")
     shutil.rmtree(pdir)
     mirror = profile_hot_reload_mirror_path(slug, root)
     if not mirror.is_symlink() and mirror.exists():

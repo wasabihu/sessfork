@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from sessfork import __version__
 from sessfork.chrome import (
@@ -32,6 +33,7 @@ from sessfork.mcp_setup import (
 )
 from sessfork.moli_bridge import run_managed_moli_mcp
 from sessfork.profiles import (
+    VALID_EMULATION_MODES,
     VALID_PROFILE_ENGINES,
     create_or_update_profile,
     default_profiles_dir,
@@ -41,6 +43,14 @@ from sessfork.profiles import (
     profile_hot_reload_mirror_path,
     profile_state_path,
     redact_profile_record,
+)
+from sessfork.vendors import (
+    SUPPORTED_CREATE_PRESETS,
+    SUPPORTED_IMPORT_VENDORS,
+    build_attach_launcher,
+    build_fingerprint_chromium_launcher,
+    discover_and_import_vendors,
+    rotate_profile_seed,
 )
 from sessfork.state import (
     DEFAULT_STATE_PATH,
@@ -312,14 +322,34 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
         action="store_true",
         help="Disable fail-closed TCP reachability check before context creation",
     )
-    p_create.add_argument("--preflight-url", default=None, help="Optional http(s):// preflight verification URL")
+    p_create.add_argument("--preflight-url", default=None, help="Optional preflight verification URL")
     p_create.add_argument("--expected-country", default=None, help="Expected 2-letter ISO-3166 exit country (requires --preflight-url)")
     p_create.add_argument("--timezone", default=None, help="IANA timezone override (e.g. America/New_York)")
     p_create.add_argument("--locale", default=None, help="Browser locale override (e.g. en-US)")
     p_create.add_argument("--accept-language", default=None, help="HTTP Accept-Language header override")
-    p_create.add_argument("--engine", choices=sorted(VALID_PROFILE_ENGINES), default=None, help="Preferred engine (moli or chrome)")
+    p_create.add_argument("--engine", choices=sorted(VALID_PROFILE_ENGINES), default=None, help="Preferred engine (moli, chrome, attach, spawn, or http)")
+    p_create.add_argument("--emulation", choices=sorted(VALID_EMULATION_MODES), default=None, help="Emulation strategy ('standard' or 'passthrough')")
+    p_create.add_argument("--preset", choices=SUPPORTED_CREATE_PRESETS, default=None, help="Fingerprint browser preset (e.g. fingerprint-chromium)")
+    p_create.add_argument("--executable", default=None, help="Explicit fingerprint browser binary path for --preset")
+    p_create.add_argument("--seed", type=int, default=None, help="32-bit positive fingerprint seed (1..=2147483647)")
+    p_create.add_argument("--headed", action="store_true", help="Launch preset browser in headed mode (omit --headless=new)")
+    p_create.add_argument("--attach-cdp", default=None, help="Configure 'attach' primitive targeting a 127.0.0.1 loopback CDP endpoint")
     p_create.add_argument("--ephemeral", action="store_true", help="Memory-only profile (never persists state.json to disk)")
     _add_common(p_create)
+
+    p_import = sub.add_parser("import", help="Auto-discover BitBrowser / AdsPower / ShardBrowser profiles and import 3-primitive configs")
+    p_import.add_argument("--vendor", choices=SUPPORTED_IMPORT_VENDORS, default="auto", help="Vendor to discover (default: auto)")
+    p_import.add_argument("--port", type=int, default=None, help="Explicit 127.0.0.1 API port for the selected vendor")
+    p_import.add_argument("--token", default=None, help="Optional vendor API key / Bearer token (or set SESSFORK_VENDOR_TOKEN)")
+    p_import.add_argument("--prefix", default=None, help="Custom slug prefix for imported profiles")
+    p_import.add_argument("--no-close-on-exit", action="store_true", help="Leave vendor browser running when MCP session closes")
+    _add_common(p_import)
+
+    p_rotate = sub.add_parser("rotate-seed", help="Rotate a spawn profile's 32-bit fingerprint seed and wipe user-data/")
+    p_rotate.add_argument("name", help="Target profile slug")
+    p_rotate.add_argument("--seed", type=int, default=None, help="Explicit replacement 32-bit seed (random if omitted)")
+    p_rotate.add_argument("--keep-user-data", action="store_true", help="Do not wipe user-data/ directory during seed rotation")
+    _add_common(p_rotate)
 
     p_list = sub.add_parser("list", help="List named profile vaults (redacted)")
     _add_common(p_list)
@@ -374,6 +404,29 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
 
     try:
         if args.profile_action == "create":
+            if args.preset and args.attach_cdp:
+                raise BrowserProfileError("Cannot combine --preset with --attach-cdp")
+            launcher_cfg: Optional[Dict[str, Any]] = None
+            vendor_slug: Optional[str] = None
+            eff_emulation = args.emulation
+            if args.preset == "fingerprint-chromium":
+                launcher_cfg = build_fingerprint_chromium_launcher(
+                    executable=args.executable,
+                    seed=args.seed,
+                    headless=not args.headed,
+                )
+                vendor_slug = "fingerprint-chromium"
+                if eff_emulation is None:
+                    eff_emulation = "passthrough"
+            elif args.attach_cdp:
+                launcher_cfg = build_attach_launcher(args.attach_cdp)
+                if eff_emulation is None:
+                    eff_emulation = "passthrough"
+            elif args.executable or args.seed is not None or args.headed:
+                raise BrowserProfileError(
+                    "--executable, --seed, and --headed require --preset fingerprint-chromium"
+                )
+
             saved_cfg, summary = create_or_update_profile(
                 args.name,
                 profiles_dir=profiles_dir,
@@ -387,10 +440,21 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                 locale=args.locale,
                 accept_language=args.accept_language,
                 engine=args.engine,
+                emulation=eff_emulation,
+                launcher=launcher_cfg,
+                vendor=vendor_slug,
                 ephemeral=args.ephemeral,
             )
             payload = {"ok": True, "action": "profile_create", "config_file": str(saved_cfg), "profile": summary}
             details = []
+            if summary.get("launcher_driver"):
+                details.append(f"driver={summary['launcher_driver']}")
+            if summary.get("vendor"):
+                details.append(f"vendor={summary['vendor']}")
+            if summary.get("launcher_seed") is not None:
+                details.append(f"seed={summary['launcher_seed']}")
+            if summary.get("emulation") == "passthrough":
+                details.append("passthrough")
             if summary["proxy_redacted"]:
                 details.append(f"proxy={summary['proxy_redacted']}")
             if summary["timezone"]:
@@ -401,6 +465,52 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                 details.append("ephemeral")
             suffix = f" ({', '.join(details)})" if details else ""
             _emit(payload, as_json, f"Saved profile '{summary['name']}' -> {saved_cfg}{suffix}")
+            return 0
+
+        if args.profile_action == "import":
+            eff_token = args.token if args.token is not None else os.environ.get("SESSFORK_VENDOR_TOKEN")
+            report = discover_and_import_vendors(
+                vendor=args.vendor,
+                profiles_dir=profiles_dir,
+                port=args.port,
+                token=eff_token,
+                prefix=args.prefix,
+                close_on_exit=not args.no_close_on_exit,
+            )
+            if as_json:
+                print(json.dumps(report, indent=2, ensure_ascii=False))
+            else:
+                if not report["detected_vendors"]:
+                    print("No running BitBrowser / AdsPower / ShardBrowser local API detected on 127.0.0.1.")
+                else:
+                    print(
+                        f"Imported {report['imported_count']} profile(s) from "
+                        f"{', '.join(report['detected_vendors'])} into {profiles_dir}:"
+                    )
+                    for it in report["profiles"]:
+                        auth_note = ", auth=redacted" if it.get("has_launcher_auth") else ""
+                        print(
+                            f"  - {it['name']} (vendor={it['vendor']}, "
+                            f"id={it['external_id']}, driver={it['launcher_driver']}{auth_note})"
+                        )
+                for warn in report.get("warnings") or []:
+                    print(f"Warning: {warn}", file=sys.stderr)
+            return 0
+
+        if args.profile_action == "rotate-seed":
+            rot = rotate_profile_seed(
+                args.name,
+                profiles_dir=profiles_dir,
+                new_seed=args.seed,
+                wipe_user_data=not args.keep_user_data,
+            )
+            payload = {"ok": True, "action": "profile_rotate_seed", **rot}
+            wipe_note = " (wiped user-data/)" if rot["wiped_user_data"] else ""
+            _emit(
+                payload,
+                as_json,
+                f"Rotated seed for '{args.name}': {rot['old_seed']} -> {rot['new_seed']}{wipe_note}",
+            )
             return 0
 
         if args.profile_action == "list":
@@ -414,6 +524,12 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                 print(f"Named profiles ({len(items)}) in {profiles_dir}:")
                 for it in items:
                     tags = []
+                    if it.get("launcher_driver"):
+                        tags.append(f"driver={it['launcher_driver']}")
+                    if it.get("vendor"):
+                        tags.append(f"vendor={it['vendor']}")
+                    if it.get("emulation") == "passthrough":
+                        tags.append("passthrough")
                     if it["proxy_redacted"]:
                         tags.append(f"proxy={it['proxy_redacted']}")
                     if it["timezone"]:
@@ -437,6 +553,12 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                 print(f"Profile: {summary['name']}")
                 if summary["domains"]:
                     print(f"  Domains: {', '.join(summary['domains'])}")
+                if summary.get("launcher_driver"):
+                    auth_tag = " (auth configured, redacted)" if summary.get("has_launcher_auth") else ""
+                    vendor_tag = f" [{summary['vendor']}]" if summary.get("vendor") else ""
+                    print(f"  Launcher: {summary['launcher_driver']}{vendor_tag}{auth_tag} (emulation={summary['emulation']})")
+                if summary.get("launcher_seed") is not None:
+                    print(f"  Seed: {summary['launcher_seed']}")
                 if summary["proxy_redacted"]:
                     auth_tag = " (auth configured, redacted)" if summary["has_proxy_auth"] else ""
                     print(f"  Proxy: {summary['proxy_redacted']}{auth_tag} (require_proxy={summary['require_proxy']})")
@@ -701,13 +823,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ):
             updated_mcp = ensure_mcp_configured(
                 [args.target],
-                state_path=state_path,
+                state_path=root_state_path if vault_name is not None else state_path,
                 cdp_endpoint=args.cdp_endpoint,
                 engine=effective_engine,
                 upload_roots=req_upload_roots,
                 max_upload_mb=args.max_upload_mb,
                 replace_upload_roots=args.replace_upload_roots,
                 guard_destructive=args.guard_destructive,
+                profile=vault_name,
+                profiles_dir=vault_profiles_dir,
             )
             installed_skills = install_agent_skills()
             did_work = True
@@ -904,11 +1028,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if did_work:
+        setup_state = root_state_path if vault_name is not None else state_path
         shell_info = inspect_mcp_headless_shell(config_paths=target_mcp_config_paths(args.target))
         payload = {
             "ok": True,
             "action": "setup",
-            "state_file": str(state_path.resolve()),
+            "state_file": str(setup_state.resolve()),
             "mcp_server": MCP_SERVER_NAME,
             "updated_mcp_configs": [str(p) for p in updated_mcp],
             "installed_skills": [str(p) for p in installed_skills],
@@ -920,10 +1045,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "rust_mcp_version": shell_info["rust_mcp_version"],
             "warning": shell_info["warning"],
         }
+        if vault_name is not None:
+            payload["profile"] = vault_name
+            if vault_profiles_dir is not None:
+                payload["profiles_dir"] = str(vault_profiles_dir.resolve())
         if args.as_json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print(f"sessfork setup complete (state path: {state_path.resolve()}).")
+            print(f"sessfork setup complete (state path: {setup_state.resolve()}).")
+            if vault_name is not None:
+                print(f"  + Pinned profile: {vault_name} ({vault_profiles_dir})")
             for cfg in updated_mcp:
                 print(f"  + Updated MCP config: {cfg}")
             for sk in installed_skills:

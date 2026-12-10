@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover - Python 3.9/3.10 fallback
     tomllib = None  # type: ignore[assignment]
 
 from sessfork.chrome import BrowserProfileError, real_user_home
+from sessfork.profiles import default_profiles_dir, load_profile, validate_profile_name
 from sessfork.moli_bridge import (
     MOLI_INSTALL_CMD,
     find_moli_binary,
@@ -240,6 +241,50 @@ def _build_mcp_env(
     return env_map
 
 
+def _strip_profile_args(args: Sequence[str]) -> List[str]:
+    """Remove any existing `--profile` / `--profiles-dir` flags from unmanaged extra_args."""
+    cleaned: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--profile", "--profiles-dir"):
+            i += 2
+            continue
+        if a.startswith("--profile=") or a.startswith("--profiles-dir="):
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+    return cleaned
+
+
+def _inspect_profile_launcher(
+    profile: Optional[str],
+    profiles_dir: Optional[Path],
+    resolved_state: Path,
+    extra_args: Optional[Sequence[str]] = None,
+) -> Tuple[Optional[str], Path, bool]:
+    """Resolve normalized profile name, profiles_dir, and whether the profile configures a launcher."""
+    eff_dir = (profiles_dir or default_profiles_dir(resolved_state)).expanduser().resolve()
+    if profile is not None:
+        norm = validate_profile_name(profile)
+        cfg = load_profile(norm, eff_dir)
+        return norm, eff_dir, isinstance(cfg.get("launcher"), dict)
+
+    if extra_args:
+        ext_prof = _extract_cli_arg(list(extra_args), "--profile")
+        ext_dir_raw = _extract_cli_arg(list(extra_args), "--profiles-dir")
+        if ext_prof:
+            cand_dir = Path(ext_dir_raw).expanduser().resolve() if ext_dir_raw else eff_dir
+            try:
+                norm = validate_profile_name(ext_prof)
+                cfg = load_profile(norm, cand_dir)
+                return None, eff_dir, isinstance(cfg.get("launcher"), dict)
+            except (BrowserProfileError, OSError):
+                pass
+    return None, eff_dir, False
+
+
 def build_managed_moli_mcp_entry(
     state_path: Path = DEFAULT_STATE_PATH,
     sessfork_cmd: Optional[str] = None,
@@ -254,21 +299,17 @@ def build_managed_moli_mcp_entry(
     explicit_no_guard: bool = False,
     extra_args: Optional[Sequence[str]] = None,
     extra_env: Optional[Mapping[str, str]] = None,
+    profile: Optional[str] = None,
+    profiles_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Build a zero-daemon managed Moli MCP entry.
+    """Build a zero-daemon managed Moli or named-profile launcher MCP entry.
 
     When the optional native Rust `sessfork-mcp` binary is installed, wires it directly
     (zero Node.js, zero TCP ports via `moli serve --remote-debugging-pipe`, ~3 ms init,
-    ~1.7 MB idle RSS). Otherwise falls back cleanly to `sessfork --mcp-bridge moli`
+    ~1.7 MB idle RSS). If `profile` configures its own `attach`/`spawn`/`http` launcher,
+    `moli` is optional. Otherwise falls back cleanly to `sessfork --mcp-bridge moli`
     (ephemeral `moli serve` + `@playwright/mcp`).
     """
-    resolved_moli = find_moli_binary(moli_bin)
-    if resolved_moli is None:
-        raise BrowserProfileError(
-            "Moli binary not found. Install it first with:\n"
-            f"  {MOLI_INSTALL_CMD}\n"
-            "Then re-run `sessfork --engine moli` or `sessfork --engine dual`."
-        )
     resolved_state = state_path.expanduser().resolve()
     output_dir = resolved_state.parent / PLAYWRIGHT_OUTPUT_DIRNAME
     plat = (platform or sys.platform).lower()
@@ -276,15 +317,38 @@ def build_managed_moli_mcp_entry(
     if not isinstance(guard_destructive, bool):
         raise ValueError("guard_destructive must be a boolean")
 
+    norm_profile, resolved_profiles_dir, has_launcher = _inspect_profile_launcher(
+        profile,
+        profiles_dir,
+        resolved_state,
+        extra_args=extra_args,
+    )
     resolved_rust_mcp = find_rust_mcp_binary(rust_mcp_bin, home=home)
+    if norm_profile is not None and resolved_rust_mcp is None:
+        raise BrowserProfileError(
+            f"Pinning profile '{norm_profile}' in MCP requires the native Rust `sessfork-mcp` binary."
+        )
+
+    resolved_moli = find_moli_binary(moli_bin)
+    if resolved_moli is None and not (resolved_rust_mcp is not None and has_launcher):
+        raise BrowserProfileError(
+            "Moli binary not found. Install it first with:\n"
+            f"  {MOLI_INSTALL_CMD}\n"
+            "Then re-run `sessfork --engine moli` or `sessfork --engine dual`."
+        )
+
     if resolved_rust_mcp is not None:
-        args = [
-            f"--moli={resolved_moli}",
-            f"--storage-state={resolved_state}",
-            f"--output-dir={output_dir}",
-            "--compact",
-            "--diff",
-        ]
+        args: List[str] = []
+        if resolved_moli is not None:
+            args.append(f"--moli={resolved_moli}")
+        args.extend(
+            [
+                f"--storage-state={resolved_state}",
+                f"--output-dir={output_dir}",
+                "--compact",
+                "--diff",
+            ]
+        )
         if guard_destructive:
             args.append("--guard-destructive")
         elif explicit_no_guard:
@@ -301,7 +365,12 @@ def build_managed_moli_mcp_entry(
             if isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240):
                 raise ValueError("max_upload_mb must be an integer between 1 and 10240")
             args.append(f"--max-upload-mb={max_upload_mb}")
-        if extra_args:
+        if norm_profile is not None:
+            if extra_args:
+                args.extend(str(item) for item in _strip_profile_args(extra_args))
+            args.append(f"--profile={norm_profile}")
+            args.append(f"--profiles-dir={resolved_profiles_dir}")
+        elif extra_args:
             args.extend(str(item) for item in extra_args)
 
         merged_env: Dict[str, str] = {}
@@ -313,15 +382,23 @@ def build_managed_moli_mcp_entry(
                 if explicit_no_guard and ks == "SESSFORK_GUARD_DESTRUCTIVE":
                     continue
                 merged_env[ks] = str(v)
-        base_env = _build_mcp_env(str(resolved_rust_mcp), platform=plat, extra_bins=(str(resolved_moli),))
+        extra_bins = (str(resolved_moli),) if resolved_moli is not None else ()
+        base_env = _build_mcp_env(str(resolved_rust_mcp), platform=plat, extra_bins=extra_bins)
         merged_env.update(base_env)
-        merged_env["SESSFORK_MOLI_PATH"] = str(resolved_moli)
+        if resolved_moli is not None:
+            merged_env["SESSFORK_MOLI_PATH"] = str(resolved_moli)
         return {
             "command": str(resolved_rust_mcp),
             "args": args,
             "env": merged_env,
         }
 
+    if resolved_moli is None:
+        raise BrowserProfileError(
+            "Moli binary not found. Install it first with:\n"
+            f"  {MOLI_INSTALL_CMD}\n"
+            "Then re-run `sessfork --engine moli` or `sessfork --engine dual`."
+        )
     cmd = sessfork_cmd or resolve_sessfork_command()
     npx = npx_cmd or resolve_npx_command()
     args = [
@@ -987,6 +1064,16 @@ def target_mcp_config_paths(target: str, home: Optional[Path] = None) -> List[Pa
     return []
 
 
+def _select_profile_mode(
+    existing_mode: Optional[str],
+    has_moli: bool,
+    has_launcher: bool,
+) -> str:
+    if existing_mode in ("moli", "dual"):
+        return existing_mode if has_moli else ("moli" if has_launcher else existing_mode)
+    return "dual" if has_moli else "moli"
+
+
 def ensure_mcp_configured(
     targets: Iterable[str],
     state_path: Path = DEFAULT_STATE_PATH,
@@ -1001,6 +1088,8 @@ def ensure_mcp_configured(
     max_upload_mb: Optional[int] = None,
     replace_upload_roots: bool = False,
     guard_destructive: Optional[bool] = None,
+    profile: Optional[str] = None,
+    profiles_dir: Optional[Path] = None,
 ) -> List[Path]:
     """Idempotently register `sessfork-browser` (and `sessfork-moli` in `dual` mode)."""
     if engine is not None and engine not in VALID_ENGINES:
@@ -1046,6 +1135,16 @@ def ensure_mcp_configured(
             raise BrowserProfileError(f"State directory is not owned by current user: {secure_dir}")
         os.chmod(secure_dir, 0o700)
 
+    req_profile, req_profiles_dir, req_profile_has_launcher = _inspect_profile_launcher(
+        profile,
+        profiles_dir,
+        resolved_state,
+    )
+    if req_profile is not None and engine == "chrome":
+        raise BrowserProfileError(
+            f"Cannot combine --vault '{req_profile}' MCP pinning with --engine chrome; use --engine moli or --engine dual."
+        )
+
     def _build_updates_for_mode(
         mode: str,
         custom_cdp: Optional[str] = None,
@@ -1069,6 +1168,8 @@ def ensure_mcp_configured(
                 explicit_no_guard=eff_explicit_no_guard,
                 extra_args=eff_extra_args,
                 extra_env=eff_extra_env,
+                profile=req_profile,
+                profiles_dir=req_profiles_dir if req_profile is not None else None,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -1089,6 +1190,8 @@ def ensure_mcp_configured(
                 explicit_no_guard=eff_explicit_no_guard,
                 extra_args=eff_extra_args,
                 extra_env=eff_extra_env,
+                profile=req_profile,
+                profiles_dir=req_profiles_dir if req_profile is not None else None,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:
@@ -1150,9 +1253,36 @@ def ensure_mcp_configured(
                     eff_extra_args=extra_args,
                     eff_extra_env=extra_env,
                 )
+            elif req_profile is not None:
+                has_rust = find_rust_mcp_binary(home=home) is not None
+                if not has_rust:
+                    raise BrowserProfileError(
+                        f"Pinning profile '{req_profile}' in MCP requires the native Rust `sessfork-mcp` binary."
+                    )
+                has_moli = find_moli_binary(moli_bin) is not None
+                existing_mode, _ = _detect_existing_config_mode(cfg_path)
+                chosen_mode = _select_profile_mode(existing_mode, has_moli, req_profile_has_launcher)
+                updates = _build_updates_for_mode(
+                    chosen_mode,
+                    eff_upload_roots=roots_arg,
+                    eff_max_upload_mb=eff_max_mb,
+                    eff_guard_destructive=eff_guard,
+                    eff_explicit_no_guard=eff_no_guard,
+                    eff_extra_args=extra_args,
+                    eff_extra_env=extra_env,
+                )
             elif preserve_existing_cdp:
                 existing_mode, existing_cdp = _detect_existing_config_mode(cfg_path)
-                if existing_mode in ("moli", "dual") and find_moli_binary(moli_bin) is not None:
+                _, _, existing_has_launcher = _inspect_profile_launcher(
+                    None,
+                    None,
+                    resolved_state,
+                    extra_args=extra_args,
+                )
+                if existing_mode in ("moli", "dual") and (
+                    find_moli_binary(moli_bin) is not None
+                    or (existing_mode == "moli" and existing_has_launcher)
+                ):
                     updates = _build_updates_for_mode(
                         existing_mode,
                         eff_upload_roots=roots_arg,

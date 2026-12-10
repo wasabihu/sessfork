@@ -8,7 +8,7 @@ use crate::webmcp::WebMcpTool;
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
 use crate::ws_cdp::{
-    connect_loopback_ws, parse_loopback_cdp_endpoint, read_moli_bound_port_from_stderr,
+    connect_loopback_ws_addr, parse_loopback_cdp_endpoint, read_moli_bound_port_from_stderr,
     read_next_ws_message_into, resolve_loopback_cdp_ws, wait_for_ws_debugger_path, WsFrameWriter,
 };
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ use std::fs::File;
 use std::io::BufReader;
 #[cfg(unix)]
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1743,7 +1743,8 @@ impl CdpPipeClient {
             }
         };
 
-        let (ws_reader, ws_writer) = match connect_loopback_ws(port, &ws_path) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let (ws_reader, ws_writer) = match connect_loopback_ws_addr(addr, &ws_path) {
             Ok(pair) => pair,
             Err(e) => {
                 let _ = child.kill();
@@ -1791,7 +1792,14 @@ impl CdpPipeClient {
     }
 
     pub fn connect_external_cdp_ws(port: u16, ws_path: &str) -> Result<Self, String> {
-        let (ws_reader, ws_writer) = connect_loopback_ws(port, ws_path)?;
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        Self::connect_external_cdp_addr(addr, ws_path)
+    }
+
+    /// Attach directly to a pre-resolved loopback CDP WebSocket `(addr, ws_path)` without
+    /// sending `Browser.close` when the CDP pipe client drops.
+    pub fn connect_external_cdp_addr(addr: SocketAddr, ws_path: &str) -> Result<Self, String> {
+        let (ws_reader, ws_writer) = connect_loopback_ws_addr(addr, ws_path)?;
 
         let shared = Arc::new(SharedState::new());
         let writer = Arc::new(Mutex::new(Some(CdpWriter::WebSocket(ws_writer))));

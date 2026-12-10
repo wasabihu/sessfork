@@ -31,6 +31,7 @@ use crate::handoff::{
     raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt,
     validate_http_handoff_url, ActiveHandoff, HandoffLaunchRequest, HANDOFF_START_COOLDOWN,
 };
+use crate::launcher::{launch_profile_session, LaunchedSession};
 use crate::markdown::{
     build_markdown_extract_expression, format_markdown_response, truncate_chars,
 };
@@ -44,7 +45,7 @@ use crate::network::{
     ShapeOptions, MAX_NETWORK_BODY_BYTES, MAX_NETWORK_TOTAL_BUFFER_BYTES,
 };
 use crate::profile::{
-    load_named_profile, profile_hot_reload_mirror_path, GeoCoords, LoadedProfile,
+    load_named_profile, profile_hot_reload_mirror_path, EmulationMode, GeoCoords, LoadedProfile,
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
@@ -1111,6 +1112,7 @@ struct ContextEnv {
     locale: Option<String>,
     accept_language: Option<String>,
     geolocation: Option<GeoCoords>,
+    emulation: EmulationMode,
     ephemeral: bool,
 }
 
@@ -1123,6 +1125,7 @@ impl ContextEnv {
             locale: p.config.locale.clone(),
             accept_language: p.config.accept_language.clone(),
             geolocation: p.config.geolocation.clone(),
+            emulation: p.config.emulation,
             ephemeral: p.config.ephemeral,
         }
     }
@@ -1140,6 +1143,9 @@ impl ContextEnv {
         }
         if let Some(ref loc) = self.locale {
             parts.push(format!("locale={}", loc));
+        }
+        if self.emulation == EmulationMode::Passthrough {
+            parts.push("passthrough".to_string());
         }
         if self.ephemeral {
             parts.push("ephemeral".to_string());
@@ -1254,6 +1260,10 @@ pub(crate) struct PreToolTraceSnapshot {
 pub struct BrowserManager {
     cfg: BrowserConfig,
     cdp: Option<CdpPipeClient>,
+    active_launched: Option<LaunchedSession>,
+    default_profile_has_launcher: bool,
+    default_profile_ephemeral: bool,
+    preloaded_default_profile: Option<LoadedProfile>,
     contexts: HashMap<String, ContextState>,
     tabs: Vec<TabState>,
     current_tab: usize,
@@ -1276,13 +1286,38 @@ struct FormBatchOutcome {
 }
 
 impl BrowserManager {
+    #[cfg(test)]
     pub fn new(cfg: BrowserConfig) -> Self {
+        Self::new_with_default_profile(cfg, None)
+    }
+
+    pub fn new_with_default_profile(
+        cfg: BrowserConfig,
+        preloaded_default: Option<LoadedProfile>,
+    ) -> Self {
         let sessfork_root = resolve_sessfork_root(&cfg.profiles_dir, &cfg.output_dir);
         let active_default_storage_state = cfg.initial_storage_state.clone();
         let trace_ring_steps = cfg.trace_ring_steps;
+        let resolved_preloaded = preloaded_default.or_else(|| {
+            cfg.default_profile
+                .as_deref()
+                .and_then(|name| load_named_profile(&cfg.profiles_dir, name).ok())
+        });
+        let default_profile_has_launcher = resolved_preloaded
+            .as_ref()
+            .is_some_and(|p| p.config.launcher.is_some());
+        let default_profile_ephemeral = match (&cfg.default_profile, &resolved_preloaded) {
+            (None, _) => false,
+            (Some(_), Some(p)) => p.config.ephemeral,
+            (Some(_), None) => true,
+        };
         Self {
             cfg,
             cdp: None,
+            active_launched: None,
+            default_profile_has_launcher,
+            default_profile_ephemeral,
+            preloaded_default_profile: resolved_preloaded,
             contexts: HashMap::new(),
             tabs: Vec::new(),
             current_tab: 0,
@@ -1296,6 +1331,10 @@ impl BrowserManager {
             guard_token: generate_guard_token(),
             trace_recorder: TraceRecorder::with_capacity(sessfork_root, trace_ring_steps),
         }
+    }
+
+    fn default_profile_uses_launcher(&self) -> bool {
+        self.active_launched.is_some() || self.default_profile_has_launcher
     }
 
     pub fn trace_ring_capacity(&self) -> usize {
@@ -1316,7 +1355,12 @@ impl BrowserManager {
         if let Some(ref ho) = self.active_handoff {
             return Some(ho.expires_at);
         }
-        if self.cfg.cdp_url.is_some() {
+        if self.cfg.cdp_url.is_some()
+            || self
+                .active_launched
+                .as_ref()
+                .is_some_and(|s| !s.reap_on_idle)
+        {
             return None;
         }
         let timeout = self.cfg.idle_timeout?;
@@ -1353,9 +1397,12 @@ impl BrowserManager {
         // Auto-seal any open streaming trace files before idle browser teardown.
         self.trace_recorder.seal_all_streams();
         self.trace_recorder.purge_ephemeral_rings();
-        // Close managed Moli cleanly while preserving `active_default_storage_state`
+        // Close managed browser cleanly while preserving `active_default_storage_state`
         // so the next tool call transparently respawns with the active auth state.
         self.cdp.take();
+        if let Some(mut launched) = self.active_launched.take() {
+            launched.cleanup();
+        }
         self.contexts.clear();
         self.tabs.clear();
         self.current_tab = 0;
@@ -1379,13 +1426,46 @@ impl BrowserManager {
             // Managed child exited/crashed or external CDP closed: clear stale handles
             // before respawning while preserving `active_default_storage_state`.
             self.cdp.take();
+            if let Some(mut launched) = self.active_launched.take() {
+                launched.cleanup();
+            }
             self.contexts.clear();
             self.tabs.clear();
             self.current_tab = 0;
             self.last_activity = None;
         }
+        let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
+            let loaded = match self.preloaded_default_profile.take() {
+                Some(p) => p,
+                None => load_named_profile(&self.cfg.profiles_dir, prof_name)?,
+            };
+            self.default_profile_has_launcher = loaded.config.launcher.is_some();
+            self.default_profile_ephemeral = loaded.config.ephemeral;
+            Some(loaded)
+        } else {
+            None
+        };
         let client = if let Some(ref cdp_url) = self.cfg.cdp_url {
             CdpPipeClient::connect_external_cdp(cdp_url)?
+        } else if let Some(prof) = default_profile_loaded
+            .as_ref()
+            .filter(|p| p.config.launcher.is_some())
+        {
+            let sessions_dir = self
+                .trace_recorder
+                .sessfork_root()
+                .join("launcher-sessions");
+            let mut launched = launch_profile_session(prof, &sessions_dir)?;
+            match CdpPipeClient::connect_external_cdp_addr(launched.cdp_addr, &launched.ws_path) {
+                Ok(c) => {
+                    self.active_launched = Some(launched);
+                    c
+                }
+                Err(err) => {
+                    launched.cleanup();
+                    return Err(err);
+                }
+            }
         } else {
             let moli_bin = self
                 .cfg
@@ -1401,11 +1481,6 @@ impl BrowserManager {
         self.cdp = Some(client);
 
         let init_res: Result<(), String> = (|| {
-            let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
-                Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
-            } else {
-                None
-            };
             let explicit_state = self.active_default_storage_state.clone();
             // Create default isolated context + initial blank tab (index 0).
             let _ = self.open_tab_in_context_with_profile(
@@ -1434,6 +1509,9 @@ impl BrowserManager {
             // Roll back partial initialization so `self.cdp` never remains wedged without a tab
             // or missing auth state on the next tool call.
             self.cdp.take();
+            if let Some(mut launched) = self.active_launched.take() {
+                launched.cleanup();
+            }
             self.contexts.clear();
             self.tabs.clear();
             self.current_tab = 0;
@@ -1464,11 +1542,16 @@ impl BrowserManager {
                 None => msg,
             }
         };
+        let create_params = if ctx_id.is_empty() {
+            json!({ "url": "about:blank" })
+        } else {
+            json!({ "url": "about:blank", "browserContextId": ctx_id })
+        };
         let tgt = self
             .cdp()?
             .call(
                 "Target.createTarget",
-                json!({ "url": "about:blank", "browserContextId": ctx_id }),
+                create_params,
                 None,
                 DEFAULT_CDP_TIMEOUT,
             )
@@ -1573,6 +1656,9 @@ impl BrowserManager {
     }
 
     fn build_context_emulation_calls(&self, env: &ContextEnv) -> Vec<(&'static str, Value)> {
+        if env.emulation == EmulationMode::Passthrough {
+            return Vec::new();
+        }
         let mut calls = Vec::new();
         if let Some(ref tz) = env.timezone {
             calls.push(("Emulation.setTimezoneOverride", json!({ "timezoneId": tz })));
@@ -1635,49 +1721,67 @@ impl BrowserManager {
             return Ok((ctx.browser_context_id.clone(), false));
         }
 
-        let mut create_params = json!({});
         if let Some(p) = profile {
             if let Some(ref proxy) = p.proxy {
                 if p.config.require_proxy {
                     proxy.probe_tcp_reachability(DEFAULT_PROXY_PROBE_TIMEOUT)?;
                 }
-                if let Some(obj) = create_params.as_object_mut() {
-                    obj.insert(
-                        "proxyServer".to_string(),
-                        Value::String(proxy.cdp_proxy_server_internal()),
-                    );
-                    if let Some(bypass) = proxy.bypass_list() {
-                        obj.insert(
-                            "proxyBypassList".to_string(),
-                            Value::String(bypass.to_string()),
-                        );
-                    }
-                }
             }
         }
 
-        let res = self
-            .cdp()?
-            .call(
-                "Target.createBrowserContext",
-                create_params,
-                None,
-                DEFAULT_CDP_TIMEOUT,
-            )
-            .map_err(|err| {
-                if let Some(proxy) = profile.and_then(|p| p.proxy.as_ref()) {
-                    proxy.redact_secrets_in_text(&err)
-                } else {
-                    err
+        // Dedicated launcher profiles run in their own isolated vendor/fingerprint browser process.
+        // Using the primary non-incognito browser context (`ctx_id == ""`) preserves nurtured
+        // cookies, extensions, IndexedDB, and ServiceWorkers unless proxy auth forces an incognito
+        // `Target.createBrowserContext` override.
+        let use_primary_ctx = context_name == "default"
+            && self.active_launched.is_some()
+            && !profile
+                .and_then(|p| p.proxy.as_ref())
+                .is_some_and(ProxySpec::has_auth);
+
+        let ctx_id = if use_primary_ctx {
+            String::new()
+        } else {
+            let mut create_params = json!({});
+            if let Some(p) = profile {
+                if let Some(ref proxy) = p.proxy {
+                    if let Some(obj) = create_params.as_object_mut() {
+                        obj.insert(
+                            "proxyServer".to_string(),
+                            Value::String(proxy.cdp_proxy_server_internal()),
+                        );
+                        if let Some(bypass) = proxy.bypass_list() {
+                            obj.insert(
+                                "proxyBypassList".to_string(),
+                                Value::String(bypass.to_string()),
+                            );
+                        }
+                    }
                 }
-            })?;
-        let ctx_id = res
-            .get("browserContextId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                "CDP Target.createBrowserContext returned no browserContextId".to_string()
-            })?
-            .to_string();
+            }
+
+            let res = self
+                .cdp()?
+                .call(
+                    "Target.createBrowserContext",
+                    create_params,
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )
+                .map_err(|err| {
+                    if let Some(proxy) = profile.and_then(|p| p.proxy.as_ref()) {
+                        proxy.redact_secrets_in_text(&err)
+                    } else {
+                        err
+                    }
+                })?;
+            res.get("browserContextId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    "CDP Target.createBrowserContext returned no browserContextId".to_string()
+                })?
+                .to_string()
+        };
 
         if let Some(p) = profile {
             if let Some(ref preflight_url) = p.config.preflight_url {
@@ -1687,28 +1791,39 @@ impl BrowserManager {
                     p.config.expected_country.as_deref(),
                     p.proxy.as_ref(),
                 ) {
-                    let _ = self.cdp().map(|c| {
-                        let _ = c.call(
-                            "Target.disposeBrowserContext",
-                            json!({ "browserContextId": &ctx_id }),
-                            None,
-                            DEFAULT_CDP_TIMEOUT,
-                        );
-                    });
+                    if !ctx_id.is_empty() {
+                        let _ = self.cdp().map(|c| {
+                            let _ = c.call(
+                                "Target.disposeBrowserContext",
+                                json!({ "browserContextId": &ctx_id }),
+                                None,
+                                DEFAULT_CDP_TIMEOUT,
+                            );
+                        });
+                    }
                     return Err(err);
                 }
             }
         }
 
         if let Ok((_dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) {
-            let _ = self.cdp()?.call(
-                "Browser.setDownloadBehavior",
+            let dl_params = if ctx_id.is_empty() {
+                json!({
+                    "behavior": "allow",
+                    "downloadPath": incoming_dir.display().to_string(),
+                    "eventsEnabled": true,
+                })
+            } else {
                 json!({
                     "behavior": "allow",
                     "browserContextId": &ctx_id,
                     "downloadPath": incoming_dir.display().to_string(),
                     "eventsEnabled": true,
-                }),
+                })
+            };
+            let _ = self.cdp()?.call(
+                "Browser.setDownloadBehavior",
+                dl_params,
                 None,
                 DEFAULT_CDP_TIMEOUT,
             );
@@ -1759,17 +1874,53 @@ impl BrowserManager {
         };
 
         let (ctx_id, created_new) = self.ensure_context_with_profile(context_name, profile)?;
-        let tgt = self.cdp()?.call(
-            "Target.createTarget",
-            json!({ "url": "about:blank", "browserContextId": ctx_id }),
-            None,
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        let target_id = tgt
-            .get("targetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
-            .to_string();
+        let mut existing_blank_tid: Option<String> = None;
+        if ctx_id.is_empty()
+            && created_new
+            && !self.tabs.iter().any(|t| t.context_name == context_name)
+        {
+            if let Ok(resp) =
+                self.cdp()?
+                    .call("Target.getTargets", json!({}), None, DEFAULT_CDP_TIMEOUT)
+            {
+                if let Some(infos) = resp.get("targetInfos").and_then(|v| v.as_array()) {
+                    for info in infos {
+                        let is_page = info.get("type").and_then(|v| v.as_str()) == Some("page");
+                        let is_blank =
+                            info.get("url").and_then(|v| v.as_str()) == Some("about:blank");
+                        let is_primary = info
+                            .get("browserContextId")
+                            .and_then(|v| v.as_str())
+                            .is_none_or(str::is_empty);
+                        if is_page && is_blank && is_primary {
+                            if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                                existing_blank_tid = Some(tid.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let target_id = if let Some(tid) = existing_blank_tid {
+            tid
+        } else {
+            let create_params = if ctx_id.is_empty() {
+                json!({ "url": "about:blank" })
+            } else {
+                json!({ "url": "about:blank", "browserContextId": ctx_id })
+            };
+            let tgt = self.cdp()?.call(
+                "Target.createTarget",
+                create_params,
+                None,
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            tgt.get("targetId")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
+                .to_string()
+        };
 
         let att = self.cdp()?.call(
             "Target.attachToTarget",
@@ -2414,29 +2565,33 @@ impl BrowserManager {
 
         if !cookies_unchanged {
             let cdp_cookies = cookies_to_cdp_params(&state.cookies);
-            self.cdp()?.call(
-                "Storage.clearCookies",
-                json!({ "browserContextId": ctx_id }),
-                None,
-                DEFAULT_CDP_TIMEOUT,
-            )?;
-
-            if !cdp_cookies.is_empty() {
+            // Never wipe cookies on the primary non-incognito browser context (`ctx_id.is_empty()`),
+            // so nurtured cookies inside a fingerprint/vendor profile's user-data-dir survive.
+            if !ctx_id.is_empty() {
                 self.cdp()?.call(
-                    "Storage.setCookies",
-                    json!({
-                        "browserContextId": ctx_id,
-                        "cookies": cdp_cookies,
-                    }),
+                    "Storage.clearCookies",
+                    json!({ "browserContextId": &ctx_id }),
                     None,
                     DEFAULT_CDP_TIMEOUT,
                 )?;
+            }
+
+            if !cdp_cookies.is_empty() {
+                let set_params = if ctx_id.is_empty() {
+                    json!({ "cookies": cdp_cookies })
+                } else {
+                    json!({
+                        "browserContextId": &ctx_id,
+                        "cookies": cdp_cookies,
+                    })
+                };
+                self.cdp()?
+                    .call("Storage.setCookies", set_params, None, DEFAULT_CDP_TIMEOUT)?;
             }
             if let Some(ctx) = self.contexts.get_mut(context_name) {
                 ctx.cookies_fp = Some(new_cookies_fp);
             }
         }
-
         if let Some(ctx) = self.contexts.get_mut(context_name) {
             ctx.state_rev += 1;
             let next_rev = ctx.state_rev;
@@ -4679,7 +4834,11 @@ impl BrowserManager {
         diff: Option<bool>,
         scope_modal: Option<bool>,
     ) -> Result<String, String> {
-        if trusted && !self.cfg.enable_layout && self.cfg.cdp_url.is_none() {
+        if trusted
+            && !self.cfg.enable_layout
+            && self.cfg.cdp_url.is_none()
+            && !self.default_profile_uses_launcher()
+        {
             return Err(
                 "Trusted clicks require layout rendering. Restart sessfork-mcp with --layout (or attach to Chromium via --cdp-url), or omit trusted=true."
                     .to_string(),
@@ -7711,7 +7870,7 @@ impl BrowserManager {
                         }
                     }
                 }
-                if let Some(ref cid) = self.dispose_ctx_id {
+                if let Some(cid) = self.dispose_ctx_id.as_deref().filter(|s| !s.is_empty()) {
                     let _ = self.cdp.call(
                         "Target.disposeBrowserContext",
                         json!({ "browserContextId": cid }),
@@ -7735,11 +7894,12 @@ impl BrowserManager {
                 .urls
                 .iter()
                 .map(|_| {
-                    (
-                        "Target.createTarget",
-                        json!({ "url": "about:blank", "browserContextId": &ctx_id }),
-                        None,
-                    )
+                    let params = if ctx_id.is_empty() {
+                        json!({ "url": "about:blank" })
+                    } else {
+                        json!({ "url": "about:blank", "browserContextId": &ctx_id })
+                    };
+                    ("Target.createTarget", params, None)
                 })
                 .collect();
             let create_results = self
@@ -8521,7 +8681,10 @@ impl BrowserManager {
 
     pub fn tool_take_screenshot(&mut self, filename: Option<&str>) -> Result<String, String> {
         self.ensure_started()?;
-        if !self.cfg.enable_layout && self.cfg.cdp_url.is_none() {
+        if !self.cfg.enable_layout
+            && self.cfg.cdp_url.is_none()
+            && !self.default_profile_uses_launcher()
+        {
             return Err(
                 "Screenshots require layout rendering. Restart sessfork-mcp with --layout (or attach to Chromium via --cdp-url)."
                     .to_string(),
@@ -10255,9 +10418,14 @@ impl BrowserManager {
                     })
                     .ok_or_else(|| format!("Unknown context '{}'", src_context_name))?;
 
+                let get_cookies_params = if src_ctx_id.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "browserContextId": &src_ctx_id })
+                };
                 let cookies_resp = self.cdp()?.call(
                     "Storage.getCookies",
-                    json!({ "browserContextId": &src_ctx_id }),
+                    get_cookies_params,
                     None,
                     DEFAULT_CDP_TIMEOUT,
                 )?;
@@ -10586,9 +10754,14 @@ impl BrowserManager {
                 };
 
                 // Preserve existing headless-context cookies and origins outside the handoff domain scope.
+                let cur_cookies_params = if src_ctx_id.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "browserContextId": &src_ctx_id })
+                };
                 let cur_cookies_resp = self.cdp()?.call(
                     "Storage.getCookies",
-                    json!({ "browserContextId": &src_ctx_id }),
+                    cur_cookies_params,
                     None,
                     DEFAULT_CDP_TIMEOUT,
                 )?;
@@ -10692,10 +10865,7 @@ impl BrowserManager {
         }
         if context_name == "default" {
             if let Some(ref prof_name) = self.cfg.default_profile {
-                let ephem = load_named_profile(&self.cfg.profiles_dir, prof_name)
-                    .map(|p| p.config.ephemeral)
-                    .unwrap_or(true);
-                return (ephem, Some(prof_name.clone()));
+                return (self.default_profile_ephemeral, Some(prof_name.clone()));
             }
             return (false, None);
         }
@@ -11189,21 +11359,33 @@ impl BrowserManager {
         if let Some(mut ho) = self.active_handoff.take() {
             ho.cleanup();
         }
-        // When attached to an external browser (--cdp-url), dispose only the isolated
-        // BrowserContexts we created so zero tabs/cookies leak inside the host browser.
-        if self.cfg.cdp_url.is_some() {
+        let is_attached_external = self.cfg.cdp_url.is_some()
+            || self
+                .active_launched
+                .as_ref()
+                .is_some_and(|l| !l.reap_on_idle);
+        // When attached to an external browser (--cdp-url or attach/persistent vendor browser),
+        // dispose only the isolated non-primary BrowserContexts we created so zero tabs/cookies leak.
+        if is_attached_external {
             if let Some(ref cdp) = self.cdp {
                 for ctx in self.contexts.values() {
-                    let _ = cdp.call(
-                        "Target.disposeBrowserContext",
-                        json!({ "browserContextId": ctx.browser_context_id }),
-                        None,
-                        Duration::from_secs(3),
-                    );
+                    if !ctx.browser_context_id.is_empty() {
+                        let _ = cdp.call(
+                            "Target.disposeBrowserContext",
+                            json!({ "browserContextId": ctx.browser_context_id }),
+                            None,
+                            Duration::from_secs(3),
+                        );
+                    }
                 }
             }
         }
         self.cdp.take();
+        let closed_launcher_driver = self.active_launched.take().map(|mut l| {
+            let d = l.driver;
+            l.cleanup();
+            d
+        });
         self.contexts.clear();
         self.tabs.clear();
         self.current_tab = 0;
@@ -11214,6 +11396,11 @@ impl BrowserManager {
                 "Detached from external CDP browser cleanly (created contexts disposed)."
                     .to_string(),
             )
+        } else if let Some(driver) = closed_launcher_driver {
+            Ok(format!(
+                "Closed '{}' launcher browser session cleanly.",
+                driver
+            ))
         } else {
             Ok("Closed Moli browser session cleanly.".to_string())
         }
@@ -11226,7 +11413,7 @@ impl Drop for BrowserManager {
         if let Some(mut ho) = self.active_handoff.take() {
             ho.cleanup();
         }
-        if self.cdp.is_some() {
+        if self.cdp.is_some() || self.active_launched.is_some() {
             let _ = self.tool_close();
         }
     }
@@ -12179,5 +12366,104 @@ mod tests {
         assert_eq!(mgr.compute_fusable_batch_end(&steps, 0), 4);
         // Step 5 targets an unknown ref without fallback selector/role -> stops before index 5.
         assert_eq!(mgr.compute_fusable_batch_end(&steps, 4), 5);
+    }
+
+    #[test]
+    fn passthrough_emulation_skips_cdp_emulation_overrides() {
+        let base = std::env::temp_dir().join(format!("sf_pass_emul_{}", std::process::id()));
+        let mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+        let std_env = ContextEnv {
+            profile_name: Some("fp_test".to_string()),
+            proxy_redacted: None,
+            timezone: Some("America/Los_Angeles".to_string()),
+            locale: Some("en-US".to_string()),
+            accept_language: Some("en-US,en;q=0.9".to_string()),
+            geolocation: Some(GeoCoords {
+                latitude: 37.7749,
+                longitude: -122.4194,
+                accuracy: Some(25.0),
+            }),
+            emulation: EmulationMode::Standard,
+            ephemeral: false,
+        };
+        assert_eq!(mgr.build_context_emulation_calls(&std_env).len(), 4);
+        assert!(!std_env.redacted_suffix().contains("passthrough"));
+
+        let mut pass_env = std_env;
+        pass_env.emulation = EmulationMode::Passthrough;
+        assert!(mgr.build_context_emulation_calls(&pass_env).is_empty());
+        assert!(pass_env.redacted_suffix().contains("passthrough"));
+    }
+
+    #[test]
+    fn preloaded_default_profile_eliminates_hot_path_disk_reads() {
+        let base = std::env::temp_dir().join(format!("sf_preload_cache_{}", std::process::id()));
+        let prof_dir = base.join("profiles").join("fp-cached");
+        std::fs::create_dir_all(&prof_dir).expect("mkdir profile");
+        std::fs::write(
+            prof_dir.join("profile.json"),
+            r#"{
+                "schemaVersion": 1,
+                "name": "fp-cached",
+                "emulation": "passthrough",
+                "ephemeral": true,
+                "launcher": { "driver": "attach", "cdpUrl": "http://127.0.0.1:9222" }
+            }"#,
+        )
+        .expect("write profile");
+
+        let loaded = load_named_profile(&base.join("profiles"), "fp-cached").expect("load");
+        let mgr = BrowserManager::new_with_default_profile(
+            BrowserConfig {
+                moli_bin: None,
+                cdp_url: None,
+                initial_storage_state: None,
+                output_dir: base.join("out"),
+                profiles_dir: base.join("profiles"),
+                default_profile: Some("fp-cached".to_string()),
+                block_private_networks: false,
+                upload_roots: vec![],
+                max_upload_bytes: 1024 * 1024,
+                enable_layout: false,
+                default_compact: true,
+                default_diff: true,
+                guard_destructive: false,
+                idle_timeout: None,
+                headed_browser: None,
+                handoff_enabled: true,
+                handoff_timeout: Duration::from_secs(60),
+                trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+                toolset: ToolsetMode::Full,
+            },
+            Some(loaded),
+        );
+
+        // Remove disk profile.json to prove hot-path lookups do zero disk I/O.
+        std::fs::remove_dir_all(&base).expect("cleanup disk profile");
+        assert!(mgr.default_profile_uses_launcher());
+        assert_eq!(
+            mgr.resolve_context_ephemeral_and_profile("default"),
+            (true, Some("fp-cached".to_string()))
+        );
     }
 }
