@@ -278,6 +278,24 @@ sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
 - **`browser_trace`**：默认 0 磁盘写入，只保留脱敏参数、结构化回执与同源 `~/.sessfork/sites/{host}.json` 站点提示；按需传 `action="save"` 或 `"start"`/`"stop"` 写入 `0600` `.jsonl` 文件（`--ephemeral` 全程零落盘且关闭/空闲自动清零）。
 - **`--guard-destructive`**：拦截高危点击、`submit=true` 表单提交、`browser_evaluate` `<script>`/跳转逃逸与未确认的 `browser_webmcp_call` 变更，需明确传 `confirmDestructive=true` 方可执行。
 
+### 5. L1 零浏览器直调 JSON 接口与配方复用（`sessfork api`）
+
+通过 `browser_network(requestId=...)` 抓到脱敏后的鉴权头名称、匹配 Vault 键名、自动推导的 `--root`/`--pick` 与现成的 `CLI Replay Hint` 后，对高频只读后台/SaaS 查数可直接走 **L1 纯 HTTP 直调**（不拉起浏览器进程、原始凭据绝不进入 LLM 上下文，形成 `L1 -> L2 -> L3` 分层）：
+
+```bash
+# --shape 零原文结构探形，确认字段后再按域名注入 Cookie/Token 只输出精简 TSV
+sessfork api get "https://api.example.com/v1/items" --shape
+sessfork api get "https://api.example.com/v1/items" \
+  --header-from-ls authorization=Bearer:auth.token \
+  --root data.items --pick id,title,status --limit 10 --format tsv
+
+# 沉淀为参数化配方（0600 权限存入 api-recipes.json；也支持 POST 查询体的 --json-body）并一句复现
+sessfork api save items.list "https://api.example.com/v1/items?page={page}" --pick id,title --format tsv
+sessfork api run items.list --param page=1
+```
+
+- **默认安全边界**：仅放行 `GET`/`HEAD` 只读请求（写操作须显式 `--allow-write`）、默认拦截私网/回环地址（SSRF 防护）、遇跨主机或登录跳转立即止损拦截（退出码 `2` 提示刷新登录态）、遇 WAF/TLS 挑战自动标记降级回 L2/L3 `sessfork-mcp`（退出码 `3`）。
+
 ---
 
 ## 常用命令速查表
@@ -285,6 +303,7 @@ sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
 | 你想做什么 | 一行命令搞定 |
 | :--- | :--- |
 | 一键配置所有已安装的 AI 工具（MCP + Skill） | `sessfork --setup` |
+| 免浏览器直调 JSON 接口 / 复用已保存只读配方 | `sessfork api get "<url>" --pick id,title --format tsv` / `sessfork api run <name>` |
 | 分叉指定域名的 Cookies + LocalStorage | `sessfork github.com linear.app` |
 | 创建/查看/分叉到命名隔离 Profile Vault | `sessfork profile create us-qa --timezone America/New_York` / `sessfork github.com --vault us-qa` |
 | 启动纯 Rust 本地 CDP 生命周期 REST API | `sessfork-mcp serve-api --max-sessions 16` |

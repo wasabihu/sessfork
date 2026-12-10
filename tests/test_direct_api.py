@@ -1,0 +1,635 @@
+"""Unit tests for sessfork.direct_api and `sessfork api` CLI subcommands."""
+
+from __future__ import annotations
+
+import gzip
+import io
+import json
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List
+
+from sessfork.cli import main
+from sessfork.direct_api import (
+    EXIT_AUTH_EXPIRED,
+    EXIT_OK,
+    EXIT_WAF_FALLBACK,
+    DirectApiError,
+    _ip_is_non_public,
+    execute_direct_request,
+    extract_ls_value,
+    match_cookies_for_url,
+    render_recipe_url,
+    save_recipe,
+    validate_url_and_resolve,
+)
+from sessfork.profiles import create_or_update_profile, default_profiles_dir, profile_state_path
+from sessfork.state import save_storage_state_atomic
+
+
+class _MockApiHandler(BaseHTTPRequestHandler):
+    received: List[Dict[str, Any]] = []
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _record_req(self, body: bytes = b"") -> None:
+        self.__class__.received.append(
+            {
+                "method": self.command,
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body.decode("utf-8", errors="replace"),
+            }
+        )
+
+    def do_GET(self) -> None:
+        self._record_req()
+        if self.path.startswith("/items-gzip"):
+            payload = {"ok": True, "compressed": True}
+            gz = gzip.compress(json.dumps(payload).encode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(gz)))
+            self.end_headers()
+            self.wfile.write(gz)
+        elif self.path.startswith("/items"):
+            payload = {
+                "ok": True,
+                "data": {
+                    "items": [
+                        {"id": 101, "title": "Alpha", "owner": {"login": "alice"}},
+                        {"id": 102, "title": "Beta\tRow", "owner": {"login": "bob"}},
+                        {"id": 103, "title": "Gamma", "owner": {"login": "carol"}},
+                    ]
+                },
+            }
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path == "/unauthorized":
+            raw = b'{"error":"expired"}'
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path == "/waf":
+            raw = b"<html><title>Just a moment...</title><body>cf-browser-verification</body></html>"
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("cf-mitigated", "challenge")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path == "/redirect-cross-host":
+            self.send_response(302)
+            self.send_header("Location", "https://sso.other-domain.example/login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/redirect-login-same-host":
+            self.send_response(302)
+            self.send_header("Location", "/accounts/login?next=/items")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/login-html":
+            raw = b'<html><body><form><input type="password" name="pw"></form>Sign in</body></html>'
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        self._record_req(body)
+        raw = json.dumps({"created": True}).encode("utf-8")
+        self.send_response(201)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class DirectApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state_file = self.root / "state.json"
+        _MockApiHandler.received.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockApiHandler)
+        self.port = int(self.srv.server_address[1])
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=3)
+        self._tmp.cleanup()
+
+    def _write_test_state(self, path: Path, origin_url: str) -> None:
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "SECRET_SID_TEST_VAL",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    },
+                    {
+                        "name": "csrftoken",
+                        "value": "SECRET_CSRF_TEST_VAL",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": 0,
+                    },
+                    {
+                        "name": "other_dom",
+                        "value": "MUST_NOT_LEAK_OTHER_DOMAIN",
+                        "domain": ".evil-example.com",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    },
+                ],
+                "origins": [
+                    {
+                        "origin": origin_url,
+                        "localStorage": [
+                            {
+                                "name": "auth_store",
+                                "value": json.dumps({"session": {"jwt": "SECRET_JWT_TEST_VAL"}}),
+                            },
+                            {"name": "flat_key", "value": "SECRET_FLAT_TEST_VAL"},
+                        ],
+                    }
+                ],
+            },
+            path,
+        )
+
+    def test_cookie_matching_enforces_domain_path_secure_and_expiry(self) -> None:
+        cookies = [
+            {"name": "root_c", "value": "1", "domain": ".example.com", "path": "/", "secure": True, "expires": 0},
+            {"name": "sub_only", "value": "2", "domain": "api.example.com", "path": "/v1", "secure": False, "expires": 0},
+            {"name": "expired_c", "value": "3", "domain": ".example.com", "path": "/", "secure": False, "expires": 100.0},
+            {"name": "evil_c", "value": "4", "domain": ".evil-example.com", "path": "/", "secure": False, "expires": 0},
+        ]
+        matched = match_cookies_for_url(cookies, "https://api.example.com/v1/users", now=500.0)
+        names = [c["name"] for c in matched]
+        self.assertEqual(names, ["sub_only", "root_c"])
+
+        # Path boundary: /v1 must not match /v10
+        matched_v10 = match_cookies_for_url(cookies, "https://api.example.com/v10/users", now=500.0)
+        self.assertEqual([c["name"] for c in matched_v10], ["root_c"])
+
+        # Secure cookie must never be sent over plain http
+        matched_http = match_cookies_for_url(cookies, "http://api.example.com/v1/users", now=500.0)
+        self.assertEqual([c["name"] for c in matched_http], ["sub_only"])
+
+    def test_extract_ls_value_supports_exact_and_nested_dot_path(self) -> None:
+        origins = [
+            {
+                "origin": "https://app.example.com",
+                "localStorage": [
+                    {"name": "a.b", "value": json.dumps({"token": "tok_nested"})},
+                    {"name": "raw_tok", "value": "tok_flat"},
+                ],
+            }
+        ]
+        self.assertEqual(extract_ls_value(origins, "https://app.example.com/home", "raw_tok"), "tok_flat")
+        self.assertEqual(extract_ls_value(origins, "https://app.example.com/home", "a.b.token"), "tok_nested")
+        self.assertIsNone(extract_ls_value(origins, "https://other.example.com/home", "raw_tok"))
+
+    def test_ssrf_blocks_loopback_and_private_without_flag(self) -> None:
+        for target in (
+            "http://127.0.0.1:8080/items",
+            "http://localhost:8080/items",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ):
+            with self.assertRaises(DirectApiError):
+                validate_url_and_resolve(target, allow_private=False)
+
+    def test_tun_fake_ip_policy_allows_public_fqdn_and_blocks_literal_or_local_hosts(self) -> None:
+        self.assertFalse(_ip_is_non_public("198.18.0.73", host="api.github.com"))
+        self.assertTrue(_ip_is_non_public("198.18.0.73", host="198.18.0.73"))
+        with self.assertRaises(DirectApiError):
+            validate_url_and_resolve("http://198.18.0.73/items", allow_private=False)
+        self.assertTrue(_ip_is_non_public("198.18.0.73", host="intranet.local"))
+        self.assertTrue(_ip_is_non_public("198.18.0.73", host="localhost"))
+        self.assertTrue(_ip_is_non_public("198.18.0.73", host="metadata"))
+        self.assertTrue(_ip_is_non_public("127.0.0.1", host="api.github.com"))
+        self.assertTrue(_ip_is_non_public("169.254.169.254", host="api.github.com"))
+        self.assertTrue(_ip_is_non_public("10.0.0.1", host="api.github.com"))
+
+    def test_gzip_response_decompression_is_bounded(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+        res = execute_direct_request(
+            url=f"{base_url}/items-gzip",
+            state_file=self.state_file,
+            allow_private=True,
+        )
+        self.assertEqual(res["exit_code"], EXIT_OK)
+        self.assertEqual(res["data"], {"ok": True, "compressed": True})
+        with self.assertRaises(DirectApiError):
+            execute_direct_request(
+                url=f"{base_url}/items-gzip",
+                state_file=self.state_file,
+                max_body_bytes=5,
+                allow_private=True,
+            )
+
+    def test_direct_get_injects_vault_headers_and_never_echoes_secrets(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--header-from-cookie",
+                    "X-CSRF-Token=csrftoken",
+                    "--header-from-ls",
+                    "Authorization=Bearer:auth_store.session.jwt",
+                    "--root",
+                    "data.items",
+                    "--pick",
+                    "id,title,owner.login",
+                    "--limit",
+                    "2",
+                    "--format",
+                    "tsv",
+                    "--meta",
+                ]
+            )
+        self.assertEqual(code, EXIT_OK)
+        stdout_text = out_buf.getvalue()
+        stderr_text = err_buf.getvalue()
+        self.assertIn("id\ttitle\towner.login", stdout_text)
+        self.assertIn("101\tAlpha\talice", stdout_text)
+        self.assertIn("102\tBeta Row\tbob", stdout_text)
+        self.assertNotIn("103", stdout_text)
+
+        # Server actually received Cookie, X-CSRF-Token, Authorization
+        self.assertEqual(len(_MockApiHandler.received), 1)
+        hdrs = _MockApiHandler.received[0]["headers"]
+        self.assertIn("sid=SECRET_SID_TEST_VAL", hdrs.get("cookie", ""))
+        self.assertNotIn("MUST_NOT_LEAK_OTHER_DOMAIN", hdrs.get("cookie", ""))
+        self.assertEqual(hdrs.get("x-csrf-token"), "SECRET_CSRF_TEST_VAL")
+        self.assertEqual(hdrs.get("authorization"), "Bearer SECRET_JWT_TEST_VAL")
+
+        # Zero secret echo across stdout/stderr
+        for secret in ("SECRET_SID_TEST_VAL", "SECRET_CSRF_TEST_VAL", "SECRET_JWT_TEST_VAL", "SECRET_FLAT_TEST_VAL"):
+            self.assertNotIn(secret, stdout_text)
+            self.assertNotIn(secret, stderr_text)
+
+    def test_write_methods_fail_closed_without_allow_write(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+        with self.assertRaises(DirectApiError):
+            execute_direct_request(
+                url=f"{base_url}/items",
+                method="POST",
+                json_body='{"x":1}',
+                state_file=self.state_file,
+                allow_private=True,
+            )
+        self.assertEqual(len(_MockApiHandler.received), 0)
+
+        res = execute_direct_request(
+            url=f"{base_url}/items",
+            method="POST",
+            allow_write=True,
+            json_body='{"x":1}',
+            state_file=self.state_file,
+            allow_private=True,
+        )
+        self.assertEqual(res["exit_code"], EXIT_OK)
+        self.assertEqual(res["status"], 201)
+        self.assertEqual(len(_MockApiHandler.received), 1)
+
+    def test_auth_expired_waf_and_cross_host_redirect_classification(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+
+        res_401 = execute_direct_request(url=f"{base_url}/unauthorized", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_401["exit_code"], EXIT_AUTH_EXPIRED)
+
+        res_waf = execute_direct_request(url=f"{base_url}/waf", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_waf["exit_code"], EXIT_WAF_FALLBACK)
+
+        res_login_html = execute_direct_request(url=f"{base_url}/login-html", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_login_html["exit_code"], EXIT_AUTH_EXPIRED)
+
+        res_cross = execute_direct_request(url=f"{base_url}/redirect-cross-host", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_cross["exit_code"], EXIT_AUTH_EXPIRED)
+        self.assertEqual(res_cross["diagnosis"], "auth_redirect_blocked")
+
+        res_same_login = execute_direct_request(url=f"{base_url}/redirect-login-same-host", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_same_login["exit_code"], EXIT_AUTH_EXPIRED)
+
+    def test_recipe_lifecycle_vault_and_security_guards(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        profiles_dir = default_profiles_dir(self.state_file)
+        create_or_update_profile("work", profiles_dir=profiles_dir, domains=["127.0.0.1"])
+        vault_state = profile_state_path("work", profiles_dir)
+        self._write_test_state(vault_state, base_url)
+
+        # Reject hardcoded secrets in recipes
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.auth",
+                url_template=f"{base_url}/items",
+                extra_headers=["Authorization: Bearer HARDCODED"],
+                state_file=self.state_file,
+            )
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.query",
+                url_template=f"{base_url}/items?token=literal_secret",
+                state_file=self.state_file,
+            )
+
+        # Safe quoting inside path segment preserves exact authority, while placeholders in authority fail closed
+        rendered_safe = render_recipe_url("https://api.example.com/{slug}/items", {"slug": "@evil.com"})
+        self.assertEqual(rendered_safe, "https://api.example.com/%40evil.com/items")
+        with self.assertRaises(DirectApiError):
+            render_recipe_url("https://{sub}.example.com/items", {"sub": "a"})
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.host",
+                url_template="https://{sub}.example.com/items",
+                state_file=self.state_file,
+            )
+
+        # Save, run, list, delete via CLI
+        out_save = io.StringIO()
+        with redirect_stdout(out_save):
+            code_save = main(
+                [
+                    "api",
+                    "save",
+                    "demo.items",
+                    f"{base_url}/items?page={{page}}",
+                    "-s",
+                    str(self.state_file),
+                    "--vault",
+                    "work",
+                    "--header-from-ls",
+                    "Authorization=Bearer:flat_key",
+                    "--root",
+                    "data.items",
+                    "--pick",
+                    "id,title",
+                    "--format",
+                    "json",
+                    "--allow-private",
+                ]
+            )
+        self.assertEqual(code_save, EXIT_OK)
+        recipes_path = self.root / "api-recipes.json"
+        self.assertEqual(stat.S_IMODE(os.lstat(recipes_path).st_mode), 0o600)
+
+        out_run = io.StringIO()
+        with redirect_stdout(out_run):
+            code_run = main(
+                [
+                    "api",
+                    "run",
+                    "demo.items",
+                    "--param",
+                    "page=1",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
+        self.assertEqual(code_run, EXIT_OK)
+        parsed = json.loads(out_run.getvalue())
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0]["id"], 101)
+        self.assertEqual(_MockApiHandler.received[-1]["path"], "/items?page=1")
+        self.assertEqual(_MockApiHandler.received[-1]["headers"].get("authorization"), "Bearer SECRET_FLAT_TEST_VAL")
+
+        out_del = io.StringIO()
+        with redirect_stdout(out_del):
+            code_del = main(["api", "delete", "demo.items", "-s", str(self.state_file)])
+        self.assertEqual(code_del, EXIT_OK)
+
+    def test_shape_mode_emits_zero_raw_strings_and_suggests_projection(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+
+        out_txt = io.StringIO()
+        with redirect_stdout(out_txt):
+            rc_txt = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--shape",
+                ]
+            )
+        self.assertEqual(rc_txt, EXIT_OK)
+        shape_str = out_txt.getvalue()
+        self.assertIn("$.data.items: array(3)", shape_str)
+        self.assertIn("$.data.items[0].title: string", shape_str)
+        self.assertIn("--root data.items", shape_str)
+        self.assertIn("--pick id,title", shape_str)
+        for forbidden in ("Alpha", "Gamma", "alice", "SECRET_SID_TEST_VAL"):
+            self.assertNotIn(forbidden, shape_str)
+
+        out_json = io.StringIO()
+        with redirect_stdout(out_json):
+            rc_json = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--shape",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_json, EXIT_OK)
+        parsed = json.loads(out_json.getvalue())
+        self.assertEqual(parsed["suggested_root"], "data.items")
+        self.assertIn("id", parsed["suggested_pick"])
+        self.assertIn("title", parsed["suggested_pick"])
+        self.assertNotIn("Alpha", out_json.getvalue())
+
+    def test_recipe_json_body_allows_query_payload_and_blocks_secrets(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        self._write_test_state(self.state_file, base_url)
+
+        # Reject secrets inside --json-body
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.body.pw",
+                url_template=f"{base_url}/items",
+                method="POST",
+                allow_write=True,
+                json_body='{"password":"123"}',
+                state_file=self.state_file,
+            )
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.body.tok",
+                url_template=f"{base_url}/items",
+                method="POST",
+                allow_write=True,
+                json_body='{"meta":{"jwt":"eyJabc.def.ghi"}}',
+                state_file=self.state_file,
+            )
+
+        out_s = io.StringIO()
+        with redirect_stdout(out_s):
+            rc_s = main(
+                [
+                    "api",
+                    "save",
+                    "query.post",
+                    f"{base_url}/items",
+                    "-X",
+                    "POST",
+                    "--allow-write",
+                    "--json-body",
+                    '{"cursor":"0","limit":10}',
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                ]
+            )
+        self.assertEqual(rc_s, EXIT_OK)
+
+        # Executing a write/POST recipe without --allow-write still fails closed
+        err_no_flag = io.StringIO()
+        with redirect_stderr(err_no_flag):
+            rc_blocked = main(["api", "run", "query.post", "-s", str(self.state_file)])
+        self.assertEqual(rc_blocked, 1)
+        self.assertEqual(len(_MockApiHandler.received), 0)
+
+        out_r = io.StringIO()
+        with redirect_stdout(out_r):
+            rc_r = main(["api", "run", "query.post", "--allow-write", "-s", str(self.state_file)])
+        self.assertEqual(rc_r, EXIT_OK)
+        self.assertEqual(_MockApiHandler.received[-1]["method"], "POST")
+        self.assertEqual(_MockApiHandler.received[-1]["body"], '{"cursor":"0","limit":10}')
+
+    def test_control_chars_in_vault_cookie_or_ls_fail_closed_with_zero_secret_leak(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "bad_ck",
+                        "value": "SECRET_COOKIE_CRLF\r\nX-Injected: 1",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    }
+                ],
+                "origins": [],
+            },
+            self.state_file,
+        )
+        out_b = io.StringIO()
+        err_b = io.StringIO()
+        with redirect_stdout(out_b), redirect_stderr(err_b):
+            rc_ck = main(["api", "get", f"{base_url}/items", "-s", str(self.state_file), "--allow-private"])
+        self.assertEqual(rc_ck, 1)
+        self.assertEqual(len(_MockApiHandler.received), 0)
+        self.assertNotIn("SECRET_COOKIE_CRLF", out_b.getvalue() + err_b.getvalue())
+
+        out_bj = io.StringIO()
+        err_bj = io.StringIO()
+        with redirect_stdout(out_bj), redirect_stderr(err_bj):
+            rc_ck_j = main(["api", "get", f"{base_url}/items", "-s", str(self.state_file), "--allow-private", "--json"])
+        self.assertEqual(rc_ck_j, 1)
+        self.assertNotIn("SECRET_COOKIE_CRLF", out_bj.getvalue() + err_bj.getvalue())
+
+        # Clean cookies + poisoned localStorage header mapping
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "CLEAN_SID",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    }
+                ],
+                "origins": [
+                    {
+                        "origin": base_url,
+                        "localStorage": [
+                            {"name": "bad_ls", "value": "SECRET_LS_CRLF\r\nX-Injected: 2"}
+                        ],
+                    }
+                ],
+            },
+            self.state_file,
+        )
+        out_l = io.StringIO()
+        err_l = io.StringIO()
+        with redirect_stdout(out_l), redirect_stderr(err_l):
+            rc_ls = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--header-from-ls",
+                    "Authorization=Bearer:bad_ls",
+                ]
+            )
+        self.assertEqual(rc_ls, 1)
+        self.assertEqual(len(_MockApiHandler.received), 0)
+        self.assertNotIn("SECRET_LS_CRLF", out_l.getvalue() + err_l.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,8 +1,9 @@
 use crate::downloads::MAX_TRACKED_DOWNLOADS;
 use crate::markdown::truncate_chars;
 use crate::network::{
-    extract_safe_response_headers, headers_contain_auth, redact_text, redact_url, sanitize_inline,
-    sanitize_inline_cow, NetworkEntry, MAX_NETWORK_ENTRIES_PER_SESSION,
+    extract_request_header_hints, extract_safe_response_headers, merge_hints_into,
+    merge_request_header_hints, redact_text, redact_url, sanitize_inline, sanitize_inline_cow,
+    NetworkEntry, RequestHeaderHints, MAX_NETWORK_ENTRIES_PER_SESSION,
 };
 use crate::webmcp::WebMcpTool;
 #[cfg(windows)]
@@ -136,21 +137,36 @@ struct NetworkSessionState {
     next_seq: u64,
     entries: HashMap<Arc<str>, NetworkEntry>,
     order: VecDeque<Arc<str>>,
-    pending_auth_ids: VecDeque<Arc<str>>,
+    pending_auth_hints: VecDeque<(Arc<str>, RequestHeaderHints)>,
     inflight_ids: HashSet<Arc<str>>,
 }
 
 impl NetworkSessionState {
-    fn take_pending_auth(&mut self, request_id: &str) -> bool {
+    fn take_pending_hints(&mut self, request_id: &str) -> Option<RequestHeaderHints> {
         if let Some(pos) = self
-            .pending_auth_ids
+            .pending_auth_hints
             .iter()
-            .position(|id| id.as_ref() == request_id)
+            .position(|(id, _)| id.as_ref() == request_id)
         {
-            self.pending_auth_ids.remove(pos);
-            true
+            self.pending_auth_hints.remove(pos).map(|(_, hints)| hints)
         } else {
-            false
+            None
+        }
+    }
+
+    fn push_pending_hints(&mut self, request_id: &str, hints: RequestHeaderHints) {
+        if let Some((_, existing)) = self
+            .pending_auth_hints
+            .iter_mut()
+            .find(|(id, _)| id.as_ref() == request_id)
+        {
+            merge_hints_into(existing, &hints);
+        } else {
+            while self.pending_auth_hints.len() >= MAX_PENDING_AUTH_IDS {
+                self.pending_auth_hints.pop_front();
+            }
+            self.pending_auth_hints
+                .push_back((Arc::from(request_id), hints));
         }
     }
 }
@@ -1097,7 +1113,7 @@ impl SharedState {
         method: &str,
         raw_url: &str,
         resource_type: &str,
-        had_auth: bool,
+        hints: RequestHeaderHints,
     ) {
         if session_id.is_empty() || request_id.is_empty() {
             return;
@@ -1120,7 +1136,7 @@ impl SharedState {
             } else {
                 map.entry(session_id.to_string()).or_default()
             };
-            let early_auth = st.take_pending_auth(clean_id.as_ref());
+            let early_hints = st.take_pending_hints(clean_id.as_ref());
             let track_inflight = matches!(clean_type.as_str(), "Fetch" | "XHR" | "Document");
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !method.is_empty() {
@@ -1132,7 +1148,10 @@ impl SharedState {
                 if !resource_type.is_empty() {
                     entry.resource_type = clean_type;
                 }
-                entry.request_had_auth |= had_auth || early_auth;
+                merge_request_header_hints(entry, &hints);
+                if let Some(ref early) = early_hints {
+                    merge_request_header_hints(entry, early);
+                }
                 if track_inflight && !entry.failed && entry.encoded_data_length.is_none() {
                     st.inflight_ids.insert(Arc::clone(&entry.request_id));
                 }
@@ -1150,28 +1169,39 @@ impl SharedState {
                     st.inflight_ids.insert(Arc::clone(&req_key));
                 }
                 st.order.push_back(Arc::clone(&req_key));
-                st.entries.insert(
-                    Arc::clone(&req_key),
-                    NetworkEntry {
-                        seq,
-                        request_id: req_key,
-                        method: clean_method,
-                        url: redacted_url,
-                        resource_type: clean_type,
-                        status: None,
-                        mime_type: String::new(),
-                        failed: false,
-                        error_text: None,
-                        encoded_data_length: None,
-                        request_had_auth: had_auth || early_auth,
-                        safe_response_headers: Vec::new(),
-                    },
-                );
+                let mut entry = NetworkEntry {
+                    seq,
+                    request_id: Arc::clone(&req_key),
+                    method: clean_method,
+                    url: redacted_url,
+                    resource_type: clean_type,
+                    status: None,
+                    mime_type: String::new(),
+                    failed: false,
+                    error_text: None,
+                    encoded_data_length: None,
+                    request_had_auth: false,
+                    request_auth_header_names: Vec::new(),
+                    request_auth_scheme: None,
+                    request_custom_header_names: Vec::new(),
+                    request_content_type: None,
+                    safe_response_headers: Vec::new(),
+                };
+                merge_request_header_hints(&mut entry, &hints);
+                if let Some(ref early) = early_hints {
+                    merge_request_header_hints(&mut entry, early);
+                }
+                st.entries.insert(req_key, entry);
             }
         }
     }
 
-    fn mark_network_request_auth(&self, session_id: &str, request_id: &str) {
+    fn record_network_request_hints(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        hints: RequestHeaderHints,
+    ) {
         if session_id.is_empty() || request_id.is_empty() {
             return;
         }
@@ -1183,16 +1213,9 @@ impl SharedState {
                 map.entry(session_id.to_string()).or_default()
             };
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
-                entry.request_had_auth = true;
-            } else if !st
-                .pending_auth_ids
-                .iter()
-                .any(|id| id.as_ref() == clean_id.as_ref())
-            {
-                while st.pending_auth_ids.len() >= MAX_PENDING_AUTH_IDS {
-                    st.pending_auth_ids.pop_front();
-                }
-                st.pending_auth_ids.push_back(Arc::from(clean_id.as_ref()));
+                merge_request_header_hints(entry, &hints);
+            } else {
+                st.push_pending_hints(clean_id.as_ref(), hints);
             }
         }
     }
@@ -1211,7 +1234,7 @@ impl SharedState {
             } else {
                 map.entry(session_id.to_string()).or_default()
             };
-            let early_auth = st.take_pending_auth(clean_id.as_ref());
+            let early_hints = st.take_pending_hints(clean_id.as_ref());
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !redacted_url.is_empty() {
                     entry.url = redacted_url;
@@ -1228,7 +1251,9 @@ impl SharedState {
                 if !update.safe_headers.is_empty() {
                     entry.safe_response_headers = update.safe_headers;
                 }
-                entry.request_had_auth |= early_auth;
+                if let Some(ref early) = early_hints {
+                    merge_request_header_hints(entry, early);
+                }
             } else {
                 while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
                     if let Some(old) = st.order.pop_front() {
@@ -1239,27 +1264,32 @@ impl SharedState {
                 let seq = st.next_seq;
                 let req_key: Arc<str> = Arc::from(clean_id.as_ref());
                 st.order.push_back(Arc::clone(&req_key));
-                st.entries.insert(
-                    Arc::clone(&req_key),
-                    NetworkEntry {
-                        seq,
-                        request_id: req_key,
-                        method: "GET".to_string(),
-                        url: redacted_url,
-                        resource_type: if clean_type.is_empty() {
-                            "Other".to_string()
-                        } else {
-                            clean_type
-                        },
-                        status: update.status,
-                        mime_type: clean_mime,
-                        failed: false,
-                        error_text: None,
-                        encoded_data_length: None,
-                        request_had_auth: early_auth,
-                        safe_response_headers: update.safe_headers,
+                let mut entry = NetworkEntry {
+                    seq,
+                    request_id: Arc::clone(&req_key),
+                    method: "GET".to_string(),
+                    url: redacted_url,
+                    resource_type: if clean_type.is_empty() {
+                        "Other".to_string()
+                    } else {
+                        clean_type
                     },
-                );
+                    status: update.status,
+                    mime_type: clean_mime,
+                    failed: false,
+                    error_text: None,
+                    encoded_data_length: None,
+                    request_had_auth: false,
+                    request_auth_header_names: Vec::new(),
+                    request_auth_scheme: None,
+                    request_custom_header_names: Vec::new(),
+                    request_content_type: None,
+                    safe_response_headers: update.safe_headers,
+                };
+                if let Some(ref early) = early_hints {
+                    merge_request_header_hints(&mut entry, early);
+                }
+                st.entries.insert(req_key, entry);
             }
         }
     }
@@ -1357,7 +1387,7 @@ impl SharedState {
             let count = st.entries.len();
             st.entries.clear();
             st.order.clear();
-            st.pending_auth_ids.clear();
+            st.pending_auth_hints.clear();
             st.inflight_ids.clear();
             count
         } else {
@@ -2579,10 +2609,11 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                     .pointer("/params/type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Other");
-                let had_auth = msg
+                let hints = msg
                     .pointer("/params/request/headers")
                     .and_then(|v| v.as_object())
-                    .is_some_and(headers_contain_auth);
+                    .map(extract_request_header_hints)
+                    .unwrap_or_default();
                 if resource_type.eq_ignore_ascii_case("Document") {
                     let fid = msg
                         .pointer("/params/frameId")
@@ -2599,7 +2630,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                     method,
                     raw_url,
                     resource_type,
-                    had_auth,
+                    hints,
                 );
             }
         }
@@ -2609,12 +2640,16 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !request_id.is_empty() {
-                let had_auth = msg
+                let hints = msg
                     .pointer("/params/headers")
                     .and_then(|v| v.as_object())
-                    .is_some_and(headers_contain_auth);
-                if had_auth {
-                    shared.mark_network_request_auth(session_id, request_id);
+                    .map(extract_request_header_hints)
+                    .unwrap_or_default();
+                if hints.had_auth
+                    || !hints.custom_header_names.is_empty()
+                    || hints.content_type.is_some()
+                {
+                    shared.record_network_request_hints(session_id, request_id, hints);
                 }
             }
         }
@@ -3371,14 +3406,17 @@ mod tests {
             Some("ring-25")
         );
 
-        // Out-of-order ExtraInfo arriving BEFORE requestWillBeSent on a brand-new session
+        // Out-of-order ExtraInfo arriving BEFORE and AFTER requestWillBeSent on a brand-new session
         dispatch_cdp_message(
             json!({
                 "method": "Network.requestWillBeSentExtraInfo",
                 "sessionId": "NET_EARLY_AUTH",
                 "params": {
                     "requestId": "early-1",
-                    "headers": { "Cookie": "sid=never_echo" }
+                    "headers": {
+                        "Cookie": "sid=never_echo_early",
+                        "X-CSRF-Token": "csrf_never_echo"
+                    }
                 }
             }),
             &shared,
@@ -3390,7 +3428,27 @@ mod tests {
                 "params": {
                     "requestId": "early-1",
                     "type": "XHR",
-                    "request": { "method": "GET", "url": "https://api.example.com/me", "headers": {} }
+                    "request": {
+                        "method": "GET",
+                        "url": "https://api.example.com/me",
+                        "headers": {
+                            "Accept": "application/json",
+                            "X-Requested-With": "XMLHttpRequest"
+                        }
+                    }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSentExtraInfo",
+                "sessionId": "NET_EARLY_AUTH",
+                "params": {
+                    "requestId": "early-1",
+                    "headers": {
+                        "Authorization": "Bearer super_secret_late_jwt"
+                    }
                 }
             }),
             &shared,
@@ -3398,6 +3456,23 @@ mod tests {
         let early = shared.get_network_entries("NET_EARLY_AUTH");
         assert_eq!(early.len(), 1);
         assert!(early[0].request_had_auth);
+        assert_eq!(early[0].request_auth_scheme.as_deref(), Some("Bearer"));
+        assert_eq!(
+            early[0].request_auth_header_names,
+            vec![
+                "authorization".to_string(),
+                "cookie".to_string(),
+                "x-csrf-token".to_string(),
+            ]
+        );
+        assert_eq!(
+            early[0].request_custom_header_names,
+            vec!["x-requested-with".to_string()]
+        );
+        let early_dbg = format!("{:?}", early[0]);
+        assert!(!early_dbg.contains("never_echo_early"));
+        assert!(!early_dbg.contains("csrf_never_echo"));
+        assert!(!early_dbg.contains("super_secret_late_jwt"));
 
         // Incremental sequence queries return only entries newer than after_seq and stay monotonic across clear.
         assert_eq!(shared.last_network_seq("MISSING_SESSION"), 0);

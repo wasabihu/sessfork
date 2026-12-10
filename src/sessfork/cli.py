@@ -16,6 +16,25 @@ from sessfork.chrome import (
     extract_browser_session,
     normalize_domain_filter,
 )
+from sessfork.direct_api import (
+    DEFAULT_MAX_CHARS,
+    DEFAULT_TIMEOUT_SECS,
+    EXIT_ERROR,
+    EXIT_OK,
+    VALID_FORMATS,
+    DirectApiError,
+    delete_recipe,
+    execute_direct_request,
+    format_shape_output,
+    infer_json_shape_py,
+    list_recipes,
+    load_recipe,
+    parse_param_assignments,
+    render_recipe_url,
+    save_recipe,
+    shape_output_text,
+    suggest_projection_py,
+)
 from sessfork.crypto import (
     BROWSER_KEYRING_MAP,
     CryptoError,
@@ -79,6 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  sessfork github.com linear.app  # Fork Cookies + LocalStorage & auto-wire MCP\n"
             "  sessfork app.spa.io --no-cookies # Fork pure JWT/SPA LocalStorage without Keychain prompt\n"
+            "  sessfork api get https://api.example.com/v1/items --pick id,title --format tsv\n"
             "  sessfork --refresh              # Re-fork all domains already saved in state.json\n"
             "  sessfork --setup                # One-click wire MCP config + install Agent SKILL.md\n"
             "  sessfork --status               # Show forked Cookie domains & LocalStorage origins\n"
@@ -642,10 +662,378 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
     return 0
 
 
+def _parse_pick_fields(raw_pick: Optional[str]) -> List[str]:
+    if not raw_pick:
+        return []
+    return [item.strip() for item in raw_pick.split(",") if item.strip()]
+
+
+def _emit_api_execution_result(
+    result: Dict[str, Any],
+    *,
+    as_json: bool,
+    root: Optional[str],
+    pick: Sequence[str],
+    limit: Optional[int],
+    fmt: str,
+    max_chars: int,
+    include_meta: bool,
+    shape_only: bool = False,
+) -> int:
+    exit_code = int(result.get("exit_code", EXIT_ERROR))
+    if not result.get("ok"):
+        if as_json:
+            safe_err = {
+                k: v
+                for k, v in result.items()
+                if k not in ("data", "raw_text")
+            }
+            print(json.dumps(safe_err, indent=2, ensure_ascii=False))
+        else:
+            diag = result.get("diagnosis") or "request_failed"
+            next_act = result.get("next_action") or f"HTTP {result.get('status')}"
+            print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
+        return exit_code
+
+    if shape_only:
+        if as_json:
+            data = result.get("data")
+            if data is not None:
+                shape_entries, truncated = infer_json_shape_py(data)
+                s_root, s_pick = suggest_projection_py(data)
+                shape_payload: Dict[str, Any] = {
+                    "ok": True,
+                    "exit_code": EXIT_OK,
+                    "status": result.get("status"),
+                    "elapsed_ms": result.get("elapsed_ms"),
+                    "matched_cookies": result.get("matched_cookies"),
+                    "body_bytes": result.get("body_bytes"),
+                    "url": result.get("url"),
+                    "suggested_root": s_root,
+                    "suggested_pick": s_pick,
+                    "truncated": truncated,
+                    "shape": [{"path": p, "type": d} for p, d in shape_entries],
+                }
+            else:
+                shape_payload = {
+                    "ok": True,
+                    "exit_code": EXIT_OK,
+                    "status": result.get("status"),
+                    "elapsed_ms": result.get("elapsed_ms"),
+                    "matched_cookies": result.get("matched_cookies"),
+                    "body_bytes": result.get("body_bytes"),
+                    "url": result.get("url"),
+                    "non_json": True,
+                }
+            print(json.dumps(shape_payload, indent=2, ensure_ascii=False))
+        else:
+            print(format_shape_output(result))
+        return EXIT_OK
+
+    if as_json:
+        data = result.get("data")
+        if data is not None:
+            shaped_data = data
+            if root:
+                from sessfork.direct_api import extract_dot_path
+
+                shaped_data = extract_dot_path(shaped_data, root)
+            if limit is not None and isinstance(shaped_data, list):
+                shaped_data = shaped_data[:limit]
+            if pick:
+                from sessfork.direct_api import project_fields
+
+                shaped_data = project_fields(shaped_data, pick)
+            payload: Dict[str, Any] = {
+                "ok": True,
+                "exit_code": EXIT_OK,
+                "status": result.get("status"),
+                "elapsed_ms": result.get("elapsed_ms"),
+                "matched_cookies": result.get("matched_cookies"),
+                "body_bytes": result.get("body_bytes"),
+                "url": result.get("url"),
+                "data": shaped_data,
+            }
+        else:
+            payload = {
+                "ok": True,
+                "exit_code": EXIT_OK,
+                "status": result.get("status"),
+                "elapsed_ms": result.get("elapsed_ms"),
+                "matched_cookies": result.get("matched_cookies"),
+                "body_bytes": result.get("body_bytes"),
+                "url": result.get("url"),
+                "raw_text": (result.get("raw_text") or "")[:max_chars],
+            }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return EXIT_OK
+
+    rendered = shape_output_text(
+        result,
+        root=root,
+        pick=pick,
+        limit=limit,
+        fmt=fmt,
+        max_chars=max_chars,
+        include_meta=include_meta,
+    )
+    print(rendered)
+    return EXIT_OK
+
+
+def _run_api_cli(api_argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sessfork api",
+        description="Execute zero-browser direct HTTP JSON calls & read-only API recipes using forked vault auth.",
+    )
+    sub = parser.add_subparsers(dest="api_action")
+
+    def _add_exec_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--vault", default=None, help="Named sessfork profile vault (defaults to root state.json)")
+        p.add_argument(
+            "-s",
+            "--state-file",
+            type=Path,
+            default=DEFAULT_STATE_PATH,
+            help=f"Playwright storageState path (default: {DEFAULT_STATE_PATH})",
+        )
+        p.add_argument("-H", "--header", action="append", default=[], help="Extra header ('Name: value')")
+        p.add_argument(
+            "--header-from-cookie",
+            action="append",
+            default=[],
+            help="Inject header from matched vault cookie ('Header=cookie_name' or 'Header=Prefix:cookie_name')",
+        )
+        p.add_argument(
+            "--header-from-ls",
+            action="append",
+            default=[],
+            help="Inject header from matched LocalStorage key ('Header=ls_key[.path]' or 'Header=Prefix:ls_key[.path]')",
+        )
+        p.add_argument("--root", default=None, help="Dot path to unwrap nested JSON list/object (e.g. data.items)")
+        p.add_argument("--pick", default=None, help="Comma-separated fields to project (e.g. id,title,status)")
+        p.add_argument("--limit", type=int, default=None, help="Keep at most N items from list output")
+        p.add_argument(
+            "--format",
+            dest="fmt",
+            choices=sorted(VALID_FORMATS),
+            default="compact",
+            help="Output format (default: compact)",
+        )
+        p.add_argument(
+            "--max-chars",
+            type=int,
+            default=DEFAULT_MAX_CHARS,
+            help=f"Maximum stdout character budget (default: {DEFAULT_MAX_CHARS})",
+        )
+        p.add_argument(
+            "--timeout",
+            type=float,
+            default=DEFAULT_TIMEOUT_SECS,
+            help=f"Request timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})",
+        )
+        p.add_argument(
+            "--allow-private",
+            action="store_true",
+            help="Allow loopback/private network targets (for trusted local tests only)",
+        )
+        p.add_argument("--meta", action="store_true", help="Prepend a redacted status/timing header line")
+        p.add_argument("--shape", action="store_true", help="Emit zero-raw-value JSON schema + suggested --root/--pick")
+        p.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
+
+    p_get = sub.add_parser("get", help="Execute a zero-browser read-only GET JSON request")
+    p_get.add_argument("url", help="Target http(s) endpoint URL")
+    _add_exec_flags(p_get)
+
+    p_req = sub.add_parser("request", help="Execute a direct HTTP request (read-only by default)")
+    p_req.add_argument("url", help="Target http(s) endpoint URL")
+    p_req.add_argument("-X", "--method", default="GET", help="HTTP method (default: GET)")
+    p_req.add_argument("--allow-write", action="store_true", help="Explicitly allow POST/PUT/PATCH/DELETE")
+    p_req.add_argument("--json-body", default=None, help="JSON request body string (requires --allow-write)")
+    _add_exec_flags(p_req)
+
+    p_save = sub.add_parser("save", help="Save a parameterized read-only API recipe into api-recipes.json")
+    p_save.add_argument("name", help="Recipe name (e.g. rust.latest)")
+    p_save.add_argument("url_template", help="Endpoint URL or template (e.g. https://api.example.com/items?page={page})")
+    p_save.add_argument("-X", "--method", default="GET", help="HTTP method (default: GET)")
+    p_save.add_argument("--allow-write", action="store_true", help="Allow non-GET/HEAD recipe")
+    p_save.add_argument("--json-body", default=None, help="Optional non-secret JSON query payload for POST recipes")
+    _add_exec_flags(p_save)
+
+    p_run = sub.add_parser("run", help="Execute a saved API recipe by name")
+    p_run.add_argument("name", help="Saved recipe name")
+    p_run.add_argument("--param", action="append", default=[], help="Template parameter assignment (k=v)")
+    p_run.add_argument("--allow-write", action="store_true", help="Confirm non-read-only recipe execution")
+    p_run.add_argument("--json-body", default=None, help="Optional JSON body for write recipes")
+    _add_exec_flags(p_run)
+    p_run.set_defaults(fmt=None, max_chars=None)
+
+    p_list = sub.add_parser("list", help="List saved API recipes")
+    p_list.add_argument("-s", "--state-file", type=Path, default=DEFAULT_STATE_PATH)
+    p_list.add_argument("--json", action="store_true", dest="as_json")
+
+    p_del = sub.add_parser("delete", help="Delete a saved API recipe")
+    p_del.add_argument("name", help="Recipe name to delete")
+    p_del.add_argument("-s", "--state-file", type=Path, default=DEFAULT_STATE_PATH)
+    p_del.add_argument("--json", action="store_true", dest="as_json")
+
+    args = parser.parse_args(api_argv)
+    if not args.api_action:
+        parser.print_help()
+        return 0
+
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if args.api_action == "list":
+            res = list_recipes(args.state_file)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                if not res["recipes"]:
+                    print(f"No API recipes saved yet ({res['path']}).")
+                else:
+                    for item in res["recipes"]:
+                        vault_tag = f" [vault={item['vault']}]" if item.get("vault") else ""
+                        print(f"- {item['name']}: {item.get('method', 'GET')} {item['url']}{vault_tag}")
+            return EXIT_OK
+
+        if args.api_action == "delete":
+            res = delete_recipe(args.name, state_file=args.state_file)
+            _emit(res, as_json, f"Deleted API recipe '{res['deleted']}' ({res['path']}).")
+            return EXIT_OK
+
+        if args.api_action == "save":
+            pick = _parse_pick_fields(args.pick)
+            res = save_recipe(
+                name=args.name,
+                url_template=args.url_template,
+                method=args.method,
+                allow_write=args.allow_write,
+                json_body=args.json_body,
+                vault=args.vault,
+                extra_headers=args.header,
+                header_from_cookie=args.header_from_cookie,
+                header_from_ls=args.header_from_ls,
+                root=args.root,
+                pick=pick,
+                limit=args.limit,
+                fmt=args.fmt,
+                max_chars=args.max_chars,
+                allow_private=args.allow_private,
+                state_file=args.state_file,
+            )
+            _emit(
+                res,
+                as_json,
+                f"Saved API recipe '{res['recipe']['name']}' -> {res['recipe']['method']} {res['recipe']['url']} ({res['path']}).",
+            )
+            return EXIT_OK
+
+        if args.api_action == "get":
+            pick = _parse_pick_fields(args.pick)
+            res = execute_direct_request(
+                url=args.url,
+                method="GET",
+                vault=args.vault,
+                state_file=args.state_file,
+                extra_headers=args.header,
+                header_from_cookie=args.header_from_cookie,
+                header_from_ls=args.header_from_ls,
+                timeout_secs=args.timeout,
+                allow_private=args.allow_private,
+            )
+            return _emit_api_execution_result(
+                res,
+                as_json=as_json,
+                root=args.root,
+                pick=pick,
+                limit=args.limit,
+                fmt=args.fmt,
+                max_chars=args.max_chars,
+                include_meta=args.meta,
+                shape_only=args.shape,
+            )
+
+        if args.api_action == "request":
+            pick = _parse_pick_fields(args.pick)
+            res = execute_direct_request(
+                url=args.url,
+                method=args.method,
+                allow_write=args.allow_write,
+                json_body=args.json_body,
+                vault=args.vault,
+                state_file=args.state_file,
+                extra_headers=args.header,
+                header_from_cookie=args.header_from_cookie,
+                header_from_ls=args.header_from_ls,
+                timeout_secs=args.timeout,
+                allow_private=args.allow_private,
+            )
+            return _emit_api_execution_result(
+                res,
+                as_json=as_json,
+                root=args.root,
+                pick=pick,
+                limit=args.limit,
+                fmt=args.fmt,
+                max_chars=args.max_chars,
+                include_meta=args.meta,
+                shape_only=args.shape,
+            )
+
+        if args.api_action == "run":
+            recipe = load_recipe(args.name, state_file=args.state_file)
+            params = parse_param_assignments(args.param)
+            url = render_recipe_url(str(recipe["url"]), params)
+            method = str(recipe.get("method", "GET")).upper()
+            recipe_allow_write = bool(recipe.get("allow_write"))
+            effective_allow_write = bool(args.allow_write and recipe_allow_write) if method not in ("GET", "HEAD") else False
+            effective_json_body = args.json_body if args.json_body is not None else recipe.get("json_body")
+            pick = _parse_pick_fields(args.pick) if args.pick is not None else list(recipe.get("pick") or [])
+            root = args.root if args.root is not None else recipe.get("root")
+            limit = args.limit if args.limit is not None else recipe.get("limit")
+            fmt = args.fmt if args.fmt is not None else str(recipe.get("format") or "compact")
+            max_chars = args.max_chars if args.max_chars is not None else int(recipe.get("max_chars") or DEFAULT_MAX_CHARS)
+            res = execute_direct_request(
+                url=url,
+                method=method,
+                allow_write=effective_allow_write,
+                json_body=effective_json_body,
+                vault=args.vault if args.vault is not None else recipe.get("vault"),
+                state_file=args.state_file,
+                extra_headers=list(recipe.get("headers") or []) + list(args.header),
+                header_from_cookie=list(recipe.get("header_from_cookie") or []) + list(args.header_from_cookie),
+                header_from_ls=list(recipe.get("header_from_ls") or []) + list(args.header_from_ls),
+                timeout_secs=args.timeout,
+                allow_private=bool(args.allow_private or recipe.get("allow_private")),
+            )
+            return _emit_api_execution_result(
+                res,
+                as_json=as_json,
+                root=root,
+                pick=pick,
+                limit=limit,
+                fmt=fmt,
+                max_chars=max_chars,
+                include_meta=args.meta,
+                shape_only=args.shape,
+            )
+    except (DirectApiError, CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "exit_code": EXIT_ERROR, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork api error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    return EXIT_OK
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "profile":
         return _run_profile_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "api":
+        return _run_api_cli(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1105,6 +1493,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "Quick Start:\n"
         "  sessfork github.com              # Fork Chrome login & auto-wire MCP + Skill\n"
         "  sessfork app.spa.io --no-cookies # Fork LocalStorage JWT only (no Keychain prompt)\n"
+        "  sessfork api get <url> --pick .. # Direct zero-browser JSON fetch via vault auth\n"
         "  sessfork --refresh               # Re-fork all domains currently saved in state.json\n"
         "  sessfork --setup                 # One-click wire MCP config & Agent SKILL.md\n"
         "  sessfork --status                # Inspect cached domains & origins\n"

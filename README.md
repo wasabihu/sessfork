@@ -282,6 +282,24 @@ sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
 - **`browser_trace`**: Buffers structured step telemetry in RAM with zero default disk writes; call `action="summary"` for recent redacted steps, incremental network alerts, and same-origin `~/.sessfork/sites/{host}.json` hints, or `action="save"` / `"start"` / `"stop"` for on-demand `0600` `.jsonl` files (`--ephemeral` profiles stay RAM-only and purge on close/idle).
 - **`--guard-destructive`**: Prompts fail-closed unless `confirmDestructive=true` is passed for destructive clicks, `submit=true` form submissions, `<script>`/navigation escapes in `browser_evaluate`, and unconfirmed `browser_webmcp_call` writes.
 
+### 5. L1 Direct HTTP JSON Replay (`sessfork api`) — 0-Browser Tier
+
+For recurring read-only dashboard/SaaS queries discovered via `browser_network` (which surfaces redacted auth header names, matching vault key names, auto-inferred `--root`/`--pick`, and a copy-ready `CLI Replay Hint`), bypass spawning any browser entirely via `sessfork api` (`L1 -> L2 -> L3` escalation):
+
+```bash
+# Probe JSON schema without echoing raw strings (--shape), then project minimal TSV columns
+sessfork api get "https://api.example.com/v1/items" --shape
+sessfork api get "https://api.example.com/v1/items" \
+  --header-from-ls authorization=Bearer:auth.token \
+  --root data.items --pick id,title,status --limit 10 --format tsv
+
+# Save a parameterized recipe (0600 api-recipes.json; also supports POST query --json-body) and replay
+sessfork api save items.list "https://api.example.com/v1/items?page={page}" --pick id,title --format tsv
+sessfork api run items.list --param page=1
+```
+
+- **Fail-closed by default**: Read-only (`GET`/`HEAD`) unless `--allow-write`, SSRF blocks loopback/private targets unless `--allow-private`, stops cross-host/login redirects without forwarding cookies (exit `2`), flags WAF/TLS challenges for `sessfork-mcp` L2/L3 fallback (exit `3`), and never prints raw cookies or tokens.
+
 ---
 
 ## Cheat Sheet
@@ -289,6 +307,7 @@ sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
 | Goal | Command |
 | :--- | :--- |
 | One-time setup (MCP + Skill for all detected agents) | `sessfork --setup` |
+| Direct 0-browser JSON query / replay saved API recipe | `sessfork api get "<url>" --pick id,title --format tsv` / `sessfork api run <name>` |
 | Fork Cookies + LocalStorage for domains | `sessfork github.com linear.app` |
 | Create/list/fork into a named isolated Profile Vault | `sessfork profile create us-qa --timezone America/New_York` / `sessfork github.com --vault us-qa` |
 | Start local loopback CDP REST server (`serve-api`) | `sessfork-mcp serve-api --max-sessions 16` |

@@ -336,7 +336,7 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_network",
-            "description": "Inspect redacted network requests captured on the current tab (hides static assets by default; never echoes cookies, auth headers, query tokens, or raw response strings) and inspect any JSON response's 2KB-budgeted structural shape + login-wall/WAF diagnosis via requestId.",
+            "description": "Inspect redacted network requests captured on the current tab (hides static assets by default; never echoes cookies, auth headers, query tokens, or raw response strings) and inspect any JSON response's 2KB-budgeted structural shape, redacted request auth header names, and zero-secret CLI replay hint via requestId.",
             "annotations": tool_annotations("Inspect Redacted Network & JSON Shapes", true, false, true, false),
             "inputSchema": {
                 "type": "object",

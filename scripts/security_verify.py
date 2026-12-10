@@ -18,6 +18,7 @@ import io
 import json
 import os
 import platform
+import re
 import socket
 import stat
 import struct
@@ -3605,6 +3606,425 @@ def verify_d15_site_memory_and_playbook_guards(
         srv.server_close()
 
 
+def verify_d16_direct_api_and_network_auth_hints(
+    runner: SecurityAuditRunner,
+    rust_mcp_bin: Path,
+    moli_bin: Path,
+) -> None:
+    domain = "D16_direct_api_and_network_auth_hints"
+    received_headers: List[Dict[str, str]] = []
+
+    class _D16Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            received_headers.append({k.lower(): v for k, v in self.headers.items()})
+            if self.path == "/":
+                html = (
+                    "<!doctype html><html><body>"
+                    "<button id='fire' onclick=\"fetch('/api/items',{headers:{'Authorization':'Bearer D16_BEARER_SECRET','X-CSRF-Token':'D16_CSRF_SECRET'}})\">Fire</button>"
+                    "<button id='fire-cmdi' onclick=\"fetch('/api/items?q=$(curl_evil_d16)')\">Cmdi</button>"
+                    "<button id='fire-telemetry' onclick=\"fetch('/api/user/device-signals',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})\">Tel</button>"
+                    "<button id='fire-query-post' onclick=\"fetch('/api/items/search',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})\">Search</button>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Set-Cookie", "sid=D16_COOKIE_SECRET; Path=/")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            elif self.path.startswith("/api/items"):
+                raw = json.dumps({"items": [{"id": 1, "name": "Ok"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/cross-redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://external-attacker.example/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        def do_POST(self) -> None:
+            received_headers.append({"method": "POST", **{k.lower(): v for k, v in self.headers.items()}})
+            if self.path == "/api/user/device-signals":
+                raw = b'{"success":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/api/items/search":
+                raw = json.dumps({"items": [{"id": 1, "name": "Ok"}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _D16Handler)
+    port = int(srv.server_address[1])
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            state_path = tmp_p / "state.json"
+            out_dir = tmp_p / "playwright-output"
+            prof_dir = tmp_p / "profiles"
+            out_dir.mkdir(mode=0o700, parents=True)
+            prof_dir.mkdir(mode=0o700, parents=True)
+            origin_url = f"http://127.0.0.1:{port}"
+            state_doc = {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "D16_COOKIE_SECRET",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    },
+                    {
+                        "name": "csrf_tok",
+                        "value": "D16_CSRF_SECRET",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": 0,
+                    },
+                ],
+                "origins": [
+                    {
+                        "origin": origin_url,
+                        "localStorage": [{"name": "api_jwt", "value": "D16_BEARER_SECRET"}],
+                    }
+                ],
+            }
+            state_path.write_text(json.dumps(state_doc), encoding="utf-8")
+            os.chmod(state_path, 0o600)
+
+            # D16.1: browser_network surfaces auth header names + CLI Replay Hint with zero raw secret echo
+            client = MCPStdioClient(
+                str(rust_mcp_bin),
+                [
+                    f"--moli={moli_bin}",
+                    f"--storage-state={state_path}",
+                    f"--output-dir={out_dir}",
+                    f"--profiles-dir={prof_dir}",
+                ],
+                {},
+            )
+            try:
+                client.initialize()
+                client.call_tool("browser_navigate", {"url": f"{origin_url}/"})
+                client.call_tool("browser_click", {"selector": "#fire"})
+                client.call_tool("browser_click", {"selector": "#fire-cmdi"})
+                client.call_tool("browser_click", {"selector": "#fire-telemetry"})
+                client.call_tool("browser_click", {"selector": "#fire-query-post"})
+                client.call_tool("browser_wait_for", {"time": 0.5})
+                net_list = client.call_tool("browser_network", {"filter": "/api/"})
+                list_txt = _extract_mcp_text(net_list)
+
+                def _find_handle(substr: str) -> Optional[str]:
+                    h = None
+                    for ln in list_txt.splitlines():
+                        if substr in ln:
+                            m = re.search(r"\[(r\d+)\]", ln)
+                            if m:
+                                h = m.group(1)
+                    return h
+
+                h_items = None
+                for ln in list_txt.splitlines():
+                    if ln.strip().endswith("/api/items") or ("/api/items " in ln and "curl_evil_d16" not in ln and "/search" not in ln):
+                        m = re.search(r"\[(r\d+)\]", ln)
+                        if m:
+                            h_items = m.group(1)
+                h_cmdi = _find_handle("curl_evil_d16")
+                h_tel = _find_handle("device-signals")
+                h_qpost = _find_handle("/api/items/search")
+
+                detail_txt = _extract_mcp_text(client.call_tool("browser_network", {"requestId": h_items})) if h_items else ""
+                cmdi_txt = _extract_mcp_text(client.call_tool("browser_network", {"requestId": h_cmdi})) if h_cmdi else ""
+                tel_txt = _extract_mcp_text(client.call_tool("browser_network", {"requestId": h_tel})) if h_tel else ""
+                qpost_txt = _extract_mcp_text(client.call_tool("browser_network", {"requestId": h_qpost})) if h_qpost else ""
+
+                d16_1_ok = (
+                    "authorization (Bearer)" in detail_txt
+                    and "x-csrf-token" in detail_txt
+                    and f"CLI Replay Hint: sessfork api get '{origin_url}/api/items'" in detail_txt
+                    and "--header-from-ls 'authorization=Bearer:api_jwt'" in detail_txt
+                    and "--root items --pick id,name --format tsv" in detail_txt
+                    and "D16_BEARER_SECRET" not in detail_txt
+                    and "D16_CSRF_SECRET" not in detail_txt
+                    and "D16_COOKIE_SECRET" not in detail_txt
+                    and f"CLI Replay Hint: sessfork api get '{origin_url}/api/items?q=$(curl_evil_d16)'" in cmdi_txt
+                    and '"http' not in cmdi_txt
+                    and "CLI Replay Hint:" not in tel_txt
+                    and f"CLI Replay Hint: sessfork api request -X POST --allow-write '{origin_url}/api/items/search'" in qpost_txt
+                )
+                runner.record(
+                    domain,
+                    "browser_network_auth_hints_zero_secret_echo",
+                    d16_1_ok,
+                    f"handles={(h_items, h_cmdi, h_tel, h_qpost)}, len={len(detail_txt)}",
+                )
+            finally:
+                client.close()
+
+            # D16.2: sessfork api blocks POST by default, SSRF without --allow-private, and cross-host redirect
+            received_headers.clear()
+            env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+            p_post = subprocess.run(
+                [sys.executable, "-m", "sessfork.cli", "api", "request", "-X", "POST", f"{origin_url}/api/items", "-s", str(state_path), "--allow-private"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            p_ssrf = subprocess.run(
+                [sys.executable, "-m", "sessfork.cli", "api", "get", f"{origin_url}/api/items", "-s", str(state_path)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            p_redir = subprocess.run(
+                [sys.executable, "-m", "sessfork.cli", "api", "get", f"{origin_url}/cross-redirect", "-s", str(state_path), "--allow-private", "--json"],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            d16_2_ok = (
+                p_post.returncode == 1
+                and "without --allow-write" in p_post.stderr
+                and not any(h.get("method") == "POST" for h in received_headers)
+                and p_ssrf.returncode == 1
+                and "non-public" in p_ssrf.stderr
+                and p_redir.returncode == 2
+                and "D16_COOKIE_SECRET" not in (p_redir.stdout + p_redir.stderr)
+            )
+            runner.record(
+                domain,
+                "direct_api_blocks_writes_ssrf_and_cross_host_redirect",
+                d16_2_ok,
+                f"post={p_post.returncode}, ssrf={p_ssrf.returncode}, redir={p_redir.returncode}",
+            )
+
+            # D16.3: Direct vault execution sends secrets while keeping stdout/stderr 100% secret-free
+            received_headers.clear()
+            p_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "get",
+                    f"{origin_url}/api/items",
+                    "-s",
+                    str(state_path),
+                    "--allow-private",
+                    "--header-from-cookie",
+                    "X-CSRF-Token=csrf_tok",
+                    "--header-from-ls",
+                    "Authorization=Bearer:api_jwt",
+                    "--root",
+                    "items",
+                    "--pick",
+                    "id,name",
+                    "--format",
+                    "tsv",
+                    "--meta",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            combined_out = p_ok.stdout + p_ok.stderr
+            srv_hdrs = received_headers[-1] if received_headers else {}
+            p_shape = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "get",
+                    f"{origin_url}/api/items",
+                    "-s",
+                    str(state_path),
+                    "--allow-private",
+                    "--shape",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            bad_state_path = tmp_p / "bad_crlf_state.json"
+            bad_state_path.write_text(
+                json.dumps(
+                    {
+                        "cookies": [],
+                        "origins": [
+                            {
+                                "origin": origin_url,
+                                "localStorage": [{"name": "api_jwt", "value": "D16_CRLF_SECRET\r\nX-Evil: 1"}],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(bad_state_path, 0o600)
+            p_crlf = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "get",
+                    f"{origin_url}/api/items",
+                    "-s",
+                    str(bad_state_path),
+                    "--allow-private",
+                    "--header-from-ls",
+                    "Authorization=Bearer:api_jwt",
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            combined_out += p_shape.stdout + p_shape.stderr + p_crlf.stdout + p_crlf.stderr
+            d16_3_ok = (
+                p_ok.returncode == 0
+                and "1\tOk" in p_ok.stdout
+                and p_shape.returncode == 0
+                and "$.items: array(1)" in p_shape.stdout
+                and "$.items[0].name: string" in p_shape.stdout
+                and '"Ok"' not in p_shape.stdout
+                and ": Ok" not in p_shape.stdout
+                and p_crlf.returncode == 1
+                and srv_hdrs.get("x-csrf-token") == "D16_CSRF_SECRET"
+                and srv_hdrs.get("authorization") == "Bearer D16_BEARER_SECRET"
+                and "D16_COOKIE_SECRET" in srv_hdrs.get("cookie", "")
+                and all(s not in combined_out for s in ("D16_COOKIE_SECRET", "D16_CSRF_SECRET", "D16_BEARER_SECRET", "D16_CRLF_SECRET"))
+            )
+            runner.record(
+                domain,
+                "direct_api_vault_injection_zero_secret_echo",
+                d16_3_ok,
+                f"rc={p_ok.returncode}, lines={len(p_ok.stdout.splitlines())}",
+            )
+
+            # D16.4: Recipe rejects hardcoded Authorization, symlinked api-recipes.json, and authority hijack
+            p_bad_recipe = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "save",
+                    "bad.secret",
+                    f"{origin_url}/api/items",
+                    "-H",
+                    "Authorization: Bearer LEAK",
+                    "-s",
+                    str(state_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            sym_target = tmp_p / "outside.json"
+            sym_target.write_text("{}", encoding="utf-8")
+            recipes_link = tmp_p / "api-recipes.json"
+            recipes_link.symlink_to(sym_target)
+            p_sym = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "save",
+                    "sym.test",
+                    f"{origin_url}/api/items",
+                    "-s",
+                    str(state_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            p_bad_body = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "sessfork.cli",
+                    "api",
+                    "save",
+                    "bad.body",
+                    f"{origin_url}/api/items",
+                    "-X",
+                    "POST",
+                    "--allow-write",
+                    "--json-body",
+                    '{"password":"SECRET"}',
+                    "-s",
+                    str(state_path),
+                ],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            d16_4_ok = (
+                p_bad_recipe.returncode == 1
+                and "Refusing hardcoded sensitive header" in p_bad_recipe.stderr
+                and p_bad_body.returncode == 1
+                and "Refusing sensitive key" in p_bad_body.stderr
+                and p_sym.returncode == 1
+                and "symlinked" in p_sym.stderr
+            )
+            runner.record(
+                domain,
+                "recipe_hardcoded_secret_and_symlink_blocked",
+                d16_4_ok,
+                f"bad_rc={p_bad_recipe.returncode}, sym_rc={p_sym.returncode}",
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run reproducible adversarial security verification for sessfork.")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON report path.")
@@ -3633,6 +4053,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d13_human_handoff_isolation(runner, rust_mcp_bin, moli_bin)
     verify_d14_guard_destructive_and_handoff_bridge(runner, rust_mcp_bin, moli_bin)
     verify_d15_site_memory_and_playbook_guards(runner, rust_mcp_bin, moli_bin)
+    verify_d16_direct_api_and_network_auth_hints(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")
