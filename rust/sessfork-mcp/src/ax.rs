@@ -185,10 +185,10 @@ impl CachedAxTree {
                     self.nodes[idx] = new_node.clone();
                     touched_indices.push(idx);
                 } else {
-                    if self.nodes.len() >= MAX_CACHED_AX_NODES {
-                        if !self.gc_unreachable() || self.nodes.len() >= MAX_CACHED_AX_NODES {
-                            return false;
-                        }
+                    if self.nodes.len() >= MAX_CACHED_AX_NODES
+                        && (!self.gc_unreachable() || self.nodes.len() >= MAX_CACHED_AX_NODES)
+                    {
+                        return false;
                     }
                     let idx = self.nodes.len();
                     self.nodes.push(new_node.clone());

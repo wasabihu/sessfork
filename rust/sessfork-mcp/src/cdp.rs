@@ -2078,17 +2078,8 @@ impl CdpPipeClient {
             .wait_for_mutation_advance(session_id, after_seq, timeout)
     }
 
-    pub fn mark_ax_events_supported(&self, session_id: &str, supported: bool) {
-        self.shared.mark_ax_events_supported(session_id, supported);
-    }
-
     pub fn ax_events_supported(&self, session_id: &str) -> bool {
         self.shared.ax_events_supported(session_id)
-    }
-
-
-    pub fn mark_ax_dirty_full(&self, session_id: &str) {
-        self.shared.mark_ax_dirty_full(session_id);
     }
 
     pub fn begin_ax_full_tree_sync(&self, session_id: &str) -> u64 {

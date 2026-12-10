@@ -3417,6 +3417,11 @@ impl BrowserManager {
                     title = t;
                     ready_state = rs;
                 }
+                if !ax_supported {
+                    if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                        tab.ax_dirty_without_events = true;
+                    }
+                }
                 if let Ok(next_snap) = self.capture_snapshot(max_chars, opts, false) {
                     let improved = next_snap.content_lines > snap.content_lines
                         || !next_snap.looks_like_loading_shell;
