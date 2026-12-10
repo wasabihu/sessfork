@@ -750,9 +750,10 @@ def execute_direct_request(
         scheme = parsed.scheme.lower()
         host = parsed.hostname or ""
         port = parsed.port or _default_port_for_scheme(scheme)
+        host_hdr = f"[{host}]" if ":" in host else host
         req_headers.setdefault(
             "Host",
-            f"{host}:{port}" if parsed.port else host,
+            f"{host_hdr}:{port}" if parsed.port else host_hdr,
         )
 
         last_exc: Optional[Exception] = None
@@ -811,9 +812,22 @@ def execute_direct_request(
                 raise DirectApiError("Blocked insecure HTTPS->HTTP redirect downgrade")
             next_host = (next_parsed.hostname or "").lower()
             cur_host = host.lower()
-            if next_host != cur_host or _is_login_redirect(next_url):
+            is_login = _is_login_redirect(next_url)
+            if next_host != cur_host or is_login:
                 elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
                 vault_hint = f" --vault {resolved_vault}" if resolved_vault else ""
+                diagnosis = "auth_redirect_blocked" if is_login else "cross_host_redirect_blocked"
+                next_action = (
+                    (
+                        f"Stopped login redirect to '{next_host}' without forwarding credentials. "
+                        f"Run `sessfork {cur_host}{vault_hint}` to refresh session or inspect in L2 `sessfork-mcp`."
+                    )
+                    if is_login
+                    else (
+                        f"Stopped cross-host redirect to '{next_host}' without forwarding credentials. "
+                        f"Retry directly against '{next_host}' if it is an API endpoint, or inspect in L2 `sessfork-mcp`."
+                    )
+                )
                 return {
                     "ok": False,
                     "exit_code": EXIT_AUTH_EXPIRED,
@@ -825,11 +839,8 @@ def execute_direct_request(
                     "elapsed_ms": elapsed_ms,
                     "matched_cookies": cookie_count,
                     "missing_vault_keys": missing_keys,
-                    "diagnosis": "auth_redirect_blocked",
-                    "next_action": (
-                        f"Stopped redirect to '{next_host}' without forwarding credentials. "
-                        f"Run `sessfork {cur_host}{vault_hint}` to refresh session or inspect in L2 `sessfork-mcp`."
-                    ),
+                    "diagnosis": diagnosis,
+                    "next_action": next_action,
                     "data": None,
                     "raw_text": None,
                     "body_bytes": len(raw_body),
@@ -1477,7 +1488,6 @@ def save_recipe(
     limit: Optional[int] = None,
     fmt: str = "compact",
     max_chars: int = DEFAULT_MAX_CHARS,
-    allow_private: bool = False,
     state_file: Path = DEFAULT_STATE_PATH,
 ) -> Dict[str, Any]:
     clean_name = _validate_recipe_name(name)
@@ -1538,7 +1548,6 @@ def save_recipe(
         "limit": limit,
         "format": norm_fmt,
         "max_chars": int(max_chars),
-        "allow_private": bool(allow_private),
         "updated_at": int(time.time()),
     }
     doc = load_recipes(state_file)

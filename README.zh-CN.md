@@ -294,7 +294,7 @@ sessfork api save items.list "https://api.example.com/v1/items?page={page}" --pi
 sessfork api run items.list --param page=1
 ```
 
-- **默认安全边界**：仅放行 `GET`/`HEAD` 只读请求（写操作须显式 `--allow-write`）、默认拦截私网/回环地址（SSRF 防护）、遇跨主机或登录跳转立即止损拦截（退出码 `2` 提示刷新登录态）、遇 WAF/TLS 挑战自动标记降级回 L2/L3 `sessfork-mcp`（退出码 `3`）。
+- **默认安全边界**：仅放行 `GET`/`HEAD` 只读请求（写操作须显式 `--allow-write`）、默认拦截私网/回环地址（SSRF 防护，`--allow-private` 仅限当次运行时生效、绝不写入配方；本机 TUN Fake-IP `198.18.0.0/15` 仅对公开多级域名窄放行，完整威胁边界见 [`docs/security-report.md`](docs/security-report.md)）、遇跨主机或登录跳转立即止损拦截（退出码 `2`）、遇 WAF/TLS 挑战自动标记降级回 L2/L3 `sessfork-mcp`（退出码 `3`）。
 
 ---
 

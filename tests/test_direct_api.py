@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -14,6 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest import mock
 
 from sessfork.cli import main
 from sessfork.direct_api import (
@@ -95,6 +97,11 @@ class _MockApiHandler(BaseHTTPRequestHandler):
         elif self.path == "/redirect-cross-host":
             self.send_response(302)
             self.send_header("Location", "https://sso.other-domain.example/login")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif self.path == "/redirect-cross-host-cdn":
+            self.send_response(302)
+            self.send_header("Location", "https://cdn.other-domain.example/assets/items.json")
             self.send_header("Content-Length", "0")
             self.end_headers()
         elif self.path == "/redirect-login-same-host":
@@ -357,6 +364,12 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(res_cross["exit_code"], EXIT_AUTH_EXPIRED)
         self.assertEqual(res_cross["diagnosis"], "auth_redirect_blocked")
 
+        res_cross_cdn = execute_direct_request(url=f"{base_url}/redirect-cross-host-cdn", state_file=self.state_file, allow_private=True)
+        self.assertEqual(res_cross_cdn["exit_code"], EXIT_AUTH_EXPIRED)
+        self.assertEqual(res_cross_cdn["diagnosis"], "cross_host_redirect_blocked")
+        self.assertIn("cdn.other-domain.example", res_cross_cdn["next_action"])
+        self.assertNotIn("sessfork 127.0.0.1", res_cross_cdn["next_action"])
+
         res_same_login = execute_direct_request(url=f"{base_url}/redirect-login-same-host", state_file=self.state_file, allow_private=True)
         self.assertEqual(res_same_login["exit_code"], EXIT_AUTH_EXPIRED)
 
@@ -415,12 +428,32 @@ class DirectApiTests(unittest.TestCase):
                     "id,title",
                     "--format",
                     "json",
-                    "--allow-private",
                 ]
             )
         self.assertEqual(code_save, EXIT_OK)
         recipes_path = self.root / "api-recipes.json"
         self.assertEqual(stat.S_IMODE(os.lstat(recipes_path).st_mode), 0o600)
+        recipes_doc = json.loads(recipes_path.read_text(encoding="utf-8"))
+        self.assertNotIn("allow_private", recipes_doc["recipes"]["demo.items"])
+
+        # Fail closed even if an older recipe JSON manually contains allow_private=True
+        recipes_doc["recipes"]["demo.items"]["allow_private"] = True
+        recipes_path.write_text(json.dumps(recipes_doc), encoding="utf-8")
+        err_priv = io.StringIO()
+        with redirect_stderr(err_priv):
+            code_priv_blocked = main(
+                [
+                    "api",
+                    "run",
+                    "demo.items",
+                    "--param",
+                    "page=1",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
+        self.assertEqual(code_priv_blocked, 1)
+        self.assertEqual(len(_MockApiHandler.received), 0)
 
         out_run = io.StringIO()
         with redirect_stdout(out_run):
@@ -431,6 +464,7 @@ class DirectApiTests(unittest.TestCase):
                     "demo.items",
                     "--param",
                     "page=1",
+                    "--allow-private",
                     "-s",
                     str(self.state_file),
                 ]
@@ -542,7 +576,6 @@ class DirectApiTests(unittest.TestCase):
                     '{"keyword":"{kw}","page_no":"{page:int}","active":"{active:bool}","author_id":"42"}',
                     "-s",
                     str(self.state_file),
-                    "--allow-private",
                 ]
             )
         self.assertEqual(rc_s, EXIT_OK)
@@ -555,6 +588,7 @@ class DirectApiTests(unittest.TestCase):
                     "api",
                     "run",
                     "query.post",
+                    "--allow-private",
                     "--param",
                     "kw=ok",
                     "--param",
@@ -577,6 +611,7 @@ class DirectApiTests(unittest.TestCase):
                     "run",
                     "query.post",
                     "--allow-write",
+                    "--allow-private",
                     "--param",
                     "kw=ok",
                     "--param",
@@ -598,6 +633,7 @@ class DirectApiTests(unittest.TestCase):
                     "run",
                     "query.post",
                     "--allow-write",
+                    "--allow-private",
                     "--param",
                     'kw=a"b}c',
                     "--param",
@@ -692,6 +728,56 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(rc_ls, 1)
         self.assertEqual(len(_MockApiHandler.received), 0)
         self.assertNotIn("SECRET_LS_CRLF", out_l.getvalue() + err_l.getvalue())
+
+    def test_ipv6_literal_host_header_is_bracketed(self) -> None:
+        from urllib.parse import urlparse as _urlparse
+
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        seen_hosts: list[str] = []
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self):
+                self._buf = io.BytesIO(b'{"ok":true}')
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+            def getheader(self, name: str, default: Any = None) -> Any:
+                for k, v in self.getheaders():
+                    if k.lower() == name.lower():
+                        return v
+                return default
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+        class _FakeConn:
+            def __init__(self, host, port, resolved_ip, timeout=15.0, context=None):
+                pass
+
+            def request(self, method, target, body=None, headers=None):
+                seen_hosts.append((headers or {}).get("Host", ""))
+
+            def getresponse(self):
+                return _FakeResp()
+
+            def close(self):
+                pass
+
+        for target_url, expected_host in (
+            ("http://[::1]:8080/items", "[::1]:8080"),
+            ("http://[::1]/items", "[::1]"),
+        ):
+            parsed = _urlparse(target_url)
+            resolved = [(socket.AF_INET6, "::1", parsed.port or 80)]
+            with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+                "sessfork.direct_api._PinnedHTTPConnection", _FakeConn
+            ):
+                res = execute_direct_request(url=target_url, state_file=self.state_file, allow_private=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(seen_hosts[-1], expected_host)
 
 
 if __name__ == "__main__":

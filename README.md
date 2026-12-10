@@ -298,7 +298,7 @@ sessfork api save items.list "https://api.example.com/v1/items?page={page}" --pi
 sessfork api run items.list --param page=1
 ```
 
-- **Fail-closed by default**: Read-only (`GET`/`HEAD`) unless `--allow-write`, SSRF blocks loopback/private targets unless `--allow-private`, stops cross-host/login redirects without forwarding cookies (exit `2`), flags WAF/TLS challenges for `sessfork-mcp` L2/L3 fallback (exit `3`), and never prints raw cookies or tokens.
+- **Fail-closed by default**: Read-only (`GET`/`HEAD`) unless `--allow-write`, SSRF blocks loopback/private targets unless `--allow-private` (runtime-only, never persisted in recipes; local TUN Fake-IP `198.18.0.0/15` is narrowly exempted only for public multi-label FQDNs — see [`docs/security-report.md`](docs/security-report.md)), stops cross-host/login redirects without forwarding cookies (exit `2`), flags WAF/TLS challenges for `sessfork-mcp` L2/L3 fallback (exit `3`), and never prints raw cookies or tokens.
 
 ---
 

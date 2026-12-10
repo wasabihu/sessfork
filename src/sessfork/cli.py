@@ -789,7 +789,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
     )
     sub = parser.add_subparsers(dest="api_action")
 
-    def _add_exec_flags(p: argparse.ArgumentParser) -> None:
+    def _add_exec_flags(p: argparse.ArgumentParser, *, include_allow_private: bool = True) -> None:
         p.add_argument("--vault", default=None, help="Named sessfork profile vault (defaults to root state.json)")
         p.add_argument(
             "-s",
@@ -833,11 +833,12 @@ def _run_api_cli(api_argv: List[str]) -> int:
             default=DEFAULT_TIMEOUT_SECS,
             help=f"Request timeout in seconds (default: {DEFAULT_TIMEOUT_SECS})",
         )
-        p.add_argument(
-            "--allow-private",
-            action="store_true",
-            help="Allow loopback/private network targets (for trusted local tests only)",
-        )
+        if include_allow_private:
+            p.add_argument(
+                "--allow-private",
+                action="store_true",
+                help="Allow loopback/private network targets (for trusted local tests only)",
+            )
         p.add_argument("--meta", action="store_true", help="Prepend a redacted status/timing header line")
         p.add_argument("--shape", action="store_true", help="Emit zero-raw-value JSON schema + suggested --root/--pick")
         p.add_argument("--json", action="store_true", dest="as_json", help="Emit structured JSON output")
@@ -859,7 +860,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
     p_save.add_argument("-X", "--method", default="GET", help="HTTP method (default: GET)")
     p_save.add_argument("--allow-write", action="store_true", help="Allow non-GET/HEAD recipe")
     p_save.add_argument("--json-body", default=None, help="Optional non-secret JSON query payload for POST recipes")
-    _add_exec_flags(p_save)
+    _add_exec_flags(p_save, include_allow_private=False)
 
     p_run = sub.add_parser("run", help="Execute a saved API recipe by name")
     p_run.add_argument("name", help="Saved recipe name")
@@ -920,7 +921,6 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 limit=args.limit,
                 fmt=args.fmt,
                 max_chars=args.max_chars,
-                allow_private=args.allow_private,
                 state_file=args.state_file,
             )
             _emit(
@@ -1010,7 +1010,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 header_from_cookie=list(recipe.get("header_from_cookie") or []) + list(args.header_from_cookie),
                 header_from_ls=list(recipe.get("header_from_ls") or []) + list(args.header_from_ls),
                 timeout_secs=args.timeout,
-                allow_private=bool(args.allow_private or recipe.get("allow_private")),
+                allow_private=bool(args.allow_private),
             )
             return _emit_api_execution_result(
                 res,
