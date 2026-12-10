@@ -1088,16 +1088,13 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
         }
         "browser_extract_markdown" => {
             let selector = args.get("selector").and_then(|v| v.as_str());
-            let main_only = args
-                .get("mainOnly")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+            let main_only_opt = args.get("mainOnly").and_then(|v| v.as_bool());
             let max_chars = args
                 .get("maxChars")
                 .and_then(|v| v.as_u64())
                 .map(|v| v.clamp(512, 200_000) as usize)
                 .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
-            browser.tool_extract_markdown(selector, max_chars, main_only)
+            browser.tool_extract_markdown(selector, max_chars, main_only_opt)
         }
         "browser_webmcp_list" => {
             let frame_id = args.get("frameId").and_then(|v| v.as_str());

@@ -61,7 +61,8 @@ use crate::trace::{
     anchor_looks_sensitive, clear_site_memory, delete_site_playbook, format_site_hint_line,
     load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
     record_combobox_alias, record_playbook_outcome, record_site_captcha,
-    record_site_interaction_quirks, record_site_navigation, record_site_wait_success,
+    record_site_interaction_quirks, record_site_markdown_view, record_site_navigation,
+    record_site_wait_success,
     remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path, sanitize_site_token,
     update_site_memory, upsert_site_playbook, validate_param_key, validate_playbook_id,
     validate_site_host, KnownCaptcha, PlaybookStepTemplate, SitePlaybook, SiteWaitPreset,
@@ -4306,8 +4307,9 @@ impl BrowserManager {
             ));
         }
         self.ensure_started()?;
+        self.trace_recorder.bump_nav_epoch();
         let reload_note = self.maybe_auto_reload_default_state();
-        let (_ctx_name_pre, ctx_ephemeral_pre, _ctx_prof_pre) = self.current_context_trace_meta();
+        let (ctx_name_pre, ctx_ephemeral_pre, _ctx_prof_pre) = self.current_context_trace_meta();
         let pre_mem = if !ctx_ephemeral_pre
             && nav_opts.use_site_hints
             && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
@@ -4318,6 +4320,42 @@ impl BrowserManager {
         } else {
             None
         };
+        let mut auto_routed_profile: Option<String> = None;
+        if ctx_name_pre == "default"
+            && !ctx_ephemeral_pre
+            && self.cfg.default_profile.is_none()
+            && nav_opts.use_site_hints
+            && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        {
+            if let Some(ref mem) = pre_mem {
+                if mem.habits.auth_wall_on_default {
+                    if let Some(ref pref_name) = mem.habits.preferred_profile {
+                        if let Ok(loaded) =
+                            load_named_profile(&self.cfg.profiles_dir, pref_name)
+                        {
+                            if loaded.config.launcher.is_none() && !loaded.config.ephemeral {
+                                let target_ctx = format!("profile:{}", loaded.config.name);
+                                if let Some(existing_idx) =
+                                    self.tabs.iter().position(|t| t.context_name == target_ctx)
+                                {
+                                    self.current_tab = existing_idx;
+                                    auto_routed_profile = Some(loaded.config.name);
+                                } else if self
+                                    .open_tab_in_context_with_profile(
+                                        &target_ctx,
+                                        Some(&loaded),
+                                        true,
+                                    )
+                                    .is_ok()
+                                {
+                                    auto_routed_profile = Some(loaded.config.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let effective_wait_until = if !nav_opts.wait_until_explicit
             && pre_mem.as_ref().is_some_and(|m| {
                 m.quirks.dom_content_loaded_fallbacks > 0
@@ -4525,6 +4563,12 @@ impl BrowserManager {
                 hint_parts.push(note);
             }
             hint_parts.push(format!("{} cookie(s) for host", cookie_cnt));
+            if let Some(ref prof_name) = auto_routed_profile {
+                hint_parts.push(format!(
+                    "auto-routed to profile '{}' (site memory)",
+                    prof_name
+                ));
+            }
             if !req_is_auth && landed_is_auth {
                 hint_parts.push(
                     "redirected to login/auth page (run `sessfork <domain> -p \"Profile 4\"` or `browser_handoff`)"
@@ -4586,7 +4630,7 @@ impl BrowserManager {
         match nav_opts.extract {
             NavigateExtractMode::None => {}
             NavigateExtractMode::Markdown => {
-                match self.tool_extract_markdown(None, extract_budget, true) {
+                match self.tool_extract_markdown(None, extract_budget, None) {
                     Ok(md_resp) => {
                         if let Some(pos) = md_resp.find("\n### Markdown\n") {
                             out.push_str(&md_resp[pos..]);
@@ -5764,6 +5808,7 @@ impl BrowserManager {
             updated_at_secs: 0,
             consecutive_fails: 0,
             degraded: false,
+            auto_generated: false,
             wait_preset: None,
         })
     }
@@ -5893,7 +5938,7 @@ impl BrowserManager {
         snapshot_opts: (Option<bool>, Option<bool>, Option<bool>),
     ) -> Result<String, String> {
         let (compact, diff, scope_modal) = snapshot_opts;
-        let (_ctx, ctx_ephemeral, _) = self.current_context_trace_meta();
+        let (ctx_name, ctx_ephemeral, _) = self.current_context_trace_meta();
         if let Some(raw_pb_id) = playbook_id_opt {
             if steps_opt.is_some() {
                 return Err("Pass either 'steps' or 'playbook', not both".to_string());
@@ -5984,23 +6029,43 @@ impl BrowserManager {
                 }
             }
         } else if let Some(steps) = steps_opt {
-            let pending_pb = if let Some(spec) = save_playbook {
+            let start_url = self
+                .tabs
+                .get(self.current_tab)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            let (pending_pb, pending_auto_pb) = if let Some(spec) = save_playbook {
                 if ctx_ephemeral {
                     return Err("Refused 'savePlaybook' in ephemeral (zero-disk) mode".to_string());
                 }
                 self.ensure_started()?;
                 let sid = self.current_session_id()?;
-                Some(self.build_playbook_from_batch_steps(&sid, steps, spec)?)
+                (
+                    Some(self.build_playbook_from_batch_steps(&sid, steps, spec)?),
+                    None,
+                )
+            } else if !ctx_ephemeral && (2..=6).contains(&steps.len()) {
+                let captured = self.current_session_id().ok().and_then(|sid| {
+                    let dummy = SavePlaybookSpec {
+                        id: "auto_candidate".to_string(),
+                        name: "Auto candidate".to_string(),
+                        param_keys_by_index: HashMap::new(),
+                        ordered_param_keys: Vec::new(),
+                    };
+                    self.build_playbook_from_batch_steps(&sid, steps, &dummy)
+                        .ok()
+                });
+                (None, captured)
             } else {
-                None
+                (None, None)
             };
             let mut resp = self.tool_batch(steps, compact, diff, scope_modal)?;
+            let clean_batch = !resp.contains("GUARDED_DESTRUCTIVE")
+                && !resp.contains("STOPPED_GUARDED")
+                && !resp.contains("STOPPED_BLOCKED")
+                && !resp.contains("STOPPED_TIMEOUT");
             if let Some(pb) = pending_pb {
-                let clean = !resp.contains("GUARDED_DESTRUCTIVE")
-                    && !resp.contains("STOPPED_GUARDED")
-                    && !resp.contains("STOPPED_BLOCKED")
-                    && !resp.contains("STOPPED_TIMEOUT");
-                if clean {
+                if clean_batch {
                     let cur_url = self
                         .tabs
                         .get(self.current_tab)
@@ -6026,6 +6091,18 @@ impl BrowserManager {
                             resp.push_str(&note);
                         }
                     }
+                }
+            } else if let Some(pb) = pending_auto_pb {
+                if clean_batch
+                    && !resp.contains("STOPPED_NAVIGATED")
+                    && (start_url.starts_with("http://") || start_url.starts_with("https://"))
+                {
+                    let _ = self.trace_recorder.maybe_auto_promote_playbook(
+                        &ctx_name,
+                        &start_url,
+                        ctx_ephemeral,
+                        Some((&pb.steps, &pb.params)),
+                    );
                 }
             }
             Ok(resp)
@@ -7810,6 +7887,23 @@ impl BrowserManager {
                     Duration::from_secs_f64(wait_secs),
                 )?;
                 self.mark_current_tab_action_dispatched();
+                let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
+                if let Some(cur_url) = self
+                    .tabs
+                    .get(self.current_tab)
+                    .map(|t| t.url.clone())
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                {
+                    record_site_wait_success(
+                        self.trace_recorder.sessfork_root(),
+                        &cur_url,
+                        ctx_ephemeral,
+                        None,
+                        text,
+                        text_gone,
+                        any_text,
+                    );
+                }
                 out
             } else if let Some(sec) = seconds {
                 let bounded = sec.clamp(0.0, 30.0);
@@ -8733,12 +8827,34 @@ impl BrowserManager {
         &mut self,
         selector: Option<&str>,
         max_chars: usize,
-        main_only: bool,
+        main_only_opt: Option<bool>,
     ) -> Result<String, String> {
         self.ensure_started()?;
         let sid = self.current_session_id()?;
         let (top_frame, _) = self.query_frame_tree(&sid)?;
-        let expr = build_markdown_extract_expression(selector, main_only)?;
+        let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
+        let learned_main_only = if main_only_opt.is_some() || selector.is_some() {
+            main_only_opt.unwrap_or(true)
+        } else if !ctx_ephemeral
+            && (top_frame.url.starts_with("http://") || top_frame.url.starts_with("https://"))
+        {
+            load_site_memory(self.trace_recorder.sessfork_root(), &top_frame.url)
+                .ok()
+                .flatten()
+                .and_then(|m| {
+                    if m.habits.prefer_main_only {
+                        Some(true)
+                    } else if m.habits.main_only_fallbacks > 0 {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        let expr = build_markdown_extract_expression(selector, learned_main_only)?;
         let ev = self.eval_in_isolated_world(&sid, &top_frame.frame_id, &expr)?;
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("Markdown extraction JavaScript exception: {}", exc));
@@ -8746,6 +8862,19 @@ impl BrowserManager {
         let val = ev
             .pointer("/result/value")
             .ok_or_else(|| "Markdown extractor returned no object payload".to_string())?;
+        let fell_back = val
+            .get("fellBackToBody")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if selector.is_none() {
+            record_site_markdown_view(
+                self.trace_recorder.sessfork_root(),
+                &top_frame.url,
+                ctx_ephemeral,
+                learned_main_only,
+                fell_back,
+            );
+        }
         format_markdown_response(&top_frame.url, val, max_chars)
     }
 
@@ -11140,6 +11269,12 @@ impl BrowserManager {
             http_401_403_hits,
             http_429_hits,
         );
+        if is_clean_ok && matches!(tool_name, "browser_click" | "browser_type" | "browser_press_key")
+        {
+            let _ = self
+                .trace_recorder
+                .maybe_auto_promote_playbook(&rec_ctx, site_url, rec_ephem, None);
+        }
     }
 
     pub fn tool_trace_with_args(
@@ -11547,13 +11682,25 @@ fn url_looks_like_auth_wall(url: &str) -> bool {
     ]
     .iter()
     .any(|p| {
-        path == *p || path.starts_with(&format!("{}/", p)) || path.starts_with(&format!("{}.", p))
+        path == *p
+            || path.starts_with(&format!("{}/", p))
+            || path.starts_with(&format!("{}.", p))
+            || (*p != "/session" && path.ends_with(p))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auth_wall_url_detection_handles_nested_login_paths() {
+        assert!(url_looks_like_auth_wall("http://127.0.0.1:8080/login"));
+        assert!(url_looks_like_auth_wall("http://127.0.0.1:8080/w5/login"));
+        assert!(url_looks_like_auth_wall("https://app.example.com/tenant/signin?next=/"));
+        assert!(!url_looks_like_auth_wall("http://127.0.0.1:8080/w5/console/billing/invoices"));
+        assert!(!url_looks_like_auth_wall("http://127.0.0.1:8080/api/session"));
+    }
 
     #[test]
     fn screenshot_filename_validation_blocks_traversal_hidden_and_non_png() {

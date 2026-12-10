@@ -1532,6 +1532,7 @@ fn extract_existing_mcp_customizations(
                 | "--profile"
                 | "--profiles-dir"
                 | "--cdp-url"
+                | "--toolset"
         ) && i + 1 < raw_args.len()
         {
             out.extra_args.push(raw_args[i].clone());
@@ -1559,15 +1560,34 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_mb: Option<u64> = None;
     let mut guard_cli: Option<bool> = None;
+    let mut toolset_cli: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "-h" || a == "--help" {
             println!(
-                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>] [--guard-destructive]"
+                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>] [--guard-destructive] [--toolset core|full]"
             );
             return 0;
+        } else if let Some(val) = a.strip_prefix("--toolset=") {
+            let low = val.trim().to_ascii_lowercase();
+            if low != "core" && low != "full" {
+                eprintln!("sessfork-mcp setup: invalid --toolset '{val}' (expected 'core' or 'full')");
+                return 2;
+            }
+            toolset_cli = Some(low);
+        } else if a == "--toolset" && i + 1 < args.len() {
+            i += 1;
+            let low = args[i].trim().to_ascii_lowercase();
+            if low != "core" && low != "full" {
+                eprintln!(
+                    "sessfork-mcp setup: invalid --toolset '{}' (expected 'core' or 'full')",
+                    args[i]
+                );
+                return 2;
+            }
+            toolset_cli = Some(low);
         } else if a == "--guard-destructive" {
             guard_cli = Some(true);
         } else if a == "--no-guard-destructive" {
@@ -1720,7 +1740,28 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     } else if eff_no_guard {
         srv_args.push("--no-guard-destructive".to_string());
     }
-    srv_args.extend(existing.extra_args);
+    if let Some(ref ts) = toolset_cli {
+        existing.env_map.remove("SESSFORK_MCP_TOOLSET");
+        let mut idx = 0;
+        while idx < existing.extra_args.len() {
+            if existing.extra_args[idx] == "--toolset" {
+                existing.extra_args.remove(idx);
+                if idx < existing.extra_args.len() {
+                    existing.extra_args.remove(idx);
+                }
+            } else if existing.extra_args[idx].starts_with("--toolset=") {
+                existing.extra_args.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        srv_args.extend(existing.extra_args);
+        if ts == "core" {
+            srv_args.push("--toolset=core".to_string());
+        }
+    } else {
+        srv_args.extend(existing.extra_args);
+    }
     if let Some(moli) = moli_arg {
         srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
     }
@@ -2172,6 +2213,54 @@ mod tests {
         assert!(fs::read_to_string(&jsonc_cfg)
             .unwrap()
             .contains("// user comment"));
+
+        let ts_cfg = dir.join("toolset_cfg.json");
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                ts_cfg.display().to_string(),
+                "--toolset".into(),
+                "core".into(),
+            ]),
+            0
+        );
+        let ts_doc: Value = serde_json::from_str(&fs::read_to_string(&ts_cfg).unwrap()).unwrap();
+        let ts_args = ts_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .unwrap();
+        assert!(ts_args.iter().any(|v| v.as_str() == Some("--toolset=core")));
+        assert_eq!(
+            run_setup_mcp(&["--mcp-file".into(), ts_cfg.display().to_string()]),
+            0
+        );
+        let ts_doc2: Value = serde_json::from_str(&fs::read_to_string(&ts_cfg).unwrap()).unwrap();
+        assert!(ts_doc2["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("--toolset=core")));
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                ts_cfg.display().to_string(),
+                "--toolset=full".into(),
+            ]),
+            0
+        );
+        let ts_doc3: Value = serde_json::from_str(&fs::read_to_string(&ts_cfg).unwrap()).unwrap();
+        assert!(!ts_doc3["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("--toolset"))));
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                ts_cfg.display().to_string(),
+                "--toolset=unknown".into(),
+            ]),
+            2
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

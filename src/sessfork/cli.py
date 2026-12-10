@@ -248,6 +248,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable --guard-destructive on sessfork-moli during setup/refresh",
     )
     parser.add_argument(
+        "--toolset",
+        choices=("core", "full"),
+        default=None,
+        help="MCP advertised toolset for sessfork-moli ('full' default; 'core' advertises 9 core tools for -83.1%% schema tokens)",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Inspect currently forked domains, LocalStorage origins, and MCP status",
@@ -815,6 +821,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             or args.replace_upload_roots
             or args.max_upload_mb is not None
             or args.guard_destructive is not None
+            or args.toolset is not None
         )
         req_upload_roots = [Path(p) for p in args.upload_roots] if args.upload_roots else None
         if args.setup or (
@@ -830,6 +837,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 max_upload_mb=args.max_upload_mb,
                 replace_upload_roots=args.replace_upload_roots,
                 guard_destructive=args.guard_destructive,
+                toolset=args.toolset,
                 profile=vault_name,
                 profiles_dir=vault_profiles_dir,
             )
@@ -955,6 +963,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_upload_mb=args.max_upload_mb,
                     replace_upload_roots=args.replace_upload_roots,
                     guard_destructive=args.guard_destructive,
+                    toolset=args.toolset,
                 )
                 for p in more_mcp:
                     if p not in updated_mcp:
@@ -1045,6 +1054,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "rust_mcp_version": shell_info["rust_mcp_version"],
             "warning": shell_info["warning"],
         }
+        if args.toolset is not None:
+            payload["toolset"] = args.toolset
         if vault_name is not None:
             payload["profile"] = vault_name
             if vault_profiles_dir is not None:
@@ -1053,6 +1064,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(f"sessfork setup complete (state path: {setup_state.resolve()}).")
+            if args.toolset is not None:
+                print(f"  + Toolset: {args.toolset}")
+            elif (
+                args.setup
+                and shell_info.get("rust_mcp_binary")
+                and any(m in ("moli", "dual") for m in shell_info["engine_modes"].values())
+            ):
+                print(
+                    "  i Tip: Re-run `sessfork --setup --toolset core` to cut MCP schema tokens "
+                    "by 83.1% (9 core tools advertised; all 27 callable)."
+                )
             if vault_name is not None:
                 print(f"  + Pinned profile: {vault_name} ({vault_profiles_dir})")
             for cfg in updated_mcp:

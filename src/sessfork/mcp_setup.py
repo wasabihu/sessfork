@@ -258,6 +258,23 @@ def _strip_profile_args(args: Sequence[str]) -> List[str]:
     return cleaned
 
 
+def _strip_toolset_args(args: Sequence[str]) -> List[str]:
+    """Remove any existing `--toolset` flags from unmanaged extra_args."""
+    cleaned: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--toolset":
+            i += 2
+            continue
+        if a.startswith("--toolset="):
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+    return cleaned
+
+
 def _inspect_profile_launcher(
     profile: Optional[str],
     profiles_dir: Optional[Path],
@@ -301,6 +318,7 @@ def build_managed_moli_mcp_entry(
     extra_env: Optional[Mapping[str, str]] = None,
     profile: Optional[str] = None,
     profiles_dir: Optional[Path] = None,
+    toolset: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a zero-daemon managed Moli or named-profile launcher MCP entry.
 
@@ -316,6 +334,8 @@ def build_managed_moli_mcp_entry(
 
     if not isinstance(guard_destructive, bool):
         raise ValueError("guard_destructive must be a boolean")
+    if toolset is not None and toolset not in ("core", "full"):
+        raise ValueError(f"toolset must be 'core' or 'full', got {toolset!r}")
 
     norm_profile, resolved_profiles_dir, has_launcher = _inspect_profile_launcher(
         profile,
@@ -365,13 +385,17 @@ def build_managed_moli_mcp_entry(
             if isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240):
                 raise ValueError("max_upload_mb must be an integer between 1 and 10240")
             args.append(f"--max-upload-mb={max_upload_mb}")
+        eff_extra = list(extra_args) if extra_args else []
         if norm_profile is not None:
-            if extra_args:
-                args.extend(str(item) for item in _strip_profile_args(extra_args))
+            eff_extra = _strip_profile_args(eff_extra)
+        if toolset is not None:
+            eff_extra = _strip_toolset_args(eff_extra)
+        args.extend(str(item) for item in eff_extra)
+        if toolset == "core":
+            args.append("--toolset=core")
+        if norm_profile is not None:
             args.append(f"--profile={norm_profile}")
             args.append(f"--profiles-dir={resolved_profiles_dir}")
-        elif extra_args:
-            args.extend(str(item) for item in extra_args)
 
         merged_env: Dict[str, str] = {}
         if extra_env:
@@ -380,6 +404,8 @@ def build_managed_moli_mcp_entry(
                 if ks in ("PATH", "SESSFORK_MOLI_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
                     continue
                 if explicit_no_guard and ks == "SESSFORK_GUARD_DESTRUCTIVE":
+                    continue
+                if toolset is not None and ks == "SESSFORK_MCP_TOOLSET":
                     continue
                 merged_env[ks] = str(v)
         extra_bins = (str(resolved_moli),) if resolved_moli is not None else ()
@@ -682,6 +708,7 @@ _KNOWN_UNMANAGED_VALUE_FLAGS = frozenset({
     "--profile",
     "--profiles-dir",
     "--cdp-url",
+    "--toolset",
 })
 
 
@@ -1090,6 +1117,7 @@ def ensure_mcp_configured(
     guard_destructive: Optional[bool] = None,
     profile: Optional[str] = None,
     profiles_dir: Optional[Path] = None,
+    toolset: Optional[str] = None,
 ) -> List[Path]:
     """Idempotently register `sessfork-browser` (and `sessfork-moli` in `dual` mode)."""
     if engine is not None and engine not in VALID_ENGINES:
@@ -1098,6 +1126,8 @@ def ensure_mcp_configured(
         )
     if engine is not None and cdp_endpoint is not None:
         raise BrowserProfileError("Cannot combine --engine and --cdp-endpoint in the same command.")
+    if toolset is not None and toolset not in ("core", "full"):
+        raise ValueError(f"toolset must be 'core' or 'full', got {toolset!r}")
     if max_upload_mb is not None and (
         isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240)
     ):
@@ -1170,6 +1200,7 @@ def ensure_mcp_configured(
                 extra_env=eff_extra_env,
                 profile=req_profile,
                 profiles_dir=req_profiles_dir if req_profile is not None else None,
+                toolset=toolset,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -1192,6 +1223,7 @@ def ensure_mcp_configured(
                 extra_env=eff_extra_env,
                 profile=req_profile,
                 profiles_dir=req_profiles_dir if req_profile is not None else None,
+                toolset=toolset,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:

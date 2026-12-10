@@ -6,7 +6,7 @@ use crate::native_host::{
 use crate::network::{redact_text, redact_url, sanitize_inline};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::Ipv6Addr;
@@ -40,6 +40,14 @@ const PLAYBOOK_DEGRADE_TOTAL_FAILS: u64 = 3;
 const PLAYBOOK_STALE_TTL_SECS: u64 = 90 * 24 * 3600;
 const MAX_AX_DIFF_LINES: usize = 8;
 const MAX_NET_ALERTS: usize = 4;
+const MAX_AUTO_CANDIDATES: usize = 8;
+const AUTO_PLAYBOOK_MIN_STEPS: usize = 2;
+const AUTO_PLAYBOOK_MAX_STEPS: usize = 6;
+const AUTO_PLAYBOOK_PROMOTE_THRESHOLD: u64 = 2;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 static TRACE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1012,9 +1020,11 @@ pub struct TraceRecorder {
     sessfork_root: PathBuf,
     ring_capacity: usize,
     next_seq: u64,
+    nav_epoch: u64,
     rings: HashMap<String, VecDeque<StepEvent>>,
     context_order: VecDeque<String>,
     streams: HashMap<String, ActiveTraceStream>,
+    seen_auto_sigs_this_session: HashSet<String>,
 }
 
 impl TraceRecorder {
@@ -1029,10 +1039,16 @@ impl TraceRecorder {
             sessfork_root,
             ring_capacity: clamped,
             next_seq: 1,
+            nav_epoch: 0,
             rings: HashMap::new(),
             context_order: VecDeque::new(),
             streams: HashMap::new(),
+            seen_auto_sigs_this_session: HashSet::new(),
         }
+    }
+
+    pub fn bump_nav_epoch(&mut self) {
+        self.nav_epoch = self.nav_epoch.saturating_add(1);
     }
 
     pub fn ring_capacity(&self) -> usize {
@@ -1549,8 +1565,256 @@ impl TraceRecorder {
             updated_at_secs: now_unix_secs(),
             consecutive_fails: 0,
             degraded: false,
+            auto_generated: false,
             wait_preset: None,
         })
+    }
+
+    /// Deterministically detect repeating non-sensitive, non-destructive multi-step sequences on the
+    /// same `(host, route)` across visits and promote them to `auto_<hash8>` `SitePlaybook`s at `>=2`.
+    pub fn maybe_auto_promote_playbook(
+        &mut self,
+        context_name: &str,
+        current_url: &str,
+        ephemeral: bool,
+        inline_batch: Option<(&[PlaybookStepTemplate], &[String])>,
+    ) -> Option<String> {
+        if ephemeral
+            || !(current_url.starts_with("http://") || current_url.starts_with("https://"))
+        {
+            return None;
+        }
+        let host = validate_site_host(current_url).ok()?;
+        let route = sanitize_habit_path(current_url);
+
+        let (steps, params) = if let Some((batch_steps, batch_params)) = inline_batch {
+            if !(AUTO_PLAYBOOK_MIN_STEPS..=AUTO_PLAYBOOK_MAX_STEPS).contains(&batch_steps.len()) {
+                return None;
+            }
+            let sanitized_steps = sanitize_playbook_steps(batch_steps.to_vec());
+            if sanitized_steps.len() != batch_steps.len()
+                || !sanitized_steps.iter().all(validate_auto_playbook_step)
+            {
+                return None;
+            }
+            let clean_params: Vec<String> = batch_params
+                .iter()
+                .filter_map(|p| validate_param_key(p).ok())
+                .take(MAX_PLAYBOOK_PARAMS)
+                .collect();
+            (sanitized_steps, clean_params)
+        } else {
+            let ring = self.rings.get(context_name)?;
+            let mut rev_steps: Vec<PlaybookStepTemplate> = Vec::new();
+            let mut rev_params: Vec<String> = Vec::new();
+            let mut param_seq = 1usize;
+
+            for ev in ring.iter().rev() {
+                if ev.ephemeral {
+                    break;
+                }
+                if matches!(
+                    ev.tool.as_str(),
+                    "browser_navigate" | "browser_navigate_back" | "browser_tabs"
+                ) {
+                    break;
+                }
+                if ev.outcome != "OK" {
+                    break;
+                }
+                let same_host = [ev.url_before.as_str(), ev.url_after.as_str()]
+                    .iter()
+                    .filter(|u| !u.is_empty())
+                    .any(|u| validate_site_host(u).ok().as_deref() == Some(host.as_str()));
+                if !same_host {
+                    break;
+                }
+                if classify_tool_risk(&ev.tool) == "read_only" {
+                    continue;
+                }
+
+                let step_opt = match ev.tool.as_str() {
+                    "browser_click" => {
+                        let mut anchor = ev.anchor.clone().unwrap_or_default();
+                        anchor.ref_id = None;
+                        if anchor.is_empty() || anchor_looks_sensitive(&anchor) {
+                            return None;
+                        }
+                        Some(PlaybookStepTemplate {
+                            action: "click".to_string(),
+                            anchor: Some(anchor),
+                            allow_navigation: ev.url_before != ev.url_after,
+                            ..PlaybookStepTemplate::default()
+                        })
+                    }
+                    "browser_type" => {
+                        let mut anchor = ev.anchor.clone().unwrap_or_default();
+                        anchor.ref_id = None;
+                        if anchor.is_empty() || anchor_looks_sensitive(&anchor) {
+                            return None;
+                        }
+                        if rev_params.len() >= MAX_PLAYBOOK_PARAMS {
+                            return None;
+                        }
+                        let pkey = format!("param_{}", param_seq);
+                        param_seq += 1;
+                        rev_params.push(pkey.clone());
+                        Some(PlaybookStepTemplate {
+                            action: "type".to_string(),
+                            anchor: Some(anchor),
+                            param_key: Some(pkey),
+                            clear: ev.args.get("clear").and_then(Value::as_bool),
+                            submit: ev.args.get("submit").and_then(Value::as_bool),
+                            allow_navigation: ev.url_before != ev.url_after,
+                            ..PlaybookStepTemplate::default()
+                        })
+                    }
+                    "browser_press_key" => {
+                        let key = ev
+                            .args
+                            .get("key")
+                            .and_then(Value::as_str)
+                            .filter(|k| *k != "<char>" && !k.is_empty())
+                            .and_then(|k| sanitize_site_token(k, 24))?;
+                        Some(PlaybookStepTemplate {
+                            action: "press_key".to_string(),
+                            key: Some(key),
+                            allow_navigation: ev.url_before != ev.url_after,
+                            ..PlaybookStepTemplate::default()
+                        })
+                    }
+                    _ => break,
+                };
+
+                if let Some(st) = step_opt {
+                    if !validate_auto_playbook_step(&st) {
+                        return None;
+                    }
+                    rev_steps.push(st);
+                    if rev_steps.len() > AUTO_PLAYBOOK_MAX_STEPS {
+                        return None;
+                    }
+                }
+            }
+
+            if !(AUTO_PLAYBOOK_MIN_STEPS..=AUTO_PLAYBOOK_MAX_STEPS).contains(&rev_steps.len()) {
+                return None;
+            }
+            rev_steps.reverse();
+            // Renumber generated param_1..param_N in forward execution order.
+            let mut forward_params: Vec<String> = Vec::new();
+            let mut fwd_seq = 1usize;
+            for st in &mut rev_steps {
+                if st.action == "type" {
+                    let pkey = format!("param_{}", fwd_seq);
+                    fwd_seq += 1;
+                    st.param_key = Some(pkey.clone());
+                    forward_params.push(pkey);
+                }
+            }
+            let sanitized_steps = sanitize_playbook_steps(rev_steps);
+            if sanitized_steps.len() < AUTO_PLAYBOOK_MIN_STEPS
+                || !sanitized_steps.iter().all(validate_auto_playbook_step)
+            {
+                return None;
+            }
+            (sanitized_steps, forward_params)
+        };
+
+        let sig = compute_auto_playbook_sig(&route, &steps);
+        let dedup_key = format!("{}|{}|{}", host, self.nav_epoch, sig);
+        if self.seen_auto_sigs_this_session.contains(&dedup_key) {
+            return None;
+        }
+        if self.seen_auto_sigs_this_session.len() >= 256 {
+            self.seen_auto_sigs_this_session.clear();
+        }
+        self.seen_auto_sigs_this_session.insert(dedup_key);
+
+        let auto_id = format!("auto_{}", &sig[..8]);
+        let steps_sig = compute_steps_sig(&steps);
+        let now = now_unix_secs();
+        let mut promoted_id: Option<String> = None;
+
+        let _ = update_site_memory(&self.sessfork_root, current_url, ephemeral, |mem| {
+            let already_active = mem.playbooks.iter().any(|pb| {
+                !pb.is_effectively_degraded(now)
+                    && (pb.id == auto_id || compute_steps_sig(&pb.steps) == steps_sig)
+            });
+            if already_active {
+                mem.auto_candidates.retain(|c| c.sig != sig);
+                return;
+            }
+
+            let new_count = if let Some(cand) = mem.auto_candidates.iter_mut().find(|c| c.sig == sig)
+            {
+                cand.seen_count = cand.seen_count.saturating_add(1);
+                cand.last_seen_secs = now;
+                cand.params = params.clone();
+                cand.steps = steps.clone();
+                cand.seen_count
+            } else {
+                if mem.auto_candidates.len() >= MAX_AUTO_CANDIDATES {
+                    if let Some((evict_idx, _)) = mem
+                        .auto_candidates
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, c)| (c.seen_count, c.last_seen_secs))
+                    {
+                        mem.auto_candidates.remove(evict_idx);
+                    }
+                }
+                mem.auto_candidates.push(AutoPlaybookCandidate {
+                    sig: sig.clone(),
+                    route: route.clone(),
+                    seen_count: 1,
+                    last_seen_secs: now,
+                    params: params.clone(),
+                    steps: steps.clone(),
+                });
+                1
+            };
+
+            if new_count >= AUTO_PLAYBOOK_PROMOTE_THRESHOLD {
+                let raw_name = format!("auto {}", route);
+                let pb_name = sanitize_site_token(&raw_name, MAX_SITE_TOKEN_CHARS)
+                    .filter(|n| !looks_like_secret_or_pii(n))
+                    .unwrap_or_else(|| "auto flow".to_string());
+                let wait_preset = mem
+                    .wait
+                    .clone()
+                    .filter(|w| w.path.as_deref() == Some(route.as_str()));
+                let promoted = SitePlaybook {
+                    id: auto_id.clone(),
+                    name: pb_name,
+                    params: params.clone(),
+                    steps: steps.clone(),
+                    success_count: new_count,
+                    fail_count: 0,
+                    updated_at_secs: now,
+                    consecutive_fails: 0,
+                    degraded: false,
+                    auto_generated: true,
+                    wait_preset,
+                };
+                if let Some(pos) = mem.playbooks.iter().position(|p| p.id == auto_id) {
+                    mem.playbooks[pos] = promoted;
+                } else {
+                    if mem.playbooks.len() >= MAX_SITE_PLAYBOOKS {
+                        if let Some(deg_pos) = mem.playbooks.iter().position(|p| p.degraded) {
+                            mem.playbooks.remove(deg_pos);
+                        } else {
+                            mem.playbooks.remove(0);
+                        }
+                    }
+                    mem.playbooks.push(promoted);
+                }
+                mem.auto_candidates.retain(|c| c.sig != sig);
+                mem.sanitize_in_place();
+                promoted_id = Some(auto_id.clone());
+            }
+        });
+        promoted_id
     }
 }
 
@@ -1701,6 +1965,12 @@ pub struct SiteHabits {
     pub auth_wall_on_default: bool,
     #[serde(default)]
     pub frequent_paths: Vec<PathHabit>,
+    #[serde(default)]
+    pub prefer_main_only: bool,
+    #[serde(default)]
+    pub main_only_hits: u64,
+    #[serde(default)]
+    pub main_only_fallbacks: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1764,8 +2034,23 @@ pub struct SitePlaybook {
     pub consecutive_fails: u64,
     #[serde(default)]
     pub degraded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_generated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_preset: Option<SiteWaitPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoPlaybookCandidate {
+    pub sig: String,
+    pub route: String,
+    pub seen_count: u64,
+    pub last_seen_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<PlaybookStepTemplate>,
 }
 
 impl SitePlaybook {
@@ -1797,6 +2082,8 @@ pub struct SiteMemory {
     pub combobox_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub playbooks: Vec<SitePlaybook>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_candidates: Vec<AutoPlaybookCandidate>,
 }
 
 impl SiteMemory {
@@ -1811,6 +2098,7 @@ impl SiteMemory {
             known_captcha: KnownCaptcha::None,
             combobox_aliases: std::collections::BTreeMap::new(),
             playbooks: Vec::new(),
+            auto_candidates: Vec::new(),
         }
     }
 
@@ -1867,42 +2155,7 @@ impl SiteMemory {
                 .filter_map(|p| validate_param_key(&p).ok())
                 .take(MAX_PLAYBOOK_PARAMS)
                 .collect();
-            pb.steps.truncate(MAX_PLAYBOOK_STEPS);
-            for st in &mut pb.steps {
-                st.action = sanitize_site_token(&st.action, 24).unwrap_or_default();
-                if let Some(ref mut a) = st.anchor {
-                    a.ref_id = None;
-                    a.role = a.role.as_deref().and_then(|r| sanitize_site_token(r, 32));
-                    a.name = a.name.as_deref().and_then(|n| sanitize_site_token(n, 64));
-                    a.selector = a
-                        .selector
-                        .as_deref()
-                        .map(redact_selector)
-                        .and_then(|s| sanitize_site_token(&s, 160));
-                }
-                st.param_key = st
-                    .param_key
-                    .as_deref()
-                    .and_then(|p| validate_param_key(p).ok());
-                st.option_label = st
-                    .option_label
-                    .as_deref()
-                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
-                    .filter(|s| !looks_like_secret_or_pii(s));
-                st.key = st.key.as_deref().and_then(|s| sanitize_site_token(s, 24));
-                st.wait_text = st
-                    .wait_text
-                    .as_deref()
-                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
-                    .filter(|s| !looks_like_secret_or_pii(s));
-                st.wait_text_gone = st
-                    .wait_text_gone
-                    .as_deref()
-                    .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
-                    .filter(|s| !looks_like_secret_or_pii(s));
-                st.wait_any_text = sanitize_wait_list(&st.wait_any_text);
-            }
-            pb.steps.retain(|st| !st.action.is_empty());
+            pb.steps = sanitize_playbook_steps(pb.steps);
             if let Some(ref mut wp) = pb.wait_preset {
                 wp.sanitize_in_place();
                 if wp.is_empty() {
@@ -1914,6 +2167,202 @@ impl SiteMemory {
             }
         }
         self.playbooks = clean_pbs;
+
+        self.auto_candidates.truncate(MAX_AUTO_CANDIDATES);
+        let mut clean_cands = Vec::with_capacity(self.auto_candidates.len());
+        for mut cand in self.auto_candidates.drain(..) {
+            let sig_ok = cand.sig.len() == 16
+                && cand
+                    .sig
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+            if !sig_ok {
+                continue;
+            }
+            cand.route = sanitize_site_token(&cand.route, 96)
+                .filter(|r| r.starts_with('/'))
+                .unwrap_or_else(|| "/".to_string());
+            cand.params = cand
+                .params
+                .into_iter()
+                .filter_map(|p| validate_param_key(&p).ok())
+                .take(MAX_PLAYBOOK_PARAMS)
+                .collect();
+            cand.steps = sanitize_playbook_steps(cand.steps);
+            if (AUTO_PLAYBOOK_MIN_STEPS..=AUTO_PLAYBOOK_MAX_STEPS).contains(&cand.steps.len())
+                && cand.steps.iter().all(validate_auto_playbook_step)
+            {
+                clean_cands.push(cand);
+            }
+        }
+        self.auto_candidates = clean_cands;
+    }
+}
+
+fn sanitize_playbook_steps(mut steps: Vec<PlaybookStepTemplate>) -> Vec<PlaybookStepTemplate> {
+    steps.truncate(MAX_PLAYBOOK_STEPS);
+    for st in &mut steps {
+        st.action = sanitize_site_token(&st.action, 24).unwrap_or_default();
+        if let Some(ref mut a) = st.anchor {
+            a.ref_id = None;
+            a.role = a.role.as_deref().and_then(|r| sanitize_site_token(r, 32));
+            a.name = a.name.as_deref().and_then(|n| sanitize_site_token(n, 64));
+            a.selector = a
+                .selector
+                .as_deref()
+                .map(redact_selector)
+                .and_then(|s| sanitize_site_token(&s, 160));
+        }
+        st.param_key = st
+            .param_key
+            .as_deref()
+            .and_then(|p| validate_param_key(p).ok());
+        st.option_label = st
+            .option_label
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+            .filter(|s| !looks_like_secret_or_pii(s));
+        st.key = st.key.as_deref().and_then(|s| sanitize_site_token(s, 24));
+        st.wait_text = st
+            .wait_text
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+            .filter(|s| !looks_like_secret_or_pii(s));
+        st.wait_text_gone = st
+            .wait_text_gone
+            .as_deref()
+            .and_then(|s| sanitize_site_token(s, MAX_SITE_TOKEN_CHARS))
+            .filter(|s| !looks_like_secret_or_pii(s));
+        st.wait_any_text = sanitize_wait_list(&st.wait_any_text);
+    }
+    steps.retain(|st| !st.action.is_empty());
+    steps
+}
+
+fn fnv1a_64_extend(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100_0000_01b3);
+}
+
+fn compute_steps_sig(steps: &[PlaybookStepTemplate]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for st in steps {
+        fnv1a_64_extend(&mut h, st.action.as_bytes());
+        if let Some(ref a) = st.anchor {
+            if let Some(ref r) = a.role {
+                fnv1a_64_extend(&mut h, r.to_ascii_lowercase().as_bytes());
+            }
+            if let Some(ref n) = a.name {
+                fnv1a_64_extend(&mut h, n.to_ascii_lowercase().as_bytes());
+            } else if let Some(ref sel) = a.selector {
+                fnv1a_64_extend(&mut h, sel.as_bytes());
+            }
+        }
+        if let Some(ref pk) = st.param_key {
+            fnv1a_64_extend(&mut h, pk.as_bytes());
+        }
+        if let Some(ref ol) = st.option_label {
+            fnv1a_64_extend(&mut h, ol.to_ascii_lowercase().as_bytes());
+        }
+        if let Some(ch) = st.checked {
+            fnv1a_64_extend(&mut h, &[u8::from(ch)]);
+        }
+        if let Some(ref k) = st.key {
+            fnv1a_64_extend(&mut h, k.to_ascii_lowercase().as_bytes());
+        }
+    }
+    format!("{:016x}", h)
+}
+
+fn compute_auto_playbook_sig(route: &str, steps: &[PlaybookStepTemplate]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a_64_extend(&mut h, route.as_bytes());
+    let step_sig = compute_steps_sig(steps);
+    fnv1a_64_extend(&mut h, step_sig.as_bytes());
+    format!("{:016x}", h)
+}
+
+pub fn text_looks_destructive(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    const CJK_DESTRUCTIVE: &[&str] = &[
+        "删除", "销毁", "清空", "注销", "发布", "提交", "支付", "付款", "转账", "确认", "退订",
+        "解绑", "移除",
+    ];
+    if CJK_DESTRUCTIVE.iter().any(|kw| compact.contains(kw)) {
+        return true;
+    }
+    const ASCII_DESTRUCTIVE: &[&str] = &[
+        "delete",
+        "del",
+        "remove",
+        "destroy",
+        "drop",
+        "purge",
+        "erase",
+        "wipe",
+        "terminate",
+        "revoke",
+        "publish",
+        "submit",
+        "pay",
+        "purchase",
+        "checkout",
+        "transfer",
+        "confirm",
+        "send",
+        "reset",
+        "unsubscribe",
+        "deactivate",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && ASCII_DESTRUCTIVE.contains(&tok))
+}
+
+fn validate_auto_playbook_step(st: &PlaybookStepTemplate) -> bool {
+    if st.submit == Some(true) {
+        return false;
+    }
+    match st.action.as_str() {
+        "click" | "type" | "select" | "check" => {
+            let Some(ref anchor) = st.anchor else {
+                return false;
+            };
+            if anchor.is_empty() || anchor_looks_sensitive(anchor) {
+                return false;
+            }
+            if anchor.name.as_deref().is_some_and(text_looks_destructive)
+                || anchor.selector.as_deref().is_some_and(text_looks_destructive)
+                || anchor.name.as_deref().is_some_and(looks_like_secret_or_pii)
+            {
+                return false;
+            }
+            if st
+                .option_label
+                .as_deref()
+                .is_some_and(|s| text_looks_destructive(s) || looks_like_secret_or_pii(s))
+            {
+                return false;
+            }
+            true
+        }
+        "press_key" => st.key.as_deref().is_some_and(|k| !k.is_empty()),
+        "wait_for" => {
+            st.wait_text.is_some()
+                || st.wait_text_gone.is_some()
+                || !st.wait_any_text.is_empty()
+                || st.wait_download
+        }
+        _ => false,
     }
 }
 
@@ -2749,6 +3198,9 @@ pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
     if mem.known_captcha != KnownCaptcha::None {
         parts.push(format!("knownCaptcha={}", mem.known_captcha.as_str()));
     }
+    if mem.habits.prefer_main_only {
+        parts.push("preferMainOnly=true".to_string());
+    }
     if !mem.habits.frequent_paths.is_empty() {
         let routes: Vec<String> = mem
             .habits
@@ -2806,6 +3258,31 @@ pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
     Some(sanitize_site_token(&raw_line, 360).unwrap_or(raw_line))
 }
 
+pub fn record_site_markdown_view(
+    sessfork_root: &Path,
+    page_url: &str,
+    ephemeral: bool,
+    requested_main_only: bool,
+    fell_back_to_body: bool,
+) {
+    if ephemeral || !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return;
+    }
+    let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        if requested_main_only && !fell_back_to_body {
+            mem.habits.main_only_hits = mem.habits.main_only_hits.saturating_add(1);
+            mem.habits.prefer_main_only =
+                mem.habits.main_only_hits > mem.habits.main_only_fallbacks;
+        } else {
+            mem.habits.main_only_fallbacks = mem.habits.main_only_fallbacks.saturating_add(1);
+            if !requested_main_only || mem.habits.main_only_fallbacks >= mem.habits.main_only_hits
+            {
+                mem.habits.prefer_main_only = false;
+            }
+        }
+    });
+}
+
 pub fn record_site_interaction_quirks(
     sessfork_root: &Path,
     page_url: &str,
@@ -2847,8 +3324,8 @@ fn format_site_memory_section(mem: &SiteMemory) -> String {
         .or(mem.habits.last_profile.as_deref())
         .unwrap_or("default");
     out.push_str(&format!(
-        "- Habits: {} visit(s), preferredProfile={}, authWallOnDefault={}\n",
-        mem.habits.visit_count, prof_str, mem.habits.auth_wall_on_default
+        "- Habits: {} visit(s), preferredProfile={}, authWallOnDefault={}, preferMainOnly={}\n",
+        mem.habits.visit_count, prof_str, mem.habits.auth_wall_on_default, mem.habits.prefer_main_only
     ));
     if !mem.habits.frequent_paths.is_empty() {
         let routes: Vec<String> = mem
@@ -3794,6 +4271,117 @@ mod tests {
         let w = mem_wait.wait.expect("wait preset");
         assert_eq!(w.path.as_deref(), Some("/net-test"));
         assert_eq!(w.wait_for_any_text, vec!["NET_READY_OK".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_playbook_promotes_after_two_safe_visits_and_blocks_sensitive_destructive_ephemeral() {
+        let root = temp_root("auto_playbook");
+        let host = "auto.example.test";
+        let report_url = ["https:", "", host, "w1", "report"].join("/");
+        let mut rec = TraceRecorder::new(root.clone());
+
+        let click_more = TargetAnchor::sanitized(Some("e1"), Some("button"), Some("More"), Some("#more-btn"));
+        let click_export = TargetAnchor::sanitized(Some("e2"), Some("menuitem"), Some("Export CSV"), Some("#export-csv"));
+        let ok_res = Ok("### Page\n\n### Receipt\nOK\n".to_string());
+
+        // Visit 1: navigate -> snapshot -> click("More") -> click("Export CSV") -> candidate seen_count=1
+        rec.bump_nav_epoch();
+        rec.record_step("default", false, "browser_navigate", 10, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_snapshot", 5, &report_url, &report_url, None, &json!({}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_export.clone(), &json!({"ref":"e2"}), &ok_res, Vec::new());
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+
+        let mem1 = load_site_memory(&root, host).unwrap().expect("site mem after visit 1");
+        assert!(mem1.playbooks.is_empty());
+        assert_eq!(mem1.auto_candidates.len(), 1);
+        assert_eq!(mem1.auto_candidates[0].seen_count, 1);
+
+        // Same nav epoch repeated call must NOT double-count into promotion.
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        assert_eq!(load_site_memory(&root, host).unwrap().unwrap().auto_candidates[0].seen_count, 1);
+
+        // Visit 2 (new nav epoch): promotes auto_<hash8> and surfaces in - Site Hint!
+        rec.bump_nav_epoch();
+        rec.record_step("default", false, "browser_navigate", 10, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_export.clone(), &json!({"ref":"e2"}), &ok_res, Vec::new());
+        let promoted_id = rec
+            .maybe_auto_promote_playbook("default", &report_url, false, None)
+            .expect("promoted on visit 2");
+        assert!(promoted_id.starts_with("auto_"));
+
+        let mem2 = load_site_memory(&root, host).unwrap().unwrap();
+        assert!(mem2.auto_candidates.is_empty());
+        assert_eq!(mem2.playbooks.len(), 1);
+        assert!(mem2.playbooks[0].auto_generated);
+        assert_eq!(mem2.playbooks[0].id, promoted_id);
+        assert!(format_site_hint_line(&mem2).unwrap().contains(&promoted_id));
+
+        // Negative controls: destructive label ("Delete"), password anchor, and ephemeral=true NEVER record.
+        let del_anchor = TargetAnchor::sanitized(Some("e9"), Some("button"), Some("Delete Account"), Some("#del-btn"));
+        let pw_anchor = TargetAnchor::sanitized(Some("e8"), Some("textbox"), Some("Password"), Some("input[type=password]"));
+        for _ in 0..2 {
+            rec.bump_nav_epoch();
+            rec.record_step("default", false, "browser_navigate", 5, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
+            rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
+            rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, del_anchor.clone(), &json!({"ref":"e9"}), &ok_res, Vec::new());
+            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+
+            rec.bump_nav_epoch();
+            rec.record_step("default", false, "browser_navigate", 5, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
+            rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
+            rec.record_step("default", false, "browser_type", 5, &report_url, &report_url, pw_anchor.clone(), &json!({"ref":"e8","text":"SECRET"}), &ok_res, Vec::new());
+            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        }
+        assert_eq!(load_site_memory(&root, host).unwrap().unwrap().playbooks.len(), 1);
+        assert!(load_site_memory(&root, host).unwrap().unwrap().auto_candidates.is_empty());
+
+        let ephem_url = "https://ghost.example.test/app";
+        rec.bump_nav_epoch();
+        assert_eq!(
+            rec.maybe_auto_promote_playbook(
+                "ghost",
+                ephem_url,
+                true,
+                Some((&mem2.playbooks[0].steps, &[]))
+            ),
+            None
+        );
+        assert!(load_site_memory(&root, "ghost.example.test").unwrap().is_none());
+
+        // preferMainOnly learning & fallback degradation
+        record_site_markdown_view(&root, &report_url, false, true, false);
+        let mem_main = load_site_memory(&root, host).unwrap().unwrap();
+        assert!(mem_main.habits.prefer_main_only);
+        assert!(format_site_hint_line(&mem_main).unwrap().contains("preferMainOnly=true"));
+        record_site_markdown_view(&root, &report_url, false, true, true);
+        let mem_fb = load_site_memory(&root, host).unwrap().unwrap();
+        assert!(!mem_fb.habits.prefer_main_only);
+
+        // Preceding non-step tool (e.g. browser_evaluate) acts as sequence boundary,
+        // NOT discarding valid trailing safe click pairs on the same route.
+        let click_tab = TargetAnchor::sanitized(Some("e5"), Some("tab"), Some("Metrics"), Some("#tab-metrics"));
+        let click_dl = TargetAnchor::sanitized(Some("e6"), Some("button"), Some("Download"), Some("#btn-dl"));
+        let dash_url = "https://auto.example.test/dashboard";
+        rec.bump_nav_epoch();
+        rec.record_step("default", false, "browser_navigate", 8, "about:blank", dash_url, None, &json!({"url": dash_url}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_evaluate", 4, dash_url, dash_url, None, &json!({"function": "()=>1"}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_tab.clone(), &json!({"ref": "e5"}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_dl.clone(), &json!({"ref": "e6"}), &ok_res, Vec::new());
+        assert_eq!(rec.maybe_auto_promote_playbook("default", dash_url, false, None), None);
+        rec.bump_nav_epoch();
+        rec.record_step("default", false, "browser_navigate", 8, "about:blank", dash_url, None, &json!({"url": dash_url}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_evaluate", 4, dash_url, dash_url, None, &json!({"function": "()=>1"}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_tab, &json!({"ref": "e5"}), &ok_res, Vec::new());
+        rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_dl, &json!({"ref": "e6"}), &ok_res, Vec::new());
+        let promoted_after_eval = rec
+            .maybe_auto_promote_playbook("default", dash_url, false, None)
+            .expect("trailing clicks after browser_evaluate must promote on visit 2");
+        assert!(promoted_after_eval.starts_with("auto_"));
 
         let _ = fs::remove_dir_all(&root);
     }

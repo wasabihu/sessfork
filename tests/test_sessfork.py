@@ -2729,6 +2729,87 @@ class SessforkTestSuite(unittest.TestCase):
                     moli_bin=fake_moli,
                 )
 
+    def test_toolset_setup_core_preserves_and_resets_to_full(self) -> None:
+        from sessfork.mcp_setup import ensure_mcp_configured
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox_home = Path(tmp) / "home"
+            bin_dir = sandbox_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            fake_moli = bin_dir / "moli"
+            fake_moli.write_text("#!/bin/sh\necho 'moli 1.1.31'\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            fake_rust = bin_dir / "sessfork-mcp"
+            fake_rust.write_text("#!/bin/sh\necho 'sessfork-mcp 0.7.0'\n", encoding="utf-8")
+            fake_rust.chmod(0o755)
+
+            state_path = sandbox_home / ".sessfork" / "state.json"
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            state_path.write_text('{"cookies":[],"origins":[]}', encoding="utf-8")
+
+            cfg_path = sandbox_home / ".gemini" / "config" / "mcp_config.json"
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1. Default setup omits --toolset (keeps full 27-tool compatibility)
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+            )
+            default_entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertFalse(any(str(a).startswith("--toolset") for a in default_entry["args"]))
+
+            # 2. Explicit --toolset core appends --toolset=core
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                toolset="core",
+            )
+            core_entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertIn("--toolset=core", core_entry["args"])
+
+            # 3. Subsequent bare re-run (toolset=None) preserves --toolset=core
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+            )
+            preserved_entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertIn("--toolset=core", preserved_entry["args"])
+
+            # 4. Explicit toolset="full" strips --toolset=core back to default full
+            ensure_mcp_configured(
+                ["antigravity"],
+                state_path=state_path,
+                home=sandbox_home,
+                npx_cmd="npx",
+                sessfork_cmd="sessfork",
+                moli_bin=fake_moli,
+                toolset="full",
+            )
+            reset_entry = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]["sessfork-moli"]
+            self.assertFalse(any(str(a).startswith("--toolset") for a in reset_entry["args"]))
+            with self.assertRaises(ValueError):
+                ensure_mcp_configured(
+                    ["antigravity"],
+                    state_path=state_path,
+                    home=sandbox_home,
+                    npx_cmd="npx",
+                    sessfork_cmd="sessfork",
+                    moli_bin=fake_moli,
+                    toolset="invalid",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
