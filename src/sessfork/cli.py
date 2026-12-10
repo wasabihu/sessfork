@@ -30,6 +30,7 @@ from sessfork.direct_api import (
     list_recipes,
     load_recipe,
     parse_param_assignments,
+    render_recipe_json_body,
     render_recipe_url,
     save_recipe,
     shape_output_text,
@@ -988,7 +989,11 @@ def _run_api_cli(api_argv: List[str]) -> int:
             method = str(recipe.get("method", "GET")).upper()
             recipe_allow_write = bool(recipe.get("allow_write"))
             effective_allow_write = bool(args.allow_write and recipe_allow_write) if method not in ("GET", "HEAD") else False
-            effective_json_body = args.json_body if args.json_body is not None else recipe.get("json_body")
+            effective_json_body = (
+                args.json_body
+                if args.json_body is not None
+                else render_recipe_json_body(recipe.get("json_body"), params)
+            )
             pick = _parse_pick_fields(args.pick) if args.pick is not None else list(recipe.get("pick") or [])
             root = args.root if args.root is not None else recipe.get("root")
             limit = args.limit if args.limit is not None else recipe.get("limit")

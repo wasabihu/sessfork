@@ -498,7 +498,7 @@ class DirectApiTests(unittest.TestCase):
         base_url = f"http://127.0.0.1:{self.port}"
         self._write_test_state(self.state_file, base_url)
 
-        # Reject secrets inside --json-body
+        # Reject secrets inside --json-body while allowing benign `author*` keys and typed placeholders
         with self.assertRaises(DirectApiError):
             save_recipe(
                 name="bad.body.pw",
@@ -517,6 +517,15 @@ class DirectApiTests(unittest.TestCase):
                 json_body='{"meta":{"jwt":"eyJabc.def.ghi"}}',
                 state_file=self.state_file,
             )
+        with self.assertRaises(DirectApiError):
+            save_recipe(
+                name="bad.body.oauth",
+                url_template=f"{base_url}/items",
+                method="POST",
+                allow_write=True,
+                json_body='{"oauth_token":"x"}',
+                state_file=self.state_file,
+            )
 
         out_s = io.StringIO()
         with redirect_stdout(out_s):
@@ -530,7 +539,7 @@ class DirectApiTests(unittest.TestCase):
                     "POST",
                     "--allow-write",
                     "--json-body",
-                    '{"cursor":"0","limit":10}',
+                    '{"keyword":"{kw}","page_no":"{page:int}","active":"{active:bool}","author_id":"42"}',
                     "-s",
                     str(self.state_file),
                     "--allow-private",
@@ -541,16 +550,70 @@ class DirectApiTests(unittest.TestCase):
         # Executing a write/POST recipe without --allow-write still fails closed
         err_no_flag = io.StringIO()
         with redirect_stderr(err_no_flag):
-            rc_blocked = main(["api", "run", "query.post", "-s", str(self.state_file)])
+            rc_blocked = main(
+                [
+                    "api",
+                    "run",
+                    "query.post",
+                    "--param",
+                    "kw=ok",
+                    "--param",
+                    "page=1",
+                    "--param",
+                    "active=true",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
         self.assertEqual(rc_blocked, 1)
+        self.assertEqual(len(_MockApiHandler.received), 0)
+
+        # Reject invalid typed body parameter fail-closed
+        err_bad_int = io.StringIO()
+        with redirect_stderr(err_bad_int):
+            rc_bad_int = main(
+                [
+                    "api",
+                    "run",
+                    "query.post",
+                    "--allow-write",
+                    "--param",
+                    "kw=ok",
+                    "--param",
+                    "page=not_an_int",
+                    "--param",
+                    "active=true",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
+        self.assertEqual(rc_bad_int, 1)
         self.assertEqual(len(_MockApiHandler.received), 0)
 
         out_r = io.StringIO()
         with redirect_stdout(out_r):
-            rc_r = main(["api", "run", "query.post", "--allow-write", "-s", str(self.state_file)])
+            rc_r = main(
+                [
+                    "api",
+                    "run",
+                    "query.post",
+                    "--allow-write",
+                    "--param",
+                    'kw=a"b}c',
+                    "--param",
+                    "page=2",
+                    "--param",
+                    "active=true",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
         self.assertEqual(rc_r, EXIT_OK)
         self.assertEqual(_MockApiHandler.received[-1]["method"], "POST")
-        self.assertEqual(_MockApiHandler.received[-1]["body"], '{"cursor":"0","limit":10}')
+        self.assertEqual(
+            json.loads(_MockApiHandler.received[-1]["body"]),
+            {"keyword": 'a"b}c', "page_no": 2, "active": True, "author_id": "42"},
+        )
 
     def test_control_chars_in_vault_cookie_or_ls_fail_closed_with_zero_secret_leak(self) -> None:
         base_url = f"http://127.0.0.1:{self.port}"

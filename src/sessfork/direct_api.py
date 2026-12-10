@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -48,6 +49,8 @@ VALID_FORMATS = frozenset({"compact", "json", "tsv", "table"})
 _RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _TEMPLATE_PARAM_RE = re.compile(r"\{([A-Za-z0-9_.-]+)\}")
+_BODY_PARAM_FULL_RE = re.compile(r"^\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))?\}$")
+_BODY_PARAM_INLINE_RE = re.compile(r"\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))?\}")
 
 _SENSITIVE_HEADER_SUBSTRINGS = (
     "cookie",
@@ -985,12 +988,20 @@ def _format_tsv_or_table(data: Any, *, pick_fields: Sequence[str], is_table: boo
         lines.append("| " + " | ".join(cols) + " |")
         lines.append("| " + " | ".join("---" for _ in cols) + " |")
         for row in rows:
-            vals = [_sanitize_cell(row.get(c)) for c in cols]
+            vals = [
+                _sanitize_cell(row[c] if c in row else (extract_dot_path(row, c) if "." in c else None))
+                for c in cols
+            ]
             lines.append("| " + " | ".join(v.replace("|", "\\|") for v in vals) + " |")
     else:
         lines.append("\t".join(cols))
         for row in rows:
-            lines.append("\t".join(_sanitize_cell(row.get(c)) for c in cols))
+            lines.append(
+                "\t".join(
+                    _sanitize_cell(row[c] if c in row else (extract_dot_path(row, c) if "." in c else None))
+                    for c in cols
+                )
+            )
     return "\n".join(lines)
 
 
@@ -1053,7 +1064,6 @@ _PY_SECRET_KEY_NEEDLES = (
     "passwd",
     "pwd",
     "cookie",
-    "auth",
     "jwt",
     "session",
     "email",
@@ -1116,12 +1126,23 @@ _PY_FIELD_PRIORITY = {
 }
 
 
+def _has_sensitive_auth_segment_py(low: str) -> bool:
+    for seg in re.split(r"[_-]+", low):
+        if not seg:
+            continue
+        if (seg.startswith("auth") and seg not in ("author", "authors", "authored")) or seg in ("oauth", "reauth") or seg.endswith("auth"):
+            return True
+    return False
+
+
 def _looks_like_secret_key_or_token_py(text: str) -> bool:
     if "@" in text:
         return True
     if text.startswith(("eyJ", "sk-", "ghp_", "AKIA", "AIza")):
         return True
     low = text.lower()
+    if _has_sensitive_auth_segment_py(low):
+        return True
     return any(n in low for n in _PY_SECRET_KEY_NEEDLES)
 
 
@@ -1300,15 +1321,25 @@ def suggest_projection_py(value: Any) -> Tuple[Optional[str], List[str]]:
                 if isinstance(ck, str) and _is_safe_pick_key_py(ck) and _is_scalar(cv):
                     candidates.append(f"{pk}.{ck}")
 
-    def _prio(field: str) -> Tuple[int, str]:
+    def _prio(field: str) -> Tuple[int, int, str]:
+        if "." not in field:
+            nesting_tier = 0
+        else:
+            parent = field.split(".", 1)[0].lower()
+            if parent in ("article_info", "info", "item", "article"):
+                nesting_tier = 0
+            elif parent in ("user", "owner", "author", "stats", "meta"):
+                nesting_tier = 1
+            else:
+                nesting_tier = 2
         leaf = field.rsplit(".", 1)[-1].lower()
         if leaf in _PY_FIELD_PRIORITY:
-            return (_PY_FIELD_PRIORITY[leaf], field)
+            return (nesting_tier, _PY_FIELD_PRIORITY[leaf], field)
         if leaf.endswith("_id") or leaf.endswith("id"):
-            return (9, field)
+            return (nesting_tier, 9, field)
         if leaf.endswith("_count") or leaf.endswith("count"):
-            return (10, field)
-        return (20, field)
+            return (nesting_tier, 10, field)
+        return (nesting_tier, 20, field)
 
     deduped = sorted(set(candidates), key=_prio)
     return root, deduped[:5]
@@ -1570,6 +1601,70 @@ def render_recipe_url(url_template: str, params: Dict[str, str]) -> str:
             "Recipe parameter attempted to alter URL scheme or authority (blocked fail-closed)"
         )
     return rendered
+
+
+def _coerce_body_param(name: str, raw_val: str, ptype: Optional[str]) -> Any:
+    if ptype == "int":
+        cleaned = raw_val.strip()
+        if not re.fullmatch(r"[+-]?[0-9]+", cleaned):
+            raise DirectApiError(f"Invalid integer value for body parameter '{name}': expected integer")
+        return int(cleaned)
+    if ptype == "float":
+        try:
+            fval = float(raw_val.strip())
+        except ValueError as exc:
+            raise DirectApiError(f"Invalid float value for body parameter '{name}'") from exc
+        if not math.isfinite(fval):
+            raise DirectApiError(f"Non-finite float value for body parameter '{name}'")
+        return fval
+    if ptype == "bool":
+        low = raw_val.strip().lower()
+        if low in ("true", "1"):
+            return True
+        if low in ("false", "0"):
+            return False
+        raise DirectApiError(
+            f"Invalid boolean value for body parameter '{name}': expected true/false/1/0"
+        )
+    return str(raw_val)
+
+
+def render_recipe_json_body(raw_body: Optional[str], params: Dict[str, str]) -> Optional[str]:
+    """Safely substitute typed `{param}` / `{param:int|float|bool|str}` placeholders in a recipe JSON body."""
+    if raw_body is None:
+        return None
+    try:
+        doc = json.loads(raw_body)
+    except json.JSONDecodeError as exc:
+        raise DirectApiError(f"Invalid persisted recipe json_body: {exc}") from exc
+
+    def _render_node(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: _render_node(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_render_node(item) for item in node]
+        if isinstance(node, str):
+            m_full = _BODY_PARAM_FULL_RE.match(node)
+            if m_full:
+                pname, ptype = m_full.group(1), m_full.group(2)
+                if pname not in params:
+                    raise DirectApiError(f"Missing required recipe body parameter: '{pname}'")
+                return _coerce_body_param(pname, params[pname], ptype)
+            if _BODY_PARAM_INLINE_RE.search(node):
+                def _sub_inline(m: re.Match[str]) -> str:
+                    pname, ptype = m.group(1), m.group(2)
+                    if pname not in params:
+                        raise DirectApiError(f"Missing required recipe body parameter: '{pname}'")
+                    val = _coerce_body_param(pname, params[pname], ptype)
+                    if isinstance(val, bool):
+                        return "true" if val else "false"
+                    return str(val)
+
+                return _BODY_PARAM_INLINE_RE.sub(_sub_inline, node)
+        return node
+
+    rendered = _render_node(doc)
+    return json.dumps(rendered, ensure_ascii=False, separators=(",", ":"))
 
 
 def load_recipe(name: str, *, state_file: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:

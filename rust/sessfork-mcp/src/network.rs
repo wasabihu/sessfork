@@ -1055,12 +1055,21 @@ pub fn format_shape_lines(shape: &ShapeResult) -> String {
     out.trim_end().to_string()
 }
 
+fn has_sensitive_auth_segment(lower: &str) -> bool {
+    lower.split(['_', '-']).any(|seg| {
+        !seg.is_empty()
+            && ((seg.starts_with("auth") && !matches!(seg, "author" | "authors" | "authored"))
+                || matches!(seg, "oauth" | "reauth")
+                || seg.ends_with("auth"))
+    })
+}
+
 fn is_safe_pick_key(key: &str) -> bool {
     if key.is_empty()
         || key.len() > 48
         || !key
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return false;
     }
@@ -1074,7 +1083,6 @@ fn is_safe_pick_key(key: &str) -> bool {
         "passwd",
         "pwd",
         "cookie",
-        "auth",
         "jwt",
         "session",
         "email",
@@ -1095,14 +1103,22 @@ fn is_safe_pick_key(key: &str) -> bool {
         "hash",
     ];
     let lower = key.to_ascii_lowercase();
-    !SENSITIVE_PICK_NEEDLES.iter().any(|n| lower.contains(n))
+    !has_sensitive_auth_segment(&lower) && !SENSITIVE_PICK_NEEDLES.iter().any(|n| lower.contains(n))
 }
 
 fn is_scalar_json(value: &Value) -> bool {
     matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
 }
 
-fn pick_field_priority(field: &str) -> (u8, &str) {
+fn pick_field_priority(field: &str) -> (u8, u8, &str) {
+    let nesting_tier = match field.split_once('.') {
+        None => 0,
+        Some((parent, _)) => match preferred_nested_object_rank(parent) {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        },
+    };
     let leaf = field.rsplit('.').next().unwrap_or(field).to_ascii_lowercase();
     let rank = match leaf.as_str() {
         "id" => 0,
@@ -1118,7 +1134,7 @@ fn pick_field_priority(field: &str) -> (u8, &str) {
         _ if leaf.ends_with("_count") || leaf.ends_with("count") => 10,
         _ => 20,
     };
-    (rank, field)
+    (nesting_tier, rank, field)
 }
 
 fn collection_key_rank(key: &str) -> u8 {
@@ -1810,11 +1826,17 @@ mod tests {
             "data": [
                 {
                     "article_id": "741234",
+                    "original_author": "Wasabi",
+                    "user_interact": {
+                        "id": 0,
+                        "is_digg": false
+                    },
                     "article_info": {
                         "title": "Nested Article Title",
                         "view_count": 1200,
                         "digg_count": 42,
-                        "user_token": "never_pick"
+                        "status": 2,
+                        "oauth_token": "never_pick"
                     }
                 }
             ]
@@ -1823,6 +1845,7 @@ mod tests {
         assert_eq!(nested_hint.root.as_deref(), Some("data"));
         assert!(nested_hint.pick.contains(&"article_id".to_string()));
         assert!(nested_hint.pick.contains(&"article_info.title".to_string()));
+        assert!(!nested_hint.pick.contains(&"user_interact.id".to_string()));
         assert!(!nested_hint.pick.iter().any(|k| k.contains("token")));
 
         // Top-level array response has no --root
