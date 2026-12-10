@@ -7,6 +7,7 @@ import io
 import json
 import os
 import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -23,7 +24,9 @@ from sessfork.direct_api import (
     EXIT_OK,
     EXIT_WAF_FALLBACK,
     DirectApiError,
+    _create_ssl_context,
     _ip_is_non_public,
+    _load_state_for_request,
     execute_direct_request,
     extract_ls_value,
     match_cookies_for_url,
@@ -778,6 +781,127 @@ class DirectApiTests(unittest.TestCase):
                 res = execute_direct_request(url=target_url, state_file=self.state_file, allow_private=True)
             self.assertTrue(res["ok"])
             self.assertEqual(seen_hosts[-1], expected_host)
+
+    def test_load_state_for_request_skips_unrelated_origins_and_matches_target(self) -> None:
+        noisy_val = 'big\\"escaped{brace}[bracket]' + ("x" * 200_000)
+        doc = {
+            "cookies": [
+                {
+                    "name": "sid",
+                    "value": "OK_SID",
+                    "domain": "api.example.com",
+                    "path": "/",
+                    "secure": True,
+                    "httpOnly": True,
+                    "expires": 0,
+                }
+            ],
+            "origins": [
+                {
+                    "origin": "https://huge.unrelated.example",
+                    "localStorage": [{"name": "blob", "value": noisy_val}],
+                },
+                {
+                    "origin": "https://api.example.com",
+                    "localStorage": [{"name": "tok", "value": "TARGET_LS_OK"}],
+                },
+            ],
+        }
+        save_storage_state_atomic(doc, self.state_file)
+
+        no_ls = _load_state_for_request(
+            self.state_file,
+            target_url="https://api.example.com/v1/items",
+            need_origins=False,
+        )
+        self.assertEqual(len(no_ls["cookies"]), 1)
+        self.assertEqual(no_ls["origins"], [])
+
+        with_ls = _load_state_for_request(
+            self.state_file,
+            target_url="https://api.example.com/v1/items",
+            need_origins=True,
+        )
+        self.assertEqual(len(with_ls["cookies"]), 1)
+        self.assertEqual([o["origin"] for o in with_ls["origins"]], ["https://api.example.com"])
+        self.assertEqual(with_ls["origins"][0]["localStorage"][0]["value"], "TARGET_LS_OK")
+
+        # Unknown extra top-level metadata falls back safely to full parser
+        doc["extraMeta"] = {"v": 1}
+        save_storage_state_atomic(doc, self.state_file)
+        fallback = _load_state_for_request(
+            self.state_file,
+            target_url="https://api.example.com/v1/items",
+            need_origins=True,
+        )
+        self.assertEqual(len(fallback["origins"]), 2)
+
+    def test_readonly_request_retries_once_on_transient_ssl_eof_and_never_retries_post(self) -> None:
+        from urllib.parse import urlparse as _urlparse
+
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        parsed = _urlparse("https://api.example.com/v1/items")
+        resolved = [(socket.AF_INET, "93.184.216.34", 443)]
+
+        # Verify OP_IGNORE_UNEXPECTED_EOF is set when supported by OpenSSL
+        ctx = _create_ssl_context()
+        expected_opt = getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0)
+        if expected_opt:
+            self.assertTrue(bool(ctx.options & expected_opt))
+
+        attempts = {"count": 0}
+
+        class _FlakyTLSResp:
+            status = 200
+
+            def __init__(self):
+                self._buf = io.BytesIO(b'{"ok":true}')
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+            def getheader(self, name: str, default: Any = None) -> Any:
+                return "application/json" if name.lower() == "content-type" else default
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+        class _FlakyTLSConn:
+            def __init__(self, host, port, resolved_ip, timeout=15.0, context=None):
+                pass
+
+            def request(self, method, target, body=None, headers=None):
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+
+            def getresponse(self):
+                return _FlakyTLSResp()
+
+            def close(self):
+                pass
+
+        with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+            "sessfork.direct_api._PinnedHTTPSConnection", _FlakyTLSConn
+        ), mock.patch("sessfork.direct_api.time.sleep"):
+            res = execute_direct_request(url="https://api.example.com/v1/items", state_file=self.state_file)
+        self.assertTrue(res["ok"])
+        self.assertEqual(attempts["count"], 2)
+
+        # Mutating POST must never retry automatically
+        attempts["count"] = 0
+        with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+            "sessfork.direct_api._PinnedHTTPSConnection", _FlakyTLSConn
+        ), mock.patch("sessfork.direct_api.time.sleep"):
+            with self.assertRaises(DirectApiError) as cm:
+                execute_direct_request(
+                    url="https://api.example.com/v1/items",
+                    method="POST",
+                    allow_write=True,
+                    state_file=self.state_file,
+                )
+        self.assertEqual(attempts["count"], 1)
+        self.assertIn("closed TLS unexpectedly", str(cm.exception))
 
 
 if __name__ == "__main__":
