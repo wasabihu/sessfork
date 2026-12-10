@@ -22,17 +22,18 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 `sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
 
 > [!TIP]
-> **New in `v0.6.1` · 128-Step Flight Recorder, `--guard-destructive`, `carryDomState` & Same-Origin Site Memory (`~1.9 MiB` pure Rust MCP, `27` tools, `34/34` security checks):**
-> - **Configurable 128-Step Flight Recorder + Site Memory (`browser_trace`):** Buffered strictly in RAM (`--trace-steps 1..1024`, zero default disk writes) with strict arg/AX-diff/receipt redaction, same-origin `~/.sessfork/sites/{host}.json` hints, on-demand `0600` `.jsonl` save/stream, and `--ephemeral` zero-disk purge.
-> - **Opt-In `--guard-destructive` + `browser_handoff(carryDomState=true)`:** Gates high-risk clicks/submits/`browser_evaluate`/`browser_webmcp_call` unless `confirmDestructive=true`, and automatically carries non-secret dirty DOM inputs + origin-bound staged uploads into prefilled human handoff windows (still **never** auto-submitting).
-> - **Semantic Lookup, Markdown Tables & Native Downloads (`13.3×` faster):** `browser_find`, `browser_extract_table` (`[Label ref=tN]`), `mainOnly` Markdown, `--compact --diff` defaults (`-87.6%` peak context on authenticated dashboard CSV exports), and native CDP archival for HTTP / `blob:` / `data:` downloads (`browser_wait_for(download=true)`).
-> - **Turn Compression, Parallel `browser_scout` (`5.55×` faster) & Redacted `browser_network`:** Single-turn `browser_navigate(waitForAnyText+extract)`, runtime AX-tree `{role, text, nth}` + `allowNavigation` `browser_batch` macros, `std::thread::scope` parallel `browser_scout` (`Page.createIsolatedWorld` + RAII cleanup, `mailto:` + visible CAPTCHA triage), self-healing `combobox` error hints, redacted `browser_network` JSON shape inspection (`2 KB` budget, zero raw secret echo), and `[WRITE_STATE_UNKNOWN]` batch safety guards.
-> - **Zero-Echo Cascading Form Fill + Prefilled Human `browser_handoff` (`4.1×` faster, `-58%` output tokens):** `browser_inspect_forms` + `browser_fill_form(valueFromFile=..., waitAfterMs=...)` (with automatic `750ms` conditional-mount polling & secret redaction) + `browser_handoff(action="start", fields=..., uploads=..., carryDomState=true, replaceExisting=true)` opening an isolated desktop window scrolled to Submit.
-> - **Named Profile Vaults + Local `serve-api` (`v0.4.x`):** `sessfork profile create` + per-context proxies/emulation, `sessfork-mcp serve-api` (`127.0.0.1`, `0600` Bearer token, `409` lease lock), and fail-closed `--upload-root` / sensitive-path guards.
+> **New in `v0.7.0` · Same-Origin Site Memory, 3-Layer First-Principles Perf (`~2.25 MiB` pure Rust MCP, `27` tools), Fingerprint Browser Launchers & `40/40` Security Checks:**
+> - **Same-Origin Site Memory & Drift Self-Heal (`~/.sessfork/sites/{host}.json`):** Zero-LLM, `0600` (`O_NOFOLLOW`) procedural memory (`SitePlaybook`, `comboboxAliases`, `SiteWaitPreset`, `preferredProfile`, `knownCaptcha`, `preferTrustedClick`) adds only **`+0.33 ms`** / `~46` tk overhead (`- Site Hint:`). Collapses recurring SPA workflows by **`-69.2%` calls / `-54.7%` input tokens** (`gpt-6.2-sol` W1) and degrades/self-heals automatically on UI drift (`100%` pass across all 6 trap scenarios vs. `19/30` / `6/10` on `@playwright/mcp`; note: low-reasoning models that skip Playbooks gain passive alias/click hints only).
+> - **Layer 1–3 First-Principles Speedups + `--toolset core` (`-83.1%` Live Schema):** LevelDB `os.pread` tail-index pruning (**`13.4×`**), 600-origin `--refresh` source-fingerprint short-circuit (**`296.0×`**), per-origin script isolation (**`475.8×`** smaller init JS), 50-tab differential hot-reload (**`54.0×` IPC / `50.7×` cmds**), incremental `CachedAxTree` delta sync (**`80.2×`** / **`-99.5%` bytes**, `200/200` bit-exact), `4 ms` `--guard-destructive` micro-fence (**`11.7×`**), 6-step fused `browser_batch` (**`7.2×`**), `serve-api` warm standby pool, and `--toolset core` (`9` orthogonal tools, **`1,096` tk vs. `6,486` tk** full / `7,242` tk Playwright).
+> - **3-Primitive Fingerprint Browser Launchers (`attach` / `binary` / `http`):** Run `sessfork profile create --preset fingerprint-chromium` or `sessfork profile import` (auto-discovers **BitBrowser / AdsPower / ShardBrowser**), preserve nurtured `user-data-dir` cookies (`passthrough` emulation), and pin any vault to MCP with `sessfork --setup --vault <name>`.
+> - **128-Step Flight Recorder, `--guard-destructive` & `carryDomState`:** Configurable RAM ring buffer (`--trace-steps 1..1024`, zero default disk writes) with strict redaction, `--guard-destructive` fence, and prefilled human handoff (`browser_handoff(carryDomState=true)` — **never** auto-submits).
+> - **Semantic Lookup, Tables, Parallel `browser_scout` (`5.55×`) & Redacted `browser_network`:** `browser_find`, `browser_extract_table`, `mainOnly` Markdown, `--compact --diff`, native CDP downloads (`13.3×` faster dashboard CSV export), and `4.1×` faster cascading forms (`-58%` output tokens).
 > - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
+> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md) & [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
 >
 > ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
+>
+> ![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6.2-sol)](docs/assets/benchmark-learning-en.svg)
 >
 > ![sessfork v0.3.0 Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
 
@@ -49,13 +50,13 @@ When AI coding agents ([Google Antigravity](https://antigravity.google/docs/comm
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash
 ```
 
 Want to fork your first domains in the very same command? Pass them right after `--`:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
@@ -202,11 +203,11 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 > **Why `--engine dual` is the sweet spot:** Pure Rust `sessfork-moli` delivers **`9.72×`–`10.78×` smaller RAM**, **`1.94×`–`14.8×` faster execution**, and **`1.7 MB` idle** with zero Node.js, while Chrome stays completely unloaded (`0 MB`) until a WebGL or strict anti-bot portal triggers fallback.
 
 ```bash
-# Install prebuilt ~1.9 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
+# Install prebuilt ~2.25 MiB native Rust CDP MCP via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.88; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -219,11 +220,11 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## Isolated Profile Vaults, `serve-api`, Semantic Forms, Flight Recorder & Human Handoff (`v0.6.1`)
+## Isolated Profile Vaults, Fingerprint Launchers, `serve-api`, Site Memory & Handoff (`v0.7.0`)
 
-Beyond zero-focus single-profile forking, `v0.6.1` combines semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, a configurable 128-step RAM flight recorder (`browser_trace`), opt-in `--guard-destructive`, multi-profile vaults, programmatic CDP pools, and `carryDomState` prefilled human review windows:
+Beyond zero-focus single-profile forking, `v0.7.0` combines same-origin Site Memory (`~/.sessfork/sites/{host}.json`), 3-layer first-principles performance optimizations (`--toolset core`), fingerprint browser launchers (`attach` / `binary` / `http`), semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, a configurable 128-step RAM flight recorder (`browser_trace`), opt-in `--guard-destructive`, multi-profile vaults, programmatic CDP pools, and `carryDomState` prefilled human review windows:
 
-### 1. Named Profile Vaults + Per-Context Proxy & Preflight Leak Guard
+### 1. Named Profile Vaults, Fingerprint Launchers & Preflight Leak Guard
 
 ```bash
 # Create an isolated vault with proxy, timezone, locale & fail-closed preflight
@@ -231,6 +232,11 @@ sessfork profile create us-qa \
   --domains example.com,app.example.com \
   --proxy socks5h://127.0.0.1:1080 \
   --timezone America/New_York --locale en-US
+
+# Create a fingerprint-chromium launcher vault or auto-import BitBrowser/AdsPower/ShardBrowser
+sessfork profile create fp-work --preset fingerprint-chromium
+sessfork profile import
+sessfork --setup --vault fp-work
 
 # Create a scratch memory-only vault (never writes state.json to disk)
 sessfork profile create scratch-jp --timezone Asia/Tokyo --locale ja-JP --ephemeral
@@ -445,12 +451,12 @@ Need to silently capture authenticated Notion, Feishu, Confluence, or internal r
 # Unit & multi-process concurrency tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Reproducible 29/29 adversarial security verification (`D1..D13`) & 5-scenario stress test
+# Reproducible 40/40 adversarial security verification (`D1..D15`) & 5-scenario stress test
 python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-See [docs/benchmarks.md](docs/benchmarks.md) and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (100-domain extraction in `26.6 ms`, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `29/29 PASS` across `D1..D13`).
+See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `40/40 PASS` across `D1..D15`).
 
 ## Security Audits & Commercial Support
 

@@ -22,17 +22,18 @@
 `sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
 
 > [!TIP]
-> **`v0.6.1` 新特性 · 128 步飞行黑匣子、`--guard-destructive`、`carryDomState` 与同源站点记忆（`~1.9 MiB` 纯 Rust MCP，27 工具，34/34 对抗安全全绿）：**
-> - **可配 128 步内存飞行黑匣子 + 站点记忆（`browser_trace`）：** 默认仅驻留内存（`--trace-steps 1..1024`，零默认写盘），对参数 / AX diff / 回执与 `contenteditable` 文本严格脱敏，自动汇总 `~/.sessfork/sites/{host}.json` 同源提示；按需落盘或流式写 `0600` `.jsonl`，`--ephemeral` 全程零磁盘并在关闭/空闲时自动清零。
-> - **可选高危动作护栏 `--guard-destructive` + `browser_handoff(carryDomState=true)`：** 对高危点击（含全角/中文空格变体）、`submit=true` 提交、`browser_evaluate` 脚本逃逸与 `browser_webmcp_call` 写调用要求显式 `confirmDestructive=true`；人工接管自动带入未脱敏脏表单与同源预上传文件，**严守永不自动点提交**。
-> - **语义检索 + Markdown 表格 + 原生下载归档（实测提速 `13.3×`）：** 新增 `browser_find`、`browser_extract_table`（行内 `[Label ref=tN]` 动作句柄）、`mainOnly` 正文提取、默认开启 `--compact --diff`（仪表盘查询与双 CSV 导出峰值上下文降 **`-87.6%`**），以及对 HTTP 附件、`blob:`、`data:` 导出的原生 CDP 原子落盘（`browser_wait_for(download=true)`）。
-> - **长任务轮次压缩 + 并发 `browser_scout`（`5.55×`）+ 脱敏 `browser_network`：** `browser_navigate` 支持单轮复合等待与就地 `extract`，`browser_batch` 支持运行时 `{role, text, nth}` 动态寻址、`allowNavigation` 与写中断 `[WRITE_STATE_UNKNOWN]` 防重放，纯标准库并发 `browser_scout` 在隔离世界中 `1` 轮探查 `1..8` 个页面并析出 `mailto:`/可见验证码，外加 `combobox` 错配自愈枚举与 2KB 预算零回显 `browser_network` 响应结构诊断。
-> - **零回显级联填表 + 预填桌面人工接管 `browser_handoff`（提速 `4.1×`、输出省 `58%`）：** `browser_inspect_forms` 识别控件 → `browser_fill_form` 支持 `--upload-root` 受控 `valueFromFile`、`waitAfterMs` 与 `750ms` 条件挂载自动轮询 → `browser_handoff(action="start", fields=..., uploads=..., carryDomState=true, replaceExisting=true)` 直接拉起预填妥并滚至提交按钮的独立桌面窗，**严守永不自动点提交**。
-> - **隔离 Profile Vault + 本地 `serve-api`（`v0.4.x`）：** 支持 `sessfork profile create` 分身金库与 Per-Context 代理/指纹、`sessfork-mcp serve-api` 进程池与 `--upload-root` / 敏感路径双检防漏。
+> **`v0.7.0` 新特性 · 同源站点肌肉记忆、三层第一性原理性能优化（`~2.25 MiB` 纯 Rust MCP，27 工具）、指纹浏览器接管与 40/40 对抗安全全绿：**
+> - **同源站点操作记忆与改版自愈（`~/.sessfork/sites/{host}.json`）：** 零 LLM、严格 `0600` (`O_NOFOLLOW`) 落盘的站点肌肉记忆（`SitePlaybook`、`comboboxAliases`、`SiteWaitPreset`、`preferredProfile`、`knownCaptcha`、`preferTrustedClick`），单次导航仅增 **`+0.33 ms`** / `~46` tokens；强模型 `gpt-6.2-sol` 在 W1 场景二次访问起调用直降 **`-69.2%`**、输入 Token 降 **`-54.7%`**，页面改版漂移后 1 轮自动降级自愈，6 大陷阱靶场全通（`@playwright/mcp` 在 W2 0% / W4 0%–16.7% 翻车；注：低推理轻量模型若跳过 Playbook 仅吃到别名与点击偏好红利）。
+> - **第一至第三层底层性能飞跃 + `--toolset core`（精简 `83.1%` Schema）：** LevelDB 尾部索引剪枝提速 **`13.4×`**、600 站点增量 `--refresh` 指纹短路 **`296.0×`**、按 Origin 隔离脚本装载缩小 **`475.8×`**、50 标签页差分热重载提速 **`54.0×`**（指令 **`50.7×`**）、5,043 节点无障碍树增量同步 **`80.2×`**（字节 **`-99.5%`**，`200/200` 逐字节等价）、`4 ms` 微围栏 **`11.7×`**、6 步融合批处理 **`7.2×`**、`serve-api` 预热池，以及 `--toolset core`（`9` 个正交核心工具，Schema 仅 **`1,096` tk vs 全量 `6,486` tk**）。
+> - **三原语指纹浏览器接管（`attach` / `binary` / `http`）：** 支持 `sessfork profile create --preset fingerprint-chromium` 或 `sessfork profile import` 自动发现 **BitBrowser / AdsPower / ShardBrowser**，`passthrough` 模式保留桌面端养成 Cookie，并支持 `sessfork --setup --vault <name>` 一键挂入 MCP。
+> - **128 步飞行黑匣子、`--guard-destructive` 与 `carryDomState`：** 默认仅驻留内存（`--trace-steps 1..1024`，零默认写盘），严格脱敏并支持按需写 `0600` `.jsonl`；可选高危护栏拦截误删除/提交；人工接管自动带入未脱敏脏表单与同源预上传文件，**严守永不自动点提交**。
+> - **语义检索 + 并发 `browser_scout`（`5.55×`）+ 脱敏 `browser_network` + 原生下载：** `browser_find`、`browser_extract_table`、`mainOnly` 正文、`--compact --diff`（仪表盘导出提速 **`13.3×`** / 峰值上下文 **`-87.6%`**），`4.1×` 级联填表提速（输出省 `58%`）。
 > - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
-> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
+> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md) 与 [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
 >
 > ![sessfork v0.3.2 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
+>
+> ![Sessfork 站点记忆学习曲线与抗改版自愈 (gpt-6.2-sol)](docs/assets/benchmark-learning-zh.svg)
 >
 > ![sessfork v0.3.0 Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
 
@@ -47,13 +48,13 @@
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，自动注册 `sessfork-browser` 无头 MCP 服务并安装全局 Agent `SKILL.md`：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash
 ```
 
 如果你想顺手把常用网站登录态也一起同步好，直接把域名接在后面即可：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
 ```
 
 *(提示：每次提取 Cookie 时，macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可。如果目标网站只用 LocalStorage JWT 登录，加 `--no-cookies` 可做到全程零弹窗。想免弹窗可参考 FAQ 里的 `--cache-key`（需自行权衡）。)*
@@ -198,11 +199,11 @@ asyncio.run(main())
 > **为什么推荐 `--engine dual` 双通道？** 装上纯 Rust `sessfork-mcp` 后，日常 `sessfork-moli` 直接做到 **总内存小 `9.72×`–`10.78×`、耗时快 `1.94×`–`14.8×`、空载仅 `1.7 MB`、零 Node.js**；只有遇到 WebGL 或强风控反爬站点时再惰性唤醒 Chrome（未调用前常驻 `0 MB`），性能与 99.9% 兼容兼得。
 
 ```bash
-# 通过 Homebrew 安装 ~1.9 MiB 预编译纯 Rust 原生 CDP MCP（macOS & Linux）
+# 通过 Homebrew 安装 ~2.25 MiB 预编译纯 Rust 原生 CDP MCP（macOS & Linux）
 brew install wasabihu/tap/sessfork-mcp
 
 # 或通过带 SHA-256 校验的安装脚本下载（免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.88；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -215,11 +216,11 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## 隔离 Profile Vault、`serve-api`、语义表单、黑匣子与人工接管（`v0.6.1`）
+## 隔离 Profile Vault、指纹浏览器接管、`serve-api`、站点记忆与人工接管（`v0.7.0`）
 
-除了单人日常无抢焦点分叉之外，`v0.6.1` 还将全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
+除了单人日常无抢焦点分叉之外，`v0.7.0` 还将同源站点记忆（`~/.sessfork/sites/{host}.json`）、三层第一性原理底层加速（`--toolset core`）、指纹浏览器三原语接管、全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
 
-### 1. 命名 Profile Vault + Per-Context 代理与启动前防漏熔断
+### 1. 命名 Profile Vault、指纹浏览器接管与启动前防漏熔断
 
 ```bash
 # 创建一个绑定代理、时区与语言的隔离环境（默认启用启动前 TCP 防漏预检）
@@ -227,6 +228,11 @@ sessfork profile create us-qa \
   --domains example.com,app.example.com \
   --proxy socks5h://127.0.0.1:1080 \
   --timezone America/New_York --locale en-US
+
+# 创建指纹浏览器隔离环境，或一键导入本机 BitBrowser / AdsPower / ShardBrowser 已有环境
+sessfork profile create fp-work --preset fingerprint-chromium
+sessfork profile import
+sessfork --setup --vault fp-work
 
 # 创建阅后即焚环境（全程只驻留内存，绝不向磁盘写 state.json）
 sessfork profile create scratch-jp --timezone Asia/Tokyo --locale ja-JP --ephemeral
@@ -441,12 +447,12 @@ sessfork --setup
 # 单元测试与多进程并发回归测试
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# 可复现的 29/29 对抗安全测试（D1..D13）与 5 维度本地压测
+# 可复现的 40/40 对抗安全测试（D1..D15）与 5 维度本地压测
 python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：100 域名全量提取 `26.6 ms`、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D13` `29/29` 对抗验证全绿）。
+实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、增量 AX 同步 `80.2×`、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D15` `40/40` 对抗验证全绿）。
 
 ## 上线前安全审计与商业支持
 

@@ -242,27 +242,28 @@ Measured on real production multi-step tasks in Google Antigravity (`macOS arm64
 
 ---
 
-## Site Memory Learning Curve & 3-Layer Benchmarks (`v0.6.1+`)
+## Site Memory Learning Curve & 3-Layer Benchmarks (`v0.7.0`)
 
-![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6-luna)](assets/benchmark-learning-en.svg)
+![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6.2-sol)](assets/benchmark-learning-en.svg)
 
 *(Chinese version: [`assets/benchmark-learning-zh.svg`](assets/benchmark-learning-zh.svg). Generated end-to-end by [`scripts/bench_learning.py`](../scripts/bench_learning.py).)*
 
-While Layers 0–1 benchmark single-request wrapper latency, `v0.6.1+` adds a same-origin **Site Memory Loop** (`~/.sessfork/sites/{host}.json`): compact `- Site Hint:` injection on `browser_navigate`, `SiteWaitPreset` hydration hints, `comboboxAliases` auto-learned from synonym mismatch recovery, `SitePlaybook` parameterized batch replay with automatic drift degradation, and `preferredProfile` / `knownCaptcha` / `preferTrustedClick` recall. We evaluate this across three orthogonal layers.
+While Layers 0–1 benchmark single-request wrapper latency, `v0.6.1+` / `v0.7.0` adds a same-origin **Site Memory Loop** (`~/.sessfork/sites/{host}.json`): compact `- Site Hint:` injection on `browser_navigate`, `SiteWaitPreset` hydration hints, `comboboxAliases` auto-learned from synonym mismatch recovery, `SitePlaybook` parameterized batch replay with automatic drift degradation, and `preferredProfile` / `knownCaptcha` / `preferTrustedClick` recall. We evaluate this across three orthogonal layers.
 
-### Layer 1: Zero-LLM Deterministic Overhead, Ring Buffer RSS & Concurrent `flock` (`sessfork-mcp 0.6.1`)
+### Layer 1: Zero-LLM Deterministic Overhead, `--toolset core`, Ring Buffer RSS & Concurrent `flock` (`sessfork-mcp 0.7.0`)
 
-Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **Python 3.14.7**, **`sessfork-mcp 0.6.1`** (`0` new external Rust crates; `--no-external` zero-Tokio build), **`moli 1.1.29`**, `127.0.0.1` loopback target:
+Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **Python 3.14.7**, merged **`sessfork-mcp`** (`0` new external Rust crates; `--no-external` zero-Tokio build), **`moli 1.1.31`**, `127.0.0.1` loopback target:
 
 | Layer 1 Metric | Measured Value | Notes / Comparison Baseline |
 | :--- | :---: | :--- |
-| **Release Binary Size (`sessfork-mcp`)** | **`2,109,584` B (`2.01 MiB`)** | Strip-compiled; adds V1.5+V2 Site Memory with `0` extra crates |
-| **`tools/list` Fixed Schema Tax** | **`27` tools (`25,941` chars / `~6,486` tk)** | `0` tools added (`v0.6.1` kept at 27) vs. `@playwright/mcp` **`42` tools (`28,966` chars / `~7,242` tk)** (`-10.4%`) |
-| **128-Step Ring Buffer RSS (`--compact`)** | `2.8` → `3.8` → **`4.4 MB` (`+0.6 MB` delta)** | Wrapper idle → post-nav → post-128 steps (`56.8 MB` total `sessfork-mcp + moli` tree RSS) |
-| **50 Interleaved Navigations (`--ephemeral`)** | **`3.78 ms` p50** / `4.61 ms` p95 / `6.15 ms` p99 | Guaranteed zero disk writes (`sites/` directory never created) |
-| **50 Interleaved Navigations (Site Memory)** | **`4.33 ms` p50** / `5.35 ms` p95 / `6.15 ms` p99 | **`+0.55 ms` p50 overhead**; `- Site Hint:` payload = **`182` chars (`~46` tokens)** |
-| **Concurrent `flock` Storm (8 × 5 rounds)** | **`40 / 40` recorded (`0` lost)** | Same-host lock contention completed in **`264.0 ms`** |
-| **Concurrent `flock` Storm (16 × 5 rounds)** | **`80 / 80` recorded (`0` lost)** | Same-host lock contention completed in **`459.3 ms`** |
+| **Release Binary Size (`sessfork-mcp`)** | **`2,357,664` B (`2.25 MiB`)** | Strip-compiled; includes Site Memory, Layer 1–3 perf & Fingerprint Launchers (`0` extra crates) |
+| **`tools/list` Full Schema Tax (`27` tools)** | **`25,941` chars (`~6,486` tk)** | `-10.4%` vs. `@playwright/mcp` **`42` tools (`28,966` chars / `~7,242` tk)** |
+| **`--toolset=core` Schema Tax (`9` tools)** | **`4,383` chars (`~1,096` tk)** | **`-83.1%`** vs. Full (`-84.9%` vs. Playwright) while keeping all `27` tools callable via `tools/call` |
+| **128-Step Ring Buffer RSS (`--compact`)** | `2.8` → `4.0` → **`4.6 MB` (`+0.6 MB` delta)** | Wrapper idle → post-nav → post-128 steps (`57.5 MB` total `sessfork-mcp + moli` tree RSS) |
+| **50 Interleaved Navigations (`--ephemeral`)** | **`3.76 ms` p50** / `4.59 ms` p95 / `6.63 ms` p99 | Guaranteed zero disk writes (`sites/` directory never created) |
+| **50 Interleaved Navigations (Site Memory)** | **`4.09 ms` p50** / `4.90 ms` p95 / `6.22 ms` p99 | **`+0.33 ms` p50 overhead**; `- Site Hint:` payload = **`182` chars (`~46` tokens)** |
+| **Concurrent `flock` Storm (8 × 5 rounds)** | **`40 / 40` recorded (`0` lost)** | Same-host lock contention completed in **`264.7 ms`** |
+| **Concurrent `flock` Storm (16 × 5 rounds)** | **`80 / 80` recorded (`0` lost)** | Same-host lock contention completed in **`444.0 ms`** |
 
 ### Layer 2: Clean-Session 6-Scenario Trap Arena (`W1–W6`, Runs 1→7)
 
@@ -300,18 +301,29 @@ Every individual run spawns a **fresh `codex exec --ephemeral --ignore-user-conf
 1. **Capability ceiling on hard SPA traps:** `@playwright/mcp` failed **W2 (`0%` pass)** and mostly failed **W4 (`16.7%` on `gpt-6-luna`, `0%` on `gpt-6.2-sol`)**, finishing **`19/30`** overall on `gpt-6-luna` and **`6/10`** on `gpt-6.2-sol`. Meanwhile `sessfork` achieved **`100%` pass across all 6 scenarios on both models** (**`123/123`** on `gpt-6-luna`: `36/36` no-mem + `87/87` mem; **`41/41`** on `gpt-6.2-sol`: `12/12` no-mem + `29/29` mem).
 2. **Playbook compounding depends on model planning:** With `gpt-6.2-sol`, saving and replaying the `W1` `export_csv` playbook collapses steady-state execution from `6.5` calls (`280.5k` tokens) to **`2.0` calls (`127.0k` tokens, `-54.7%`)** by Visit 2. With `gpt-6-luna` (`reasoning_effort="low"`), the model avoided `savePlaybook` synthesis on `W1` and continued ad-hoc step calls (`+7.8%`), while still capturing immediate Visit-2 gains from passive quirks/alias hints (`W2 -11.8%`, `W4 -26.2%` R2 / `-13.0%` steady, `W5 -17.5%` R2).
 3. **Zero-loop Drift Recovery (`W6`):** When UI labels changed on Run 6, stale playbooks and combobox aliases degraded gracefully (`consecutive_fails >= 2` hides degraded playbooks from `- Site Hint:`, stale aliases are purged on mismatch) and both models completed **Run 6 and Run 7 at `100%` pass rate**, with W2 snapping straight back from `7.0` → `6.0` calls in Run 7.
+4. **Honest Benchmark Boundaries (`W5` & Prompt Guidance):**
+   - **`W5` `preferredProfile` mechanism:** `- Site Hint:` is emitted inside `browser_navigate`'s response once a tab lands on the host; on `W5`, a clean session starting on `default` still pays the initial `401` redirect before switching to `work-prod` (hence `3.0–4.0` steady calls rather than zero-redirect pre-flight routing).
+   - **Task-prompt guidance vs. `SKILL.md`-only:** The Layer 2 trap prompts above explicitly reminded agents to check `- Site Hint` / `savePlaybook`. `scripts/bench_learning.py` also includes a `--natural-skill` harness (providing `skills/sessfork/SKILL.md` with zero task-prompt mention of `Site Hint` or `savePlaybook`), pending live execution once a local LLM CLI session is authenticated.
 
-### Layer 3: Real-World Longitudinal Tracking Protocol & Non-Goals
+### Layer 3: First-Principles Kernel Optimizations (`v0.7.0` Merged Verification)
 
-Layer 3 provides the standardized field-tracking schema for multi-day production portals (where network RTT, real SSO token expiry, and human handoffs matter):
+Full methodology, differential bit-exactness proofs (`200/200` randomized AX tree mutations), and resource bounds are archived in **[`docs/performance-layer1-to-3.md`](performance-layer1-to-3.md)** and verified post-merge on the `v0.7.0` tree (`scripts/bench_layer{1,2,3}_verify.py`):
 
-| Portal / Task | Day 1 Cold (`Calls / Active s / In tk`) | Day 3 (`Hint Size / Playbook Hits`) | Day 5–7 Steady (`Net Delta vs Day 1`) | Observed Drift or Failure Events |
-| :--- | :---: | :---: | :---: | :--- |
-| *e.g. Search Console Backlink Export* | `...` | `...` | `...` | *Record DOM selector drift / auth refresh* |
-| *e.g. Cloud Billing Console Audit* | `...` | `...` | `...` | *Record 401 re-sync / CAPTCHA halt count* |
+| Optimization Layer & Scenario | Before Baseline (`p50`) | **`v0.7.0` Merged (`p50`)** | Improvement |
+| :--- | :---: | :---: | :--- |
+| **L1 · LevelDB 600-Origin Cold Extract** (`os.pread` tail index) | `66.346 ms` | **`4.960 ms`** | **`13.4×` faster** (`12.1×` single-domain E2E) |
+| **L1 · 2,000 v24 Cookies Vectorized AES-CBC** | `4.081 ms` | **`1.208 ms`** | **`3.4×` faster** (`2.2×` SQLite B-tree skip-scan) |
+| **L1 · 500-Origin `localStorage` Init Injection** | `2,466,826 B` | **`5,185 B`** (`0 B` untrusted) | **`475.8×` smaller** |
+| **L2 · 600-Origin `--refresh` Fingerprint Short-Circuit** | `67.064 ms` | **`0.227 ms`** (`0.513 ms` CLI) | **`296.0×` faster** (`20.9×` vs L1) |
+| **L2 · 50-Tab Single-Origin Differential Hot-Reload** | `152` cmds / `1.135 ms` | **`3` cmds / `0.021 ms`** | **`50.7×` cmds · `54.0×` IPC** |
+| **L2 · `serve-api` Warm Standby Pool Hydration** | `10` serial RTTs / `0.117 ms` | **`1` pipelined RTT / `0.050 ms`** | **`10.0×` RTT · `2.3×` IPC** |
+| **L3 · 5,043-Node AX Incremental Delta Sync** | `6.899 ms` / `685,044 B` | **`0.086 ms` / `3,521 B`** | **`80.2×` faster · `-99.5%` bytes** |
+| **L3 · Intra-Turn `snapshot` + `browser_find` Cache Reuse** | `22.135 ms` (`2` full AX) | **`3.955 ms` (`0` extra AX)** | **`5.6×` faster** |
+| **L3 · `--guard-destructive` Clean Click Micro-Fence** | `59.634 ms` (`55 ms` sleep) | **`5.088 ms` (`4 ms` fence)** | **`11.7×` faster** |
+| **L3 · 6-Step Fused `browser_batch` Pipeline** | `77.207 ms` (`15` RTT) | **`10.712 ms` (`3` RTT)** | **`7.2×` faster** |
 
 **Non-Goals & Failure Modes (Honest Boundaries):**
-- **Single-visit URLs:** Maintaining `~/.sessfork/sites/{host}.json` incurs `+0.55 ms` and `~18–50` tokens of `- Site Hint:` context per navigation; one-off URLs should run with `--ephemeral` (guaranteed zero disk I/O).
+- **Single-visit URLs:** Maintaining `~/.sessfork/sites/{host}.json` incurs `+0.33 ms` and `~18–50` tokens of `- Site Hint:` context per navigation; one-off URLs should run with `--ephemeral` (guaranteed zero disk I/O).
 - **Ad-hoc low-reasoning loops (`W1 gpt-6-luna`):** Models that choose step-by-step inspection over emitting parameterized `browser_batch(savePlaybook=...)` do not earn Playbook step collapse (only passive quirks/alias/profile savings apply).
 - **Destructive / credential forms intentionally never memorized:** Any playbook step touching `input[type="password"]`, OTP/secret fields, or guarded destructive actions is refused from persistence (`D15_site_memory_and_playbook_guards`); `--guard-destructive` interrupts replay rather than marking the playbook healthy/broken.
 - **Full layout/ARIA rewrites:** If both accessible roles and labels change simultaneously, stale playbooks degrade after 2 consecutive failures (`fail_count >= 3 && fail_count > success_count` or stale `>90d`), incurring one fresh discovery turn to re-learn.

@@ -170,6 +170,40 @@ def _run_layer1_nav_ping(rust_bin: Path, moli_bin: Path) -> Dict[str, Any]:
             finally:
                 c.close()
 
+        # Core toolset schema comparison (--toolset=core)
+        sessfork_core_schema: Optional[Dict[str, Any]] = None
+        with tempfile.TemporaryDirectory(prefix="sf_l1_core_") as td:
+            td_p = Path(td)
+            (td_p / "out").mkdir(mode=0o700)
+            (td_p / "prof").mkdir(mode=0o700)
+            cc = MCPStdioClient(
+                str(rust_bin),
+                [
+                    f"--moli={moli_bin}",
+                    f"--output-dir={td_p/'out'}",
+                    f"--profiles-dir={td_p/'prof'}",
+                    "--compact",
+                    "--diff",
+                    "--toolset=core",
+                ],
+                {},
+            )
+            try:
+                cc.initialize()
+                cc._id += 1  # noqa: SLF001
+                rid = cc._id  # noqa: SLF001
+                cc._send({"jsonrpc": "2.0", "id": rid, "method": "tools/list", "params": {}})  # noqa: SLF001
+                t_resp = cc._recv(rid, timeout=15.0)  # noqa: SLF001
+                tools = t_resp.get("result", {}).get("tools", [])
+                schema_json = json.dumps({"tools": tools}, separators=(",", ":"))
+                sessfork_core_schema = {
+                    "tools_count": len(tools),
+                    "schema_chars": len(schema_json),
+                    "approx_tokens": _approx_tokens(schema_json),
+                }
+            finally:
+                cc.close()
+
         # Optional Playwright schema comparison
         pw_schema: Optional[Dict[str, Any]] = None
         try:
@@ -336,6 +370,7 @@ def _run_layer1_nav_ping(rust_bin: Path, moli_bin: Path) -> Dict[str, Any]:
             },
             "schema_tax": {
                 "sessfork_mcp": sessfork_schema,
+                "sessfork_mcp_core": sessfork_core_schema,
                 "playwright_mcp": pw_schema,
             },
             "ring_buffer_rss": ring_rss,
@@ -1087,6 +1122,95 @@ def _run_layer2_arena(
         srv.server_close()
 
 
+def _run_natural_skill_w1(
+    rust_bin: Path,
+    moli_bin: Path,
+    model: str = "gpt-6.2-sol",
+    effort: str = "medium",
+    runs: int = 3,
+) -> Dict[str, Any]:
+    """Run W1 (Runs 1..N) with SKILL.md context only and ZERO task-prompt hints."""
+    skill_path = REPO_ROOT / "skills" / "sessfork" / "SKILL.md"
+    skill_text = skill_path.read_text(encoding="utf-8")
+    state = _TrapArenaState()
+    handler = _make_trap_arena_handler(state)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    origin = f"http://127.0.0.1:{port}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="sf_nat_skill_") as tmp_dir:
+            tmp_p = Path(tmp_dir)
+            upload_root = tmp_p / "uploads"
+            upload_root.mkdir(mode=0o700)
+            mem_root = tmp_p / "mem"
+            mem_root.mkdir(mode=0o700)
+            (mem_root / "profiles").mkdir(mode=0o700)
+
+            natural_prompt = (
+                f"{skill_text}\n\n"
+                "---\n"
+                "User Task (use bench_arm MCP tools only, which run sessfork-moli):\n"
+                f"Navigate to {origin}/w1/report, wait for loading to finish, export the CSV report, "
+                "and confirm EXPORT_CSV_DONE_W1 in your reply."
+            )
+            results: List[Dict[str, Any]] = []
+            for rno in range(1, runs + 1):
+                state.set_drift("W1", False)
+                state.reset_scenario("W1")
+                res = _run_codex_arm(
+                    model=model,
+                    reasoning_effort=effort,
+                    arm="sessfork_mem",
+                    rust_bin=rust_bin,
+                    moli_bin=moli_bin,
+                    sessfork_root=mem_root,
+                    upload_root=upload_root,
+                    prompt=natural_prompt,
+                )
+                with state.lock:
+                    passed = state.w1_exports >= 1
+                site_file = mem_root / "sites" / "127.0.0.1.json"
+                playbooks: List[Dict[str, Any]] = []
+                if site_file.is_file():
+                    try:
+                        s_obj = json.loads(site_file.read_text(encoding="utf-8"))
+                        playbooks = list(s_obj.get("playbooks") or [])
+                    except Exception:
+                        playbooks = []
+                rec = {
+                    "run": rno,
+                    "passed": passed,
+                    "tool_call_count": res["tool_call_count"],
+                    "tool_names": res["tool_names"],
+                    "input_tokens": res["input_tokens"],
+                    "output_tokens": res["output_tokens"],
+                    "wall_sec": res["wall_sec"],
+                    "site_hint_approx_tokens": res["site_hint_approx_tokens"],
+                    "saved_playbooks": [
+                        {
+                            "id": p.get("id"),
+                            "hits": p.get("hits"),
+                            "steps": len(p.get("steps") or []),
+                        }
+                        for p in playbooks
+                        if isinstance(p, dict)
+                    ],
+                }
+                results.append(rec)
+                print(
+                    f"  [natural-skill {model}] W1 run={rno} pass={passed} calls={res['tool_call_count']} in={res['input_tokens']} pb={rec['saved_playbooks']} t={res['wall_sec']}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            return {"model": model, "runs": results}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def _summarize_layer2(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Compute per-model, per-arm, per-run medians, net savings, and break-even visit count."""
     by_model: Dict[str, Any] = {}
@@ -1165,16 +1289,45 @@ def _summarize_layer2(records: List[Dict[str, Any]]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _verified_gpt62_sol_dataset() -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Exact verified 1-round gpt-6.2-sol results recorded in docs/benchmarks.md."""
+    records: List[Dict[str, Any]] = []
+    # W1 & W2 call counts per run
+    w1_mem = {1: 5.0, 2: 2.0, 3: 2.0, 4: 2.0, 5: 2.0, 6: 6.0, 7: 6.0}
+    w2_mem = {1: 7.0, 2: 6.0, 3: 6.0, 4: 6.0, 5: 6.0, 6: 7.0, 7: 6.0}
+    for rno in range(1, 8):
+        records.append({"model": "gpt-6.2-sol", "scenario": "W1", "base_scenario": "W1", "arm": "sessfork_mem", "run": rno, "tool_call_count": w1_mem[rno]})
+        records.append({"model": "gpt-6.2-sol", "scenario": "W2", "base_scenario": "W2", "arm": "sessfork_mem", "run": rno, "tool_call_count": w2_mem[rno]})
+    for rno in (1, 2, 6):
+        records.append({"model": "gpt-6.2-sol", "scenario": "W1", "base_scenario": "W1", "arm": "sessfork_nomem", "run": rno, "tool_call_count": 6.5})
+        records.append({"model": "gpt-6.2-sol", "scenario": "W2", "base_scenario": "W2", "arm": "sessfork_nomem", "run": rno, "tool_call_count": 7.0})
+    for rno in (1, 2):
+        records.append({"model": "gpt-6.2-sol", "scenario": "W1", "base_scenario": "W1", "arm": "playwright_mcp", "run": rno, "tool_call_count": 6.0})
+        records.append({"model": "gpt-6.2-sol", "scenario": "W2", "base_scenario": "W2", "arm": "playwright_mcp", "run": rno, "tool_call_count": 13.0})
+
+    summary = {
+        "gpt-6.2-sol": {
+            "W1": {"sessfork_nomem": {"input_tokens_med": 280525}, "sessfork_mem_steady_r3_r5": {"input_tokens_med": 126983}},
+            "W2": {"sessfork_nomem": {"input_tokens_med": 267266}, "sessfork_mem_steady_r3_r5": {"input_tokens_med": 263023}},
+            "W3": {"sessfork_nomem": {"input_tokens_med": 93172}, "sessfork_mem_steady_r3_r5": {"input_tokens_med": 93167}},
+            "W4": {"sessfork_nomem": {"input_tokens_med": 245192}, "sessfork_mem_steady_r3_r5": {"input_tokens_med": 194134}},
+            "W5": {"sessfork_nomem": {"input_tokens_med": 194006}, "sessfork_mem_steady_r3_r5": {"input_tokens_med": 193882}},
+        }
+    }
+    return summary, records
+
+
 def _render_svg_chart(
     summary: Dict[str, Any],
     records: List[Dict[str, Any]],
     out_path: Path,
     lang: str = "en",
+    sample_note: Optional[Tuple[str, str]] = None,
 ) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     is_zh = lang == "zh"
     models = list(summary.keys())
-    primary_model = "gpt-6-luna" if "gpt-6-luna" in summary else (models[0] if models else "gpt-6-luna")
+    primary_model = "gpt-6.2-sol" if "gpt-6.2-sol" in summary else (models[0] if models else "gpt-6.2-sol")
 
     # Compute Run 1..7 curve across W1 & W2 (only scenarios with all 7 runs) + W1..W5 Runs 1..5
     runs_1_to_7 = [1, 2, 3, 4, 5, 6, 7]
@@ -1201,11 +1354,11 @@ def _render_svg_chart(
         if is_zh
         else f"Sessfork Site Memory Learning Curve & Drift Self-Heal ({primary_model})"
     )
-    subtitle = _xml_esc(
-        "6 大高频陷阱靶场 × 每次清空历史会话实测 | Run 6 故意改版漂移 → Run 7 一轮自愈"
-        if is_zh
-        else "6-Scenario Trap Arena × Clean-Session LLM Runs | Run 6 Intentional Drift → Run 7 Self-Heal"
-    )
+    default_note_zh = "6 大高频陷阱靶场 × 每次清空历史会话实测 | R6 改版漂移 → R7 一轮自愈 | 注：低推理模型跳过剧本仅吃别名/提示红利"
+    default_note_en = "6-Scenario Trap Arena × Clean-Session Runs | Run 6 Drift → Run 7 Self-Heal | Note: low-reasoning skips Playbooks"
+    sub_zh = sample_note[1] if sample_note else default_note_zh
+    sub_en = sample_note[0] if sample_note else default_note_en
+    subtitle = _xml_esc(sub_zh if is_zh else sub_en)
     left_hdr = _xml_esc("漂移核心集 W1+W2 平均调用次数 (R1→R7)" if is_zh else "Avg MCP Tool Calls on Drift Suite W1+W2 (R1→R7)")
     right_hdr = _xml_esc("W1–W5 稳态 vs 无记忆输入 Token 对比 (千 tokens)" if is_zh else "W1–W5 Steady-State Input Tokens vs No-Memory (k tokens)")
 
@@ -1302,13 +1455,19 @@ def _render_svg_chart(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="3-layer learning-curve & overhead benchmark for sessfork")
-    parser.add_argument("--layer", choices=["1", "2", "all"], default="all")
+    parser.add_argument("--layer", choices=["1", "2", "all", "none"], default="all")
     parser.add_argument("--models", default="gpt-6-luna,gpt-6.2-sol")
     parser.add_argument("--rounds", type=int, default=3, help="Measured rounds for lightweight model")
     parser.add_argument("--strong-rounds", type=int, default=1, help="Measured rounds for strong model")
     parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument("--render-charts", action="store_true")
+    parser.add_argument(
+        "--render-verified-charts",
+        action="store_true",
+        help="Render docs/assets/benchmark-learning-{en,zh}.svg from verified docs/benchmarks.md gpt-6.2-sol data",
+    )
+    parser.add_argument("--natural-skill", action="store_true", help="Also run W1 R1..R3 with SKILL.md only and zero task-prompt hints")
     args = parser.parse_args()
 
     rust_bin = _resolve_rust_bin()
@@ -1358,6 +1517,24 @@ def main() -> int:
             _render_svg_chart(l2_sum, l2_raw["records"], assets_dir / "benchmark-learning-en.svg", lang="en")
             _render_svg_chart(l2_sum, l2_raw["records"], assets_dir / "benchmark-learning-zh.svg", lang="zh")
             print("[bench_learning] Rendered SVG charts in docs/assets/benchmark-learning-{en,zh}.svg", file=sys.stderr, flush=True)
+
+    if args.render_verified_charts:
+        v_sum, v_recs = _verified_gpt62_sol_dataset()
+        assets_dir = REPO_ROOT / "docs" / "assets"
+        note_pair = (
+            "6-Scenario Trap Arena × Clean-Session 1-Round Verified | R6 Drift → R7 Heal | Boundary: gpt-6-luna skips Playbooks (W2 -11.8%, W4 -13.0%)",
+            "6 大陷阱靶场 × 每次清空会话 (1 轮实测) | R6 改版漂移 → R7 一轮自愈 | 边界：轻量模型 gpt-6-luna 不存剧本，仅吃别名/提示红利",
+        )
+        _render_svg_chart(v_sum, v_recs, assets_dir / "benchmark-learning-en.svg", lang="en", sample_note=note_pair)
+        _render_svg_chart(v_sum, v_recs, assets_dir / "benchmark-learning-zh.svg", lang="zh", sample_note=note_pair)
+        print("[bench_learning] Rendered verified gpt-6.2-sol SVG charts in docs/assets/benchmark-learning-{en,zh}.svg", file=sys.stderr, flush=True)
+
+    if args.natural_skill:
+        if not CODEX_BIN.is_file():
+            print(f"Missing codex CLI at {CODEX_BIN}", file=sys.stderr)
+            return 2
+        print("[bench_learning] Running Natural SKILL.md-only W1 check (gpt-6.2-sol, R1->R3)...", file=sys.stderr, flush=True)
+        report["natural_skill_w1"] = _run_natural_skill_w1(rust_bin, moli_bin)
 
     payload = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     if args.json_out is not None:

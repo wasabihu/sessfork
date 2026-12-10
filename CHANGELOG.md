@@ -2,6 +2,27 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-10
+
+Same-origin procedural Site Memory V1.5+V2 (`SitePlaybook`, `comboboxAliases`, `SiteWaitPreset`, drift self-heal), 3-layer first-principles storage/IPC/AX performance overhaul (`--toolset core`, `13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX delta sync, `7.2×` fused batch pipeline), 3-primitive Fingerprint Browser Launcher integration (`attach`/`binary`/`http` + vendor auto-discovery), Moli SPA settle cache fix, and **`40/40` adversarial security verification (`D1..D15`)**.
+
+### Added
+- **Same-Origin Procedural Site Memory V1.5+V2 (`rust/sessfork-mcp/src/{trace.rs, browser.rs, forms.rs, mcp.rs}`, `scripts/bench_learning.py`, `docs/assets/benchmark-learning-{en,zh}.svg`)**:
+  - Persists strictly non-secret, same-origin procedural hints in `~/.sessfork/sites/{host}.json` (`0700`/`0600`, `O_NOFOLLOW`, bounded reads, atomic `flock` updates; strictly disabled on `--ephemeral` vaults): `SiteWaitPreset`, `comboboxAliases` auto-learned from mismatch recovery, parameterized `SitePlaybook` macros (`savePlaybook` / `browser_batch(playbook=...)`) with automatic consecutive-failure drift degradation (`>=2`) and 1-round self-heal, plus `preferredProfile` / `knownCaptcha` / `preferTrustedClick` recall.
+  - Adds only `+0.33 ms` p50 navigation overhead (`- Site Hint:` `~46` tokens) while cutting recurring SPA calls by **`-69.2%`** and input tokens by **`-54.7%`** on `gpt-6.2-sol` W1 (`100%` pass across all 6 trap scenarios vs. `19/30` / `6/10` on `@playwright/mcp`; lightweight `gpt-6-luna` skips Playbooks and gains passive alias/click hints only).
+- **Layer 1–3 First-Principles Performance Overhaul (`src/sessfork/{localstorage,chrome,crypto,state,cli}.py`, `rust/sessfork-mcp/src/{storage,browser,ax,cdp,guard,api_server,mcp,main}.rs`, `docs/performance-layer1-to-3.md`)**:
+  - **Layer 1 (Storage & Crypto Subtraction):** Read-only `os.pread` LevelDB SSTable footer/restart binary-search tail pruning (`13.4×` on 600 origins), SQLite B-Tree skip-scan + `host_key IN (...)` pushdown (`2.2×`), vectorized single-FFI AES-128-CBC batch cookie decryption (`3.4×`), compact JSON state serialization, and `OriginScriptIndex` per-origin isolation (`475.8×` smaller injection on 500-origin stores, `0 B` on untrusted origins).
+  - **Layer 2 (Fingerprint Short-Circuit, Diff Hot-Reload, Warm Pool & `--toolset core`):** `(inode, mtime_ns, size)` source-fingerprint short-circuit on `--refresh` (`296.0×` vs v0.6.1, `0.227 ms`), noop state write elision (`1.9×`), 128-bit dual-seed FNV-1a differential hot-reload across 50 tabs (`50.7×` cmds / `54.0×` IPC), `serve-api` pre-warmed standby pool (`10.0×` RTT / `2.3×` IPC), and `--toolset core|full` (`SESSFORK_MCP_TOOLSET`, advertising 9 orthogonal core tools at **`4,383` chars / `~1,096` tk**, **`-83.1%`** live schema vs full while keeping all 27 tools callable).
+  - **Layer 3 (Incremental AX Sync, Zero-Poll Waits & Fused Batch Pipelines):** `AxSyncState` + `CachedAxTree` (`MAX_CACHED_AX_NODES=16384`, `MAX_AX_DELTA_QUEUE_NODES=1024`) yielding **`80.2×` faster / `-99.5%` byte** incremental snapshots (`200/200` randomized mutation rounds bit-exact), intra-turn `snapshot -> find` zero-RTT cache reuse (`5.6×`), single-call `MutationObserver` waits (`2.7×`), `4 ms` `--guard-destructive` micro-fence with async-timer drain tracking (`11.7×`), and fused multi-step DOM batch runner (`7.2×` / `15 → 3` RTTs).
+- **3-Primitive Fingerprint Browser Launchers & Vendor Discovery (`rust/sessfork-mcp/src/{launcher,profile,api_server,browser,ws_cdp,main}.rs`, `src/sessfork/{vendors,profiles,cli,mcp_setup}.py`)**:
+  - Supports `attach`, `binary` (`spawn`), and `http` launcher drivers alongside `passthrough` emulation (preserving nurtured `user-data-dir` cookies on primary non-incognito contexts), `--preset fingerprint-chromium`, `sessfork profile import` auto-discovery for BitBrowser / AdsPower / ShardBrowser, and `sessfork --setup --vault <name>` MCP wiring.
+- **Expanded `40/40` Adversarial Security Suite (`scripts/security_verify.py`, `docs/security-report.md`)**:
+  - Extended from `34/34` to **`40/40`** checks (`D1..D15`), adding `D15_site_memory_and_playbook_guards` (anti-persistent-prompt-injection line sanitization, refusal of credential/destructive playbooks, `--ephemeral` zero-disk isolation, and symlink `O_NOFOLLOW` enforcement) alongside `154/154` Rust tests and `91/91` Python/E2E tests.
+
+### Fixed
+- **Moli SPA Hydration Settle Cache Invalidation (`rust/sessfork-mcp/src/browser.rs`)**: Invalidated `tab.ax_dirty_without_events` inside `capture_settled_snapshot`'s SPA settle loop when `!ax_supported` (Moli does not emit CDP `Accessibility.*` delta events), fixing early stale-loading-shell timeouts while keeping intra-turn cache reuse intact.
+- **Clippy Cleanups (`rust/sessfork-mcp/src/{ax.rs, cdp.rs}`)**: Collapsed nested `if` in `CachedAxTree` and removed unused forwarding wrappers on `CdpPipeClient`.
+
 ## [0.6.1] - 2026-12-09
 
 ### Fixed
