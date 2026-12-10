@@ -23,8 +23,6 @@ from sessfork.profiles import default_profiles_dir, load_profile, profile_state_
 from sessfork.state import (
     DEFAULT_STATE_PATH,
     _ensure_private_target,
-    _load_ttl_domains,
-    _origin_matches_filters,
     _read_regular_file_nofollow,
     _write_json_0600,
     load_storage_state,
@@ -527,183 +525,6 @@ def _create_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-_JSON_STRUCT_RE = re.compile(rb'["{}\[\]]')
-_JSON_WS = b" \t\r\n"
-
-
-def _skip_json_ws(raw: bytes, pos: int) -> int:
-    n = len(raw)
-    while pos < n and raw[pos] in _JSON_WS:
-        pos += 1
-    return pos
-
-
-def _skip_json_string(raw: bytes, quote_pos: int) -> Optional[int]:
-    pos = quote_pos + 1
-    while True:
-        q = raw.find(b'"', pos)
-        if q < 0:
-            return None
-        bs = 0
-        k = q - 1
-        while k >= pos and raw[k] == 92:
-            bs += 1
-            k -= 1
-        if bs % 2 == 0:
-            return q + 1
-        pos = q + 1
-
-
-def _scan_json_bracket_end(raw: bytes, open_pos: int) -> Optional[int]:
-    n = len(raw)
-    if open_pos >= n or raw[open_pos] not in (123, 91):  # '{' or '['
-        return None
-    depth = 0
-    pos = open_pos
-    while pos < n:
-        m = _JSON_STRUCT_RE.search(raw, pos)
-        if m is None:
-            return None
-        ch = m.group(0)
-        if ch == b'"':
-            nxt = _skip_json_string(raw, m.start())
-            if nxt is None:
-                return None
-            pos = nxt
-        elif ch in (b"{", b"["):
-            depth += 1
-            pos = m.end()
-        else:
-            depth -= 1
-            pos = m.end()
-            if depth == 0:
-                return pos
-    return None
-
-
-def _extract_matching_origins(raw: bytes, arr_start: int, arr_end: int, target_host: str) -> Optional[List[Dict[str, Any]]]:
-    pos = _skip_json_ws(raw, arr_start + 1)
-    end_limit = arr_end - 1
-    out: List[Dict[str, Any]] = []
-    host_bytes = target_host.lower().encode("utf-8") if target_host else b""
-    while pos < end_limit:
-        pos = _skip_json_ws(raw, pos)
-        if pos >= end_limit:
-            break
-        if raw[pos] != 123:  # '{'
-            return None
-        elem_end = _scan_json_bracket_end(raw, pos)
-        if elem_end is None or elem_end > end_limit:
-            return None
-        include = True
-        if host_bytes:
-            # Zero-copy C memmem precheck on large blobs; fall back to lowercased check for small entries.
-            include = raw.find(host_bytes, pos, elem_end) != -1 or (
-                (elem_end - pos) < 4096 and host_bytes in raw[pos:elem_end].lower()
-            )
-        if include:
-            obj = json.loads(raw[pos:elem_end].decode("utf-8"))
-            if not isinstance(obj, dict):
-                return None
-            out.append(obj)
-        pos = _skip_json_ws(raw, elem_end)
-        if pos < end_limit:
-            if raw[pos] == 44:  # ','
-                pos += 1
-            else:
-                return None
-    return out
-
-
-def _load_state_for_request(
-    state_path: Path,
-    *,
-    target_url: str,
-    need_origins: bool,
-) -> Dict[str, Any]:
-    """Load storageState safely with nofollow guards, skipping unrelated origins on large vaults."""
-    resolved = state_path.expanduser()
-    raw = _read_regular_file_nofollow(resolved, label="state", max_bytes=16 * 1024 * 1024)
-    if raw is None:
-        return {"cookies": [], "origins": []}
-
-    parsed_url = urlparse(target_url)
-    target_host = (parsed_url.hostname or "").rstrip(".").lower()
-
-    cookies: Optional[List[Dict[str, Any]]] = None
-    origins: Optional[List[Dict[str, Any]]] = None
-    fast_ok = False
-
-    n = len(raw)
-    pos = _skip_json_ws(raw, 0)
-    if pos < n and raw[pos] == 123:  # '{'
-        pos = _skip_json_ws(raw, pos + 1)
-        try:
-            while pos < n:
-                if raw[pos] == 125:  # '}'
-                    tail = _skip_json_ws(raw, pos + 1)
-                    if tail == n:
-                        fast_ok = True
-                    break
-                if raw[pos] != 34:  # '"'
-                    break
-                k_end = _skip_json_string(raw, pos)
-                if k_end is None:
-                    break
-                key_name = json.loads(raw[pos:k_end].decode("utf-8"))
-                pos = _skip_json_ws(raw, k_end)
-                if pos >= n or raw[pos] != 58:  # ':'
-                    break
-                pos = _skip_json_ws(raw, pos + 1)
-                if key_name in ("cookies", "origins") and pos < n and raw[pos] == 91:  # '['
-                    arr_end = _scan_json_bracket_end(raw, pos)
-                    if arr_end is None:
-                        break
-                    if key_name == "cookies":
-                        loaded = json.loads(raw[pos:arr_end].decode("utf-8"))
-                        if not isinstance(loaded, list):
-                            break
-                        cookies = loaded
-                    else:
-                        if not need_origins:
-                            origins = []
-                        else:
-                            origins = _extract_matching_origins(raw, pos, arr_end, target_host)
-                            if origins is None:
-                                break
-                    pos = _skip_json_ws(raw, arr_end)
-                else:
-                    # Unknown top-level key or non-array -> fall back to full parser.
-                    break
-                if pos < n and raw[pos] == 44:  # ','
-                    pos = _skip_json_ws(raw, pos + 1)
-                elif pos < n and raw[pos] == 125:
-                    continue
-                else:
-                    break
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            fast_ok = False
-
-    del raw
-    if not fast_ok:
-        return load_storage_state(resolved)
-
-    out_cookies = cookies if cookies is not None else []
-    out_origins = origins if origins is not None else []
-    ttls = _load_ttl_domains(resolved)
-    if ttls:
-        now = time.time()
-        expired = [dom for dom, exp in ttls.items() if exp <= now]
-        if expired:
-            out_cookies = [
-                c for c in out_cookies if not _origin_matches_filters(str(c.get("domain", "")), expired)
-            ]
-            out_origins = [
-                o for o in out_origins if not _origin_matches_filters(str(o.get("origin", "")), expired)
-            ]
-    return {"cookies": out_cookies, "origins": out_origins}
-
-
 def _is_transient_disconnect(exc: Exception) -> bool:
     if isinstance(exc, (ssl.SSLEOFError, ConnectionResetError, http.client.RemoteDisconnected, BrokenPipeError)):
         return True
@@ -913,11 +734,7 @@ def execute_direct_request(
             parsed_extra_headers.append(("Content-Type", "application/json"))
 
     resolved_state_path, resolved_vault = resolve_state_file(vault=vault, state_file=state_file)
-    state_data = _load_state_for_request(
-        resolved_state_path,
-        target_url=url,
-        need_origins=bool(header_from_ls),
-    )
+    state_data = load_storage_state(resolved_state_path)
 
     started = time.monotonic()
     cur_url = url
@@ -999,11 +816,12 @@ def execute_direct_request(
                 break
 
         if last_exc is not None:
-            hint = (
-                " (hint: proxy or CDN closed TLS unexpectedly; retry or fall back to L2 `sessfork-mcp`)"
-                if _is_transient_disconnect(last_exc)
-                else ""
-            )
+            hint = ""
+            if _is_transient_disconnect(last_exc):
+                if isinstance(last_exc, ssl.SSLError):
+                    hint = " (hint: proxy or CDN closed TLS unexpectedly; retry or fall back to L2 `sessfork-mcp`)"
+                else:
+                    hint = " (hint: remote peer or proxy closed the connection unexpectedly; retry or fall back to L2 `sessfork-mcp`)"
             raise DirectApiError(f"HTTP request to '{host}' failed: {last_exc}{hint}") from last_exc
 
         if status in (301, 302, 303, 307, 308):

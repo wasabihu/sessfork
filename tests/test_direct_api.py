@@ -26,7 +26,6 @@ from sessfork.direct_api import (
     DirectApiError,
     _create_ssl_context,
     _ip_is_non_public,
-    _load_state_for_request,
     execute_direct_request,
     extract_ls_value,
     match_cookies_for_url,
@@ -782,60 +781,6 @@ class DirectApiTests(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertEqual(seen_hosts[-1], expected_host)
 
-    def test_load_state_for_request_skips_unrelated_origins_and_matches_target(self) -> None:
-        noisy_val = 'big\\"escaped{brace}[bracket]' + ("x" * 200_000)
-        doc = {
-            "cookies": [
-                {
-                    "name": "sid",
-                    "value": "OK_SID",
-                    "domain": "api.example.com",
-                    "path": "/",
-                    "secure": True,
-                    "httpOnly": True,
-                    "expires": 0,
-                }
-            ],
-            "origins": [
-                {
-                    "origin": "https://huge.unrelated.example",
-                    "localStorage": [{"name": "blob", "value": noisy_val}],
-                },
-                {
-                    "origin": "https://api.example.com",
-                    "localStorage": [{"name": "tok", "value": "TARGET_LS_OK"}],
-                },
-            ],
-        }
-        save_storage_state_atomic(doc, self.state_file)
-
-        no_ls = _load_state_for_request(
-            self.state_file,
-            target_url="https://api.example.com/v1/items",
-            need_origins=False,
-        )
-        self.assertEqual(len(no_ls["cookies"]), 1)
-        self.assertEqual(no_ls["origins"], [])
-
-        with_ls = _load_state_for_request(
-            self.state_file,
-            target_url="https://api.example.com/v1/items",
-            need_origins=True,
-        )
-        self.assertEqual(len(with_ls["cookies"]), 1)
-        self.assertEqual([o["origin"] for o in with_ls["origins"]], ["https://api.example.com"])
-        self.assertEqual(with_ls["origins"][0]["localStorage"][0]["value"], "TARGET_LS_OK")
-
-        # Unknown extra top-level metadata falls back safely to full parser
-        doc["extraMeta"] = {"v": 1}
-        save_storage_state_atomic(doc, self.state_file)
-        fallback = _load_state_for_request(
-            self.state_file,
-            target_url="https://api.example.com/v1/items",
-            need_origins=True,
-        )
-        self.assertEqual(len(fallback["origins"]), 2)
-
     def test_readonly_request_retries_once_on_transient_ssl_eof_and_never_retries_post(self) -> None:
         from urllib.parse import urlparse as _urlparse
 
@@ -902,6 +847,75 @@ class DirectApiTests(unittest.TestCase):
                 )
         self.assertEqual(attempts["count"], 1)
         self.assertIn("closed TLS unexpectedly", str(cm.exception))
+
+    def test_plain_http_disconnect_hint_and_empty_recipe_param(self) -> None:
+        from urllib.parse import urlparse as _urlparse
+
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        parsed = _urlparse("http://93.184.216.34/items")
+        resolved = [(socket.AF_INET, "93.184.216.34", 80)]
+
+        class _ResetConn:
+            def __init__(self, host, port, resolved_ip, timeout=15.0):
+                pass
+
+            def request(self, method, target, body=None, headers=None):
+                raise ConnectionResetError("connection reset by peer")
+
+            def getresponse(self):
+                raise AssertionError("unreachable")
+
+            def close(self):
+                pass
+
+        with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+            "sessfork.direct_api._PinnedHTTPConnection", _ResetConn
+        ), mock.patch("sessfork.direct_api.time.sleep"):
+            with self.assertRaises(DirectApiError) as cm:
+                execute_direct_request(url="http://93.184.216.34/items", state_file=self.state_file)
+        self.assertIn("closed the connection unexpectedly", str(cm.exception))
+        self.assertNotIn("closed TLS unexpectedly", str(cm.exception))
+
+        # Empty `--param kw=` value inside POST --json-body recipe renders cleanly as `""`
+        base_url = f"http://127.0.0.1:{self.port}"
+        _MockApiHandler.received.clear()
+        out_s = io.StringIO()
+        with redirect_stdout(out_s):
+            rc_s = main(
+                [
+                    "api",
+                    "save",
+                    "query.empty",
+                    f"{base_url}/items",
+                    "-X",
+                    "POST",
+                    "--allow-write",
+                    "--json-body",
+                    '{"keyword":"{kw}","page_no":"{page:int}"}',
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
+        self.assertEqual(rc_s, EXIT_OK)
+        out_r = io.StringIO()
+        with redirect_stdout(out_r):
+            rc_r = main(
+                [
+                    "api",
+                    "run",
+                    "query.empty",
+                    "--allow-write",
+                    "--allow-private",
+                    "--param",
+                    "kw=",
+                    "--param",
+                    "page=1",
+                    "-s",
+                    str(self.state_file),
+                ]
+            )
+        self.assertEqual(rc_r, EXIT_OK)
+        self.assertEqual(json.loads(_MockApiHandler.received[-1]["body"]), {"keyword": "", "page_no": 1})
 
 
 if __name__ == "__main__":
