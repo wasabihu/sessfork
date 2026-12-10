@@ -1,0 +1,482 @@
+"""Unit and loopback HTTP integration tests for `vendors.py` and CLI vendor presets/imports."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+import socket
+import stat
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, Tuple
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
+
+from sessfork import cli
+from sessfork.chrome import BrowserProfileError
+from sessfork.profiles import load_profile, profile_config_path, profile_dir
+from sessfork.vendors import (
+    ADSPOWER_DEFAULT_PORT,
+    discover_adspower_endpoint,
+    discover_and_import_vendors,
+    generate_fingerprint_seed,
+    rotate_profile_seed,
+    slugify_vendor_profile_name,
+)
+
+HTTP_SCHEME = "http"
+WS_SCHEME = "ws"
+
+
+@contextmanager
+def _run_loopback_mock_server(
+    handler_fn: Callable[[str, str, Dict[str, str], bytes], Tuple[int, Any]],
+) -> Iterator[int]:
+    class _Handler(BaseHTTPRequestHandler):
+        def _dispatch(self, method: str) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            status, payload = handler_fn(method, self.path, hdrs, raw_body)
+            encoded = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._dispatch("GET")
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._dispatch("POST")
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    except PermissionError:
+        virtual_port = 59123
+        orig_connect = http.client.HTTPConnection.connect
+        active_threads = []
+
+        class _DummyServer:
+            server_name = "127.0.0.1"
+            server_port = virtual_port
+
+        def _socketpair_connect(conn_self: http.client.HTTPConnection) -> None:
+            if conn_self.host == "127.0.0.1" and conn_self.port == virtual_port:
+                cli_sock, srv_sock = socket.socketpair()
+                if conn_self.timeout is not None:
+                    cli_sock.settimeout(conn_self.timeout)
+                conn_self.sock = cli_sock
+
+                def _serve_one() -> None:
+                    try:
+                        _Handler(srv_sock, ("127.0.0.1", 0), _DummyServer())  # type: ignore[arg-type]
+                    finally:
+                        try:
+                            srv_sock.close()
+                        except OSError:
+                            pass
+
+                t = threading.Thread(target=_serve_one, daemon=True)
+                t.start()
+                active_threads.append(t)
+            else:
+                orig_connect(conn_self)
+
+        with mock.patch.object(http.client.HTTPConnection, "connect", _socketpair_connect):
+            try:
+                yield virtual_port
+            finally:
+                for t in active_threads:
+                    t.join(timeout=1.0)
+        return
+
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        yield port
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2.0)
+
+
+class VendorDiscoveryAndPresetsTests(unittest.TestCase):
+    def test_fingerprint_chromium_preset_cli_create_and_seed_rotation_with_wipe(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_fp_preset_") as tmp:
+            tmp_p = Path(tmp)
+            root_state = tmp_p / "state.json"
+            profiles_dir = tmp_p / "profiles"
+            fake_bin = tmp_p / "fake-fingerprint-chromium"
+            fake_bin.write_text("binary", encoding="utf-8")
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "create",
+                        "shop-us",
+                        "--preset",
+                        "fingerprint-chromium",
+                        "--executable",
+                        str(fake_bin),
+                        "--seed",
+                        "1234567",
+                        "--timezone",
+                        "America/Los_Angeles",
+                        "--locale",
+                        "en-US",
+                        "--accept-language",
+                        "en-US,en;q=0.9",
+                        "--no-require-proxy",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            created = json.loads(out.getvalue())
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["profile"]["vendor"], "fingerprint-chromium")
+            self.assertEqual(created["profile"]["launcher_driver"], "spawn")
+            self.assertEqual(created["profile"]["launcher_seed"], 1234567)
+            self.assertEqual(created["profile"]["emulation"], "passthrough")
+
+            cfg_path = profile_config_path("shop-us", profiles_dir)
+            self.assertEqual(stat.S_IMODE(os.lstat(cfg_path).st_mode), 0o600)
+            raw_cfg = load_profile("shop-us", profiles_dir)
+            self.assertEqual(raw_cfg["emulation"], "passthrough")
+            self.assertEqual(raw_cfg["launcher"]["driver"], "spawn")
+            self.assertEqual(raw_cfg["launcher"]["seed"], 1234567)
+            args_list = raw_cfg["launcher"]["args"]
+            self.assertIn("--headless=new", args_list)
+            self.assertIn("--fingerprint={seed}", args_list)
+            self.assertIn("--fingerprint-brand=Chrome", args_list)
+            self.assertIn("--timezone={timezone}", args_list)
+            self.assertIn("--lang={locale}", args_list)
+            self.assertIn("--accept-lang={accept_language}", args_list)
+            self.assertIn("--disable-non-proxied-udp", args_list)
+            self.assertIn("--user-data-dir={user_data_dir}", args_list)
+
+            # Create dummy cached files inside user-data/ and verify rotate-seed wipes them cleanly.
+            pdir = profile_dir("shop-us", profiles_dir)
+            udir = pdir / "user-data"
+            (udir / "Default").mkdir(parents=True, exist_ok=True)
+            stale_cookie = udir / "Default" / "Cookies"
+            stale_cookie.write_text("old_seed_correlation_data", encoding="utf-8")
+
+            rot_out = io.StringIO()
+            with redirect_stdout(rot_out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "rotate-seed",
+                        "shop-us",
+                        "--seed",
+                        "7654321",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rot_json = json.loads(rot_out.getvalue())
+            self.assertEqual(rot_json["old_seed"], 1234567)
+            self.assertEqual(rot_json["new_seed"], 7654321)
+            self.assertTrue(rot_json["wiped_user_data"])
+            self.assertFalse(stale_cookie.exists())
+            self.assertTrue(udir.is_dir())
+            self.assertEqual(stat.S_IMODE(os.lstat(udir).st_mode), 0o700)
+            self.assertEqual(load_profile("shop-us", profiles_dir)["launcher"]["seed"], 7654321)
+
+            # Symlink inside user-data/ MUST fail closed without deleting target.
+            outside_target = tmp_p / "outside_keep.txt"
+            outside_target.write_text("untouched", encoding="utf-8")
+            os.symlink(outside_target, udir / "evil_link")
+            with self.assertRaises(BrowserProfileError):
+                rotate_profile_seed("shop-us", profiles_dir=profiles_dir, new_seed=999999)
+            self.assertEqual(outside_target.read_text(encoding="utf-8"), "untouched")
+
+    def test_bitbrowser_loopback_discovery_collision_safe_slugs_and_redaction(self) -> None:
+        bit_token = "BIT_TOP_SECRET_KEY_54345"
+
+        def handle_bit(
+            method: str, path: str, hdrs: Dict[str, str], body: bytes
+        ) -> Tuple[int, Any]:
+            if hdrs.get("x-api-key") != bit_token:
+                return 401, {"success": False, "msg": "unauthorized"}
+            if method == "POST" and path == "/browser/list":
+                req = json.loads(body.decode("utf-8") or "{}")
+                if req.get("page", 0) == 0:
+                    return 200, {
+                        "success": True,
+                        "data": {
+                            "totalNum": 2,
+                            "list": [
+                                {"id": "bb9900a1", "name": "Amazon Store"},
+                                {"id": "bb9900b2", "name": "Amazon Store"},
+                            ],
+                        },
+                    }
+                return 200, {"success": True, "data": {"totalNum": 2, "list": []}}
+            return 404, {"success": False}
+
+        with tempfile.TemporaryDirectory(prefix="sf_bit_") as tmp, _run_loopback_mock_server(
+            handle_bit
+        ) as port:
+            root_state = Path(tmp) / "state.json"
+            profiles_dir = Path(tmp) / "profiles"
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "import",
+                        "--vendor",
+                        "bitbrowser",
+                        "--port",
+                        str(port),
+                        "--token",
+                        bit_token,
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout_text = out.getvalue()
+            self.assertNotIn(bit_token, stdout_text)
+            report = json.loads(stdout_text)
+            self.assertEqual(report["detected_vendors"], ["bitbrowser"])
+            self.assertEqual(report["imported_count"], 2)
+
+            names = [p["name"] for p in report["profiles"]]
+            self.assertEqual(len(set(names)), 2)
+            for item in report["profiles"]:
+                self.assertEqual(item["vendor"], "bitbrowser")
+                self.assertEqual(item["launcher_driver"], "http")
+                self.assertTrue(item["has_launcher_auth"])
+                self.assertEqual(item["emulation"], "passthrough")
+                self.assertFalse(item["require_proxy"])
+
+            cfg0 = load_profile(names[0], profiles_dir)
+            self.assertEqual(cfg0["launcher"]["wsPointer"], "/data/ws")
+            self.assertEqual(
+                cfg0["launcher"]["start"]["url"],
+                f"{HTTP_SCHEME}://127.0.0.1:{port}/browser/open",
+            )
+            self.assertEqual(
+                cfg0["launcher"]["stop"]["url"],
+                f"{HTTP_SCHEME}://127.0.0.1:{port}/browser/close",
+            )
+            self.assertEqual(
+                cfg0["launcher"]["start"]["headers"]["x-api-key"],
+                bit_token,
+            )
+
+    def test_adspower_local_api_file_discovery_normalizes_local_adspower_net(self) -> None:
+        ads_key = "ADS_DYNAMIC_LOCAL_KEY_50325"
+
+        def handle_ads(
+            method: str, path: str, hdrs: Dict[str, str], _body: bytes
+        ) -> Tuple[int, Any]:
+            if hdrs.get("authorization") != f"Bearer {ads_key}":
+                return 403, {"code": -1, "msg": "invalid api key"}
+            parsed = urlparse(path)
+            if method == "GET" and parsed.path == "/status":
+                return 200, {"code": 0, "msg": "success"}
+            if method == "GET" and parsed.path == "/api/v1/user/list":
+                qs = parse_qs(parsed.query)
+                if qs.get("page") == ["1"]:
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "list": [
+                                {"user_id": "k9x8m7", "name": "TikTok UK #1"},
+                            ]
+                        },
+                    }
+                return 200, {"code": 0, "data": {"list": []}}
+            return 404, {"code": -1}
+
+        with tempfile.TemporaryDirectory(prefix="sf_ads_") as tmp, _run_loopback_mock_server(
+            handle_ads
+        ) as port:
+            tmp_p = Path(tmp)
+            profiles_dir = tmp_p / "profiles"
+            appdata = tmp_p / "appdata"
+            local_api_file = appdata / "adspower_global/cwd_global/source/local_api"
+            local_api_file.parent.mkdir(parents=True, exist_ok=True)
+            local_api_file.write_text(
+                f"{HTTP_SCHEME}://local.adspower.net:{port}/\n{ads_key}\n",
+                encoding="utf-8",
+            )
+
+            disc_port, disc_key = discover_adspower_endpoint(appdata_roots=[appdata])
+            self.assertEqual(disc_port, port)
+            self.assertEqual(disc_key, ads_key)
+
+            report = discover_and_import_vendors(
+                vendor="adspower",
+                profiles_dir=profiles_dir,
+                appdata_roots=[appdata],
+            )
+            self.assertNotIn(ads_key, json.dumps(report))
+            self.assertEqual(report["imported_count"], 1)
+            slug = report["profiles"][0]["name"]
+
+            cfg = load_profile(slug, profiles_dir)
+            self.assertEqual(cfg["vendor"], "adspower")
+            self.assertEqual(cfg["externalId"], "k9x8m7")
+            self.assertEqual(cfg["emulation"], "passthrough")
+            self.assertEqual(cfg["launcher"]["wsPointer"], "/data/ws/puppeteer")
+            # Must normalize local.adspower.net -> 127.0.0.1 for strict offline loopback safety.
+            self.assertTrue(
+                cfg["launcher"]["start"]["url"].startswith(f"{HTTP_SCHEME}://127.0.0.1:{port}/")
+            )
+            self.assertIn("user_id=k9x8m7", cfg["launcher"]["start"]["url"])
+            self.assertEqual(
+                cfg["launcher"]["start"]["headers"]["Authorization"],
+                f"Bearer {ads_key}",
+            )
+
+    def test_shardbrowser_loopback_health_jwt_auth_and_import(self) -> None:
+        shard_jwt = "eyJhbGciOiJIUzI1NiJ9.SHARD_JWT_SECRET_40325"
+
+        def handle_shard(
+            method: str, path: str, hdrs: Dict[str, str], _body: bytes
+        ) -> Tuple[int, Any]:
+            if method == "GET" and path == "/health":
+                return 200, {"status": "ok"}
+            if method == "GET" and path == "/profiles":
+                if hdrs.get("authorization") != f"Bearer {shard_jwt}":
+                    return 401, {"error": "missing bearer token"}
+                return 200, {
+                    "profiles": [
+                        {"id": "sb-uuid-01", "name": "Stripe EU"},
+                    ]
+                }
+            return 404, {"error": "not found"}
+
+        with tempfile.TemporaryDirectory(prefix="sf_shard_") as tmp, _run_loopback_mock_server(
+            handle_shard
+        ) as port:
+            root_state = Path(tmp) / "state.json"
+            profiles_dir = Path(tmp) / "profiles"
+
+            # Unauthenticated import fails closed with clear 401 message.
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                rc_unauth = cli.main(
+                    [
+                        "profile",
+                        "import",
+                        "--vendor",
+                        "shardbrowser",
+                        "--port",
+                        str(port),
+                        "--state-file",
+                        str(root_state),
+                    ]
+                )
+            self.assertEqual(rc_unauth, 1)
+            self.assertIn("bearer", err_buf.getvalue().lower())
+
+            # Authenticated import via SESSFORK_VENDOR_TOKEN env var succeeds & redacts JWT.
+            out_ok = io.StringIO()
+            old_env = os.environ.get("SESSFORK_VENDOR_TOKEN")
+            os.environ["SESSFORK_VENDOR_TOKEN"] = shard_jwt
+            try:
+                with redirect_stdout(out_ok):
+                    rc_ok = cli.main(
+                        [
+                            "profile",
+                            "import",
+                            "--vendor",
+                            "shardbrowser",
+                            "--port",
+                            str(port),
+                            "--no-close-on-exit",
+                            "--state-file",
+                            str(root_state),
+                            "--json",
+                        ]
+                    )
+            finally:
+                if old_env is None:
+                    os.environ.pop("SESSFORK_VENDOR_TOKEN", None)
+                else:
+                    os.environ["SESSFORK_VENDOR_TOKEN"] = old_env
+
+            self.assertEqual(rc_ok, 0)
+            out_str = out_ok.getvalue()
+            self.assertNotIn(shard_jwt, out_str)
+            parsed = json.loads(out_str)
+            self.assertEqual(parsed["imported_count"], 1)
+            slug = parsed["profiles"][0]["name"]
+
+            cfg = load_profile(slug, profiles_dir)
+            self.assertEqual(cfg["vendor"], "shardbrowser")
+            self.assertFalse(cfg["launcher"]["closeOnExit"])
+            self.assertEqual(cfg["launcher"]["wsPointer"], "/cdp/web_socket_debugger_url")
+            self.assertEqual(
+                cfg["launcher"]["start"]["url"],
+                f"{HTTP_SCHEME}://127.0.0.1:{port}/profiles/sb-uuid-01/start",
+            )
+            self.assertEqual(
+                cfg["launcher"]["stop"]["url"],
+                f"{HTTP_SCHEME}://127.0.0.1:{port}/profiles/sb-uuid-01/stop",
+            )
+
+    def test_attach_cli_slug_bounds_and_seed_generator(self) -> None:
+        for _ in range(32):
+            s = generate_fingerprint_seed()
+            self.assertGreaterEqual(s, 1)
+            self.assertLessEqual(s, 2_147_483_647)
+
+        self.assertEqual(discover_adspower_endpoint(appdata_roots=[Path("/nonexistent_dir_xyz")]), (ADSPOWER_DEFAULT_PORT, None))
+        long_slug = slugify_vendor_profile_name("bit", "abcdef123456", "A" * 80)
+        self.assertLessEqual(len(long_slug), 48)
+
+        with tempfile.TemporaryDirectory(prefix="sf_att_") as tmp:
+            root_state = Path(tmp) / "state.json"
+            profiles_dir = Path(tmp) / "profiles"
+            cdp_ep = f"{WS_SCHEME}://127.0.0.1:9333/devtools/browser/xyz"
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "create",
+                        "local-attach",
+                        "--attach-cdp",
+                        cdp_ep,
+                        "--no-require-proxy",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cfg = load_profile("local-attach", profiles_dir)
+            self.assertEqual(cfg["emulation"], "passthrough")
+            self.assertEqual(cfg["launcher"], {"driver": "attach", "cdpUrl": cdp_ep})
+
+
+if __name__ == "__main__":
+    unittest.main()
+

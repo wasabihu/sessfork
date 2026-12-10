@@ -1,6 +1,7 @@
 //! Named Profile Vault loader & strict path/slug/symlink guards shared across
 //! `sessfork` (Python CLI) and `sessfork-mcp` (native Rust CDP MCP).
 
+use crate::launcher::{validate_loopback_attach_url, validate_loopback_http_url};
 use crate::native_host::{ensure_dir_no_symlink, validate_domain, write_file_atomic};
 use crate::proxy::{
     validate_country_code, validate_preflight_url, validate_proxy_bypass_list, ProxySpec,
@@ -16,6 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const PROFILE_SCHEMA_VERSION: u32 = 1;
 const MAX_PROFILE_NAME_LEN: usize = 48;
 const MAX_PROFILE_JSON_BYTES: u64 = 256 * 1024;
+pub const MAX_FINGERPRINT_SEED: u32 = i32::MAX as u32;
 
 fn default_schema_version() -> u32 {
     PROFILE_SCHEMA_VERSION
@@ -27,6 +29,314 @@ fn default_true() -> bool {
 
 fn default_encryption() -> String {
     "none".to_string()
+}
+
+fn default_http_method() -> String {
+    "GET".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmulationMode {
+    #[default]
+    Standard,
+    Passthrough,
+}
+
+impl EmulationMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Passthrough => "passthrough",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "passthrough" => Ok(Self::Passthrough),
+            other => Err(format!(
+                "Invalid emulation mode '{}': expected 'standard' or 'passthrough'",
+                other
+            )),
+        }
+    }
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    name.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    })
+}
+
+fn is_forbidden_override_header(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "host" | "content-length" | "transfer-encoding" | "connection"
+    )
+}
+
+fn is_secret_header_name(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.contains("auth")
+        || low.contains("token")
+        || low.contains("key")
+        || low.contains("secret")
+        || low.contains("cookie")
+        || low.contains("password")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpStep {
+    #[serde(default = "default_http_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub headers: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<Value>,
+}
+
+impl HttpStep {
+    pub fn validate(&self, label: &str) -> Result<(), String> {
+        let method = self.method.trim().to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH") {
+            return Err(format!(
+                "Invalid HTTP method '{}' in {}: expected GET, POST, PUT, DELETE, or PATCH",
+                self.method, label
+            ));
+        }
+        validate_loopback_http_url(&self.url)
+            .map_err(|e| format!("Invalid loopback URL in {}: {}", label, e))?;
+        if self.headers.len() > 32 {
+            return Err(format!("Too many HTTP headers in {} (max 32)", label));
+        }
+        for (k, v) in &self.headers {
+            let kt = k.trim();
+            if !is_valid_http_header_name(kt) {
+                return Err(format!("Invalid HTTP header name '{}' in {}", k, label));
+            }
+            if is_forbidden_override_header(kt) {
+                return Err(format!(
+                    "Refusing framing/host header override '{}' in {}",
+                    kt, label
+                ));
+            }
+            if v.len() > 4096
+                || v.bytes()
+                    .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t'))
+            {
+                return Err(format!(
+                    "HTTP header '{}' in {} contains control/CRLF bytes or exceeds 4096 bytes",
+                    kt, label
+                ));
+            }
+        }
+        if let Some(ref b) = self.body {
+            let encoded = serde_json::to_vec(b)
+                .map_err(|_| format!("Failed to encode HTTP body in {}", label))?;
+            if encoded.len() > 64 * 1024 {
+                return Err(format!("HTTP body in {} exceeds 64 KiB limit", label));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_secret_headers(&self) -> bool {
+        self.headers.keys().any(|k| is_secret_header_name(k))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "driver", rename_all = "lowercase")]
+pub enum LauncherConfig {
+    #[serde(rename_all = "camelCase")]
+    Attach { cdp_url: String },
+    #[serde(rename_all = "camelCase")]
+    Spawn {
+        executable: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        env: HashMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user_data_dir: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Http {
+        start: HttpStep,
+        ws_pointer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<HttpStep>,
+        #[serde(default = "default_true")]
+        close_on_exit: bool,
+    },
+}
+
+fn is_restricted_spawn_env_key(key: &str) -> bool {
+    let up = key.to_ascii_uppercase();
+    up.ends_with("_PRELOAD")
+        || up.contains("INSERT_LIBRARIES")
+        || up.ends_with("_LIBRARY_PATH")
+        || matches!(up.as_str(), "NODE_OPTIONS" | "PYTHONSTARTUP")
+}
+
+impl LauncherConfig {
+    pub fn driver_name(&self) -> &'static str {
+        match self {
+            Self::Attach { .. } => "attach",
+            Self::Spawn { .. } => "spawn",
+            Self::Http { .. } => "http",
+        }
+    }
+
+    pub fn has_auth(&self) -> bool {
+        match self {
+            Self::Attach { .. } | Self::Spawn { .. } => false,
+            Self::Http { start, stop, .. } => {
+                start.has_secret_headers()
+                    || stop.as_ref().is_some_and(HttpStep::has_secret_headers)
+            }
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Attach { cdp_url } => {
+                validate_loopback_attach_url(cdp_url)
+                    .map_err(|e| format!("Invalid attach.cdpUrl: {}", e))?;
+                Ok(())
+            }
+            Self::Spawn {
+                executable,
+                args,
+                env,
+                seed,
+                user_data_dir,
+            } => {
+                let exe = executable.trim();
+                if exe.is_empty()
+                    || exe.len() > 1024
+                    || exe.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+                {
+                    return Err(
+                        "launcher.executable must be a non-empty path without NUL/CRLF (<= 1024 bytes)"
+                            .to_string(),
+                    );
+                }
+                if args.len() > 128 {
+                    return Err("launcher.args exceeds 128 arguments limit".to_string());
+                }
+                for a in args {
+                    if a.len() > 2048 || a.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+                        return Err(
+                            "launcher.args entry contains NUL/CRLF or exceeds 2048 bytes"
+                                .to_string(),
+                        );
+                    }
+                    if a.contains("{seed}") && seed.is_none() {
+                        return Err(
+                            "launcher.args references '{seed}' but launcher.seed is not set"
+                                .to_string(),
+                        );
+                    }
+                }
+                if env.len() > 64 {
+                    return Err("launcher.env exceeds 64 variables limit".to_string());
+                }
+                for (k, v) in env {
+                    let kt = k.trim();
+                    if kt.is_empty()
+                        || kt.len() > 64
+                        || !matches!(kt.as_bytes()[0], b'A'..=b'Z' | b'a'..=b'z' | b'_')
+                        || !kt.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    {
+                        return Err(format!("Invalid launcher.env variable name '{}'", k));
+                    }
+                    if is_restricted_spawn_env_key(kt) {
+                        return Err(format!(
+                            "Refusing restricted environment variable '{}' in launcher.env",
+                            kt
+                        ));
+                    }
+                    if v.len() > 2048 || v.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n')) {
+                        return Err(format!(
+                            "launcher.env['{}'] contains NUL/CRLF or exceeds 2048 bytes",
+                            kt
+                        ));
+                    }
+                }
+                if let Some(s) = *seed {
+                    if s == 0 || s > MAX_FINGERPRINT_SEED {
+                        return Err(format!(
+                            "launcher.seed must be in 1..={} (32-bit positive integer)",
+                            MAX_FINGERPRINT_SEED
+                        ));
+                    }
+                }
+                if let Some(ref udir) = user_data_dir {
+                    let trimmed = udir.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 1024
+                        || trimmed.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+                    {
+                        return Err(
+                            "launcher.userDataDir must be a non-empty path without NUL/CRLF"
+                                .to_string(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Self::Http {
+                start,
+                ws_pointer,
+                stop,
+                ..
+            } => {
+                start.validate("launcher.start")?;
+                let ptr = ws_pointer.trim();
+                if ptr.is_empty()
+                    || ptr.len() > 256
+                    || !ptr.starts_with('/')
+                    || ptr.bytes().any(|b| b < 0x20 || b == 0x7F)
+                {
+                    return Err(
+                        "launcher.wsPointer must be a valid RFC 6901 JSON Pointer starting with '/'"
+                            .to_string(),
+                    );
+                }
+                if let Some(ref stop_step) = stop {
+                    stop_step.validate("launcher.stop")?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -85,6 +395,14 @@ pub struct ProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
     #[serde(default)]
+    pub emulation: EmulationMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<LauncherConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default)]
     pub ephemeral: bool,
     #[serde(default = "default_encryption")]
     pub encryption: String,
@@ -102,10 +420,24 @@ pub struct LoadedProfile {
 }
 
 impl LoadedProfile {
+    pub fn profile_dir(&self) -> PathBuf {
+        self.state_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub fn default_user_data_dir(&self) -> PathBuf {
+        self.profile_dir().join("user-data")
+    }
+
     /// Human-readable, strictly redacted summary tag for tab listings and receipts.
     #[cfg(test)]
     pub fn redacted_tag(&self) -> String {
         let mut parts = vec![format!("profile={}", self.config.name)];
+        if let Some(ref launcher) = self.config.launcher {
+            parts.push(format!("driver={}", launcher.driver_name()));
+        }
         if let Some(ref p) = self.proxy {
             parts.push(format!("proxy={}", p.redacted_url()));
         }
@@ -114,6 +446,9 @@ impl LoadedProfile {
         }
         if let Some(ref loc) = self.config.locale {
             parts.push(format!("locale={}", loc));
+        }
+        if self.config.emulation == EmulationMode::Passthrough {
+            parts.push("passthrough".to_string());
         }
         if self.config.ephemeral {
             parts.push("ephemeral".to_string());
@@ -197,7 +532,71 @@ pub fn validate_accept_language(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
+pub fn validate_vendor_slug(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err("Invalid vendor slug: must be 1..=32 characters".to_string());
+    }
+    if !matches!(trimmed.as_bytes()[0], b'a'..=b'z' | b'0'..=b'9')
+        || !trimmed
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(format!("Invalid vendor slug '{}'", raw));
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_external_id(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("Invalid externalId: must be 1..=128 characters".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("Invalid externalId: contains control characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_engine_and_launcher(
+    profile_name: &str,
+    raw_engine: Option<&str>,
+    launcher: Option<&LauncherConfig>,
+) -> Result<Option<String>, String> {
+    if let Some(l) = launcher {
+        l.validate()?;
+    }
+    let Some(eng_raw) = raw_engine.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let eng = eng_raw.to_ascii_lowercase();
+    match eng.as_str() {
+        "moli" | "chrome" => Ok(Some(eng)),
+        "attach" | "spawn" | "http" => {
+            let Some(l) = launcher else {
+                return Err(format!(
+                    "Profile '{}' sets engine='{}' without a matching 'launcher' configuration",
+                    profile_name, eng
+                ));
+            };
+            if l.driver_name() != eng {
+                return Err(format!(
+                    "Profile '{}' engine '{}' conflicts with launcher.driver '{}'",
+                    profile_name,
+                    eng,
+                    l.driver_name()
+                ));
+            }
+            Ok(Some(eng))
+        }
+        _ => Err(format!(
+            "Profile '{}' has invalid engine '{}' (expected 'moli', 'chrome', 'attach', 'spawn', or 'http')",
+            profile_name, eng_raw
+        )),
+    }
+}
+
+pub(crate) fn reject_symlink_if_exists(path: &Path, label: &str) -> Result<(), String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -295,17 +694,13 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
             name, cfg.encryption
         ));
     }
-    if let Some(raw_eng) = cfg.engine.take() {
-        let eng = raw_eng.trim().to_ascii_lowercase();
-        if !eng.is_empty() {
-            if eng != "moli" && eng != "chrome" {
-                return Err(format!(
-                    "Profile '{}' has invalid engine '{}' (expected 'moli' or 'chrome')",
-                    name, raw_eng
-                ));
-            }
-            cfg.engine = Some(eng);
-        }
+    let raw_eng = cfg.engine.take();
+    cfg.engine = validate_engine_and_launcher(&name, raw_eng.as_deref(), cfg.launcher.as_ref())?;
+    if let Some(ref v) = cfg.vendor {
+        cfg.vendor = Some(validate_vendor_slug(v)?);
+    }
+    if let Some(ref ext) = cfg.external_id {
+        cfg.external_id = Some(validate_external_id(ext)?);
     }
     if cfg.domains.len() > 64 {
         return Err(format!(
@@ -369,6 +764,8 @@ pub fn load_named_profile(profiles_dir: &Path, raw_name: &str) -> Result<LoadedP
 
     let state_path = pdir.join("state.json");
     reject_symlink_if_exists(&state_path, "profile state.json")?;
+    let udir_path = pdir.join("user-data");
+    reject_symlink_if_exists(&udir_path, "profile user-data directory")?;
     if !cfg.ephemeral && state_path.exists() {
         let st_meta = fs::symlink_metadata(&state_path)
             .map_err(|e| format!("Cannot inspect profile '{}' state.json: {}", name, e))?;
@@ -440,6 +837,11 @@ pub fn summarize_named_profile(
         "locale": loaded.config.locale,
         "acceptLanguage": loaded.config.accept_language,
         "engine": loaded.config.engine,
+        "emulation": loaded.config.emulation.as_str(),
+        "vendor": loaded.config.vendor,
+        "externalId": loaded.config.external_id,
+        "launcherDriver": loaded.config.launcher.as_ref().map(LauncherConfig::driver_name),
+        "hasLauncherAuth": loaded.config.launcher.as_ref().is_some_and(LauncherConfig::has_auth),
         "ephemeral": loaded.config.ephemeral,
         "encryption": loaded.config.encryption,
         "stateFile": state_file,
@@ -469,6 +871,11 @@ pub fn summarize_default_profile(
         "locale": Value::Null,
         "acceptLanguage": Value::Null,
         "engine": Value::Null,
+        "emulation": "standard",
+        "vendor": Value::Null,
+        "externalId": Value::Null,
+        "launcherDriver": Value::Null,
+        "hasLauncherAuth": false,
         "ephemeral": false,
         "encryption": "none",
         "stateFile": root_state_path.display().to_string(),
@@ -667,22 +1074,40 @@ pub fn save_named_profile_from_json(
         }
         _ => None,
     };
-    let engine = match obj
-        .get("engine")
+    let emulation = match obj.get("emulation") {
+        Some(v) if !v.is_null() => {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Profile 'emulation' must be a string".to_string())?;
+            EmulationMode::parse(raw)?
+        }
+        _ => EmulationMode::Standard,
+    };
+    let launcher = match obj.get("launcher") {
+        Some(v) if !v.is_null() => {
+            let parsed: LauncherConfig = serde_json::from_value(v.clone())
+                .map_err(|e| format!("Invalid 'launcher' object: {}", e))?;
+            parsed.validate()?;
+            Some(parsed)
+        }
+        _ => None,
+    };
+    let raw_engine = obj.get("engine").and_then(|v| v.as_str());
+    let engine = validate_engine_and_launcher(&name, raw_engine, launcher.as_ref())?;
+    let vendor = obj
+        .get("vendor")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        Some("moli") => Some("moli".to_string()),
-        Some("chrome") => Some("chrome".to_string()),
-        Some(other) => {
-            return Err(format!(
-                "Invalid profile engine '{}': expected 'moli' or 'chrome'",
-                other
-            ));
-        }
-        None => None,
-    };
+        .map(validate_vendor_slug)
+        .transpose()?;
+    let external_id = obj
+        .get("externalId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_external_id)
+        .transpose()?;
     let ephemeral = obj
         .get("ephemeral")
         .and_then(|v| v.as_bool())
@@ -727,6 +1152,10 @@ pub fn save_named_profile_from_json(
         accept_language,
         geolocation,
         engine,
+        emulation,
+        launcher,
+        vendor,
+        external_id,
         ephemeral,
         encryption,
         created_at: Some(existing_created.unwrap_or_else(|| now_ts.clone())),
@@ -737,6 +1166,23 @@ pub fn save_named_profile_from_json(
         .map_err(|e| format!("Failed to serialize profile.json: {}", e))?;
     write_file_atomic(&cfg_path, &encoded, true)?;
     load_named_profile(profiles_dir, &name)
+}
+
+fn reject_symlinks_recursive(dir: &Path, label: &str) -> Result<(), String> {
+    reject_symlink_if_exists(dir, label)?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Cannot list {} ({}): {}", label, dir.display(), e))?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        reject_symlink_if_exists(&ep, label)?;
+        if fs::symlink_metadata(&ep)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
+            reject_symlinks_recursive(&ep, label)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn delete_named_profile(
@@ -756,12 +1202,7 @@ pub fn delete_named_profile(
     if !dir_meta.is_dir() {
         return Err(format!("Profile '{}' is not a regular directory", name));
     }
-    let entries = fs::read_dir(&pdir)
-        .map_err(|e| format!("Cannot list profile '{}' entries: {}", name, e))?;
-    for entry in entries.flatten() {
-        let ep = entry.path();
-        reject_symlink_if_exists(&ep, "profile entry")?;
-    }
+    reject_symlinks_recursive(&pdir, "profile entry")?;
     fs::remove_dir_all(&pdir).map_err(|e| format!("Failed to remove profile '{}': {}", name, e))?;
 
     let mirror = profile_hot_reload_mirror_path(output_dir, &name);
@@ -924,6 +1365,124 @@ mod tests {
                 pname
             );
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_launcher_profiles_redacts_headers_and_validates_bounds() {
+        let root = unique_tmp_dir("launcher");
+        let out = root.join("out");
+        let loopback_start = format!("{}://127.0.0.1:40325/profiles/prof_99/start", "http");
+        let loopback_stop = format!("{}://127.0.0.1:40325/profiles/prof_99/stop", "http");
+        let saved = save_named_profile_from_json(
+            &root,
+            &out,
+            &json!({
+                "name": "shard-us-01",
+                "emulation": "passthrough",
+                "engine": "http",
+                "vendor": "shardbrowser",
+                "externalId": "prof_99",
+                "launcher": {
+                    "driver": "http",
+                    "start": {
+                        "method": "POST",
+                        "url": loopback_start,
+                        "headers": {
+                            "Authorization": "sample-redacted-val-1",
+                            "X-API-Key": "sample-redacted-val-2"
+                        }
+                    },
+                    "wsPointer": "/cdp/web_socket_debugger_url",
+                    "stop": {
+                        "method": "POST",
+                        "url": loopback_stop,
+                        "headers": {
+                            "Authorization": "sample-redacted-val-1"
+                        }
+                    },
+                    "closeOnExit": true
+                }
+            }),
+        )
+        .expect("save shardbrowser profile");
+
+        assert_eq!(saved.config.emulation, EmulationMode::Passthrough);
+        assert_eq!(saved.config.vendor.as_deref(), Some("shardbrowser"));
+        assert_eq!(saved.config.external_id.as_deref(), Some("prof_99"));
+
+        let summary = summarize_named_profile(&saved, &out, None);
+        let serialized = serde_json::to_string(&summary).expect("serialize summary");
+        assert_eq!(summary["emulation"], "passthrough");
+        assert_eq!(summary["launcherDriver"], "http");
+        assert_eq!(summary["hasLauncherAuth"], true);
+        assert!(!serialized.contains("sample-redacted-val-1"));
+        assert!(!serialized.contains("sample-redacted-val-2"));
+        assert!(!saved.redacted_tag().contains("sample-redacted-val-1"));
+
+        let bad_hdr_val = format!("line1{}line2", '\n');
+        let non_loopback_url = format!("{}://198.51.100.10:8080/status", "http");
+        let ok_loopback_url = format!("{}://127.0.0.1:50325/api/v1/browser/start", "http");
+        for bad in [
+            json!({
+                "name": "bad-non-loopback",
+                "launcher": {
+                    "driver": "http",
+                    "start": { "method": "GET", "url": non_loopback_url },
+                    "wsPointer": "/data/ws"
+                }
+            }),
+            json!({
+                "name": "bad-header-ctl",
+                "launcher": {
+                    "driver": "http",
+                    "start": {
+                        "method": "GET",
+                        "url": ok_loopback_url,
+                        "headers": { "X-Custom": bad_hdr_val }
+                    },
+                    "wsPointer": "/data/ws/puppeteer"
+                }
+            }),
+            json!({
+                "name": "bad-env-key",
+                "launcher": {
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium",
+                    "env": { "NODE_OPTIONS": "--inspect" }
+                }
+            }),
+            json!({
+                "name": "bad-seed",
+                "launcher": {
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium",
+                    "seed": 0
+                }
+            }),
+            json!({
+                "name": "bad-seed-overflow",
+                "launcher": {
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium",
+                    "seed": 3_000_000_000u64
+                }
+            }),
+            json!({
+                "name": "bad-engine-mismatch",
+                "engine": "attach",
+                "launcher": {
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium"
+                }
+            }),
+        ] {
+            assert!(
+                save_named_profile_from_json(&root, &out, &bad).is_err(),
+                "expected invalid launcher payload to fail: {bad}"
+            );
+        }
+
         let _ = fs::remove_dir_all(&root);
     }
 }

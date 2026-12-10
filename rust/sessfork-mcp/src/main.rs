@@ -6,6 +6,7 @@ mod downloads;
 mod forms;
 mod guard;
 mod handoff;
+mod launcher;
 mod markdown;
 mod mcp;
 mod native_host;
@@ -478,18 +479,6 @@ fn parse_args_with_all_env(
         }
     }
 
-    let moli_bin = if cdp_url_arg.is_some() {
-        None
-    } else {
-        match find_moli_binary(moli_arg.as_deref()) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("sessfork-mcp error: {}", e);
-                return Err(1);
-            }
-        }
-    };
-
     let default_home = default_home_dir();
     let out_dir = output_dir.unwrap_or_else(|| {
         if let Some(ref st) = state_arg {
@@ -502,12 +491,33 @@ fn parse_args_with_all_env(
     });
     let profiles_dir = profile::resolve_profiles_dir(profiles_dir_arg, &out_dir, &default_home);
 
+    let mut default_profile_has_launcher = false;
     if let Some(ref prof_name) = default_profile_arg {
-        if let Err(e) = profile::load_named_profile(&profiles_dir, prof_name) {
-            eprintln!("sessfork-mcp error: {}", e);
-            return Err(2);
+        match profile::load_named_profile(&profiles_dir, prof_name) {
+            Ok(loaded) => {
+                default_profile_has_launcher = loaded.config.launcher.is_some();
+            }
+            Err(e) => {
+                eprintln!("sessfork-mcp error: {}", e);
+                return Err(2);
+            }
         }
     }
+
+    let moli_bin = if cdp_url_arg.is_some() {
+        None
+    } else if default_profile_has_launcher && moli_arg.is_none() {
+        // Profile declares its own `attach`/`spawn`/`http` launcher; Moli is optional.
+        find_moli_binary(None).ok()
+    } else {
+        match find_moli_binary(moli_arg.as_deref()) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("sessfork-mcp error: {}", e);
+                return Err(1);
+            }
+        }
+    };
 
     Ok(BrowserConfig {
         moli_bin,
@@ -1007,5 +1017,38 @@ mod tests {
                 Some(2)
             );
         }
+    }
+
+    #[test]
+    fn parse_args_allows_launcher_profile_without_cdp_url_or_explicit_moli() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sessfork_main_launcher_profile_{}",
+            std::process::id()
+        ));
+        let pdir = tmp_root.join("profiles").join("fp-demo");
+        std::fs::create_dir_all(&pdir).expect("mkdir profile");
+        std::fs::write(
+            pdir.join("profile.json"),
+            r#"{
+              "schemaVersion": 1,
+              "name": "fp-demo",
+              "emulation": "passthrough",
+              "launcher": { "driver": "attach", "cdpUrl": "http://127.0.0.1:9222" }
+            }"#,
+        )
+        .expect("write launcher profile.json");
+
+        let cfg = parse_args_with_env(
+            &[
+                format!("--profiles-dir={}", tmp_root.join("profiles").display()),
+                "--profile=fp-demo".to_string(),
+            ],
+            None,
+            None,
+        )
+        .expect("launcher profile parses without --cdp-url");
+        assert_eq!(cfg.default_profile.as_deref(), Some("fp-demo"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

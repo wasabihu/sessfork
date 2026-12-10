@@ -24,6 +24,9 @@ sessfork <domain1> [domain2 ...]
 sessfork --refresh                        # Re-fork all domains currently saved in state.json
 sessfork profile create <name> --proxy <url> --timezone <IANA> --locale <BCP47>
 sessfork <domain1> --vault <name> -p "Profile 4"
+sessfork profile create <name> --preset fingerprint-chromium   # Isolated fingerprint-chromium launcher
+sessfork profile import                                      # Auto-discover BitBrowser / AdsPower / ShardBrowser
+sessfork --setup --vault <name>                              # Pin a named/fingerprint profile into MCP
 ```
 
 Examples:

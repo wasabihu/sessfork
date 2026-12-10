@@ -599,23 +599,42 @@ impl WsFrameWriter {
 
 /// Connect to `ws://127.0.0.1:<port><ws_path>`, complete strict RFC 6455 handshake, and return
 /// `(reader, writer)` split over cloned loopback sockets.
+#[cfg(test)]
 pub(crate) fn connect_loopback_ws(
     port: u16,
     ws_path: &str,
 ) -> Result<(BufReader<TcpStream>, WsFrameWriter), String> {
-    let deadline = Instant::now() + Duration::from_secs(5);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    connect_loopback_ws_addr(addr, ws_path)
+}
+
+/// Connect to a verified loopback `SocketAddr` (`127.0.0.1:<port>` or `[::1]:<port>`), complete
+/// strict RFC 6455 handshake, and return `(reader, writer)`.
+pub(crate) fn connect_loopback_ws_addr(
+    addr: SocketAddr,
+    ws_path: &str,
+) -> Result<(BufReader<TcpStream>, WsFrameWriter), String> {
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err(format!(
+            "Refusing non-loopback CDP WebSocket address '{addr}'"
+        ));
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("Failed to connect CDP WebSocket on 127.0.0.1:{port}: {e}"))?;
+        .map_err(|e| format!("Failed to connect CDP WebSocket on {addr}: {e}"))?;
     let _ = stream.set_nodelay(true);
     set_remaining_timeouts(&stream, deadline)?;
 
     let key_b64 = generate_ws_key_b64();
     let expected_accept = compute_ws_accept(&key_b64);
+    let host_header = match addr {
+        SocketAddr::V4(v4) => format!("{}:{}", v4.ip(), v4.port()),
+        SocketAddr::V6(v6) => format!("[{}]:{}", v6.ip(), v6.port()),
+    };
 
     let handshake = format!(
         "GET {ws_path} HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
+         Host: {host_header}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {key_b64}\r\n\
