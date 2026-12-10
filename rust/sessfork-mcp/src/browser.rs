@@ -1,9 +1,11 @@
 use crate::ax::{
     compute_snapshot_diff, find_in_ax_tree, format_ax_tree_with_options, format_snapshot_diff,
-    resolve_ax_target_backend_id, AxFindQuery, AxSnapshot, RefRegistry, SnapshotEntry,
-    SnapshotOptions,
+    resolve_ax_target_backend_id, AxFindQuery, AxSnapshot, CachedAxTree, RefRegistry,
+    SnapshotEntry, SnapshotOptions,
 };
-use crate::cdp::{CdpPipeClient, NavProbeOutcome, WebMcpInvokeWait, WebMcpResponseWait};
+use crate::cdp::{
+    AxDeltaDrain, CdpPipeClient, NavProbeOutcome, WebMcpInvokeWait, WebMcpResponseWait,
+};
 use crate::downloads::{ensure_downloads_incoming_dir, finalize_incoming_download};
 use crate::forms::{
     batch_fill_form_function_decl, build_batch_fill_evaluate_expression,
@@ -16,12 +18,13 @@ use crate::forms::{
 };
 use crate::guard::{
     build_click_function_decl, build_dirty_dom_collect_js_for_origin,
-    build_form_submit_guard_check_js, build_guard_arm_js, build_guard_disarm_js,
-    build_guard_drain_js, build_press_key_precheck_js, build_runtime_fence_init_js,
-    build_trusted_click_prep_decl, build_type_function_decl, format_guard_receipt,
-    generate_guard_token, guard_eval_isolated_init_js, is_activation_key,
-    parse_guard_intercept_value, sanitize_guard_text, ActionBlock, GuardIntercept,
-    GUARD_DEFAULT_WINDOW_MS, GUARD_EVAL_ISOLATED_WORLD_NAME,
+    build_form_submit_guard_check_js, build_fused_batch_runner_decl, build_guard_arm_js,
+    build_guard_disarm_js, build_guard_drain_js, build_press_key_precheck_js,
+    build_runtime_fence_init_js, build_trusted_click_prep_decl, build_type_function_decl,
+    build_untrusted_free_trusted_click_prep_decl, format_guard_receipt, generate_guard_token,
+    guard_eval_isolated_init_js, is_activation_key, parse_guard_intercept_value,
+    sanitize_guard_text, ActionBlock, GuardIntercept, GUARD_DEFAULT_WINDOW_MS,
+    GUARD_EVAL_ISOLATED_WORLD_NAME,
 };
 use crate::handoff::{
     collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains,
@@ -45,9 +48,10 @@ use crate::profile::{
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
-    build_local_storage_init_script, build_single_origin_local_storage_sync_script,
-    cookies_to_cdp_params, file_mtime_fingerprint, load_storage_state_file, normalize_origin,
-    read_form_value_file, validate_allowed_path, validate_upload_path, OriginState, StorageState,
+    build_origin_script_index_incremental, build_single_origin_local_storage_script,
+    compute_cookies_fingerprint, cookies_to_cdp_params, file_mtime_fingerprint,
+    load_storage_state_file, normalize_origin, read_form_value_file, validate_allowed_path,
+    validate_upload_path, ContentFingerprint128, OriginScriptIndex, OriginState, StorageState,
 };
 use crate::table::{build_extract_table_expression, format_extract_table_response};
 #[cfg(test)]
@@ -1150,7 +1154,10 @@ impl ContextEnv {
 
 struct ContextState {
     browser_context_id: String,
-    init_script_source: Option<String>,
+    cookies_fp: Option<ContentFingerprint128>,
+    origin_index: OriginScriptIndex,
+    ever_hydrated_origins: std::collections::HashSet<String>,
+    removed_origins_rev: HashMap<String, u64>,
     state_rev: u64,
     env: ContextEnv,
     origins_cache: Vec<OriginState>,
@@ -1179,15 +1186,38 @@ struct TabState {
     url: String,
     title: String,
     init_script_id: Option<String>,
+    installed_init_origin: Option<(String, u64)>,
     ref_map: HashMap<String, i64>,
     selector_ref_map: HashMap<String, String>,
     ref_registry: RefRegistry,
     last_snapshot: Option<LastSnapshotState>,
+    ax_cache: Option<CachedAxTree>,
+    ax_dirty_without_events: bool,
     fresh_meta: Option<((u64, u64), String, String, String)>,
     webmcp_error: Option<String>,
     staged_uploads: Vec<StagedUpload>,
     last_hinted_host: Option<String>,
     pending_combobox_mismatch: Option<(String, String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolsetMode {
+    #[default]
+    Full,
+    Core,
+}
+
+impl ToolsetMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Full),
+            "core" => Ok(Self::Core),
+            other => Err(format!(
+                "invalid toolset '{}': expected 'full' or 'core'",
+                other
+            )),
+        }
+    }
 }
 
 pub struct BrowserConfig {
@@ -1209,6 +1239,7 @@ pub struct BrowserConfig {
     pub handoff_enabled: bool,
     pub handoff_timeout: Duration,
     pub trace_ring_steps: usize,
+    pub toolset: ToolsetMode,
 }
 
 pub(crate) struct PreToolTraceSnapshot {
@@ -1269,6 +1300,10 @@ impl BrowserManager {
 
     pub fn trace_ring_capacity(&self) -> usize {
         self.trace_recorder.ring_capacity()
+    }
+
+    pub fn toolset_mode(&self) -> ToolsetMode {
+        self.cfg.toolset
     }
 
     pub fn touch_activity(&mut self) {
@@ -1684,7 +1719,10 @@ impl BrowserManager {
             context_name.to_string(),
             ContextState {
                 browser_context_id: ctx_id.clone(),
-                init_script_source: None,
+                cookies_fp: None,
+                origin_index: OriginScriptIndex::default(),
+                ever_hydrated_origins: std::collections::HashSet::new(),
+                removed_origins_rev: HashMap::new(),
                 state_rev: 0,
                 env,
                 origins_cache: Vec::new(),
@@ -1750,7 +1788,6 @@ impl BrowserManager {
             NetworkEnable,
             WebMcpEnable,
             Emulation,
-            InitScript,
             GuardFence,
         }
 
@@ -1762,10 +1799,6 @@ impl BrowserManager {
         let dl_incoming_dir = ensure_downloads_incoming_dir(&self.cfg.output_dir)
             .ok()
             .map(|(_dl_dir, incoming_dir)| incoming_dir);
-        let init_script_src = self
-            .contexts
-            .get(context_name)
-            .and_then(|c| c.init_script_source.clone());
 
         let mut init_calls: Vec<(&str, Value, Option<&str>)> =
             Vec::with_capacity(8 + emu_calls.len());
@@ -1811,14 +1844,7 @@ impl BrowserManager {
             init_tags.push(TabInitOp::BestEffort);
         }
 
-        if let Some(ref src) = init_script_src {
-            init_calls.push((
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": src, "worldName": ISOLATED_WORLD_NAME }),
-                sid_opt,
-            ));
-            init_tags.push(TabInitOp::InitScript);
-        }
+
 
         if self.cfg.guard_destructive {
             init_calls.push((
@@ -1849,7 +1875,6 @@ impl BrowserManager {
         let mut webmcp_error: Option<String> = None;
         let mut emulation_err: Option<String> = None;
         let mut guard_fence_err: Option<String> = None;
-        let mut init_script_id: Option<String> = None;
 
         for (tag, res) in init_tags.into_iter().zip(init_results) {
             match tag {
@@ -1867,14 +1892,6 @@ impl BrowserManager {
                         if emulation_err.is_none() {
                             emulation_err = Some(err);
                         }
-                    }
-                }
-                TabInitOp::InitScript => {
-                    if let Ok(r) = res {
-                        init_script_id = r
-                            .get("identifier")
-                            .and_then(|v| v.as_str())
-                            .map(ToString::to_string);
                     }
                 }
                 TabInitOp::GuardFence => {
@@ -1918,11 +1935,14 @@ impl BrowserManager {
             context_name: context_name.to_string(),
             url: "about:blank".to_string(),
             title: String::new(),
-            init_script_id,
+            init_script_id: None,
+            installed_init_origin: None,
             ref_map: HashMap::new(),
             selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
             fresh_meta: None,
             webmcp_error,
             staged_uploads: Vec::new(),
@@ -2384,36 +2404,61 @@ impl BrowserManager {
         state: &StorageState,
     ) -> Result<(usize, usize), String> {
         let ctx_id = self.ensure_context(context_name)?;
-        let cdp_cookies = cookies_to_cdp_params(&state.cookies);
+        let new_cookies_fp = compute_cookies_fingerprint(&state.cookies);
+        let cookies_unchanged = self
+            .contexts
+            .get(context_name)
+            .and_then(|c| c.cookies_fp)
+            == Some(new_cookies_fp);
+        let valid_cookie_count = new_cookies_fp.0;
 
-        self.cdp()?.call(
-            "Storage.clearCookies",
-            json!({ "browserContextId": ctx_id }),
-            None,
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-
-        if !cdp_cookies.is_empty() {
+        if !cookies_unchanged {
+            let cdp_cookies = cookies_to_cdp_params(&state.cookies);
             self.cdp()?.call(
-                "Storage.setCookies",
-                json!({
-                    "browserContextId": ctx_id,
-                    "cookies": cdp_cookies,
-                }),
+                "Storage.clearCookies",
+                json!({ "browserContextId": ctx_id }),
                 None,
                 DEFAULT_CDP_TIMEOUT,
             )?;
+
+            if !cdp_cookies.is_empty() {
+                self.cdp()?.call(
+                    "Storage.setCookies",
+                    json!({
+                        "browserContextId": ctx_id,
+                        "cookies": cdp_cookies,
+                    }),
+                    None,
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+            }
+            if let Some(ctx) = self.contexts.get_mut(context_name) {
+                ctx.cookies_fp = Some(new_cookies_fp);
+            }
         }
 
-        let next_rev = if let Some(ctx) = self.contexts.get_mut(context_name) {
-            ctx.state_rev += 1;
-            ctx.state_rev
-        } else {
-            1
-        };
-        let init_src = build_local_storage_init_script(&state.origins, next_rev);
         if let Some(ctx) = self.contexts.get_mut(context_name) {
-            ctx.init_script_source = Some(init_src.clone());
+            ctx.state_rev += 1;
+            let next_rev = ctx.state_rev;
+            let origin_index = build_origin_script_index_incremental(
+                &state.origins,
+                next_rev,
+                Some(&ctx.origin_index),
+            );
+            for orig in origin_index.by_origin.keys() {
+                ctx.ever_hydrated_origins.insert(orig.clone());
+                ctx.removed_origins_rev.remove(orig);
+            }
+            let removed_now: Vec<String> = ctx
+                .ever_hydrated_origins
+                .iter()
+                .filter(|o| !origin_index.by_origin.contains_key(*o))
+                .cloned()
+                .collect();
+            for orig in removed_now {
+                ctx.removed_origins_rev.entry(orig).or_insert(next_rev);
+            }
+            ctx.origin_index = origin_index;
             ctx.origins_cache = state.origins.clone();
         }
 
@@ -2427,45 +2472,204 @@ impl BrowserManager {
 
         for idx in tab_indices {
             let sid = self.tabs[idx].session_id.clone();
-            let old_id = self.tabs[idx].init_script_id.take();
-            if let Some(old) = old_id {
-                let _ = self.cdp()?.call(
-                    "Page.removeScriptToEvaluateOnNewDocument",
-                    json!({ "identifier": old }),
-                    Some(&sid),
-                    DEFAULT_CDP_TIMEOUT,
-                );
-            }
-            if let Ok(r) = self.cdp()?.call(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": &init_src, "worldName": ISOLATED_WORLD_NAME }),
-                Some(&sid),
-                DEFAULT_CDP_TIMEOUT,
-            ) {
-                self.tabs[idx].init_script_id = r
-                    .get("identifier")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-            }
             // Use browser-authoritative CDP FrameTree origin (never untrusted JS location.href)
-            // and send ONLY entries belonging to this tab's exact origin inside an isolated world.
+            // and differentially update ONLY tabs whose origin revision actually changed.
             if let Ok((top_frame, _)) = self.query_frame_tree(&sid) {
                 if !top_frame.url.is_empty() {
                     self.tabs[idx].url = top_frame.url.clone();
                 }
                 if top_frame.url.starts_with("http://") || top_frame.url.starts_with("https://") {
-                    let live_src = build_single_origin_local_storage_sync_script(
-                        &top_frame.origin,
-                        &state.origins,
-                        next_rev,
-                    );
-                    let _ =
-                        self.eval_in_isolated_world_strict(&sid, &top_frame.frame_id, &live_src);
+                    let cur_origin = normalize_origin(&top_frame.origin);
+                    let desired_live: Option<(u64, String)> =
+                        self.contexts.get(context_name).and_then(|c| {
+                            if let Some(prebuilt) = c.origin_index.by_origin.get(&cur_origin) {
+                                Some((prebuilt.rev, prebuilt.sync_source.clone()))
+                            } else if let Some(&wipe_rev) = c.removed_origins_rev.get(&cur_origin) {
+                                Some((
+                                    wipe_rev,
+                                    build_single_origin_local_storage_script(
+                                        &cur_origin,
+                                        &[],
+                                        wipe_rev,
+                                    ),
+                                ))
+                            } else {
+                                None
+                            }
+                        });
+                    let already_synced = match desired_live.as_ref() {
+                        Some((target_rev, _)) => {
+                            self.tabs[idx].init_script_id.is_some()
+                                && self.tabs[idx]
+                                    .installed_init_origin
+                                    .as_ref()
+                                    .is_some_and(|(orig, r)| {
+                                        orig == &cur_origin && *r == *target_rev
+                                    })
+                        }
+                        None => {
+                            self.tabs[idx].init_script_id.is_none()
+                                && self.tabs[idx].installed_init_origin.is_none()
+                        }
+                    };
+                    if !already_synced {
+                        let _ = self.prepare_tab_init_script_for_origin(idx, &cur_origin);
+                        if let Some((_, live_src)) = desired_live {
+                            let _ = self.eval_in_isolated_world_strict(
+                                &sid,
+                                &top_frame.frame_id,
+                                &live_src,
+                            );
+                        }
+                    }
+                } else {
+                    let _ = self.prepare_tab_init_script_for_origin(idx, "about:blank");
                 }
+            } else {
+                let _ = self.prepare_tab_init_script_for_origin(idx, "about:blank");
             }
         }
 
-        Ok((cdp_cookies.len(), state.origins.len()))
+        Ok((valid_cookie_count, state.origins.len()))
+    }
+
+    fn prepare_tab_init_script_for_origin(
+        &mut self,
+        tab_idx: usize,
+        target_url_or_origin: &str,
+    ) -> Result<(), String> {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return Ok(());
+        };
+        let sid = tab.session_id.clone();
+        let ctx_name = tab.context_name.clone();
+        let prev_installed = tab.installed_init_origin.clone();
+        let has_prev_id = tab.init_script_id.is_some();
+
+        let trimmed = target_url_or_origin.trim();
+        let wanted_origin = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            normalize_origin(trimmed)
+        } else {
+            String::new()
+        };
+
+        let (rev, desired_src) = match self.contexts.get(&ctx_name) {
+            Some(ctx) if ctx.state_rev > 0 && !wanted_origin.is_empty() => {
+                if let Some(prebuilt) = ctx.origin_index.by_origin.get(&wanted_origin) {
+                    (prebuilt.rev, Some(prebuilt.init_source.clone()))
+                } else if let Some(&wipe_rev) = ctx.removed_origins_rev.get(&wanted_origin) {
+                    (
+                        wipe_rev,
+                        Some(build_single_origin_local_storage_script(
+                            &wanted_origin,
+                            &[],
+                            wipe_rev,
+                        )),
+                    )
+                } else {
+                    (ctx.state_rev, None)
+                }
+            }
+            Some(ctx) => (ctx.state_rev, None),
+            None => (0, None),
+        };
+
+        let desired_marker = desired_src.as_ref().map(|_| (wanted_origin, rev));
+        if prev_installed == desired_marker
+            && ((desired_marker.is_some() && has_prev_id)
+                || (desired_marker.is_none() && !has_prev_id))
+        {
+            return Ok(());
+        }
+
+        if let Some(old_id) = self.tabs[tab_idx].init_script_id.take() {
+            let _ = self.cdp()?.call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": old_id }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            );
+        }
+        self.tabs[tab_idx].installed_init_origin = None;
+
+        if let Some(src) = desired_src {
+            if let Ok(r) = self.cdp()?.call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": src, "worldName": ISOLATED_WORLD_NAME }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            ) {
+                self.tabs[tab_idx].init_script_id = r
+                    .get("identifier")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                if self.tabs[tab_idx].init_script_id.is_some() {
+                    self.tabs[tab_idx].installed_init_origin = desired_marker;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reconcile_tab_landed_origin(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        let sid = tab.session_id.clone();
+        let ctx_name = tab.context_name.clone();
+
+        let Ok((top_frame, _)) = self.query_frame_tree(&sid) else {
+            return;
+        };
+        if !top_frame.url.is_empty() {
+            if let Some(t) = self.tabs.get_mut(tab_idx) {
+                t.url = top_frame.url.clone();
+            }
+        }
+        if !(top_frame.url.starts_with("http://") || top_frame.url.starts_with("https://")) {
+            let _ = self.prepare_tab_init_script_for_origin(tab_idx, "about:blank");
+            return;
+        }
+
+        let landed_origin = normalize_origin(&top_frame.origin);
+        if landed_origin.is_empty() {
+            return;
+        }
+
+        let (rev, sync_opt) = match self.contexts.get(&ctx_name) {
+            Some(ctx) if ctx.state_rev > 0 => {
+                if let Some(prebuilt) = ctx.origin_index.by_origin.get(&landed_origin) {
+                    (prebuilt.rev, Some(prebuilt.sync_source.clone()))
+                } else if let Some(&wipe_rev) = ctx.removed_origins_rev.get(&landed_origin) {
+                    (
+                        wipe_rev,
+                        Some(build_single_origin_local_storage_script(
+                            &landed_origin,
+                            &[],
+                            wipe_rev,
+                        )),
+                    )
+                } else {
+                    (ctx.state_rev, None)
+                }
+            }
+            _ => return,
+        };
+
+        let was_already_installed = self.tabs.get(tab_idx).is_some_and(|t| {
+            t.init_script_id.is_some()
+                && t.installed_init_origin
+                    .as_ref()
+                    .is_some_and(|(orig, r)| orig == &landed_origin && *r == rev)
+        });
+
+        let _ = self.prepare_tab_init_script_for_origin(tab_idx, &landed_origin);
+
+        if !was_already_installed {
+            if let Some(sync_src) = sync_opt {
+                let _ = self.eval_in_isolated_world_strict(&sid, &top_frame.frame_id, &sync_src);
+            }
+        }
     }
 
     fn current_session_id(&self) -> Result<String, String> {
@@ -2504,6 +2708,12 @@ impl BrowserManager {
     fn clear_current_tab_fresh_meta(&mut self) {
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             tab.fresh_meta = None;
+        }
+    }
+
+    fn mark_current_tab_action_dispatched(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.ax_dirty_without_events = true;
         }
     }
 
@@ -2697,11 +2907,159 @@ impl BrowserManager {
             if reset_refs {
                 tab.ref_registry.reset();
             }
-            let s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ref_registry);
-            tab.ref_map = s.ref_map.clone();
+            let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ref_registry);
+            tab.ref_map = std::mem::take(&mut s.ref_map);
             s
         } else {
             format_ax_tree_with_options(nodes, max_chars, opts, &mut fallback_reg)
+        }
+    }
+
+    fn store_ax_full_value_in_cache(
+        &mut self,
+        ax: &Value,
+        ax_seq: u64,
+        load_seq: u64,
+        mut_seq: u64,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(self.current_tab) else {
+            return false;
+        };
+        tab.ax_dirty_without_events = false;
+        let Some(nodes) = ax.get("nodes").and_then(Value::as_array) else {
+            tab.ax_cache = None;
+            return false;
+        };
+        match CachedAxTree::from_full_nodes(nodes.clone(), ax_seq, load_seq, mut_seq) {
+            Some(c) => {
+                tab.ax_cache = Some(c);
+                true
+            }
+            None => {
+                tab.ax_cache = None;
+                false
+            }
+        }
+    }
+
+    fn can_reuse_or_patch_ax_cache(&self, sid: &str) -> bool {
+        let Ok(cdp) = self.cdp() else {
+            return false;
+        };
+        let Some(tab) = self.tabs.get(self.current_tab) else {
+            return false;
+        };
+        let Some(ref cache) = tab.ax_cache else {
+            return false;
+        };
+        if cdp.ax_events_supported(sid) {
+            cdp.can_sync_ax_incrementally(sid, cache.ax_seq)
+        } else {
+            !tab.ax_dirty_without_events
+                && cache.load_seq == cdp.current_load_seq(sid)
+                && cache.mutation_seq == cdp.current_mutation_seq(sid)
+        }
+    }
+
+    /// Synchronize `tab.ax_cache` via incremental `Accessibility.nodesUpdated` deltas (or 0-RTT
+    /// sequence check when clean), falling back to `Accessibility.getFullAXTree` only on cold start,
+    /// top-level navigation, delta queue overflow, or oversized (>16,384-node) trees.
+    /// Returns `Ok(None)` when `tab.ax_cache` holds the authoritative tree, or `Ok(Some(ax))` when
+    /// an oversized page exceeded `MAX_CACHED_AX_NODES`.
+    fn ensure_synced_ax_cache(&mut self, sid: &str) -> Result<Option<Value>, String> {
+        let (load_seq, mut_seq, ax_supported) = {
+            let c = self.cdp()?;
+            (
+                c.current_load_seq(sid),
+                c.current_mutation_seq(sid),
+                c.ax_events_supported(sid),
+            )
+        };
+
+        if ax_supported {
+            if let Some(cached_seq) = self
+                .tabs
+                .get(self.current_tab)
+                .and_then(|t| t.ax_cache.as_ref().map(|c| c.ax_seq))
+            {
+                let drain = self.cdp()?.drain_ax_deltas(sid, cached_seq);
+                match drain {
+                    AxDeltaDrain::UpToDate(_) => {
+                        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                            tab.ax_dirty_without_events = false;
+                            if let Some(ref mut c) = tab.ax_cache {
+                                c.mark_observed(load_seq, mut_seq);
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    AxDeltaDrain::Deltas { patches, seq } => {
+                        let patched_ok = self
+                            .tabs
+                            .get_mut(self.current_tab)
+                            .and_then(|t| {
+                                t.ax_dirty_without_events = false;
+                                t.ax_cache.as_mut().map(|c| {
+                                    c.apply_nodes_updated(&patches, seq, load_seq, mut_seq)
+                                })
+                            })
+                            .unwrap_or(false);
+                        if patched_ok {
+                            return Ok(None);
+                        }
+                    }
+                    AxDeltaDrain::NeedsFullReload { .. } => {}
+                }
+            }
+        } else if let Some(tab) = self.tabs.get(self.current_tab) {
+            if !tab.ax_dirty_without_events {
+                if let Some(ref cache) = tab.ax_cache {
+                    if cache.load_seq == load_seq && cache.mutation_seq == mut_seq {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+
+        let (sync_seq, ax, f_load, f_mut) = {
+            let c = self.cdp()?;
+            let s_seq = c.begin_ax_full_tree_sync(sid);
+            let val = c.call(
+                "Accessibility.getFullAXTree",
+                json!({}),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            (s_seq, val, c.current_load_seq(sid), c.current_mutation_seq(sid))
+        };
+        if self.store_ax_full_value_in_cache(&ax, sync_seq, f_load, f_mut) {
+            Ok(None)
+        } else {
+            Ok(Some(ax))
+        }
+    }
+
+    fn format_cached_or_overflow_ax(
+        &mut self,
+        overflow_ax: Option<&Value>,
+        max_chars: usize,
+        opts: SnapshotOptions,
+        reset_refs: bool,
+    ) -> AxSnapshot {
+        if let Some(ax) = overflow_ax {
+            return self.format_ax_nodes(ax, max_chars, opts, reset_refs);
+        }
+        let mut fallback_reg = RefRegistry::new();
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            if reset_refs {
+                tab.ref_registry.reset();
+            }
+            let nodes: &[Value] = tab.ax_cache.as_ref().map_or(&[], CachedAxTree::nodes);
+            let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ref_registry);
+            tab.ref_map = std::mem::take(&mut s.ref_map);
+            s
+        } else {
+            format_ax_tree_with_options(&[], max_chars, opts, &mut fallback_reg)
         }
     }
 
@@ -2712,13 +3070,8 @@ impl BrowserManager {
         reset_refs: bool,
     ) -> Result<AxSnapshot, String> {
         let sid = self.current_session_id()?;
-        let ax = self.cdp()?.call(
-            "Accessibility.getFullAXTree",
-            json!({}),
-            Some(&sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        Ok(self.format_ax_nodes(&ax, max_chars, opts, reset_refs))
+        let overflow_ax = self.ensure_synced_ax_cache(&sid)?;
+        Ok(self.format_cached_or_overflow_ax(overflow_ax.as_ref(), max_chars, opts, reset_refs))
     }
 
     fn capture_settled_snapshot(
@@ -2755,28 +3108,39 @@ impl BrowserManager {
                 })
             };
             if let Some((top_fid, cached_url, ctx_id)) = warm_handles {
-                let batch = [
-                    (
+                let can_skip_full_ax = self.can_reuse_or_patch_ax_cache(&sid);
+                let meta_eval_params = json!({
+                    "expression": "({href: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || '')})",
+                    "contextId": ctx_id,
+                    "returnByValue": true,
+                });
+
+                let (ev_res, ax_opt_with_seq) = if can_skip_full_ax {
+                    let ev = self.cdp()?.call(
                         "Runtime.evaluate",
-                        json!({
-                            "expression": "({href: String(location.href || ''), title: String(document.title || ''), readyState: String(document.readyState || '')})",
-                            "contextId": ctx_id,
-                            "returnByValue": true,
-                        }),
+                        meta_eval_params,
                         Some(sid.as_str()),
-                    ),
-                    ("Accessibility.getFullAXTree", json!({}), Some(sid.as_str())),
-                ];
-                let mut res_iter = self
-                    .cdp()?
-                    .call_pipelined(&batch, DEFAULT_CDP_TIMEOUT)?
-                    .into_iter();
-                let ev_res = res_iter
-                    .next()
-                    .unwrap_or_else(|| Err("missing pipelined meta response".to_string()));
-                let ax_res = res_iter
-                    .next()
-                    .unwrap_or_else(|| Err("missing pipelined AXTree response".to_string()));
+                        DEFAULT_CDP_TIMEOUT,
+                    );
+                    (ev, None)
+                } else {
+                    let sync_seq = self.cdp()?.begin_ax_full_tree_sync(&sid);
+                    let batch = [
+                        ("Runtime.evaluate", meta_eval_params, Some(sid.as_str())),
+                        ("Accessibility.getFullAXTree", json!({}), Some(sid.as_str())),
+                    ];
+                    let mut res_iter = self
+                        .cdp()?
+                        .call_pipelined(&batch, DEFAULT_CDP_TIMEOUT)?
+                        .into_iter();
+                    let ev_r = res_iter
+                        .next()
+                        .unwrap_or_else(|| Err("missing pipelined meta response".to_string()));
+                    let ax_r = res_iter
+                        .next()
+                        .unwrap_or_else(|| Err("missing pipelined AXTree response".to_string()));
+                    (ev_r, Some((sync_seq, ax_r)))
+                };
 
                 if let Err(ref e) = ev_res {
                     if Self::is_missing_context_before_exec_error(e)
@@ -2830,9 +3194,16 @@ impl BrowserManager {
                 };
 
                 let reset_refs = force_reset_refs || reset_if_url_ne.is_some_and(|prev| prev != u);
-                let s = match ax_res {
-                    Ok(ax_val) => self.format_ax_nodes(&ax_val, max_chars, opts, reset_refs),
-                    Err(_) => self.capture_snapshot(max_chars, opts, reset_refs)?,
+                let s = match ax_opt_with_seq {
+                    Some((sync_seq, Ok(ax_val))) => {
+                        let (f_load, f_mut) = self
+                            .cdp()
+                            .map(|c| (c.current_load_seq(&sid), c.current_mutation_seq(&sid)))
+                            .unwrap_or(cur_seqs);
+                        let _ = self.store_ax_full_value_in_cache(&ax_val, sync_seq, f_load, f_mut);
+                        self.format_ax_nodes(&ax_val, max_chars, opts, reset_refs)
+                    }
+                    _ => self.capture_snapshot(max_chars, opts, reset_refs)?,
                 };
                 (u, t, rs, s)
             } else {
@@ -2847,10 +3218,44 @@ impl BrowserManager {
         let is_http = url.starts_with("http://") || url.starts_with("https://");
         if settle_spa && is_http && (snap.looks_like_loading_shell || ready_state != "complete") {
             let deadline = Instant::now() + SPA_HYDRATION_SETTLE_TIMEOUT;
+            let mut last_mut_seq = self.cdp().map(|c| c.current_mutation_seq(&sid)).unwrap_or(0);
+            let mut last_load_seq = self.cdp().map(|c| c.current_load_seq(&sid)).unwrap_or(0);
             while Instant::now() < deadline
                 && (snap.looks_like_loading_shell || ready_state != "complete")
             {
-                thread::sleep(Duration::from_millis(100));
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step_wait = rem.min(Duration::from_millis(120));
+                let (advanced, ax_supported) = if let Ok(c) = self.cdp() {
+                    let adv = c.wait_for_mutation_advance(&sid, last_mut_seq, step_wait);
+                    if adv {
+                        // Coalesce hydration bursts within a 12ms quiet window (capped at 24ms).
+                        let coalesce_cap = Instant::now() + Duration::from_millis(24).min(rem);
+                        while Instant::now() < coalesce_cap {
+                            let cur_m = c.current_mutation_seq(&sid);
+                            let q_wait = coalesce_cap
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(12));
+                            if q_wait.is_zero() || !c.wait_for_mutation_advance(&sid, cur_m, q_wait) {
+                                break;
+                            }
+                        }
+                    }
+                    (adv, c.ax_events_supported(&sid))
+                } else {
+                    thread::sleep(step_wait);
+                    (false, false)
+                };
+                let cur_load_seq = self.cdp().map(|c| c.current_load_seq(&sid)).unwrap_or(last_load_seq);
+                last_mut_seq = self.cdp().map(|c| c.current_mutation_seq(&sid)).unwrap_or(last_mut_seq);
+                let load_advanced = cur_load_seq != last_load_seq;
+                last_load_seq = cur_load_seq;
+
+                if !advanced && !load_advanced && ax_supported && ready_state == "complete" {
+                    continue;
+                }
                 if let Ok((u, t, rs)) = self.sync_current_page_meta() {
                     self.clear_current_tab_fresh_meta();
                     url = u;
@@ -3057,6 +3462,7 @@ impl BrowserManager {
             }
         }
 
+        self.mark_current_tab_action_dispatched();
         let sid_opt = self.current_session_id().ok();
         let prev_mut_seq = sid_opt
             .as_deref()
@@ -3073,6 +3479,9 @@ impl BrowserManager {
 
         let mut prev_url = prev.as_ref().map(|p| p.url.as_str()).unwrap_or(before_url);
         let mut url_changed = url != prev_url;
+        if url_changed && normalize_origin(&url) != normalize_origin(prev_url) {
+            self.reconcile_tab_landed_origin(self.current_tab);
+        }
         let mut title_changed = prev.as_ref().is_some_and(|p| p.title != title);
         let mut modal_changed = prev
             .as_ref()
@@ -3100,6 +3509,7 @@ impl BrowserManager {
         // Catch short async SPA DOM/network updates with ONE event-driven bounded re-check
         // only when the immediate post-action snapshot looks like a NO_OP.
         if is_no_op && blocked.is_none() && !should_settle {
+            let mut should_recheck_snapshot = true;
             if let Some(ref sid) = sid_opt {
                 let recheck_budget = if self.cdp().is_ok_and(|c| c.has_inflight_network(sid)) {
                     NO_OP_RECHECK_DELAY
@@ -3107,44 +3517,57 @@ impl BrowserManager {
                     NO_OP_IDLE_RECHECK_DELAY
                 };
                 if let Ok(c) = self.cdp() {
-                    let _ = c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
+                    let mut_advanced =
+                        c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
+                    if !mut_advanced
+                        && c.ax_events_supported(sid)
+                        && self
+                            .tabs
+                            .get(self.current_tab)
+                            .and_then(|t| t.ax_cache.as_ref())
+                            .is_some_and(|cache| c.is_ax_cache_up_to_date(sid, cache.ax_seq))
+                    {
+                        should_recheck_snapshot = false;
+                    }
                 }
             } else {
                 thread::sleep(NO_OP_IDLE_RECHECK_DELAY);
             }
-            self.clear_current_tab_fresh_meta();
-            let (u2, t2, s2) =
-                self.capture_settled_snapshot(max_chars, opts, false, false, Some(before_url))?;
-            let (u2, t2, s2) = if u2 != before_url && s2.looks_like_loading_shell {
-                self.capture_settled_snapshot(max_chars, opts, true, false, None)?
-            } else {
-                (u2, t2, s2)
-            };
-            url = u2;
-            title = t2;
-            snap = s2;
-            prev_url = prev.as_ref().map(|p| p.url.as_str()).unwrap_or(before_url);
-            url_changed = url != prev_url;
-            title_changed = prev.as_ref().is_some_and(|p| p.title != title);
-            modal_changed = prev
-                .as_ref()
-                .is_some_and(|p| p.active_modal != snap.active_modal);
-            comparable = !page_reloaded
-                && !url_changed
-                && !modal_changed
-                && !snap.truncated
-                && prev
+            if should_recheck_snapshot {
+                self.clear_current_tab_fresh_meta();
+                let (u2, t2, s2) =
+                    self.capture_settled_snapshot(max_chars, opts, false, false, Some(before_url))?;
+                let (u2, t2, s2) = if u2 != before_url && s2.looks_like_loading_shell {
+                    self.capture_settled_snapshot(max_chars, opts, true, false, None)?
+                } else {
+                    (u2, t2, s2)
+                };
+                url = u2;
+                title = t2;
+                snap = s2;
+                prev_url = prev.as_ref().map(|p| p.url.as_str()).unwrap_or(before_url);
+                url_changed = url != prev_url;
+                title_changed = prev.as_ref().is_some_and(|p| p.title != title);
+                modal_changed = prev
                     .as_ref()
-                    .is_some_and(|p| p.opts == opts && !p.truncated);
-            diff = if comparable {
-                prev.as_ref()
-                    .map(|p| compute_snapshot_diff(&p.entries, &snap.entries))
-            } else {
-                None
-            };
-            is_no_op = comparable
-                && !title_changed
-                && diff.as_ref().is_some_and(crate::ax::SnapshotDiff::is_empty);
+                    .is_some_and(|p| p.active_modal != snap.active_modal);
+                comparable = !page_reloaded
+                    && !url_changed
+                    && !modal_changed
+                    && !snap.truncated
+                    && prev
+                        .as_ref()
+                        .is_some_and(|p| p.opts == opts && !p.truncated);
+                diff = if comparable {
+                    prev.as_ref()
+                        .map(|p| compute_snapshot_diff(&p.entries, &snap.entries))
+                } else {
+                    None
+                };
+                is_no_op = comparable
+                    && !title_changed
+                    && diff.as_ref().is_some_and(crate::ax::SnapshotDiff::is_empty);
+            }
         }
 
         if url_changed || page_reloaded {
@@ -3188,7 +3611,7 @@ impl BrowserManager {
                     Some(m) if snap.modal_scoped => parts.push(format!(
                         "Modal opened: \"{}\" | Scoped ({} interactive, {} background suppressed)",
                         m,
-                        snap.ref_map.len(),
+                        snap.interactive_count,
                         snap.obscured_interactive_count
                     )),
                     Some(m) => parts.push(format!("Modal opened: \"{}\"", m)),
@@ -3206,7 +3629,7 @@ impl BrowserManager {
                 parts.push(format!(
                     "{} elements ({} interactive)",
                     snap.entries.len(),
-                    snap.ref_map.len()
+                    snap.interactive_count
                 ));
             }
             if parts.is_empty() {
@@ -3397,6 +3820,91 @@ impl BrowserManager {
             }
         }
         let cdp = self.cdp()?;
+
+        // 1. Zero-RTT resolution from fresh per-tab CachedAxTree when up-to-date.
+        let mut cached_root_bid: Option<i64> = None;
+        let mut no_active_modal = true;
+        if let Some(tab) = self.tabs.get(self.current_tab) {
+            no_active_modal = tab
+                .last_snapshot
+                .as_ref()
+                .is_none_or(|s| s.active_modal.is_none());
+            if let Some(ref cache) = tab.ax_cache {
+                cached_root_bid = cache.root_backend_node_id();
+                let cache_fresh = if cdp.ax_events_supported(sid) {
+                    cdp.is_ax_cache_up_to_date(sid, cache.ax_seq)
+                } else {
+                    !tab.ax_dirty_without_events
+                        && cache.load_seq == cdp.current_load_seq(sid)
+                        && cache.mutation_seq == cdp.current_mutation_seq(sid)
+                };
+                if cache_fresh {
+                    if let Some(bid) = resolve_ax_target_backend_id(
+                        cache.nodes(),
+                        target.role.as_deref(),
+                        target.text.as_deref(),
+                        target.nth,
+                    ) {
+                        let resolved = cdp.call(
+                            "DOM.resolveNode",
+                            json!({ "backendNodeId": bid }),
+                            Some(sid),
+                            DEFAULT_CDP_TIMEOUT,
+                        )?;
+                        if let Some(oid) =
+                            resolved.pointer("/object/objectId").and_then(Value::as_str)
+                        {
+                            return Ok(oid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Targeted Accessibility.queryAXTree (<1 KB vs 1.07 MB) when no modal scopes the page.
+        if no_active_modal {
+            if let Some(root_bid) = cached_root_bid {
+                let mut q_params = json!({ "backendNodeId": root_bid });
+                if let Some(ref r) = target.role {
+                    q_params["role"] = Value::String(r.clone());
+                }
+                if let Some(ref t) = target.text {
+                    q_params["accessibleName"] = Value::String(t.clone());
+                }
+                if let Ok(q_res) = cdp.call(
+                    "Accessibility.queryAXTree",
+                    q_params,
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                ) {
+                    let q_nodes = q_res
+                        .get("nodes")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    if let Some(bid) = resolve_ax_target_backend_id(
+                        q_nodes,
+                        target.role.as_deref(),
+                        target.text.as_deref(),
+                        target.nth,
+                    ) {
+                        let resolved = cdp.call(
+                            "DOM.resolveNode",
+                            json!({ "backendNodeId": bid }),
+                            Some(sid),
+                            DEFAULT_CDP_TIMEOUT,
+                        )?;
+                        if let Some(oid) =
+                            resolved.pointer("/object/objectId").and_then(Value::as_str)
+                        {
+                            return Ok(oid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Authoritative fallback to Accessibility.getFullAXTree.
         let ax = cdp.call(
             "Accessibility.getFullAXTree",
             json!({}),
@@ -3700,6 +4208,7 @@ impl BrowserManager {
         let nav_timeout = Duration::from_millis(nav_opts.timeout_ms.clamp(1_000, 30_000));
         self.clear_current_tab_fresh_meta();
         self.cdp()?.clear_cached_top_frame(&sid);
+        self.prepare_tab_init_script_for_origin(self.current_tab, trimmed)?;
 
         let mut subresource_timeout_note = false;
         match self.cdp()?.call(
@@ -3750,6 +4259,7 @@ impl BrowserManager {
                 }
             }
         }
+        self.reconcile_tab_landed_origin(self.current_tab);
 
         let has_wait_cond = eff_wait_for_text
             .as_deref()
@@ -3792,6 +4302,8 @@ impl BrowserManager {
             tab.ref_map.clear();
             tab.selector_ref_map.clear();
             tab.last_snapshot = None;
+            tab.ax_cache = None;
+            tab.ax_dirty_without_events = false;
             tab.ref_registry.reset();
             tab.staged_uploads.clear();
             tab.last_hinted_host = None;
@@ -4015,23 +4527,7 @@ impl BrowserManager {
         let decl = if self.cfg.guard_destructive {
             build_trusted_click_prep_decl(&self.guard_token, GUARD_DEFAULT_WINDOW_MS)
         } else {
-            r#"function(){
-                    const isDisabled = Boolean(
-                        this.disabled
-                        || (typeof this.matches === 'function' && this.matches(':disabled'))
-                        || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')
-                    );
-                    if (isDisabled) { return { blocked: 'disabled' }; }
-                    if (typeof this.scrollIntoView === 'function'){
-                        try { this.scrollIntoView({ block: 'center', inline: 'center' }); } catch(_) {}
-                    }
-                    return {
-                        blocked: null,
-                        vw: Number(window.innerWidth || 0),
-                        vh: Number(window.innerHeight || 0)
-                    };
-                }"#
-            .to_string()
+            build_untrusted_free_trusted_click_prep_decl()
         };
         let prep_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
@@ -4058,23 +4554,6 @@ impl BrowserManager {
             return Ok(Some(ActionBlock::DomState(reason.to_string())));
         }
 
-        let box_res = self.cdp()?.call(
-            "DOM.getBoxModel",
-            json!({ "objectId": obj_id }),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        let quad: Vec<f64> = box_res
-            .pointer("/model/content")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                "DOM.getBoxModel returned no content quad (element may be hidden or layout disabled)".to_string()
-            })?
-            .iter()
-            .filter_map(|v| v.as_f64())
-            .collect();
-        let (cx, cy) = compute_quad_center(&quad)?;
-
         let vw = prep_res
             .pointer("/result/value/vw")
             .and_then(|v| v.as_f64())
@@ -4083,6 +4562,55 @@ impl BrowserManager {
             .pointer("/result/value/vh")
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
+        let has_transform = prep_res
+            .pointer("/result/value/hasTransform")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let needs_hover = prep_res
+            .pointer("/result/value/needsHover")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let fast_center = if !has_transform {
+            prep_res.pointer("/result/value/rect").and_then(|r| {
+                let x = r.get("x")?.as_f64()?;
+                let y = r.get("y")?.as_f64()?;
+                let w = r.get("w")?.as_f64()?;
+                let h = r.get("h")?.as_f64()?;
+                if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                    let cx = x + w * 0.5;
+                    let cy = y + h * 0.5;
+                    if cx >= 0.0 && cy >= 0.0 {
+                        return Some((cx, cy));
+                    }
+                }
+                None
+            })
+        } else {
+            None
+        };
+
+        let (cx, cy) = if let Some(center) = fast_center {
+            center
+        } else {
+            let box_res = self.cdp()?.call(
+                "DOM.getBoxModel",
+                json!({ "objectId": obj_id }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            let quad: Vec<f64> = box_res
+                .pointer("/model/content")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    "DOM.getBoxModel returned no content quad (element may be hidden or layout disabled)".to_string()
+                })?
+                .iter()
+                .filter_map(|v| v.as_f64())
+                .collect();
+            compute_quad_center(&quad)?
+        };
+
         if (vw > 0.0 && cx > vw) || (vh > 0.0 && cy > vh) {
             return Err(format!(
                 "Target element center ({:.1}, {:.1}) is outside viewport ({:.0}x{:.0})",
@@ -4090,47 +4618,55 @@ impl BrowserManager {
             ));
         }
 
-        // Dispatch a complete CDP mouse lifecycle so hover-dependent components and
-        // isTrusted=true event listeners respond identically to a real pointer click.
-        self.cdp()?.call(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseMoved",
-                "x": cx,
-                "y": cy,
-                "button": "none",
-                "buttons": 0,
-            }),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        thread::sleep(TRUSTED_CLICK_HOVER_DELAY);
-        self.cdp()?.call(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mousePressed",
-                "x": cx,
-                "y": cy,
-                "button": "left",
-                "buttons": 1,
-                "clickCount": 1,
-            }),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        self.cdp()?.call(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseReleased",
-                "x": cx,
-                "y": cy,
-                "button": "left",
-                "buttons": 0,
-                "clickCount": 1,
-            }),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
+        let move_ev = json!({
+            "type": "mouseMoved",
+            "x": cx,
+            "y": cy,
+            "button": "none",
+            "buttons": 0,
+        });
+        let press_ev = json!({
+            "type": "mousePressed",
+            "x": cx,
+            "y": cy,
+            "button": "left",
+            "buttons": 1,
+            "clickCount": 1,
+        });
+        let release_ev = json!({
+            "type": "mouseReleased",
+            "x": cx,
+            "y": cy,
+            "button": "left",
+            "buttons": 0,
+            "clickCount": 1,
+        });
+
+        if needs_hover {
+            self.cdp()?.call(
+                "Input.dispatchMouseEvent",
+                move_ev,
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )?;
+            thread::sleep(Duration::from_millis(16).min(TRUSTED_CLICK_HOVER_DELAY));
+            let click_batch = [
+                ("Input.dispatchMouseEvent", press_ev, Some(sid)),
+                ("Input.dispatchMouseEvent", release_ev, Some(sid)),
+            ];
+            for r in self.cdp()?.call_pipelined(&click_batch, DEFAULT_CDP_TIMEOUT)? {
+                r?;
+            }
+        } else {
+            let full_batch = [
+                ("Input.dispatchMouseEvent", move_ev, Some(sid)),
+                ("Input.dispatchMouseEvent", press_ev, Some(sid)),
+                ("Input.dispatchMouseEvent", release_ev, Some(sid)),
+            ];
+            for r in self.cdp()?.call_pipelined(&full_batch, DEFAULT_CDP_TIMEOUT)? {
+                r?;
+            }
+        }
         Ok(None)
     }
 
@@ -4681,6 +5217,7 @@ impl BrowserManager {
 
         self.ensure_started()?;
         self.clear_current_tab_fresh_meta();
+        self.mark_current_tab_action_dispatched();
         let sid = self.current_session_id()?;
         let trimmed = script.trim();
         let expr = format!(
@@ -4819,7 +5356,7 @@ impl BrowserManager {
                         if let Some(entry) =
                             snap.entries.iter().find(|e| e.rendered.ends_with(&suffix))
                         {
-                            let (ax_role, ax_name) = parse_role_and_name_from_ax_key(&entry.key);
+                            let (ax_role, ax_name) = parse_role_and_name_from_ax_key(entry.key());
                             if role.is_none() {
                                 role = ax_role;
                             }
@@ -5321,6 +5858,621 @@ impl BrowserManager {
         }
     }
 
+    fn batch_target_can_fuse(&self, target: &BatchTarget) -> bool {
+        if let Some(ref r) = target.ref_id {
+            if let Some(tab) = self.tabs.get(self.current_tab) {
+                if tab.ref_map.contains_key(r) || tab.selector_ref_map.contains_key(r) {
+                    return true;
+                }
+            }
+            return target.selector.is_some() || target.role.is_some() || target.text.is_some();
+        }
+        target.selector.is_some() || target.role.is_some() || target.text.is_some()
+    }
+
+    fn compute_fusable_batch_end(&self, steps: &[BatchStep], start: usize) -> usize {
+        let mut end = start;
+        while end < steps.len() {
+            match &steps[end] {
+                BatchStep::Type {
+                    target,
+                    submit: false,
+                    ..
+                }
+                | BatchStep::Select { target, .. }
+                | BatchStep::Check { target, .. } => {
+                    if !self.batch_target_can_fuse(target) {
+                        break;
+                    }
+                    end += 1;
+                }
+                BatchStep::Click { target, .. } => {
+                    if !self.batch_target_can_fuse(target) {
+                        break;
+                    }
+                    end += 1;
+                    break;
+                }
+                _ => break,
+            }
+        }
+        end
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_execute_fused_batch_segment(
+        &mut self,
+        sid: &str,
+        steps: &[BatchStep],
+        start: usize,
+        mut end: usize,
+        batch_start: Instant,
+        last_step_url: &mut String,
+        logs: &mut Vec<String>,
+        mutated_dispatched: &mut usize,
+        blocked_reason: &mut Option<ActionBlock>,
+        should_settle: &mut bool,
+        page_reloaded: &mut bool,
+        stopped_early: &mut Option<String>,
+    ) -> Result<usize, String> {
+        if end.saturating_sub(start) < 2 {
+            return Ok(0);
+        }
+        let (prev_seq, prev_nav_seq) = {
+            let c = self.cdp().map_err(|err| {
+                format_batch_failure(
+                    logs,
+                    *mutated_dispatched,
+                    start + 1,
+                    &format!("CDP connection unavailable: {}", err),
+                )
+            })?;
+            (c.current_load_seq(sid), c.current_nav_start_seq(sid))
+        };
+
+        let mut ref_lookups: Vec<(usize, i64)> = Vec::new();
+        let mut mapped_selectors: Vec<Option<String>> = vec![None; end - start];
+        if let Some(tab) = self.tabs.get(self.current_tab) {
+            for (off, step) in steps[start..end].iter().enumerate() {
+                let target = match step {
+                    BatchStep::Type { target, .. }
+                    | BatchStep::Select { target, .. }
+                    | BatchStep::Check { target, .. }
+                    | BatchStep::Click { target, .. } => target,
+                    _ => break,
+                };
+                if let Some(ref r) = target.ref_id {
+                    if let Some(&bid) = tab.ref_map.get(r) {
+                        ref_lookups.push((off, bid));
+                    } else if let Some(sel) = tab.selector_ref_map.get(r) {
+                        mapped_selectors[off] = Some(sel.clone());
+                    }
+                }
+            }
+        }
+
+        let mut resolved_oids: Vec<Option<String>> = vec![None; end - start];
+        if !ref_lookups.is_empty() {
+            let calls: Vec<(&str, Value, Option<&str>)> = ref_lookups
+                .iter()
+                .map(|&(_, bid)| (
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": bid }),
+                    Some(sid),
+                ))
+                .collect();
+            let Ok(pipe_res) = self.cdp().and_then(|c| c.call_pipelined(&calls, DEFAULT_CDP_TIMEOUT)) else {
+                return Ok(0);
+            };
+            for ((off, _), item_res) in ref_lookups.into_iter().zip(pipe_res) {
+                let oid_opt = item_res.ok().and_then(|v| {
+                    v.pointer("/object/objectId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+                if let Some(oid) = oid_opt {
+                    resolved_oids[off] = Some(oid);
+                } else {
+                    end = start + off;
+                    break;
+                }
+            }
+            if end.saturating_sub(start) < 2 {
+                return Ok(0);
+            }
+        }
+
+        let seg_len = end - start;
+        let mut call_args: Vec<Value> = Vec::with_capacity(1 + seg_len);
+        call_args.push(Value::Null);
+        let mut anchor_oid: Option<String> = None;
+        let mut plan: Vec<Value> = Vec::with_capacity(seg_len);
+
+        for (off, step) in steps[start..end].iter().enumerate() {
+            let arg_idx = if let Some(ref oid) = resolved_oids[off] {
+                if anchor_oid.is_none() {
+                    anchor_oid = Some(oid.clone());
+                }
+                let idx_in_args = call_args.len();
+                call_args.push(json!({ "objectId": oid }));
+                Some(idx_in_args)
+            } else {
+                None
+            };
+            match step {
+                BatchStep::Type {
+                    target,
+                    text,
+                    clear,
+                    allow_navigation,
+                    ..
+                } => {
+                    let sel = target
+                        .selector
+                        .clone()
+                        .or_else(|| mapped_selectors[off].clone());
+                    plan.push(json!({
+                        "kind": "type",
+                        "argIdx": arg_idx,
+                        "selector": sel,
+                        "role": target.role,
+                        "textTarget": target.text,
+                        "nth": target.nth,
+                        "text": text,
+                        "clear": clear,
+                        "allowNavigation": allow_navigation,
+                    }));
+                }
+                BatchStep::Select {
+                    target,
+                    value,
+                    option_label,
+                } => {
+                    let sel = target
+                        .selector
+                        .clone()
+                        .or_else(|| mapped_selectors[off].clone());
+                    plan.push(json!({
+                        "kind": "select",
+                        "argIdx": arg_idx,
+                        "selector": sel,
+                        "role": target.role,
+                        "text": target.text,
+                        "nth": target.nth,
+                        "value": value,
+                        "optionLabel": option_label,
+                    }));
+                }
+                BatchStep::Check { target, checked } => {
+                    let sel = target
+                        .selector
+                        .clone()
+                        .or_else(|| mapped_selectors[off].clone());
+                    plan.push(json!({
+                        "kind": "check",
+                        "argIdx": arg_idx,
+                        "selector": sel,
+                        "role": target.role,
+                        "text": target.text,
+                        "nth": target.nth,
+                        "checked": checked,
+                    }));
+                }
+                BatchStep::Click {
+                    target,
+                    allow_navigation,
+                } => {
+                    let sel = target
+                        .selector
+                        .clone()
+                        .or_else(|| mapped_selectors[off].clone());
+                    plan.push(json!({
+                        "kind": "click",
+                        "argIdx": arg_idx,
+                        "selector": sel,
+                        "role": target.role,
+                        "text": target.text,
+                        "nth": target.nth,
+                        "allowNavigation": allow_navigation,
+                    }));
+                }
+                _ => unreachable!(),
+            }
+        }
+        call_args[0] = json!({ "value": plan });
+
+        self.clear_current_tab_fresh_meta();
+        self.mark_current_tab_action_dispatched();
+        let decl = build_fused_batch_runner_decl(
+            self.cfg.guard_destructive,
+            &self.guard_token,
+            GUARD_DEFAULT_WINDOW_MS,
+        );
+
+        let raw_call = if let Some(ref oid) = anchor_oid {
+            self.cdp().and_then(|c| {
+                c.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": oid,
+                        "functionDeclaration": decl,
+                        "arguments": call_args,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )
+            })
+        } else {
+            let plan_str =
+                serde_json::to_string(&call_args[0]["value"]).unwrap_or_else(|_| "[]".to_string());
+            let expr = format!("({})({})", decl, plan_str);
+            self.cdp().and_then(|c| {
+                c.call(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                    }),
+                    Some(sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )
+            })
+        };
+
+        let ev = match raw_call {
+            Ok(v) if v.get("exceptionDetails").is_none() => v,
+            Err(ref e) if Self::is_destroyed_during_exec_error(e) && matches!(steps.get(end - 1), Some(BatchStep::Click { .. })) => {
+                for off in 0..(seg_len - 1) {
+                    let s_idx = start + off;
+                    let step_no = s_idx + 1;
+                    *mutated_dispatched += 1;
+                    match &steps[s_idx] {
+                        BatchStep::Type { target, text, .. } => {
+                            logs.push(format!(
+                                "step {}: type({}, {} chars) -> OK",
+                                step_no,
+                                target.display_label(),
+                                text.chars().count()
+                            ));
+                        }
+                        BatchStep::Select { target, .. } => {
+                            logs.push(format!(
+                                "step {}: select({}) -> OK",
+                                step_no,
+                                target.display_label()
+                            ));
+                        }
+                        BatchStep::Check { target, checked } => {
+                            logs.push(format!(
+                                "step {}: check({}, {}) -> OK",
+                                step_no,
+                                target.display_label(),
+                                checked
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let click_idx = end - 1;
+                let click_no = click_idx + 1;
+                let is_last = click_no == steps.len();
+                if let BatchStep::Click { target, allow_navigation } = &steps[click_idx] {
+                    let (step_settle, _) =
+                        self.wait_after_interaction(sid, last_step_url, (prev_seq, prev_nav_seq), 200);
+                    *mutated_dispatched += 1;
+                    *should_settle |= step_settle;
+                    *page_reloaded = true;
+                    let cur_url = self
+                        .sync_current_page_meta()
+                        .map(|(u, _, _)| u)
+                        .unwrap_or_else(|_| last_step_url.clone());
+                    *last_step_url = cur_url;
+                    self.on_batch_step_navigated(
+                        sid,
+                        prev_seq,
+                        true,
+                        *allow_navigation,
+                        last_step_url,
+                        batch_start,
+                    );
+                    logs.push(format!(
+                        "step {}: click({}) -> OK (navigated)",
+                        click_no,
+                        target.display_label()
+                    ));
+                    if !is_last && !*allow_navigation {
+                        *stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped to prevent blind clicks)",
+                            click_no,
+                            steps.len() - click_no
+                        ));
+                    }
+                }
+                return Ok(seg_len);
+            }
+            Ok(v) => {
+                let exc = v
+                    .pointer("/exceptionDetails/exception/description")
+                    .or_else(|| v.pointer("/exceptionDetails/text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unhandled JS exception during fused batch");
+                return Err(format_batch_failure(
+                    logs,
+                    (*mutated_dispatched).max(1),
+                    start + 1,
+                    exc,
+                ));
+            }
+            Err(e) => {
+                return Err(format_batch_failure(
+                    logs,
+                    (*mutated_dispatched).max(1),
+                    start + 1,
+                    &format!("fused batch interrupted: {}", e),
+                ));
+            }
+        };
+
+        let Some(res_arr) = ev.pointer("/result/value/results").and_then(Value::as_array) else {
+            return Ok(0);
+        };
+
+        let mut consumed = 0usize;
+        for (off, item) in res_arr.iter().enumerate() {
+            let s_idx = start + off;
+            let step_no = s_idx + 1;
+            let is_last = step_no == steps.len();
+            let status = item.get("status").and_then(Value::as_str).unwrap_or("fallback_rust");
+            if status == "fallback_rust" {
+                break;
+            }
+            match (&steps[s_idx], status) {
+                (BatchStep::Type { target, text, allow_navigation, .. }, "ok") => {
+                    *mutated_dispatched += 1;
+                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    if js_nav {
+                        if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
+                            if !auth_url.is_empty() {
+                                *last_step_url = auth_url;
+                            }
+                        }
+                        self.on_batch_step_navigated(sid, prev_seq, false, *allow_navigation, last_step_url, batch_start);
+                    }
+                    logs.push(format!(
+                        "step {}: type({}, {} chars) -> OK{}",
+                        step_no,
+                        target.display_label(),
+                        text.chars().count(),
+                        if js_nav { " (navigated)" } else { "" }
+                    ));
+                    consumed += 1;
+                    if js_nav && !is_last && !*allow_navigation {
+                        *stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                        break;
+                    }
+                }
+                (BatchStep::Type { target, text, .. }, "blocked") => {
+                    let reason = item.get("reason").and_then(Value::as_str).unwrap_or("disabled").to_string();
+                    logs.push(format!(
+                        "step {}: type({}, {} chars) -> BLOCKED ({})",
+                        step_no,
+                        target.display_label(),
+                        text.chars().count(),
+                        reason
+                    ));
+                    *blocked_reason = Some(ActionBlock::DomState(reason));
+                    if !is_last {
+                        *stopped_early = Some(format!(
+                            "STOPPED_BLOCKED at step {} (remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                    }
+                    consumed += 1;
+                    break;
+                }
+                (BatchStep::Select { target, .. }, "ok") => {
+                    *mutated_dispatched += 1;
+                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    if js_nav {
+                        if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
+                            if !auth_url.is_empty() {
+                                *last_step_url = auth_url;
+                            }
+                        }
+                        self.on_batch_step_navigated(sid, prev_seq, false, false, last_step_url, batch_start);
+                    }
+                    logs.push(format!(
+                        "step {}: select({}) -> OK{}",
+                        step_no,
+                        target.display_label(),
+                        if js_nav { " (navigated)" } else { "" }
+                    ));
+                    consumed += 1;
+                    if js_nav && !is_last {
+                        *stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                        break;
+                    }
+                }
+                (BatchStep::Check { target, checked }, "ok") => {
+                    *mutated_dispatched += 1;
+                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    if js_nav {
+                        if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
+                            if !auth_url.is_empty() {
+                                *last_step_url = auth_url;
+                            }
+                        }
+                        self.on_batch_step_navigated(sid, prev_seq, false, false, last_step_url, batch_start);
+                    }
+                    logs.push(format!(
+                        "step {}: check({}, {}) -> OK{}",
+                        step_no,
+                        target.display_label(),
+                        checked,
+                        if js_nav { " (navigated)" } else { "" }
+                    ));
+                    consumed += 1;
+                    if js_nav && !is_last {
+                        *stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                        break;
+                    }
+                }
+                (BatchStep::Click { target, allow_navigation }, "ok") => {
+                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    let (step_settle, step_reloaded) =
+                        self.wait_after_interaction(sid, last_step_url, (prev_seq, prev_nav_seq), 200);
+                    if self.cfg.guard_destructive && !step_reloaded {
+                        if let Some(intercept) = self.drain_guard_fence(sid, 0) {
+                            logs.push(format!(
+                                "step {}: click({}) -> BLOCKED (GUARDED_DESTRUCTIVE: {} [{}])",
+                                step_no,
+                                target.display_label(),
+                                intercept.target_summary,
+                                intercept.signal
+                            ));
+                            *stopped_early = Some(format!(
+                                "STOPPED_GUARDED at step {} (0 submissions dispatched; prior {} step(s) preserved in tab; remaining {} step(s) skipped)",
+                                step_no,
+                                s_idx,
+                                steps.len() - step_no
+                            ));
+                            *blocked_reason = Some(ActionBlock::Guarded(intercept));
+                            consumed += 1;
+                            break;
+                        }
+                    }
+                    *mutated_dispatched += 1;
+                    *should_settle |= step_settle;
+                    *page_reloaded |= step_reloaded;
+                    if js_nav && !step_reloaded {
+                        let _ = self.sync_current_page_meta();
+                    }
+                    let cur_url = self
+                        .tabs
+                        .get(self.current_tab)
+                        .map(|t| t.url.clone())
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| last_step_url.clone());
+                    let navigated = js_nav || step_reloaded || cur_url != *last_step_url;
+                    *last_step_url = cur_url;
+                    if navigated {
+                        self.on_batch_step_navigated(
+                            sid,
+                            prev_seq,
+                            step_reloaded,
+                            *allow_navigation,
+                            last_step_url,
+                            batch_start,
+                        );
+                    }
+                    logs.push(format!(
+                        "step {}: click({}) -> OK{}",
+                        step_no,
+                        target.display_label(),
+                        if navigated { " (navigated)" } else { "" }
+                    ));
+                    consumed += 1;
+                    if navigated && !is_last && !*allow_navigation {
+                        *stopped_early = Some(format!(
+                            "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped to prevent blind clicks)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                        break;
+                    }
+                }
+                (BatchStep::Click { target, .. }, "guarded") => {
+                    if let Some(guard_val) = item.get("intercept") {
+                        if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate") {
+                            logs.push(format!(
+                                "step {}: click({}) -> BLOCKED (GUARDED_DESTRUCTIVE: {} [{}])",
+                                step_no,
+                                target.display_label(),
+                                intercept.target_summary,
+                                intercept.signal
+                            ));
+                            *stopped_early = Some(format!(
+                                "STOPPED_GUARDED at step {} (0 submissions dispatched; prior {} step(s) preserved in tab; remaining {} step(s) skipped)",
+                                step_no,
+                                s_idx,
+                                steps.len() - step_no
+                            ));
+                            *blocked_reason = Some(ActionBlock::Guarded(intercept));
+                            consumed += 1;
+                            break;
+                        }
+                    }
+                    break;
+                }
+                (BatchStep::Click { target, .. }, "blocked") => {
+                    let reason = item.get("reason").and_then(Value::as_str).unwrap_or("disabled").to_string();
+                    logs.push(format!(
+                        "step {}: click({}) -> BLOCKED ({})",
+                        step_no,
+                        target.display_label(),
+                        reason
+                    ));
+                    *blocked_reason = Some(ActionBlock::DomState(reason));
+                    if !is_last {
+                        *stopped_early = Some(format!(
+                            "STOPPED_BLOCKED at step {} (remaining {} step(s) skipped)",
+                            step_no,
+                            steps.len() - step_no
+                        ));
+                    }
+                    consumed += 1;
+                    break;
+                }
+                (step_ref, "error") => {
+                    let err_msg = item.get("error").and_then(Value::as_str).unwrap_or("step failed");
+                    let dispatched = item.get("dispatched").and_then(Value::as_bool).unwrap_or(false);
+                    let detail = match step_ref {
+                        BatchStep::Type { target, text, .. } => format!(
+                            "type({}, {} chars) failed: {}",
+                            target.display_label(),
+                            text.chars().count(),
+                            err_msg
+                        ),
+                        BatchStep::Select { target, .. } => {
+                            format!("select({}) failed: {}", target.display_label(), err_msg)
+                        }
+                        BatchStep::Check { target, .. } => {
+                            format!("check({}) failed: {}", target.display_label(), err_msg)
+                        }
+                        BatchStep::Click { target, .. } => {
+                            format!("click({}) failed: {}", target.display_label(), err_msg)
+                        }
+                        _ => err_msg.to_string(),
+                    };
+                    return Err(format_batch_failure(
+                        logs,
+                        *mutated_dispatched + usize::from(dispatched),
+                        step_no,
+                        &detail,
+                    ));
+                }
+                _ => break,
+            }
+        }
+        Ok(consumed)
+    }
+
     pub fn tool_batch(
         &mut self,
         steps: &[BatchStep],
@@ -5353,17 +6505,47 @@ impl BrowserManager {
         let mut stopped_early: Option<String> = None;
         let mut last_step_url = initial_url.clone();
 
-        for (idx, step) in steps.iter().enumerate() {
-            let step_no = idx + 1;
-            let is_last = idx + 1 == steps.len();
+        let mut next_idx = 0usize;
+        while next_idx < steps.len() {
             if batch_start.elapsed() >= MAX_BATCH_WALL_TIMEOUT {
                 stopped_early = Some(format!(
                     "STOPPED_TIMEOUT before step {} (wall timeout {}s exceeded)",
-                    step_no,
+                    next_idx + 1,
                     MAX_BATCH_WALL_TIMEOUT.as_secs()
                 ));
                 break;
             }
+
+            let fusable_end = self.compute_fusable_batch_end(steps, next_idx);
+            if fusable_end.saturating_sub(next_idx) >= 2 {
+                let consumed = self.try_execute_fused_batch_segment(
+                    &sid,
+                    steps,
+                    next_idx,
+                    fusable_end,
+                    batch_start,
+                    &mut last_step_url,
+                    &mut logs,
+                    &mut mutated_dispatched,
+                    &mut blocked_reason,
+                    &mut should_settle,
+                    &mut page_reloaded,
+                    &mut stopped_early,
+                )?;
+                if consumed > 0 {
+                    next_idx += consumed;
+                    if stopped_early.is_some() || blocked_reason.is_some() {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            let idx = next_idx;
+            next_idx += 1;
+            let step = &steps[idx];
+            let step_no = idx + 1;
+            let is_last = idx + 1 == steps.len();
 
             let (prev_seq, prev_nav_seq) = {
                 let c = self.cdp().map_err(|err| {
@@ -5377,6 +6559,7 @@ impl BrowserManager {
                 (c.current_load_seq(&sid), c.current_nav_start_seq(&sid))
             };
             self.clear_current_tab_fresh_meta();
+            self.mark_current_tab_action_dispatched();
             match step {
                 BatchStep::Click {
                     target,
@@ -5986,6 +7169,12 @@ impl BrowserManager {
                 .pointer(&format!("/entries/{}/id", cur - 1))
                 .and_then(|v| v.as_i64())
             {
+                if let Some(target_hist_url) = hist
+                    .pointer(&format!("/entries/{}/url", cur - 1))
+                    .and_then(|v| v.as_str())
+                {
+                    let _ = self.prepare_tab_init_script_for_origin(self.current_tab, target_hist_url);
+                }
                 let prev_seq = self.cdp()?.current_load_seq(&sid);
                 self.clear_current_tab_fresh_meta();
                 self.cdp()?.clear_cached_top_frame(&sid);
@@ -5998,6 +7187,7 @@ impl BrowserManager {
                 let _ = self
                     .cdp()?
                     .wait_for_load_advance(&sid, prev_seq, DEFAULT_LOAD_TIMEOUT);
+                self.reconcile_tab_landed_origin(self.current_tab);
                 navigated = true;
             }
         }
@@ -6006,6 +7196,8 @@ impl BrowserManager {
                 tab.ref_map.clear();
                 tab.selector_ref_map.clear();
                 tab.last_snapshot = None;
+                tab.ax_cache = None;
+                tab.ax_dirty_without_events = false;
                 tab.ref_registry.reset();
                 tab.staged_uploads.clear();
             }
@@ -6046,6 +7238,8 @@ impl BrowserManager {
             tab.ref_map.clear();
             tab.selector_ref_map.clear();
             tab.last_snapshot = None;
+            tab.ax_cache = None;
+            tab.ax_dirty_without_events = false;
             tab.ref_registry.reset();
             tab.staged_uploads.clear();
         }
@@ -6066,6 +7260,7 @@ impl BrowserManager {
                 }
             }
         }
+        self.reconcile_tab_landed_origin(self.current_tab);
     }
 
     fn execute_form_spec_on_object(
@@ -6114,8 +7309,20 @@ impl BrowserManager {
         let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
         let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
         let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
-        let expr = format!(
-            r#"(() => {{
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let slice_ms = (rem.as_millis() as u64).clamp(1, 15_000);
+            let expr = format!(
+                r#"(async () => {{
+  const needle = {needle_js};
+  const gone = {gone_js};
+  const branches = {branches_js};
+  const hasPos = Boolean(needle || branches.length);
   const isNodeVisible = (node) => {{
     let cur = node;
     while (cur && cur.nodeType === 1) {{
@@ -6130,67 +7337,148 @@ impl BrowserManager {
     }}
     return true;
   }};
-  const visibleText = (document.body && document.body.innerText) ? document.body.innerText : "";
-  const ariaParts = [];
-  if (document.body) {{
-    const ariaNodes = document.body.querySelectorAll('[aria-label]');
-    for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
-      const el = ariaNodes[i];
-      if (!isNodeVisible(el)) continue;
-      const al = el.getAttribute("aria-label");
-      if (al) ariaParts.push(al);
-    }}
-  }}
-  const bodyText = ariaParts.length ? (visibleText + "\n" + ariaParts.join("\n")) : visibleText;
-  const needle = {needle_js};
-  const gone = {gone_js};
-  const branches = {branches_js};
-  const hasPos = Boolean(needle || branches.length);
-  let posReason = null;
-  if (needle && bodyText.includes(needle)) {{
-    posReason = "Found text '" + needle + "'.";
-  }} else if (branches.length) {{
-    for (const b of branches) {{
-      if (bodyText.includes(b)) {{
-        posReason = "Matched text: '" + b + "'.";
-        break;
+  const matchPositive = (hay) => {{
+    if (needle && hay.includes(needle)) return "Found text '" + needle + "'.";
+    if (branches.length) {{
+      for (let i = 0; i < branches.length; i++) {{
+        if (hay.includes(branches[i])) return "Matched text: '" + branches[i] + "'.";
       }}
     }}
-  }}
-  const goneOk = gone ? (!bodyText.includes(gone)) : true;
-  if (gone && hasPos) {{
-    if (goneOk && posReason) {{
-      return {{ done: true, reason: "Text disappeared: '" + gone + "'; " + posReason }};
+    return null;
+  }};
+  const checkNow = () => {{
+    const visibleText = (document.body && document.body.innerText) ? document.body.innerText : "";
+    let posReason = hasPos ? matchPositive(visibleText) : null;
+    if (!gone && posReason) {{
+      return {{ done: true, reason: posReason }};
     }}
+    let bodyText = visibleText;
+    if (document.body && (gone || (hasPos && !posReason))) {{
+      const ariaParts = [];
+      const ariaNodes = document.body.querySelectorAll('[aria-label]');
+      for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
+        const el = ariaNodes[i];
+        if (!isNodeVisible(el)) continue;
+        const al = el.getAttribute("aria-label");
+        if (al) ariaParts.push(al);
+      }}
+      if (ariaParts.length) {{
+        bodyText = visibleText + "\n" + ariaParts.join("\n");
+        if (hasPos && !posReason) posReason = matchPositive(bodyText);
+      }}
+    }}
+    const goneOk = gone ? (!bodyText.includes(gone)) : true;
+    if (gone && hasPos) {{
+      if (goneOk && posReason) {{
+        return {{ done: true, reason: "Text disappeared: '" + gone + "'; " + posReason }};
+      }}
+      return {{ done: false }};
+    }}
+    if (posReason) return {{ done: true, reason: posReason }};
+    if (gone && goneOk) return {{ done: true, reason: "Text disappeared: '" + gone + "'." }};
     return {{ done: false }};
-  }}
-  if (posReason) return {{ done: true, reason: posReason }};
-  if (gone && goneOk) return {{ done: true, reason: "Text disappeared: '" + gone + "'." }};
-  return {{ done: false }};
-}})()"#,
-            needle_js = needle_js,
-            gone_js = gone_js,
-            branches_js = branches_js
-        );
+  }};
 
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Ok(ev) = self.cdp()?.call(
+  const immediate = checkNow();
+  if (immediate.done) return immediate;
+  if (typeof setTimeout !== "function") return {{ done: false, noAsync: true }};
+
+  const budgetMs = {slice_ms};
+  return await new Promise((resolve) => {{
+    let settled = false;
+    let debounceTimer = null;
+    let fallbackInterval = null;
+    let deadlineTimer = null;
+    let observer = null;
+    const cleanup = () => {{
+      if (observer) {{ try {{ observer.disconnect(); }} catch (_) {{}} observer = null; }}
+      if (debounceTimer !== null) {{ clearTimeout(debounceTimer); debounceTimer = null; }}
+      if (fallbackInterval !== null) {{ clearInterval(fallbackInterval); fallbackInterval = null; }}
+      if (deadlineTimer !== null) {{ clearTimeout(deadlineTimer); deadlineTimer = null; }}
+    }};
+    const finish = (res) => {{
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    }};
+    const runCheck = () => {{
+      debounceTimer = null;
+      if (settled) return;
+      const res = checkNow();
+      if (res.done) finish(res);
+    }};
+    const scheduleCheck = () => {{
+      if (settled || debounceTimer !== null) return;
+      debounceTimer = setTimeout(runCheck, 16);
+    }};
+    const root = (typeof document !== "undefined") ? (document.documentElement || document.body) : null;
+    if (typeof MutationObserver === "function" && root) {{
+      try {{
+        observer = new MutationObserver(scheduleCheck);
+        observer.observe(root, {{
+          childList: true,
+          subtree: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["aria-label", "aria-hidden", "class", "style", "hidden", "open", "disabled"]
+        }});
+      }} catch (_) {{ observer = null; }}
+    }}
+    if (typeof addEventListener === "function") {{
+      try {{ addEventListener("load", scheduleCheck, {{ once: true }}); }} catch (_) {{}}
+    }}
+    if (typeof setInterval === "function") {{
+      fallbackInterval = setInterval(runCheck, observer ? 200 : 25);
+    }}
+    deadlineTimer = setTimeout(() => finish(checkNow()), budgetMs);
+  }});
+}})()"#,
+                needle_js = needle_js,
+                gone_js = gone_js,
+                branches_js = branches_js,
+                slice_ms = slice_ms
+            );
+
+            let cdp = self.cdp()?;
+            let prev_mut = cdp.current_mutation_seq(sid);
+            let prev_dom = cdp.current_dom_seq(sid);
+            let call_timeout = Duration::from_millis(slice_ms.saturating_add(2_000));
+            match cdp.call(
                 "Runtime.evaluate",
-                json!({ "expression": expr, "returnByValue": true }),
+                json!({
+                    "expression": expr,
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
                 Some(sid),
-                Duration::from_secs(5),
+                call_timeout,
             ) {
-                if ev.pointer("/result/value/done").and_then(|v| v.as_bool()) == Some(true) {
-                    let msg = ev
-                        .pointer("/result/value/reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("Condition satisfied.")
-                        .to_string();
-                    return Ok(msg);
+                Ok(ev) => {
+                    if ev.pointer("/result/value/done").and_then(Value::as_bool) == Some(true) {
+                        let msg = ev
+                            .pointer("/result/value/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Condition satisfied.")
+                            .to_string();
+                        return Ok(msg);
+                    }
+                    if Instant::now() < deadline {
+                        let wait_rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(50));
+                        let _ = cdp.wait_for_mutation_advance(sid, prev_mut, wait_rem);
+                    }
+                }
+                Err(_) => {
+                    if Instant::now() < deadline {
+                        let wait_rem = deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(80));
+                        let _ = cdp.wait_for_dom_advance(sid, prev_dom, wait_rem);
+                    }
                 }
             }
-            thread::sleep(Duration::from_millis(100));
         }
 
         Err(format!(
@@ -6338,13 +7626,15 @@ impl BrowserManager {
             if has_cond {
                 let sid = self.current_session_id()?;
                 let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
-                self.poll_wait_condition(
+                let out = self.poll_wait_condition(
                     &sid,
                     text,
                     text_gone,
                     any_text,
                     Duration::from_secs_f64(wait_secs),
-                )?
+                )?;
+                self.mark_current_tab_action_dispatched();
+                out
             } else if let Some(sec) = seconds {
                 let bounded = sec.clamp(0.0, 30.0);
                 thread::sleep(Duration::from_secs_f64(bounded));
@@ -6381,10 +7671,22 @@ impl BrowserManager {
             .unwrap_or("default")
             .to_string();
         let (ctx_id, created_new_ctx) = self.ensure_context_with_profile(&ctx_name, None)?;
-        let init_script = self
+        let per_url_init_scripts: Vec<Option<String>> = self
             .contexts
             .get(&ctx_name)
-            .and_then(|c| c.init_script_source.clone());
+            .map(|c| {
+                opts.urls
+                    .iter()
+                    .map(|u| {
+                        let norm = normalize_origin(u);
+                        c.origin_index
+                            .by_origin
+                            .get(&norm)
+                            .map(|p| p.init_source.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![None; opts.urls.len()]);
         let ctx_env = self.contexts.get(&ctx_name).map(|c| c.env.clone());
 
         struct ScoutCleanupGuard<'a> {
@@ -6519,14 +7821,14 @@ impl BrowserManager {
             // 3. Pipeline Page.enable, download deny, emulation & initScript across all scout tabs in 1 RTT batch.
             let mut cfg_batch: Vec<(&str, Value, Option<&str>)> =
                 Vec::with_capacity(raw_targets.len() * (3 + emu_calls.len()));
-            for (_tid, sid) in &raw_targets {
+            for ((_tid, sid), init_opt) in raw_targets.iter().zip(per_url_init_scripts.iter()) {
                 let s = Some(sid.as_str());
                 cfg_batch.push(("Page.enable", json!({}), s));
                 cfg_batch.push(("Page.setDownloadBehavior", json!({ "behavior": "deny" }), s));
                 for (em_method, em_params) in &emu_calls {
                     cfg_batch.push((*em_method, em_params.clone(), s));
                 }
-                if let Some(ref src) = init_script {
+                if let Some(ref src) = init_opt {
                     cfg_batch.push((
                         "Page.addScriptToEvaluateOnNewDocument",
                         json!({ "source": src, "worldName": ISOLATED_WORLD_NAME }),
@@ -7286,17 +8588,7 @@ impl BrowserManager {
         self.ensure_started()?;
         let (url, title, _) = self.sync_current_page_meta()?;
         let sid = self.current_session_id()?;
-        let ax = self.cdp()?.call(
-            "Accessibility.getFullAXTree",
-            json!({}),
-            Some(&sid),
-            DEFAULT_CDP_TIMEOUT,
-        )?;
-        let nodes = ax
-            .get("nodes")
-            .and_then(|v| v.as_array())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        let overflow_ax = self.ensure_synced_ax_cache(&sid)?;
 
         let query = AxFindQuery {
             text,
@@ -7306,14 +8598,30 @@ impl BrowserManager {
             context_siblings: context_siblings.min(6),
         };
         let mut fallback_reg = RefRegistry::new();
-        let res = if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+        let res = if let Some(ref ax_val) = overflow_ax {
+            let nodes = ax_val
+                .get("nodes")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                let r = find_in_ax_tree(nodes, &query, &mut tab.ref_registry);
+                for (k, v) in &r.ref_map {
+                    tab.ref_map.insert(k.clone(), *v);
+                }
+                r
+            } else {
+                find_in_ax_tree(nodes, &query, &mut fallback_reg)
+            }
+        } else if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            let nodes: &[Value] = tab.ax_cache.as_ref().map_or(&[], CachedAxTree::nodes);
             let r = find_in_ax_tree(nodes, &query, &mut tab.ref_registry);
             for (k, v) in &r.ref_map {
                 tab.ref_map.insert(k.clone(), *v);
             }
             r
         } else {
-            find_in_ax_tree(nodes, &query, &mut fallback_reg)
+            find_in_ax_tree(&[], &query, &mut fallback_reg)
         };
 
         Ok(format!(
@@ -7841,6 +9149,8 @@ impl BrowserManager {
         }
 
         self.ensure_started()?;
+        self.clear_current_tab_fresh_meta();
+        self.mark_current_tab_action_dispatched();
         let sid = self.current_session_id()?;
         if self.cfg.guard_destructive {
             self.disarm_guard_fence(&sid);
@@ -8384,6 +9694,8 @@ impl BrowserManager {
             self.arm_guard_fence(&sid, timeout_ms.clamp(300, 30_000));
         }
 
+        self.clear_current_tab_fresh_meta();
+        self.mark_current_tab_action_dispatched();
         let nav_gen = self.cdp()?.current_webmcp_nav_gen(&sid);
         let invoke_outcome: Result<String, String> = (|| {
             let inv = self.cdp()?.call(
@@ -8704,6 +10016,8 @@ impl BrowserManager {
         snapshot_opts: (Option<bool>, Option<bool>),
     ) -> Result<String, String> {
         let (compact, scope_modal) = snapshot_opts;
+        self.clear_current_tab_fresh_meta();
+        self.mark_current_tab_action_dispatched();
         let now = Instant::now();
         if self
             .active_handoff
@@ -9466,7 +10780,7 @@ impl BrowserManager {
                         if let Some(entry) =
                             snap.entries.iter().find(|e| e.rendered.ends_with(&suffix))
                         {
-                            let (ax_role, ax_name) = parse_role_and_name_from_ax_key(&entry.key);
+                            let (ax_role, ax_name) = parse_role_and_name_from_ax_key(entry.key());
                             if resolved_role.is_none() {
                                 resolved_role = ax_role;
                             }
@@ -10564,6 +11878,7 @@ mod tests {
             handoff_enabled: false,
             handoff_timeout: Duration::from_secs(60),
             trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
         };
         let mut mgr = BrowserManager::new(cfg);
         mgr.cdp = Some(cdp);
@@ -10578,10 +11893,13 @@ mod tests {
             url: "https://example.com/form".to_string(),
             title: "Form".to_string(),
             init_script_id: None,
+            installed_init_origin: None,
             ref_map,
             selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
             fresh_meta: None,
             webmcp_error: None,
             staged_uploads: Vec::new(),
@@ -10715,6 +12033,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: Duration::from_secs(60),
             trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
         });
 
         let err = mgr
@@ -10761,5 +12080,104 @@ mod tests {
         assert!(!BrowserManager::is_isolated_world_unsupported_error(
             "CDP transport is closed"
         ));
+    }
+
+    #[test]
+    fn compute_fusable_batch_end_coalesces_form_steps_with_single_trailing_click() {
+        let base = std::env::temp_dir().join(format!("sf_l3_fuse_{}", std::process::id()));
+        let cfg = BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        };
+        let mut mgr = BrowserManager::new(cfg);
+        let mut ref_map = HashMap::new();
+        ref_map.insert("e1".to_string(), 101);
+        ref_map.insert("e2".to_string(), 102);
+        ref_map.insert("e3".to_string(), 103);
+        let mut selector_ref_map = HashMap::new();
+        selector_ref_map.insert("f1".to_string(), "#agree".to_string());
+        mgr.tabs.push(TabState {
+            target_id: "t1".to_string(),
+            session_id: "s1".to_string(),
+            context_name: "default".to_string(),
+            url: "about:blank".to_string(),
+            title: "Form".to_string(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ref_map,
+            selector_ref_map,
+            ref_registry: RefRegistry::new(),
+            last_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+        });
+
+        let mk_ref = |r: &str| BatchTarget {
+            ref_id: Some(r.to_string()),
+            selector: None,
+            role: None,
+            text: None,
+            nth: 0,
+        };
+        let steps = vec![
+            BatchStep::Type {
+                target: mk_ref("e1"),
+                text: "alpha".to_string(),
+                clear: true,
+                submit: false,
+                allow_navigation: false,
+            },
+            BatchStep::Select {
+                target: mk_ref("e2"),
+                value: Some("pro".to_string()),
+                option_label: None,
+            },
+            BatchStep::Check {
+                target: mk_ref("f1"),
+                checked: true,
+            },
+            BatchStep::Click {
+                target: mk_ref("e3"),
+                allow_navigation: false,
+            },
+            BatchStep::Click {
+                target: mk_ref("e3"),
+                allow_navigation: false,
+            },
+            BatchStep::Type {
+                target: mk_ref("e_unknown"),
+                text: "beta".to_string(),
+                clear: true,
+                submit: false,
+                allow_navigation: false,
+            },
+        ];
+
+        // Segment 1 fuses [Type, Select, Check, trailing Click] -> indices 0..4.
+        assert_eq!(mgr.compute_fusable_batch_end(&steps, 0), 4);
+        // Step 5 targets an unknown ref without fallback selector/role -> stops before index 5.
+        assert_eq!(mgr.compute_fusable_batch_end(&steps, 4), 5);
     }
 }

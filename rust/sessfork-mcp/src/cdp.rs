@@ -39,6 +39,29 @@ const MAX_WEBMCP_TOOLS_PER_SESSION: usize = 128;
 const MAX_WEBMCP_INVOKED_PER_SESSION: usize = 64;
 const MAX_WEBMCP_RESPONSES_PER_SESSION: usize = 64;
 const MAX_CDP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_AX_DELTA_QUEUE_NODES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AxDeltaDrain {
+    UpToDate(u64),
+    Deltas {
+        patches: Vec<Vec<Value>>,
+        seq: u64,
+    },
+    NeedsFullReload {
+        seq: u64,
+    },
+}
+
+#[derive(Default)]
+struct AxSyncState {
+    supported: bool,
+    dirty_full: bool,
+    base_seq: u64,
+    ax_seq: u64,
+    queued_nodes: usize,
+    patches: VecDeque<Vec<Value>>,
+}
 
 #[derive(Default)]
 struct WebMcpSessionState {
@@ -149,6 +172,7 @@ struct SharedState {
     load_cv: Condvar,
     dom_seq: Mutex<HashMap<String, DomMutSeq>>,
     dom_cv: Condvar,
+    ax_sync: Mutex<HashMap<String, AxSyncState>>,
     isolated_worlds: Mutex<IsolatedWorldMap>,
     top_frames: Mutex<HashMap<String, (String, String)>>,
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
@@ -168,6 +192,7 @@ impl SharedState {
             load_cv: Condvar::new(),
             dom_seq: Mutex::new(HashMap::new()),
             dom_cv: Condvar::new(),
+            ax_sync: Mutex::new(HashMap::new()),
             isolated_worlds: Mutex::new(HashMap::new()),
             top_frames: Mutex::new(HashMap::new()),
             console_logs: Mutex::new(HashMap::new()),
@@ -268,6 +293,136 @@ impl SharedState {
             .ok()
             .and_then(|m| m.get(session_id).map(|s| s.mutation))
             .unwrap_or(0)
+    }
+
+    fn mark_ax_events_supported(&self, session_id: &str, supported: bool) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.ax_sync.lock() {
+            let st = map.entry(session_id.to_string()).or_default();
+            st.supported = supported;
+            if supported && st.ax_seq == 0 {
+                st.dirty_full = true;
+            }
+        }
+    }
+
+    fn ax_events_supported(&self, session_id: &str) -> bool {
+        self.ax_sync
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).map(|s| s.supported))
+            .unwrap_or(false)
+    }
+
+
+    fn mark_ax_dirty_full(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.ax_sync.lock() {
+            let st = map.entry(session_id.to_string()).or_default();
+            st.dirty_full = true;
+            st.patches.clear();
+            st.queued_nodes = 0;
+            st.ax_seq = st.ax_seq.saturating_add(1);
+            st.base_seq = st.ax_seq;
+        }
+    }
+
+    fn record_ax_nodes_updated(&self, session_id: &str, nodes: Vec<Value>) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.ax_sync.lock() {
+            let st = map.entry(session_id.to_string()).or_default();
+            st.supported = true;
+            st.ax_seq = st.ax_seq.saturating_add(1);
+            if !st.dirty_full {
+                if nodes.is_empty() {
+                    if st.patches.is_empty() {
+                        st.base_seq = st.ax_seq;
+                    }
+                } else if st.queued_nodes.saturating_add(nodes.len()) <= MAX_AX_DELTA_QUEUE_NODES {
+                    st.queued_nodes += nodes.len();
+                    st.patches.push_back(nodes);
+                } else {
+                    st.dirty_full = true;
+                    st.patches.clear();
+                    st.queued_nodes = 0;
+                    st.base_seq = st.ax_seq;
+                }
+            }
+        }
+    }
+
+    fn begin_ax_full_tree_sync(&self, session_id: &str) -> u64 {
+        if session_id.is_empty() {
+            return 0;
+        }
+        if let Ok(mut map) = self.ax_sync.lock() {
+            let st = map.entry(session_id.to_string()).or_default();
+            st.dirty_full = false;
+            st.patches.clear();
+            st.queued_nodes = 0;
+            st.base_seq = st.ax_seq;
+            return st.ax_seq;
+        }
+        0
+    }
+
+    fn can_sync_ax_incrementally(&self, session_id: &str, cached_seq: u64) -> bool {
+        let Ok(map) = self.ax_sync.lock() else {
+            return false;
+        };
+        let Some(st) = map.get(session_id) else {
+            return false;
+        };
+        if !st.supported || st.dirty_full {
+            return false;
+        }
+        (cached_seq == st.ax_seq && st.patches.is_empty())
+            || (cached_seq == st.base_seq && !st.patches.is_empty())
+    }
+
+    fn is_ax_cache_up_to_date(&self, session_id: &str, cached_seq: u64) -> bool {
+        let Ok(map) = self.ax_sync.lock() else {
+            return false;
+        };
+        let Some(st) = map.get(session_id) else {
+            return false;
+        };
+        st.supported && !st.dirty_full && cached_seq == st.ax_seq && st.patches.is_empty()
+    }
+
+    fn drain_ax_deltas(&self, session_id: &str, cached_seq: u64) -> AxDeltaDrain {
+        let Ok(mut map) = self.ax_sync.lock() else {
+            return AxDeltaDrain::NeedsFullReload { seq: 0 };
+        };
+        let Some(st) = map.get_mut(session_id) else {
+            return AxDeltaDrain::NeedsFullReload { seq: 0 };
+        };
+        if st.dirty_full {
+            return AxDeltaDrain::NeedsFullReload { seq: st.ax_seq };
+        }
+        if cached_seq == st.ax_seq && st.patches.is_empty() {
+            return AxDeltaDrain::UpToDate(st.ax_seq);
+        }
+        if cached_seq != st.base_seq || st.patches.is_empty() {
+            st.dirty_full = true;
+            st.patches.clear();
+            st.queued_nodes = 0;
+            st.base_seq = st.ax_seq;
+            return AxDeltaDrain::NeedsFullReload { seq: st.ax_seq };
+        }
+        let patches: Vec<Vec<Value>> = st.patches.drain(..).collect();
+        st.queued_nodes = 0;
+        st.base_seq = st.ax_seq;
+        AxDeltaDrain::Deltas {
+            patches,
+            seq: st.ax_seq,
+        }
     }
 
     fn record_download_begin(
@@ -1217,6 +1372,9 @@ impl SharedState {
         if let Ok(mut map) = self.dom_seq.lock() {
             map.remove(session_id);
         }
+        if let Ok(mut map) = self.ax_sync.lock() {
+            map.remove(session_id);
+        }
         if let Ok(mut map) = self.isolated_worlds.lock() {
             map.remove(session_id);
         }
@@ -1293,6 +1451,33 @@ impl CdpWriter {
             Self::WebSocket(ws) => ws.send_close(),
         }
     }
+}
+
+#[derive(serde::Serialize)]
+struct OutboundCdpCommand<'a> {
+    id: u64,
+    method: &'a str,
+    params: &'a Value,
+    #[serde(rename = "sessionId", skip_serializing_if = "Option::is_none")]
+    session_id: Option<&'a str>,
+}
+
+#[inline]
+fn encode_cdp_command(
+    id: u64,
+    method: &str,
+    params: &Value,
+    session_id: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let cmd = OutboundCdpCommand {
+        id,
+        method,
+        params,
+        session_id,
+    };
+    let mut buf = Vec::with_capacity(96 + method.len());
+    serde_json::to_writer(&mut buf, &cmd).map_err(|e| format!("CDP encode error: {}", e))?;
+    Ok(buf)
 }
 
 pub struct CdpPipeClient {
@@ -1602,7 +1787,11 @@ impl CdpPipeClient {
     pub fn connect_external_cdp(cdp_url: &str) -> Result<Self, String> {
         let endpoint = parse_loopback_cdp_endpoint(cdp_url)?;
         let (port, ws_path) = resolve_loopback_cdp_ws(&endpoint, Duration::from_secs(10))?;
-        let (ws_reader, ws_writer) = connect_loopback_ws(port, &ws_path)?;
+        Self::connect_external_cdp_ws(port, &ws_path)
+    }
+
+    pub fn connect_external_cdp_ws(port: u16, ws_path: &str) -> Result<Self, String> {
+        let (ws_reader, ws_writer) = connect_loopback_ws(port, ws_path)?;
 
         let shared = Arc::new(SharedState::new());
         let writer = Arc::new(Mutex::new(Some(CdpWriter::WebSocket(ws_writer))));
@@ -1639,7 +1828,18 @@ impl CdpPipeClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.call_ref(method, &params, session_id, timeout)
+    }
+
+    pub fn call_ref(
+        &self,
+        method: &str,
+        params: &Value,
+        session_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let encoded = encode_cdp_command(id, method, params, session_id)?;
         let (tx, rx) = mpsc::channel();
         {
             let mut pending = self
@@ -1652,20 +1852,6 @@ impl CdpPipeClient {
             }
             pending.insert(id, tx);
         }
-
-        let mut payload = json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        if let Some(sid) = session_id {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
-            }
-        }
-
-        let encoded =
-            serde_json::to_vec(&payload).map_err(|e| format!("CDP encode error: {}", e))?;
 
         {
             let mut guard = self
@@ -1723,7 +1909,7 @@ impl CdpPipeClient {
         }
         if calls.len() == 1 {
             let (method, ref params, sid) = calls[0];
-            return Ok(vec![self.call(method, params.clone(), sid, timeout)]);
+            return Ok(vec![self.call_ref(method, params, sid, timeout)]);
         }
 
         let mut ids = Vec::with_capacity(calls.len());
@@ -1734,18 +1920,7 @@ impl CdpPipeClient {
         for &(method, ref params, session_id) in calls {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel();
-            let mut payload = json!({
-                "id": id,
-                "method": method,
-                "params": params,
-            });
-            if let Some(sid) = session_id {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
-                }
-            }
-            let enc =
-                serde_json::to_vec(&payload).map_err(|e| format!("CDP encode error: {}", e))?;
+            let enc = encode_cdp_command(id, method, params, session_id)?;
             ids.push(id);
             txs.push((id, tx));
             rxs.push((id, method, rx));
@@ -1893,6 +2068,35 @@ impl CdpPipeClient {
     ) -> bool {
         self.shared
             .wait_for_mutation_advance(session_id, after_seq, timeout)
+    }
+
+    pub fn mark_ax_events_supported(&self, session_id: &str, supported: bool) {
+        self.shared.mark_ax_events_supported(session_id, supported);
+    }
+
+    pub fn ax_events_supported(&self, session_id: &str) -> bool {
+        self.shared.ax_events_supported(session_id)
+    }
+
+
+    pub fn mark_ax_dirty_full(&self, session_id: &str) {
+        self.shared.mark_ax_dirty_full(session_id);
+    }
+
+    pub fn begin_ax_full_tree_sync(&self, session_id: &str) -> u64 {
+        self.shared.begin_ax_full_tree_sync(session_id)
+    }
+
+    pub fn can_sync_ax_incrementally(&self, session_id: &str, cached_seq: u64) -> bool {
+        self.shared.can_sync_ax_incrementally(session_id, cached_seq)
+    }
+
+    pub fn is_ax_cache_up_to_date(&self, session_id: &str, cached_seq: u64) -> bool {
+        self.shared.is_ax_cache_up_to_date(session_id, cached_seq)
+    }
+
+    pub fn drain_ax_deltas(&self, session_id: &str, cached_seq: u64) -> AxDeltaDrain {
+        self.shared.drain_ax_deltas(session_id, cached_seq)
     }
 
     pub fn has_inflight_network(&self, session_id: &str) -> bool {
@@ -2156,6 +2360,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .unwrap_or("");
             if shared.is_top_or_unknown_frame(session_id, fid) {
                 shared.clear_top_frame(session_id);
+                shared.mark_ax_dirty_full(session_id);
                 shared.bump_nav_start(session_id);
             }
         }
@@ -2183,8 +2388,25 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
         "Page.frameStoppedLoading" if !session_id.is_empty() => {
             shared.bump_load(session_id);
         }
-        "DOM.documentUpdated"
-        | "DOM.childNodeCountUpdated"
+        "Accessibility.nodesUpdated" if !session_id.is_empty() => {
+            let nodes = msg
+                .pointer("/params/nodes")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            shared.record_ax_nodes_updated(session_id, nodes);
+            shared.bump_mutation(session_id);
+        }
+        "Accessibility.loadComplete" if !session_id.is_empty() => {
+            shared.mark_ax_events_supported(session_id, true);
+            shared.mark_ax_dirty_full(session_id);
+            shared.bump_mutation(session_id);
+        }
+        "DOM.documentUpdated" if !session_id.is_empty() => {
+            shared.mark_ax_dirty_full(session_id);
+            shared.bump_mutation(session_id);
+        }
+        "DOM.childNodeCountUpdated"
         | "DOM.childNodeInserted"
         | "DOM.childNodeRemoved"
         | "DOM.attributeModified"
@@ -2282,6 +2504,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                         if let Some(url) = frame.get("url").and_then(|v| v.as_str()) {
                             shared.set_top_frame(session_id, fid, url);
                         }
+                        shared.mark_ax_dirty_full(session_id);
                         shared.bump_nav_start(session_id);
                         shared.bump_mutation(session_id);
                     }
@@ -3494,5 +3717,76 @@ mod tests {
         );
         drop(client);
         srv.join().expect("srv join");
+    }
+
+    #[test]
+    fn ax_delta_queue_tracks_incremental_patches_overflow_and_navigation_invalidation() {
+        let shared = Arc::new(SharedState::new());
+        let sid = "S_AX";
+        shared.mark_ax_events_supported(sid, true);
+        assert!(shared.ax_events_supported(sid));
+        assert!(matches!(
+            shared.drain_ax_deltas(sid, 0),
+            AxDeltaDrain::NeedsFullReload { .. }
+        ));
+
+        let base_seq = shared.begin_ax_full_tree_sync(sid);
+        assert_eq!(shared.drain_ax_deltas(sid, base_seq), AxDeltaDrain::UpToDate(base_seq));
+
+        let mut0 = shared.current_mutation_seq(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Accessibility.nodesUpdated",
+                "params": {
+                    "nodes": [
+                        { "nodeId": "10", "role": { "value": "button" }, "name": { "value": "Save" } }
+                    ]
+                }
+            }),
+            &shared,
+        );
+        assert!(shared.wait_for_mutation_advance(sid, mut0, Duration::ZERO));
+
+        let next_seq = match shared.drain_ax_deltas(sid, base_seq) {
+            AxDeltaDrain::Deltas { patches, seq } => {
+                assert_eq!(patches.len(), 1);
+                assert_eq!(patches[0].len(), 1);
+                seq
+            }
+            other => panic!("expected Deltas, got {:?}", other),
+        };
+        assert_eq!(shared.drain_ax_deltas(sid, next_seq), AxDeltaDrain::UpToDate(next_seq));
+
+        // Overflowing MAX_AX_DELTA_QUEUE_NODES degrades cleanly to NeedsFullReload.
+        let huge: Vec<Value> = (0..=MAX_AX_DELTA_QUEUE_NODES)
+            .map(|i| json!({ "nodeId": i.to_string() }))
+            .collect();
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Accessibility.nodesUpdated",
+                "params": { "nodes": huge }
+            }),
+            &shared,
+        );
+        assert!(matches!(
+            shared.drain_ax_deltas(sid, next_seq),
+            AxDeltaDrain::NeedsFullReload { .. }
+        ));
+
+        let synced = shared.begin_ax_full_tree_sync(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Accessibility.loadComplete",
+                "params": { "root": { "nodeId": "0" } }
+            }),
+            &shared,
+        );
+        assert!(matches!(
+            shared.drain_ax_deltas(sid, synced),
+            AxDeltaDrain::NeedsFullReload { .. }
+        ));
     }
 }

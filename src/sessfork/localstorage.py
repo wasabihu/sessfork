@@ -29,6 +29,7 @@ LEVELDB_LOG_BLOCK_SIZE = 32768
 LEVELDB_LOG_HEADER_SIZE = 7
 MAX_SNAPPY_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
 MAX_WAL_BATCH_BYTES = 16 * 1024 * 1024
+MAX_LEVELDB_SINGLE_FILE_BYTES = 64 * 1024 * 1024
 
 # LevelDB ValueType
 K_TYPE_DELETION = 0
@@ -126,10 +127,16 @@ def snappy_decompress(data: bytes) -> bytes:
             if offset >= length:
                 start = len(out) - offset
                 out.extend(out[start : start + length])
+            elif offset == 1:
+                out.extend(bytes([out[-1]]) * length)
             else:
                 # Overlapping RLE backreference
-                for _ in range(length):
-                    out.append(out[-offset])
+                pat = bytes(out[len(out) - offset :])
+                full, rem = divmod(length, offset)
+                if full:
+                    out.extend(pat * full)
+                if rem:
+                    out.extend(pat[:rem])
 
     if len(out) != expected_len:
         raise LevelDBFormatError(
@@ -407,13 +414,433 @@ def _copy_regular_file_0600(src: Path, dst: Path) -> bool:
                 pass
 
 
+def _pread_exact(fd: int, offset: int, size: int) -> Optional[bytes]:
+    """Read exactly `size` bytes at `offset` via `os.pread` without mutating file offset."""
+    if offset < 0 or size < 0:
+        return None
+    if size == 0:
+        return b""
+    if hasattr(os, "pread"):
+        chunks: List[bytes] = []
+        rem = size
+        cur = offset
+        while rem > 0:
+            try:
+                part = os.pread(fd, rem, cur)
+            except OSError:
+                return None
+            if not part:
+                return None
+            chunks.append(part)
+            got = len(part)
+            cur += got
+            rem -= got
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    try:
+        os.lseek(fd, offset, os.SEEK_SET)
+        data = os.read(fd, size)
+    except OSError:
+        return None
+    return data if len(data) == size else None
+
+
+def _pread_table_block(fd: int, file_size: int, offset: int, size: int) -> Optional[bytes]:
+    total = size + LEVELDB_BLOCK_TRAILER_SIZE
+    if (
+        offset < 0
+        or size < 0
+        or offset + total > file_size
+        or total > MAX_SNAPPY_UNCOMPRESSED_BYTES + LEVELDB_BLOCK_TRAILER_SIZE
+    ):
+        return None
+    buf = _pread_exact(fd, offset, total)
+    if buf is None:
+        return None
+    compression_type = buf[size]
+    raw = buf[:size]
+    if compression_type == 0:
+        return raw
+    if compression_type == 1:
+        return snappy_decompress(raw)
+    return None
+
+
+def _compile_domain_matchers(
+    normalized_domains: Optional[Sequence[str]],
+    all_domains: bool,
+) -> Tuple[bool, frozenset[bytes], Tuple[bytes, ...], Tuple[Tuple[bytes, bytes], ...]]:
+    """Precompile byte-level host matchers and exact-only intervals for zero-urlparse filtering."""
+    if all_domains or normalized_domains is None:
+        return True, frozenset(), (), ()
+    exact_set: set[bytes] = set()
+    suffix_list: List[bytes] = []
+    intervals: List[Tuple[bytes, bytes]] = []
+    for dom in normalized_domains:
+        clean = dom.strip().lstrip(".").lower()
+        if not clean:
+            continue
+        dom_b = clean.encode("ascii", errors="ignore")
+        if not dom_b:
+            continue
+        exact_set.add(dom_b)
+        if _is_ip_or_localhost(clean):
+            if b":" in dom_b:
+                # Non-canonical IPv6 literals (e.g. [0:0:0:0:0:0:0:1] vs [::1]) disable
+                # byte-interval pruning so block filtering stays 100% zero-false-negative.
+                intervals.clear()
+                suffix_list.append(b"__ipv6_no_interval__")
+            else:
+                for scheme_p in (b"_http://", b"_https://"):
+                    base = scheme_p + dom_b
+                    intervals.append((base + b"\x00", base + b"\x00\xff"))
+                    intervals.append((base + b"/", base + b"/\xff"))
+                    intervals.append((base + b":", base + b":\xff"))
+        else:
+            suffix_list.append(b"." + dom_b)
+    return False, frozenset(exact_set), tuple(dict.fromkeys(suffix_list)), tuple(intervals)
+
+
+def _raw_origin_bytes_match(
+    raw_origin: bytes,
+    exact_hosts: frozenset[bytes],
+    suffix_dots: Tuple[bytes, ...],
+) -> bool:
+    """Fast C-level byte matcher strictly equivalent to `_parse_localstorage_user_key` + `_origin_matches_domains`."""
+    if b"^" in raw_origin:
+        return False
+    cleaned = raw_origin.strip().rstrip(b"/").lower()
+    if cleaned.startswith(b"https://"):
+        rest = cleaned[8:]
+    elif cleaned.startswith(b"http://"):
+        rest = cleaned[7:]
+    else:
+        return False
+    for sep in (b"/", b"?", b"#"):
+        idx = rest.find(sep)
+        if idx != -1:
+            rest = rest[:idx]
+    if not rest or b"@" in rest:
+        return False
+    if rest.startswith(b"["):
+        rb = rest.find(b"]")
+        if rb <= 1:
+            return False
+        host = rest[1:rb]
+    else:
+        colon = rest.find(b":")
+        host = rest[:colon] if colon != -1 else rest
+    host = host.lstrip(b".")
+    if not host:
+        return False
+    if host in exact_hosts:
+        return True
+    return bool(suffix_dots) and host.endswith(suffix_dots)
+
+
+def _raw_user_key_matches(
+    user_key: bytes,
+    match_all: bool,
+    exact_hosts: frozenset[bytes],
+    suffix_dots: Tuple[bytes, ...],
+) -> bool:
+    if not user_key.startswith(b"_"):
+        return False
+    nul = user_key.find(0, 1)
+    if nul <= 1:
+        return False
+    if match_all:
+        return True
+    return _raw_origin_bytes_match(user_key[1:nul], exact_hosts, suffix_dots)
+
+
+def _common_prefix_len(a: bytes, b: bytes) -> int:
+    limit = min(len(a), len(b))
+    i = 0
+    while i < limit and a[i] == b[i]:
+        i += 1
+    return i
+
+
+def _sstable_block_may_contain_match(
+    u_min: bytes,
+    u_max: bytes,
+    match_all: bool,
+    exact_hosts: frozenset[bytes],
+    suffix_dots: Tuple[bytes, ...],
+    exact_only_intervals: Tuple[Tuple[bytes, bytes], ...],
+) -> bool:
+    """Provably sound SSTable block range check on `[u_min, u_max]` (zero false negatives)."""
+    if u_max < b"_" or u_min >= b"`":
+        return False
+    if match_all:
+        return True
+
+    if u_min.startswith(b"_"):
+        lcp_len = _common_prefix_len(u_min, u_max)
+        if lcp_len > 8:
+            lcp = u_min[:lcp_len]
+            nul_pos = lcp.find(0, 1)
+            if nul_pos != -1:
+                return _raw_origin_bytes_match(lcp[1:nul_pos], exact_hosts, suffix_dots)
+            low_lcp = lcp.lower()
+            scheme_end = (
+                9
+                if low_lcp.startswith(b"_https://")
+                else (8 if low_lcp.startswith(b"_http://") else 0)
+            )
+            if scheme_end and not low_lcp[scheme_end:].startswith(b"["):
+                colon_pos = low_lcp.find(b":", scheme_end)
+                if colon_pos > scheme_end:
+                    return _raw_origin_bytes_match(lcp[1:colon_pos], exact_hosts, suffix_dots)
+
+    if not suffix_dots and exact_only_intervals:
+        if (
+            u_min == u_min.lower()
+            and u_max == u_max.lower()
+            and (u_min == b"" or u_min.startswith((b"_http://", b"_https://")))
+            and u_max.startswith((b"_http://", b"_https://"))
+        ):
+            for lo, hi in exact_only_intervals:
+                if u_max >= lo and (not u_min or u_min <= hi):
+                    return True
+            return False
+
+    return True
+
+
+def _scan_data_block_filtered(
+    block: bytes,
+    match_all: bool,
+    exact_hosts: frozenset[bytes],
+    suffix_dots: Tuple[bytes, ...],
+    mvcc_latest: Dict[bytes, Tuple[int, int, bytes]],
+) -> None:
+    """Scan a LevelDB data block using prefix-length induction to skip non-matching origins in O(1)."""
+    blen = len(block)
+    if blen < 4:
+        return
+    (num_restarts,) = struct.unpack_from("<I", block, blen - 4)
+    restarts_bytes = num_restarts * 4
+    if 4 + restarts_bytes > blen:
+        return
+    entries_end = blen - 4 - restarts_bytes
+
+    pos = 0
+    prev_key = b""
+    prev_full_len = 0
+    skip_prefix_len = 0
+    match_prefix_len = 0
+
+    while pos < entries_end:
+        b0 = block[pos]
+        if b0 < 0x80:
+            shared = b0
+            pos += 1
+        else:
+            try:
+                shared, pos = read_varint(block, pos)
+            except LevelDBFormatError:
+                break
+        if pos >= entries_end:
+            break
+
+        b1 = block[pos]
+        if b1 < 0x80:
+            non_shared = b1
+            pos += 1
+        else:
+            try:
+                non_shared, pos = read_varint(block, pos)
+            except LevelDBFormatError:
+                break
+        if pos >= entries_end:
+            break
+
+        b2 = block[pos]
+        if b2 < 0x80:
+            val_len = b2
+            pos += 1
+        else:
+            try:
+                val_len, pos = read_varint(block, pos)
+            except LevelDBFormatError:
+                break
+
+        full_len = shared + non_shared
+        entry_end = pos + non_shared + val_len
+        if shared > prev_full_len or entry_end > entries_end:
+            break
+
+        if skip_prefix_len and shared >= skip_prefix_len and (full_len - 8) >= skip_prefix_len:
+            prev_full_len = full_len
+            pos = entry_end
+            continue
+
+        key = prev_key[:shared] + block[pos : pos + non_shared]
+        prev_key = key
+        prev_full_len = full_len
+        val_start = pos + non_shared
+        pos = entry_end
+
+        if full_len < 8:
+            skip_prefix_len = 0
+            match_prefix_len = 0
+            continue
+
+        user_len = full_len - 8
+        if match_prefix_len and shared >= match_prefix_len and user_len >= match_prefix_len:
+            user_key = key[:user_len]
+        else:
+            skip_prefix_len = 0
+            match_prefix_len = 0
+            if key[0] != 0x5F:
+                continue
+            nul = key.find(0, 1, user_len)
+            if nul <= 1:
+                continue
+            origin_prefix_end = nul + 1
+            if match_all or _raw_origin_bytes_match(key[1:nul], exact_hosts, suffix_dots):
+                match_prefix_len = origin_prefix_end
+                user_key = key[:user_len]
+            else:
+                skip_prefix_len = origin_prefix_end
+                continue
+
+        (trailer,) = struct.unpack_from("<Q", key, user_len)
+        seq = trailer >> 8
+        vtype = trailer & 0xFF
+        prev = mvcc_latest.get(user_key)
+        if prev is None or seq >= prev[0]:
+            mvcc_latest[user_key] = (seq, vtype, block[val_start:entry_end])
+
+
+def _scan_sstable_fd_pruned(
+    fd: int,
+    file_size: int,
+    match_all: bool,
+    exact_hosts: frozenset[bytes],
+    suffix_dots: Tuple[bytes, ...],
+    exact_only_intervals: Tuple[Tuple[bytes, bytes], ...],
+    mvcc_latest: Dict[bytes, Tuple[int, int, bytes]],
+) -> None:
+    """Read LevelDB SSTable 48-byte footer + index block via `pread`, prune blocks, and coalesce reads."""
+    if file_size < LEVELDB_FOOTER_SIZE or file_size > MAX_LEVELDB_SINGLE_FILE_BYTES:
+        return
+    footer = _pread_exact(fd, file_size - LEVELDB_FOOTER_SIZE, LEVELDB_FOOTER_SIZE)
+    if footer is None:
+        return
+    (magic,) = struct.unpack_from("<Q", footer, 40)
+    if magic != LEVELDB_TABLE_MAGIC:
+        return
+
+    try:
+        _, pos = read_varint(footer, 0)
+        _, pos = read_varint(footer, pos)
+        index_offset, pos = read_varint(footer, pos)
+        index_size, _ = read_varint(footer, pos)
+        index_block = _pread_table_block(fd, file_size, index_offset, index_size)
+    except LevelDBFormatError:
+        return
+
+    if index_block is None:
+        return
+
+    max_block_total = MAX_SNAPPY_UNCOMPRESSED_BYTES + LEVELDB_BLOCK_TRAILER_SIZE
+    wanted_blocks: List[Tuple[int, int]] = []
+    prev_sep_user = b""
+    for sep_internal_key, handle_bytes in _iter_block_entries(index_block):
+        sep_user = sep_internal_key[:-8] if len(sep_internal_key) >= 8 else sep_internal_key
+        may_match = _sstable_block_may_contain_match(
+            prev_sep_user,
+            sep_user,
+            match_all,
+            exact_hosts,
+            suffix_dots,
+            exact_only_intervals,
+        )
+        prev_sep_user = sep_user
+        if not may_match:
+            continue
+        try:
+            data_offset, hpos = read_varint(handle_bytes, 0)
+            data_size, _ = read_varint(handle_bytes, hpos)
+        except LevelDBFormatError:
+            continue
+        total = data_size + LEVELDB_BLOCK_TRAILER_SIZE
+        if data_offset < 0 or data_size < 0 or data_offset + total > file_size or total > max_block_total:
+            continue
+        wanted_blocks.append((data_offset, data_size))
+
+    if not wanted_blocks:
+        return
+
+    max_coalesce_gap = 16384
+    max_group_span = 4 * 1024 * 1024
+    idx = 0
+    n_blocks = len(wanted_blocks)
+    while idx < n_blocks:
+        g_start, first_size = wanted_blocks[idx]
+        g_end = g_start + first_size + LEVELDB_BLOCK_TRAILER_SIZE
+        end_idx = idx + 1
+        while end_idx < n_blocks:
+            nxt_off, nxt_size = wanted_blocks[end_idx]
+            nxt_end = nxt_off + nxt_size + LEVELDB_BLOCK_TRAILER_SIZE
+            if nxt_off < g_end or (nxt_off - g_end) > max_coalesce_gap or (nxt_end - g_start) > max_group_span:
+                break
+            g_end = nxt_end
+            end_idx += 1
+
+        group_buf = _pread_exact(fd, g_start, g_end - g_start)
+        if group_buf is not None:
+            for b_idx in range(idx, end_idx):
+                b_off, b_size = wanted_blocks[b_idx]
+                rel = b_off - g_start
+                ctype = group_buf[rel + b_size]
+                raw = group_buf[rel : rel + b_size]
+                if ctype == 0:
+                    data_block: Optional[bytes] = raw
+                elif ctype == 1:
+                    try:
+                        data_block = snappy_decompress(raw)
+                    except LevelDBFormatError:
+                        data_block = None
+                else:
+                    data_block = None
+                if data_block is not None:
+                    _scan_data_block_filtered(
+                        data_block,
+                        match_all,
+                        exact_hosts,
+                        suffix_dots,
+                        mvcc_latest,
+                    )
+        idx = end_idx
+
+
+def _read_fd_bounded(fd: int, max_bytes: int) -> Optional[bytes]:
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return None
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def extract_local_storage(
     leveldb_dir: Path,
     normalized_domains: Optional[Sequence[str]],
     *,
     all_domains: bool = False,
 ) -> List[OriginEntry]:
-    """Snapshot `<Profile>/Local Storage/leveldb` into an isolated 0700 temp dir and extract Playwright origins."""
+    """Read `<Profile>/Local Storage/leveldb` lock-free with `O_NOFOLLOW` + SSTable index `pread` pruning."""
     if leveldb_dir.is_symlink():
         raise LevelDBFormatError(f"Refusing to read symlinked LevelDB directory: {leveldb_dir}")
     if not leveldb_dir.is_dir():
@@ -421,38 +848,59 @@ def extract_local_storage(
     if not all_domains and normalized_domains is not None and len(normalized_domains) == 0:
         return []
 
-    # Map user_key -> (highest_seq, vtype, raw_value)
+    match_all, exact_hosts, suffix_dots, exact_only_intervals = _compile_domain_matchers(
+        normalized_domains,
+        all_domains,
+    )
+    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     mvcc_latest: Dict[bytes, Tuple[int, int, bytes]] = {}
 
-    with tempfile.TemporaryDirectory(prefix="sessfork_ls_") as tmp_str:
-        tmp_dir = Path(tmp_str)
-        os.chmod(tmp_dir, 0o700)
+    try:
+        entries = sorted(leveldb_dir.iterdir())
+    except OSError:
+        return []
 
-        copied_files: List[Path] = []
-        for entry in sorted(leveldb_dir.iterdir()):
-            if entry.is_symlink() or not entry.is_file() or entry.suffix.lower() not in (".ldb", ".sst", ".log"):
+    for entry in entries:
+        suffix = entry.suffix.lower()
+        if suffix not in (".ldb", ".sst", ".log") or entry.is_symlink():
+            continue
+        try:
+            fd = os.open(str(entry), read_flags)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_size <= 0
+                or st.st_size > MAX_LEVELDB_SINGLE_FILE_BYTES
+            ):
                 continue
-            dest = tmp_dir / entry.name
-            if _copy_regular_file_0600(entry, dest):
-                copied_files.append(dest)
-
-        for fpath in copied_files:
-            try:
-                raw_bytes = fpath.read_bytes()
-            except OSError:
-                continue
-
-            iterator = (
-                _iter_wal_records(raw_bytes)
-                if fpath.suffix.lower() == ".log"
-                else _iter_sstable_records(raw_bytes)
-            )
-            for user_key, seq, vtype, val in iterator:
-                if not user_key.startswith(b"_"):
+            if suffix == ".log":
+                raw_wal = _read_fd_bounded(fd, MAX_LEVELDB_SINGLE_FILE_BYTES)
+                if raw_wal is None:
                     continue
-                prev = mvcc_latest.get(user_key)
-                if prev is None or seq >= prev[0]:
-                    mvcc_latest[user_key] = (seq, vtype, val)
+                for user_key, seq, vtype, val in _iter_wal_records(raw_wal):
+                    if not _raw_user_key_matches(user_key, match_all, exact_hosts, suffix_dots):
+                        continue
+                    prev = mvcc_latest.get(user_key)
+                    if prev is None or seq >= prev[0]:
+                        mvcc_latest[user_key] = (seq, vtype, val)
+            else:
+                _scan_sstable_fd_pruned(
+                    fd,
+                    st.st_size,
+                    match_all,
+                    exact_hosts,
+                    suffix_dots,
+                    exact_only_intervals,
+                    mvcc_latest,
+                )
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     grouped: Dict[str, Dict[str, str]] = {}
     for user_key, (_, vtype, raw_val) in mvcc_latest.items():

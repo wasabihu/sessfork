@@ -1,7 +1,7 @@
 use crate::browser::{
     parse_batch_params, parse_batch_steps, parse_save_playbook_spec, parse_scout_options,
     parse_upload_paths, BrowserManager, NavigateCallOptions, NavigateExtractMode,
-    NavigationWaitUntil,
+    NavigationWaitUntil, ToolsetMode,
 };
 use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
 use crate::trace::parse_trace_call_args_with_max;
@@ -479,6 +479,173 @@ pub fn tools_manifest() -> Value {
     ])
 }
 
+#[cfg(test)]
+pub const CORE_TOOLSET_NAMES: &[&str] = &[
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_find",
+    "browser_click",
+    "browser_type",
+    "browser_fill_form",
+    "browser_batch",
+    "browser_network",
+    "browser_tabs",
+];
+
+/// Compact 9-tool orthogonal manifest (`--toolset core`) cutting per-turn LLM schema tax by ~5x
+/// while `dispatch_tool` continues accepting all 27 tools.
+pub fn core_tools_manifest() -> Value {
+    Value::Array(vec![
+        json!({
+            "name": "browser_navigate",
+            "description": "Navigate to http(s) URL; optional wait/extract (markdown|forms|table).",
+            "annotations": tool_annotations("Navigate to URL", false, false, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "snapshot": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "waitUntil": { "type": "string", "enum": ["load", "domcontentloaded"] },
+                    "timeoutMs": { "type": "integer" },
+                    "waitForText": { "type": "string" },
+                    "waitForTextGone": { "type": "string" },
+                    "waitForAnyText": { "type": "array", "items": { "type": "string" } },
+                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"] }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "browser_snapshot",
+            "description": "Capture accessibility snapshot with [ref=eN] handles.",
+            "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "maxChars": { "type": "integer" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" },
+                    "includeChrome": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_find",
+            "description": "Find AX elements by text, anyOf, or ARIA role with [ref=eN].",
+            "annotations": tool_annotations("Find Page Elements", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "anyOf": { "type": "array", "items": { "type": "string" } },
+                    "role": { "type": "string" },
+                    "maxResults": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_click",
+            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot.",
+            "annotations": tool_annotations("Click Element", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "trusted": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_type",
+            "description": "Type text into input/textarea by ref or selector with Action Receipt.",
+            "annotations": tool_annotations("Type Text", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "clear": { "type": "boolean" },
+                    "submit": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "browser_fill_form",
+            "description": "Atomically fill 1..40 fields ({ref|selector|label, value?, checked?, optionLabel?, mode?}) and optional uploads.",
+            "annotations": tool_annotations("Fill Structured Form", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fields": { "type": "array", "items": { "type": "object" } },
+                    "uploads": { "type": "array", "items": { "type": "object" } },
+                    "submit": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_batch",
+            "description": "Run 1..12 UI steps (click|type|select|check|press_key|wait_for) or saved playbook in one call.",
+            "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                    "playbook": { "type": "string" },
+                    "params": { "type": "object" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_network",
+            "description": "Inspect redacted XHR/Fetch requests and 2KB JSON response shapes via requestId.",
+            "annotations": tool_annotations("Inspect Redacted Network & JSON Shapes", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "string" },
+                    "requestId": { "type": "string" },
+                    "includeStatic": { "type": "boolean" },
+                    "maxEntries": { "type": "integer" },
+                    "clear": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_tabs",
+            "description": "Manage tabs (list|new|select|close) with optional isolatedContext or local profile.",
+            "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "new", "select", "close"] },
+                    "index": { "type": "integer" },
+                    "isolatedContext": { "type": "string" },
+                    "profile": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        }),
+    ])
+}
+
+pub fn tools_manifest_for_mode(mode: ToolsetMode) -> Value {
+    match mode {
+        ToolsetMode::Full => tools_manifest(),
+        ToolsetMode::Core => core_tools_manifest(),
+    }
+}
+
 pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Option<Value> {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     // JSON-RPC notifications have no id and must not receive a response.
@@ -511,7 +678,7 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": { "tools": tools_manifest() }
+            "result": { "tools": tools_manifest_for_mode(browser.toolset_mode()) }
         })),
         "resources/list" => Some(json!({
             "jsonrpc": "2.0",
@@ -1037,6 +1204,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let init = handle_jsonrpc_message(
@@ -1209,6 +1377,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let too_many_steps: Vec<Value> = (0..13)
@@ -1345,6 +1514,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, arguments, expected_substr) in [
@@ -1450,6 +1620,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -1504,6 +1675,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, args, substr) in [
@@ -1688,6 +1860,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let resp = handle_jsonrpc_message(
@@ -1738,6 +1911,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let _ = handle_jsonrpc_message(
@@ -1774,6 +1948,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, bad_arg) in [
@@ -1859,6 +2034,7 @@ mod tests {
             handoff_enabled: false,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let resp = handle_jsonrpc_message(
@@ -1900,6 +2076,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, tool_name, arguments, expected_substr) in [
@@ -2046,6 +2223,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -2110,6 +2288,7 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
         let escape_resp = handle_jsonrpc_message(
             &json!({
@@ -2170,6 +2349,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         // 1. Trigger a couple of tool calls (including one carrying sensitive text) without spawning Moli.
@@ -2318,6 +2498,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for act in ["save", "start"] {
@@ -2362,6 +2543,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: 16,
+            toolset: crate::browser::ToolsetMode::Full,
         });
         let _ = handle_jsonrpc_message(
             &json!({
@@ -2448,6 +2630,7 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: crate::browser::ToolsetMode::Full,
         });
 
         // Empty browser_batch and both-set browser_batch must fail closed.
@@ -2548,5 +2731,65 @@ mod tests {
             .exists());
 
         let _ = std::fs::remove_dir_all(&sandbox_root);
+    }
+
+    #[test]
+    fn core_toolset_mode_reduces_schema_tokens_and_preserves_full_dispatch() {
+        let full_json = serde_json::to_string(&json!({ "tools": tools_manifest_for_mode(ToolsetMode::Full) })).unwrap();
+        let core_val = tools_manifest_for_mode(ToolsetMode::Core);
+        let core_arr = core_val.as_array().expect("core tools array");
+        assert_eq!(core_arr.len(), CORE_TOOLSET_NAMES.len());
+        let core_json = serde_json::to_string(&json!({ "tools": core_val })).unwrap();
+        assert!(
+            core_json.len() * 4 < full_json.len(),
+            "expected >4x schema byte reduction, got core={} vs full={}",
+            core_json.len(),
+            full_json.len()
+        );
+
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_core_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_core"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Core,
+        });
+
+        let list = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":501,"method":"tools/list"}),
+            &mut mgr,
+        )
+        .expect("core tools/list");
+        assert_eq!(
+            list["result"]["tools"].as_array().map(Vec::len),
+            Some(CORE_TOOLSET_NAMES.len())
+        );
+
+        // Non-listed tools (e.g. browser_trace) remain 100% callable via tools/call.
+        let trace_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 502,
+                "method": "tools/call",
+                "params": { "name": "browser_trace", "arguments": { "action": "summary" } }
+            }),
+            &mut mgr,
+        )
+        .expect("trace call in core mode");
+        assert_eq!(trace_resp["result"]["isError"], false);
     }
 }

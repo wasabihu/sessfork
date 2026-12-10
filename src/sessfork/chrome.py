@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import ipaddress
 import os
 import pwd
@@ -16,7 +18,11 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlparse
 
-from sessfork.crypto import decrypt_chromium_cookie, get_safe_storage_key
+from sessfork.crypto import (
+    decrypt_chromium_cookie,
+    decrypt_chromium_cookies_batch,
+    get_safe_storage_key,
+)
 from sessfork.localstorage import OriginEntry, extract_local_storage
 
 # Microseconds between 1601-01-01 UTC (Windows FILETIME) and 1970-01-01 UTC (Unix epoch)
@@ -501,6 +507,80 @@ def _escape_sql_like(literal: str) -> str:
     return literal.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+_MAX_SKIP_SCAN_DISTINCT_HOSTS = 2048
+
+_SKIP_SCAN_HOSTS_CTE = (
+    "WITH RECURSIVE dh(hk, step) AS ("
+    "SELECT MIN(host_key), 1 FROM cookies "
+    "UNION ALL "
+    "SELECT (SELECT MIN(c.host_key) FROM cookies c WHERE c.host_key > dh.hk), dh.step + 1 "
+    f"FROM dh WHERE dh.hk IS NOT NULL AND dh.step <= {_MAX_SKIP_SCAN_DISTINCT_HOSTS}"
+    ") "
+)
+
+
+def _has_host_key_leading_index(cur: sqlite3.Cursor) -> bool:
+    try:
+        cur.execute("PRAGMA index_list(cookies)")
+        for row in cur.fetchall():
+            if len(row) <= 1:
+                continue
+            idx_name = str(row[1]).replace('"', '""')
+            cur.execute(f'PRAGMA index_info("{idx_name}")')
+            first_col = cur.fetchone()
+            if first_col and len(first_col) > 2 and str(first_col[2]) == "host_key":
+                return True
+    except sqlite3.Error:
+        pass
+    return False
+
+
+def _resolve_matching_host_keys(
+    cur: sqlite3.Cursor,
+    normalized_domains: Sequence[str],
+) -> Optional[List[str]]:
+    """Enumerate matching `host_key` values via `O(min(K log N, N))` B-Tree skip-scan."""
+    if not _has_host_key_leading_index(cur):
+        return None
+    unique_domains = list(dict.fromkeys(normalized_domains))
+    if len(unique_domains) > _MAX_SQL_DOMAIN_PUSHDOWN:
+        cur.execute(_SKIP_SCAN_HOSTS_CTE + "SELECT hk, step FROM dh WHERE hk IS NOT NULL")
+        rows = cur.fetchall()
+        if any(int(r[1]) > _MAX_SKIP_SCAN_DISTINCT_HOSTS for r in rows):
+            return None
+        return [
+            row[0]
+            for row in rows
+            if isinstance(row[0], str) and _domain_matches(row[0], normalized_domains, all_domains=False)
+        ]
+    dom_clauses: List[str] = []
+    params: List[Any] = []
+    for dom in unique_domains:
+        escaped = _escape_sql_like(dom)
+        if _is_ip_or_localhost(dom):
+            dom_clauses.append("LTRIM(hk, '.') LIKE ? ESCAPE '\\'")
+            params.append(escaped)
+        else:
+            dom_clauses.append("(hk LIKE ? ESCAPE '\\' OR hk LIKE ? ESCAPE '\\')")
+            params.extend((escaped, f"%.{escaped}"))
+    sql = (
+        _SKIP_SCAN_HOSTS_CTE
+        + "SELECT hk, step FROM dh WHERE hk IS NOT NULL AND ("
+        + f"step > {_MAX_SKIP_SCAN_DISTINCT_HOSTS} OR "
+        + " OR ".join(dom_clauses)
+        + ")"
+    )
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    if any(int(r[1]) > _MAX_SKIP_SCAN_DISTINCT_HOSTS for r in rows):
+        return None
+    return [
+        row[0]
+        for row in rows
+        if isinstance(row[0], str) and _domain_matches(row[0], normalized_domains, all_domains=False)
+    ]
+
+
 def _build_cookies_sql_query(
     *,
     has_top_frame_col: bool,
@@ -509,12 +589,21 @@ def _build_cookies_sql_query(
     include_partitioned: bool,
     include_expired: bool,
     now_unix: float,
+    matched_host_keys: Optional[Sequence[str]] = None,
 ) -> tuple[str, List[Any]]:
     base_sql = _COOKIES_QUERY_WITH_TOP_FRAME if has_top_frame_col else _COOKIES_QUERY_LEGACY
     clauses: List[str] = []
     params: List[Any] = []
 
-    if not all_domains and normalized_domains:
+    if (
+        not all_domains
+        and matched_host_keys is not None
+        and len(matched_host_keys) <= _MAX_SQL_DOMAIN_PUSHDOWN
+    ):
+        placeholders = ", ".join("?" for _ in matched_host_keys)
+        clauses.append(f"host_key IN ({placeholders})")
+        params.extend(matched_host_keys)
+    elif not all_domains and normalized_domains:
         unique_domains = list(dict.fromkeys(normalized_domains))
         if len(unique_domains) <= _MAX_SQL_DOMAIN_PUSHDOWN:
             dom_clauses: List[str] = []
@@ -569,6 +658,13 @@ def _execute_cookies_select(
     columns = {str(row[1]) for row in cur.fetchall() if len(row) > 1}
     if not columns:
         raise sqlite3.OperationalError("no such table: cookies")
+
+    matched_host_keys: Optional[List[str]] = None
+    if not all_domains and normalized_domains:
+        matched_host_keys = _resolve_matching_host_keys(cur, normalized_domains)
+        if matched_host_keys is not None and not matched_host_keys:
+            return db_version, []
+
     query_sql, query_params = _build_cookies_sql_query(
         has_top_frame_col=("top_frame_site_key" in columns),
         normalized_domains=normalized_domains,
@@ -576,6 +672,7 @@ def _execute_cookies_select(
         include_partitioned=include_partitioned,
         include_expired=include_expired,
         now_unix=now_unix,
+        matched_host_keys=matched_host_keys,
     )
     cur.execute(query_sql, query_params)
     return db_version, cur.fetchall()
@@ -706,36 +803,40 @@ def extract_cookies(
 
     matched_rows = [entry[1] for entry in best_by_key.values()]
 
+    batch_inputs = [
+        (enc_bytes, plain_val, host_key)
+        for (host_key, _name, plain_val, enc_bytes, *_rest) in matched_rows
+    ]
+    aes_flags = [
+        (not plain_val) and enc_bytes[:3] in (b"v10", b"v11")
+        for (enc_bytes, plain_val, _host_key) in batch_inputs
+    ]
+    total_encrypted_seen = sum(1 for flag in aes_flags if flag)
+
     def _decrypt_rows(active_key: bytes) -> tuple[List[CookieDict], int, int]:
+        decrypted_list = decrypt_chromium_cookies_batch(
+            batch_inputs,
+            aes_key=active_key,
+            db_version=db_version,
+        )
         cookies_out: List[CookieDict] = []
-        encrypted_seen = 0
         encrypted_ok = 0
-        for (
-            host_key,
-            name,
-            plain_val,
-            enc_bytes,
-            path,
-            expires,
-            is_secure,
-            is_httponly,
-            samesite,
-        ) in matched_rows:
-            is_aes_row = (not plain_val) and enc_bytes[:3] in (b"v10", b"v11")
-            if is_aes_row:
-                encrypted_seen += 1
-            decrypted = decrypt_chromium_cookie(
-                encrypted_value=enc_bytes,
-                plain_value=plain_val,
-                host_key=host_key,
-                aes_key=active_key,
-                db_version=db_version,
-            )
+        for idx, decrypted in enumerate(decrypted_list):
             if decrypted is None:
                 continue
-            if is_aes_row:
+            if aes_flags[idx]:
                 encrypted_ok += 1
-
+            (
+                host_key,
+                name,
+                _plain_val,
+                _enc_bytes,
+                path,
+                expires,
+                is_secure,
+                is_httponly,
+                samesite,
+            ) = matched_rows[idx]
             secure_bool = bool(is_secure)
             cookies_out.append(
                 {
@@ -749,7 +850,7 @@ def extract_cookies(
                     "sameSite": _convert_samesite(samesite, secure_bool),
                 }
             )
-        return cookies_out, encrypted_seen, encrypted_ok
+        return cookies_out, total_encrypted_seen, encrypted_ok
 
     needs_aes = any(
         (not plain_val) and enc_bytes[:3] in (b"v10", b"v11")
@@ -771,6 +872,138 @@ def extract_cookies(
         cookies, _, _ = _decrypt_rows(key)
 
     return cookies, source_db
+
+
+def _hash_regular_file_nofollow(
+    hasher: "hashlib._Hash",
+    path: Path,
+    *,
+    tag: str,
+    head_bytes: int = 0,
+    tail_bytes: int = 0,
+) -> None:
+    if path.is_symlink():
+        raise BrowserProfileError(f"Refusing to read symlinked browser file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError:
+        hasher.update(f"{tag}:MISSING\n".encode("utf-8"))
+        return
+    except OSError as exc:
+        if exc.errno in (getattr(errno, "ELOOP", -1), getattr(errno, "EFTYPE", -1)):
+            raise BrowserProfileError(f"Refusing to read symlinked browser file: {path}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise BrowserProfileError(f"Refusing non-regular browser file: {path}")
+        hasher.update(
+            f"{tag}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_ino}\n".encode("utf-8")
+        )
+        if head_bytes > 0 and st.st_size > 0:
+            hasher.update(os.pread(fd, min(head_bytes, st.st_size), 0))
+        if tail_bytes > 0 and st.st_size > 0:
+            take = min(tail_bytes, st.st_size)
+            hasher.update(os.pread(fd, take, st.st_size - take))
+    finally:
+        os.close(fd)
+
+
+def compute_browser_source_fingerprint(
+    *,
+    browser: str = "chrome",
+    profile: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    leveldb_path: Optional[Path] = None,
+    include_cookies: bool = True,
+    include_local_storage: bool = True,
+) -> tuple[str, str]:
+    """Compute a fast O(files) O_NOFOLLOW metadata+header/tail SHA-256 fingerprint of browser storage.
+
+    Preserves symlink rejection and macOS TCC `PermissionError` semantics without running SQLite
+    queries, Keychain PBKDF2/AES decryption, or LevelDB block decompression.
+    Returns `(fingerprint_hex, profile_label)`.
+    """
+    hasher = hashlib.sha256()
+    hasher.update(
+        f"sf-src-fp-v1:{browser}:{include_cookies}:{include_local_storage}\n".encode("utf-8")
+    )
+
+    source_cookie_db: Optional[Path] = None
+    profile_label = profile or "Default"
+
+    if include_cookies:
+        source_cookie_db = resolve_cookie_db(browser=browser, profile=profile, db_path=db_path)
+        _probe_cookie_db_safety(source_cookie_db)
+        profile_label = profile_dir_from_cookie_db(source_cookie_db).name
+        # SQLite 100-byte header includes the 4-byte file change counter (bytes 24..28);
+        # WAL/journal tail 64 bytes capture latest committed frame salts & checksums even
+        # within sub-tick filesystem mtime granularity (while ignoring volatile RO `-shm`).
+        _hash_regular_file_nofollow(
+            hasher, source_cookie_db, tag="cookies_db", head_bytes=100, tail_bytes=0
+        )
+        _hash_regular_file_nofollow(
+            hasher,
+            Path(str(source_cookie_db) + "-wal"),
+            tag="cookies_wal",
+            head_bytes=32,
+            tail_bytes=64,
+        )
+        _hash_regular_file_nofollow(
+            hasher,
+            Path(str(source_cookie_db) + "-journal"),
+            tag="cookies_journal",
+            head_bytes=32,
+            tail_bytes=32,
+        )
+
+    if include_local_storage:
+        ls_dir = resolve_localstorage_dir(
+            browser=browser,
+            profile=profile,
+            leveldb_path=leveldb_path,
+            cookie_db=source_cookie_db,
+        )
+        if ls_dir is None:
+            hasher.update(b"ls_dir:NONE\n")
+        else:
+            if not include_cookies:
+                profile_label = ls_dir.parent.parent.name
+            dir_st = os.lstat(ls_dir)
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                raise BrowserProfileError(
+                    f"Refusing symlinked or non-directory LocalStorage LevelDB path: {ls_dir}"
+                )
+            entries: List[tuple[str, Path]] = []
+            with os.scandir(ls_dir) as it:
+                for entry in it:
+                    if entry.is_symlink():
+                        raise BrowserProfileError(
+                            f"Refusing symlinked LevelDB entry: {Path(entry.path)}"
+                        )
+                    name = entry.name
+                    if (
+                        name == "CURRENT"
+                        or name.startswith("MANIFEST-")
+                        or name.endswith((".ldb", ".sst", ".log"))
+                    ):
+                        entries.append((name, Path(entry.path)))
+            entries.sort(key=lambda item: item[0])
+            hasher.update(f"ls_count:{len(entries)}\n".encode("utf-8"))
+            for name, entry_path in entries:
+                is_mutable_tail = (
+                    name == "CURRENT" or name.endswith(".log") or name.startswith("MANIFEST-")
+                )
+                _hash_regular_file_nofollow(
+                    hasher,
+                    entry_path,
+                    tag=f"ls:{name}",
+                    head_bytes=32 if name == "CURRENT" else 0,
+                    tail_bytes=128 if is_mutable_tail else 0,
+                )
+
+    return hasher.hexdigest(), profile_label
 
 
 def extract_browser_session(

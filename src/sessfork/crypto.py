@@ -621,3 +621,104 @@ def decrypt_chromium_cookie(
         return unpadded.decode("utf-8")
     except UnicodeDecodeError:
         return unpadded.decode("utf-8", errors="replace")
+
+
+def decrypt_chromium_cookies_batch(
+    items: List[Tuple[bytes, str, str]],
+    aes_key: bytes,
+    db_version: Optional[int] = 24,
+) -> List[Optional[str]]:
+    """Vectorized Chromium cookie decryption via IV-prefixed CBC block concatenation.
+
+    Prepends `CHROMIUM_CBC_IV` (16 bytes of 0x20) before each valid `v10`/`v11` ciphertext
+    payload so a single native CommonCrypto/OpenSSL CBC call resets feedback at every cookie
+    boundary (`P_0^{(i)} = D_K(C_0^{(i)}) XOR IV`), matching `decrypt_chromium_cookie`
+    bit-for-bit while isolating any corrupted PKCS#7 padding to that individual row.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+
+    results: List[Optional[str]] = [None] * n
+    sha_cache: Dict[str, bytes] = {}
+    max_chunk_bytes = 4 * 1024 * 1024
+    buf = bytearray()
+    pending: List[Tuple[int, int, int, str]] = []
+
+    def _flush_chunk() -> None:
+        if not pending:
+            return
+        try:
+            decrypted_stream = aes_128_cbc_decrypt_raw(bytes(buf), aes_key, CHROMIUM_CBC_IV)
+        except CryptoError:
+            buf.clear()
+            pending.clear()
+            return
+
+        for idx, start, end, host_key in pending:
+            raw_item = decrypted_stream[start:end]
+            try:
+                unpadded = strip_pkcs7_padding(raw_item)
+            except CryptoError:
+                continue
+
+            host_digest = sha_cache.get(host_key)
+            if host_digest is None:
+                host_digest = hashlib.sha256(host_key.encode("utf-8")).digest()
+                sha_cache[host_key] = host_digest
+
+            if db_version is not None and db_version >= 24:
+                if len(unpadded) < 32 or not hmac.compare_digest(unpadded[:32], host_digest):
+                    continue
+                unpadded = unpadded[32:]
+            elif (
+                db_version is None
+                and len(unpadded) >= 32
+                and hmac.compare_digest(unpadded[:32], host_digest)
+            ):
+                unpadded = unpadded[32:]
+
+            try:
+                results[idx] = unpadded.decode("utf-8")
+            except UnicodeDecodeError:
+                results[idx] = unpadded.decode("utf-8", errors="replace")
+
+        buf.clear()
+        pending.clear()
+
+    for idx, (encrypted_value, plain_value, host_key) in enumerate(items):
+        if plain_value:
+            results[idx] = plain_value
+            continue
+        if not encrypted_value:
+            results[idx] = ""
+            continue
+        if encrypted_value[:3] not in (b"v10", b"v11"):
+            try:
+                results[idx] = encrypted_value.decode("utf-8")
+            except UnicodeDecodeError:
+                results[idx] = None
+            continue
+
+        payload = encrypted_value[3:]
+        if not payload:
+            results[idx] = ""
+            continue
+        if len(payload) % AES_BLOCK_SIZE != 0:
+            results[idx] = None
+            continue
+
+        needed = AES_BLOCK_SIZE + len(payload)
+        if buf and len(buf) + needed > max_chunk_bytes:
+            _flush_chunk()
+
+        buf.extend(CHROMIUM_CBC_IV)
+        raw_start = len(buf)
+        buf.extend(payload)
+        raw_end = len(buf)
+        pending.append((idx, raw_start, raw_end, host_key))
+
+    if pending:
+        _flush_chunk()
+
+    return results

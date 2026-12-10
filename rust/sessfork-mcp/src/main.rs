@@ -18,7 +18,7 @@ mod trace;
 mod webmcp;
 mod ws_cdp;
 
-use browser::{BrowserConfig, BrowserManager};
+use browser::{BrowserConfig, BrowserManager, ToolsetMode};
 use native_host::default_home_dir;
 use serde_json::Value;
 use std::env;
@@ -146,6 +146,7 @@ fn print_help() {
            --guard-destructive     Block destructive clicks/submits/mutations & isolate browser_evaluate (env: SESSFORK_GUARD_DESTRUCTIVE)\n\
            --no-guard-destructive  Explicitly disable --guard-destructive (overrides env)\n\
            --trace-steps <N>       In-memory flight recorder ring size per context (default: 128, range: 1..=1024; env: SESSFORK_TRACE_STEPS)\n\
+           --toolset <full|core>   MCP tools/list schema mode: 'full' (27 tools, default) or 'core' (9 orthogonal tools, ~5x fewer tokens; env: SESSFORK_MCP_TOOLSET)\n\
            -V, --version           Print version\n\
            -h, --help              Print help",
         env!("CARGO_PKG_VERSION")
@@ -156,11 +157,13 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
     let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
     let env_guard = env::var("SESSFORK_GUARD_DESTRUCTIVE").ok();
     let env_trace_steps = env::var("SESSFORK_TRACE_STEPS").ok();
-    parse_args_with_all_env(
+    let env_toolset = env::var("SESSFORK_MCP_TOOLSET").ok();
+    parse_args_with_all_env_ext(
         args,
         env_idle.as_deref(),
         env_guard.as_deref(),
         env_trace_steps.as_deref(),
+        env_toolset.as_deref(),
     )
 }
 
@@ -170,14 +173,25 @@ fn parse_args_with_env(
     env_idle: Option<&str>,
     env_guard: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
-    parse_args_with_all_env(args, env_idle, env_guard, None)
+    parse_args_with_all_env_ext(args, env_idle, env_guard, None, None)
 }
 
+#[cfg(test)]
 fn parse_args_with_all_env(
     args: &[String],
     env_idle: Option<&str>,
     env_guard: Option<&str>,
     env_trace_steps: Option<&str>,
+) -> Result<BrowserConfig, i32> {
+    parse_args_with_all_env_ext(args, env_idle, env_guard, env_trace_steps, None)
+}
+
+fn parse_args_with_all_env_ext(
+    args: &[String],
+    env_idle: Option<&str>,
+    env_guard: Option<&str>,
+    env_trace_steps: Option<&str>,
+    env_toolset: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
@@ -201,6 +215,8 @@ fn parse_args_with_all_env(
     let mut handoff_timeout = Duration::from_secs(handoff::DEFAULT_HANDOFF_TIMEOUT_SECS);
     let mut trace_ring_steps: usize = trace::DEFAULT_TRACE_RING_STEPS;
     let mut trace_steps_cli_set = false;
+    let mut toolset = ToolsetMode::Full;
+    let mut toolset_cli_set = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -422,6 +438,29 @@ fn parse_args_with_all_env(
                 }
             };
             trace_steps_cli_set = true;
+        } else if let Some(val) = a.strip_prefix("--toolset=") {
+            toolset = match ToolsetMode::parse(val) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+            toolset_cli_set = true;
+        } else if a == "--toolset" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --toolset requires a value ('full' or 'core')");
+                return Err(2);
+            }
+            i += 1;
+            toolset = match ToolsetMode::parse(&args[i]) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+            toolset_cli_set = true;
         } else {
             eprintln!("sessfork-mcp: unknown argument '{}'", a);
             return Err(2);
@@ -465,6 +504,18 @@ fn parse_args_with_all_env(
                 Ok(n) => n,
                 Err(e) => {
                     eprintln!("sessfork-mcp error: invalid SESSFORK_TRACE_STEPS: {}", e);
+                    return Err(2);
+                }
+            };
+        }
+    }
+
+    if !toolset_cli_set {
+        if let Some(raw_ts) = env_toolset {
+            toolset = match ToolsetMode::parse(raw_ts) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: invalid SESSFORK_MCP_TOOLSET: {}", e);
                     return Err(2);
                 }
             };
@@ -528,6 +579,7 @@ fn parse_args_with_all_env(
         handoff_enabled,
         handoff_timeout,
         trace_ring_steps,
+        toolset,
     })
 }
 
@@ -1007,5 +1059,41 @@ mod tests {
                 Some(2)
             );
         }
+    }
+
+    #[test]
+    fn parse_args_supports_toolset_cli_and_env_fail_closed() {
+        let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
+        assert_eq!(
+            parse_args_with_all_env_ext(&base, None, None, None, None)
+                .unwrap()
+                .toolset,
+            ToolsetMode::Full
+        );
+        assert_eq!(
+            parse_args_with_all_env_ext(&base, None, None, None, Some("core"))
+                .unwrap()
+                .toolset,
+            ToolsetMode::Core
+        );
+        assert_eq!(
+            parse_args_with_all_env_ext(
+                &[
+                    "--cdp-url=http://127.0.0.1:9222".to_string(),
+                    "--toolset=core".to_string(),
+                ],
+                None,
+                None,
+                None,
+                Some("invalid-env"),
+            )
+            .unwrap()
+            .toolset,
+            ToolsetMode::Core
+        );
+        assert_eq!(
+            parse_args_with_all_env_ext(&base, None, None, None, Some("bogus")).err(),
+            Some(2)
+        );
     }
 }

@@ -554,11 +554,70 @@ __HELPERS__
         .replace("__WINDOW_MS__", &window_ms.to_string())
 }
 
+pub const TRUSTED_CLICK_FAST_RECT_SNIPPET_JS: &str = r##"
+  let rect = null;
+  let hasTransform = false;
+  let needsHover = false;
+  try {
+    if (typeof this.getBoundingClientRect === 'function') {
+      const r = this.getBoundingClientRect();
+      if (r && Number.isFinite(r.left) && Number.isFinite(r.top) && r.width > 0 && r.height > 0) {
+        rect = { x: Number(r.left), y: Number(r.top), w: Number(r.width), h: Number(r.height) };
+      }
+    }
+    if (typeof getComputedStyle === 'function') {
+      let cur = this;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && depth < 6) {
+        const cs = getComputedStyle(cur);
+        if (cs && ((cs.transform && cs.transform !== 'none') || (cs.perspective && cs.perspective !== 'none'))) {
+          hasTransform = true;
+          break;
+        }
+        cur = cur.parentElement;
+        depth++;
+      }
+    }
+    const hasPopup = String((this.getAttribute && this.getAttribute('aria-haspopup')) || '').trim().toLowerCase();
+    const role = String((this.getAttribute && this.getAttribute('role')) || '').trim().toLowerCase();
+    needsHover = Boolean(
+      (hasPopup && hasPopup !== 'false')
+      || role === 'menuitem'
+      || role === 'combobox'
+      || (this.hasAttribute && (this.hasAttribute('onmouseenter') || this.hasAttribute('onmouseover') || this.hasAttribute('onpointerenter')))
+    );
+  } catch (_) {}
+"##;
+
+pub fn build_untrusted_free_trusted_click_prep_decl() -> String {
+    let tpl = r##"function(){
+  const isDisabled = Boolean(
+    this.disabled
+    || (typeof this.matches === 'function' && this.matches(':disabled'))
+    || (this.getAttribute && this.getAttribute('aria-disabled') === 'true')
+  );
+  if (isDisabled) { return { blocked: 'disabled' }; }
+  if (typeof this.scrollIntoView === 'function'){
+    try { this.scrollIntoView({ block: 'center', inline: 'center' }); } catch(_) {}
+  }
+__FAST_RECT__
+  return {
+    blocked: null,
+    vw: Number(window.innerWidth || 0),
+    vh: Number(window.innerHeight || 0),
+    rect,
+    hasTransform,
+    needsHover
+  };
+}"##;
+    tpl.replace("__FAST_RECT__", TRUSTED_CLICK_FAST_RECT_SNIPPET_JS)
+}
+
 pub fn build_trusted_click_prep_decl(guard_token: &str, window_ms: u64) -> String {
     let (key_part, auth_part) = token_halves(guard_token);
     let sym_expr = guard_symbol_expr(key_part);
     let auth_json = serde_json::to_string(auth_part).unwrap_or_else(|_| "\"\"".to_string());
-    // Add 60ms cushion to cover TRUSTED_CLICK_HOVER_DELAY (40ms) + dispatch overhead.
+    // Add 60ms cushion to cover optional hover delay + pointer dispatch overhead.
     let eff_ms = window_ms.saturating_add(60);
     let tpl = r##"function(){
   const isDisabled = Boolean(
@@ -577,13 +636,18 @@ __HELPERS__
   if (typeof this.scrollIntoView === 'function'){
     try { this.scrollIntoView({ block: 'center', inline: 'center' }); } catch(_) {}
   }
+__FAST_RECT__
   return {
     blocked: null,
     vw: Number(window.innerWidth || 0),
-    vh: Number(window.innerHeight || 0)
+    vh: Number(window.innerHeight || 0),
+    rect,
+    hasTransform,
+    needsHover
   };
 }"##;
     tpl.replace("__HELPERS__", GUARD_CLASSIFY_HELPERS_JS)
+        .replace("__FAST_RECT__", TRUSTED_CLICK_FAST_RECT_SNIPPET_JS)
         .replace("__SYM__", &sym_expr)
         .replace("__AUTH__", &auth_json)
         .replace("__WINDOW_MS__", &eff_ms.to_string())
@@ -930,10 +994,14 @@ pub fn build_runtime_fence_init_js(guard_token: &str) -> String {
   const _formSubmit = typeof HTMLFormElement !== "undefined" ? HTMLFormElement.prototype.submit : null;
   const _formRequestSubmit = typeof HTMLFormElement !== "undefined" ? HTMLFormElement.prototype.requestSubmit : null;
   const _confirm = typeof globalThis.confirm === "function" ? globalThis.confirm.bind(globalThis) : null;
+  const _setTimeout = typeof globalThis.setTimeout === "function" ? globalThis.setTimeout.bind(globalThis) : null;
+  const _raf = typeof globalThis.requestAnimationFrame === "function" ? globalThis.requestAnimationFrame.bind(globalThis) : null;
   const xhrMeta = new WeakMap();
 
   let armedUntil = 0;
+  let armedMaxTimerDue = 0;
   let intercepts = [];
+  let drainWaiters = [];
 
 __HELPERS__
 
@@ -947,6 +1015,15 @@ __HELPERS__
     }
   };
 
+  const notifyDrainWaiters = () => {
+    if (drainWaiters.length > 0) {
+      const pending = drainWaiters.splice(0);
+      for (let i = 0; i < pending.length; i++) {
+        try { pending[i](); } catch (_) {}
+      }
+    }
+  };
+
   const recordIntercept = (kind, targetSummary, signal) => {
     if (intercepts.length < 32) {
       intercepts.push({
@@ -957,6 +1034,7 @@ __HELPERS__
         dirtyControls: countDirtyControls()
       });
     }
+    notifyDrainWaiters();
   };
 
   const readBodyHead256 = (body) => {
@@ -1106,10 +1184,36 @@ __HELPERS__
     };
   }
 
+  if (_setTimeout) {
+    globalThis.setTimeout = function(cb, delay) {
+      const now = _now();
+      if (now <= armedUntil) {
+        const d = Number(delay || 0);
+        if (Number.isFinite(d) && d >= 0 && d <= 250) {
+          const due = now + d + 15;
+          if (due > armedMaxTimerDue) armedMaxTimerDue = due;
+        }
+      }
+      return _setTimeout.apply(this, arguments);
+    };
+  }
+
+  if (_raf) {
+    globalThis.requestAnimationFrame = function(cb) {
+      const now = _now();
+      if (now <= armedUntil) {
+        const due = now + 24;
+        if (due > armedMaxTimerDue) armedMaxTimerDue = due;
+      }
+      return _raf.apply(this, arguments);
+    };
+  }
+
   const ctl = Object.freeze({
     arm(tok, ms) {
       if (tok !== __auth) return false;
       intercepts = [];
+      armedMaxTimerDue = 0;
       const clamped = Math.max(0, Math.min(Number(ms || 300), 30000));
       armedUntil = _now() + clamped;
       return true;
@@ -1117,11 +1221,50 @@ __HELPERS__
     disarm(tok) {
       if (tok !== __auth) return false;
       armedUntil = 0;
+      armedMaxTimerDue = 0;
       return true;
     },
     drain(tok) {
       if (tok !== __auth) return null;
       return intercepts.splice(0);
+    },
+    waitDrain(tok, maxMs) {
+      if (tok !== __auth) return Promise.resolve(null);
+      if (intercepts.length > 0) return Promise.resolve(intercepts.splice(0));
+      const budget = Math.max(0, Math.min(Number(maxMs || 0), 5000));
+      if (budget <= 0 || !_setTimeout) return Promise.resolve(intercepts.splice(0));
+      const startedAt = _now();
+      const quietMs = Math.min(budget, 4);
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          const idx = drainWaiters.indexOf(finish);
+          if (idx >= 0) drainWaiters.splice(idx, 1);
+          resolve(intercepts.splice(0));
+        };
+        const checkOrExtend = () => {
+          if (settled) return;
+          if (intercepts.length > 0) {
+            finish();
+            return;
+          }
+          const now = _now();
+          const remBudget = budget - (now - startedAt);
+          const remTimer = armedMaxTimerDue - now;
+          if (remBudget > 0 && remTimer > 0) {
+            _setTimeout(checkOrExtend, Math.min(remBudget, remTimer));
+            return;
+          }
+          finish();
+        };
+        drainWaiters.push(finish);
+        _setTimeout(() => {
+          if (settled) return;
+          _setTimeout(checkOrExtend, quietMs);
+        }, 0);
+      });
     }
   });
 
@@ -1174,11 +1317,329 @@ pub fn build_guard_drain_js(guard_token: &str, wait_if_empty_ms: u64) -> String 
         );
     }
     format!(
-        "(async () => {{ try {{ const ctl = globalThis[{sym}]; if (!ctl || typeof ctl.drain !== 'function') return []; const first = ctl.drain({auth}) || []; if (first.length > 0) return first; await new Promise((r) => setTimeout(r, {wait_ms})); return ctl.drain({auth}) || []; }} catch (_) {{ return []; }} }})()",
+        "(async () => {{ try {{ const ctl = globalThis[{sym}]; if (!ctl || typeof ctl.drain !== 'function') return []; if (typeof ctl.waitDrain === 'function') return (await ctl.waitDrain({auth}, {wait_ms})) || []; const first = ctl.drain({auth}) || []; if (first.length > 0) return first; await new Promise((r) => setTimeout(r, {wait_ms})); return ctl.drain({auth}) || []; }} catch (_) {{ return []; }} }})()",
         sym = sym_expr,
         auth = auth_json,
         wait_ms = wait_if_empty_ms
     )
+}
+
+/// In-page sequential step runner for `browser_batch` fused segments.
+/// Preserves per-step URL anti-blind-click checks (`STOPPED_NAVIGATED`), `disabled`/`readonly`
+/// checks (`STOPPED_BLOCKED`), `--guard-destructive` pre-gate + runtime fence (`STOPPED_GUARDED`),
+/// and strict zero plaintext echo (never returning typed input values).
+pub fn build_fused_batch_runner_decl(
+    guard_destructive: bool,
+    guard_token: &str,
+    window_ms: u64,
+) -> String {
+    let (key_part, auth_part) = token_halves(guard_token);
+    let sym_expr = if guard_destructive {
+        guard_symbol_expr(key_part)
+    } else {
+        "null".to_string()
+    };
+    let auth_json = if guard_destructive {
+        serde_json::to_string(auth_part).unwrap_or_else(|_| "\"\"".to_string())
+    } else {
+        "\"\"".to_string()
+    };
+    let guard_bool = if guard_destructive { "true" } else { "false" };
+    let tpl = r##"async function(plan) {
+  const __guard = __GUARD_BOOL__;
+  const __sym = __SYM__;
+  const __auth = __AUTH__;
+  const __winMs = __WINDOW_MS__;
+__HELPERS__
+  const getCtl = () => (__guard && __sym) ? globalThis[__sym] : null;
+  const tickMs = (ms) => (typeof setTimeout === 'function') ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve();
+  const implicitRole = (el) => {
+    const explicit = String((el.getAttribute && el.getAttribute('role')) || '').trim();
+    if (explicit) return explicit;
+    const tag = String(el.tagName || '').toUpperCase();
+    if (tag === 'BUTTON') return 'button';
+    if (tag === 'A' && el.hasAttribute && el.hasAttribute('href')) return 'link';
+    if (tag === 'TEXTAREA') return 'textbox';
+    if (tag === 'SELECT') return 'combobox';
+    if (tag === 'OPTION') return 'option';
+    if (tag === 'INPUT') {
+      const tp = String(el.type || 'text').toLowerCase();
+      if (tp === 'button' || tp === 'submit' || tp === 'reset' || tp === 'image') return 'button';
+      if (tp === 'checkbox') return 'checkbox';
+      if (tp === 'radio') return 'radio';
+      if (tp === 'search') return 'searchbox';
+      if (tp === 'number') return 'spinbutton';
+      if (tp === 'range') return 'slider';
+      return 'textbox';
+    }
+    return '';
+  };
+  const findActiveModalRoot = () => {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    const modals = document.querySelectorAll('dialog[open], [role="alertdialog"], [role="dialog"][aria-modal="true"]');
+    for (let i = modals.length - 1; i >= 0; i--) {
+      const m = modals[i];
+      if (!isHiddenEl(m)) return m;
+    }
+    return null;
+  };
+  const resolveByRoleText = (roleWantRaw, textWantRaw, nthRaw) => {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return null;
+    const roleWant = roleWantRaw ? String(roleWantRaw).trim().toLowerCase() : '';
+    const textWant = textWantRaw ? String(textWantRaw).trim().toLowerCase() : '';
+    const nth = Number(nthRaw || 0);
+    const root = findActiveModalRoot() || document.body || document.documentElement;
+    if (!root) return null;
+    const all = root.querySelectorAll('button, a[href], input, textarea, select, option, summary, [role], [tabindex]');
+    const cands = [];
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (isHiddenEl(el)) continue;
+      const r = implicitRole(el).toLowerCase();
+      if (roleWant && r !== roleWant) continue;
+      const lbl = getControlLabel(el).toLowerCase();
+      let exact = true;
+      if (textWant) {
+        if (lbl === textWant) exact = true;
+        else if (lbl.includes(textWant)) exact = false;
+        else continue;
+      }
+      const actionable = Boolean(r) || (typeof el.tabIndex === 'number' && el.tabIndex >= 0);
+      const disabled = isDisabledEl(el);
+      cands.push({ el, actionable, disabled, exact });
+    }
+    const tiers = [
+      (c) => c.actionable && !c.disabled && c.exact,
+      (c) => c.actionable && !c.disabled,
+      (c) => c.actionable && c.exact,
+      (c) => c.actionable,
+      (_) => true,
+    ];
+    for (let t = 0; t < tiers.length; t++) {
+      const filtered = cands.filter(tiers[t]);
+      if (filtered.length > 0) {
+        return nth < filtered.length ? filtered[nth].el : null;
+      }
+    }
+    return null;
+  };
+
+  const results = [];
+  let curHref = (typeof location !== 'undefined') ? String(location.href || '') : '';
+
+  for (let i = 0; i < plan.length; i++) {
+    const step = plan[i];
+    const stepStartHref = (typeof location !== 'undefined') ? String(location.href || '') : curHref;
+    let el = null;
+    if (step.argIdx !== null && step.argIdx !== undefined) {
+      const cand = arguments[step.argIdx];
+      if (cand && cand.nodeType === 1 && cand.isConnected !== false) {
+        el = cand;
+      }
+    }
+    if (!el && step.selector) {
+      try { el = document.querySelector(step.selector); } catch (e) {
+        results.push({ status: 'error', dispatched: false, error: 'Invalid CSS selector: ' + String(step.selector) });
+        break;
+      }
+      if (!el && !step.role && !step.text) {
+        results.push({ status: 'error', dispatched: false, error: 'Selector not found: ' + String(step.selector) });
+        break;
+      }
+    }
+    const roleTextNeedle = (step.kind === 'type') ? step.textTarget : step.text;
+    if (!el && (step.role || roleTextNeedle)) {
+      el = resolveByRoleText(step.role, roleTextNeedle, step.nth || 0);
+      if (!el) {
+        results.push({ status: 'fallback_rust' });
+        break;
+      }
+    }
+    if (!el) {
+      results.push({ status: 'fallback_rust' });
+      break;
+    }
+
+    try {
+      if (step.kind === 'type') {
+        if (isDisabledEl(el)) {
+          results.push({ status: 'blocked', reason: 'disabled' });
+          break;
+        }
+        if (isReadOnlyEl(el)) {
+          results.push({ status: 'blocked', reason: 'readonly' });
+          break;
+        }
+        if (__guard) {
+          try { const ctl = getCtl(); if (ctl && typeof ctl.disarm === 'function') ctl.disarm(__auth); } catch (_) {}
+        }
+        try { if (el.focus) el.focus(); } catch (_) {}
+        const tag = String(el.tagName || '').toUpperCase();
+        const isInput = tag === 'INPUT';
+        const isTextarea = tag === 'TEXTAREA';
+        const curVal = (isInput || isTextarea || ('value' in el)) ? String(el.value || '') : String(el.textContent || '');
+        const nextVal = step.clear ? String(step.text || '') : (curVal + String(step.text || ''));
+        if (isInput || isTextarea) {
+          const proto = isTextarea ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+          if (desc && typeof desc.set === 'function') desc.set.call(el, nextVal);
+          else el.value = nextVal;
+        } else if ('value' in el) {
+          el.value = nextVal;
+        } else {
+          el.textContent = nextVal;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        const afterHref = (typeof location !== 'undefined') ? String(location.href || '') : stepStartHref;
+        const navigated = afterHref !== stepStartHref;
+        curHref = afterHref;
+        results.push({ status: 'ok', navigated });
+        if (navigated) break;
+      } else if (step.kind === 'select') {
+        const tag = String(el.tagName || '').toUpperCase();
+        if (tag !== 'SELECT') {
+          results.push({ status: 'fallback_rust' });
+          break;
+        }
+        if (isDisabledEl(el)) {
+          results.push({ status: 'error', dispatched: true, error: 'select control is disabled' });
+          break;
+        }
+        const wantVal = (step.value !== null && step.value !== undefined) ? String(step.value) : null;
+        const wantLbl = (step.optionLabel !== null && step.optionLabel !== undefined) ? String(step.optionLabel).trim().toLowerCase() : null;
+        const opts = Array.from(el.options || []);
+        let chosen = null;
+        if (wantVal !== null) {
+          chosen = opts.find((o) => String(o.value) === wantVal) || opts.find((o) => String(o.value).toLowerCase() === wantVal.toLowerCase());
+        }
+        if (!chosen && wantLbl !== null) {
+          chosen = opts.find((o) => cleanText(o.textContent || o.label || '', 120).toLowerCase() === wantLbl)
+            || opts.find((o) => cleanText(o.textContent || o.label || '', 120).toLowerCase().includes(wantLbl));
+        }
+        if (!chosen && wantVal !== null) {
+          const wvLow = wantVal.trim().toLowerCase();
+          chosen = opts.find((o) => cleanText(o.textContent || o.label || '', 120).toLowerCase() === wvLow);
+        }
+        if (!chosen || chosen.disabled) {
+          results.push({ status: 'fallback_rust' });
+          break;
+        }
+        const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value');
+        if (desc && typeof desc.set === 'function') desc.set.call(el, chosen.value);
+        else el.value = chosen.value;
+        chosen.selected = true;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        const afterHref = (typeof location !== 'undefined') ? String(location.href || '') : stepStartHref;
+        const navigated = afterHref !== stepStartHref;
+        curHref = afterHref;
+        results.push({ status: 'ok', navigated });
+        if (navigated) break;
+      } else if (step.kind === 'check') {
+        if (isDisabledEl(el) || isReadOnlyEl(el)) {
+          results.push({ status: 'error', dispatched: true, error: 'checkbox/switch control is disabled or readonly' });
+          break;
+        }
+        const tag = String(el.tagName || '').toUpperCase();
+        const tp = tag === 'INPUT' ? String(el.type || '').toLowerCase() : '';
+        const want = Boolean(step.checked);
+        if (tag === 'INPUT' && (tp === 'checkbox' || tp === 'radio')) {
+          if (Boolean(el.checked) !== want) {
+            el.click();
+            if (Boolean(el.checked) !== want) {
+              const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+              if (desc && typeof desc.set === 'function') desc.set.call(el, want);
+              else el.checked = want;
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+              el.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+          }
+          if (Boolean(el.checked) !== want) {
+            results.push({ status: 'fallback_rust' });
+            break;
+          }
+        } else {
+          const ariaCur = String((el.getAttribute && el.getAttribute('aria-checked')) || '').toLowerCase();
+          if (ariaCur !== 'true' && ariaCur !== 'false') {
+            results.push({ status: 'fallback_rust' });
+            break;
+          }
+          if ((ariaCur === 'true') !== want) {
+            el.click();
+            await tickMs(0);
+          }
+          const ariaAfter = String((el.getAttribute && el.getAttribute('aria-checked')) || '').toLowerCase();
+          if ((ariaAfter === 'true') !== want) {
+            results.push({ status: 'fallback_rust' });
+            break;
+          }
+        }
+        const afterHref = (typeof location !== 'undefined') ? String(location.href || '') : stepStartHref;
+        const navigated = afterHref !== stepStartHref;
+        curHref = afterHref;
+        results.push({ status: 'ok', navigated });
+        if (navigated) break;
+      } else if (step.kind === 'click') {
+        if (isDisabledEl(el)) {
+          results.push({ status: 'blocked', reason: 'disabled' });
+          break;
+        }
+        if (__guard) {
+          const hit = classifyClickTarget(el);
+          if (hit) {
+            results.push({ status: 'guarded', intercept: hit });
+            break;
+          }
+          try {
+            const ctl = getCtl();
+            if (ctl && typeof ctl.arm === 'function') ctl.arm(__auth, __winMs);
+          } catch (_) {}
+        }
+        if (typeof el.scrollIntoView === 'function') {
+          try { el.scrollIntoView({ block: 'center' }); } catch (_) {}
+        }
+        try { if (el.focus) el.focus(); } catch (_) {}
+        el.click();
+        if (__guard) {
+          try {
+            const ctl = getCtl();
+            if (ctl && typeof ctl.waitDrain === 'function') {
+              const hits = await ctl.waitDrain(__auth, 55);
+              if (hits && hits.length > 0) {
+                results.push({ status: 'guarded', intercept: hits[0] });
+                break;
+              }
+            } else if (ctl && typeof ctl.drain === 'function') {
+              await tickMs(55);
+              const hits = ctl.drain(__auth);
+              if (hits && hits.length > 0) {
+                results.push({ status: 'guarded', intercept: hits[0] });
+                break;
+              }
+            }
+          } catch (_) {}
+        } else {
+          await tickMs(0);
+        }
+        const afterHref = (typeof location !== 'undefined') ? String(location.href || '') : stepStartHref;
+        const navigated = afterHref !== stepStartHref;
+        curHref = afterHref;
+        results.push({ status: 'ok', navigated });
+        if (navigated) break;
+      }
+    } catch (dispatchErr) {
+      results.push({ status: 'error', dispatched: true, error: cleanText(String((dispatchErr && dispatchErr.message) || dispatchErr || 'DOM dispatch error'), 120) });
+      break;
+    }
+  }
+  return { results, finalUrl: curHref };
+}"##;
+    tpl.replace("__HELPERS__", GUARD_CLASSIFY_HELPERS_JS)
+        .replace("__GUARD_BOOL__", guard_bool)
+        .replace("__SYM__", &sym_expr)
+        .replace("__AUTH__", &auth_json)
+        .replace("__WINDOW_MS__", &window_ms.to_string())
 }
 
 /// Read-only sandbox initialization script executed once inside the `__sessfork_guard_eval`
@@ -1720,5 +2181,18 @@ mod tests {
 
         let scoped_collect = build_dirty_dom_collect_js_for_origin(Some("https://app.example.com"));
         assert!(scoped_collect.contains("https://app.example.com"));
+
+        let drain_js = build_guard_drain_js(tok, 55);
+        assert!(drain_js.contains("ctl.waitDrain"));
+        let trusted_prep = build_trusted_click_prep_decl(tok, 300);
+        assert!(trusted_prep.contains("getBoundingClientRect"));
+        assert!(trusted_prep.contains("needsHover"));
+        assert!(fence.contains("armedMaxTimerDue"));
+        assert!(fence.contains("checkOrExtend"));
+        let fused_guarded = build_fused_batch_runner_decl(true, tok, 300);
+        assert!(fused_guarded.contains("classifyClickTarget"));
+        assert!(fused_guarded.contains("waitDrain(__auth, 55)"));
+        assert!(!fused_guarded.contains("__HELPERS__"));
+        assert!(!fused_guarded.contains("__GUARD_BOOL__"));
     }
 }

@@ -16,8 +16,8 @@ use crate::profile::{
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
-    build_local_storage_init_script, cookies_to_cdp_params, load_storage_state_file,
-    PlaywrightCookie, StorageState,
+    build_local_storage_init_script, cookies_to_cdp_params, filter_origins_for_domains,
+    load_storage_state_file, PlaywrightCookie, StorageState,
 };
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
@@ -47,6 +47,7 @@ use std::os::windows::process::CommandExt;
 
 const DEFAULT_MAX_SESSIONS: usize = 16;
 const MAX_CONFIGURABLE_SESSIONS: usize = 64;
+pub const MAX_WARM_POOL_SIZE: usize = 4;
 const MAX_CONCURRENT_HTTP_HANDLERS: usize = 16;
 const MAX_KEEPALIVE_REQUESTS_PER_CONN: usize = 64;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -59,6 +60,7 @@ const ISOLATED_WORLD_NAME: &str = "__sessfork_ls_isolated";
 const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 250;
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+static WARM_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(unix)]
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -133,6 +135,7 @@ pub struct ServeApiConfig {
     pub sessions_dir: PathBuf,
     pub token_file: PathBuf,
     pub max_sessions: usize,
+    pub warm_pool_size: usize,
     pub idle_timeout: Option<Duration>,
     pub block_private_networks: bool,
 }
@@ -225,11 +228,115 @@ impl Drop for ManagedApiSession {
     }
 }
 
+struct ExtractedWarmParts {
+    cdp: CdpPipeClient,
+    child: Child,
+    job: Option<Win32JobGuardPlaceholder>,
+    temp_user_data_dir: Option<PathBuf>,
+    cdp_http_url: String,
+    cdp_ws_url: String,
+    target_id: String,
+    cdp_session_id: String,
+}
+
+struct WarmStandbyWorker {
+    engine: ApiEngine,
+    block_private: bool,
+    cdp_http_url: String,
+    cdp_ws_url: String,
+    cdp: Option<CdpPipeClient>,
+    cdp_session_id: String,
+    target_id: String,
+    temp_user_data_dir: Option<PathBuf>,
+    child: Option<Child>,
+    reaped: bool,
+    terminated: bool,
+    job: Option<Win32JobGuardPlaceholder>,
+    spawned_at: Instant,
+}
+
+impl WarmStandbyWorker {
+    fn is_alive(&mut self, idle_timeout: Option<Duration>, now: Instant) -> bool {
+        if self.terminated {
+            return false;
+        }
+        let Some(ref mut child) = self.child else {
+            return false;
+        };
+        if let Ok(Some(_)) = child.try_wait() {
+            self.reaped = true;
+            return false;
+        }
+        if self.cdp.as_ref().is_none_or(CdpPipeClient::is_closed) {
+            return false;
+        }
+        if let Some(timeout) = idle_timeout {
+            if now.duration_since(self.spawned_at) >= timeout {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn terminate_and_cleanup(&mut self) {
+        if self.terminated {
+            return;
+        }
+        self.terminated = true;
+        drop(self.cdp.take());
+        if let Some(mut child) = self.child.take() {
+            if !self.reaped {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 0 {
+                        unsafe {
+                            let _ = libc::killpg(pid, libc::SIGKILL);
+                        }
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                self.reaped = true;
+            }
+        }
+        let _ = self.job.take();
+        if let Some(dir) = self.temp_user_data_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn into_parts(mut self) -> Option<ExtractedWarmParts> {
+        let cdp = self.cdp.take()?;
+        let child = self.child.take()?;
+        self.terminated = true;
+        Some(ExtractedWarmParts {
+            cdp,
+            child,
+            job: self.job.take(),
+            temp_user_data_dir: self.temp_user_data_dir.take(),
+            cdp_http_url: std::mem::take(&mut self.cdp_http_url),
+            cdp_ws_url: std::mem::take(&mut self.cdp_ws_url),
+            target_id: std::mem::take(&mut self.target_id),
+            cdp_session_id: std::mem::take(&mut self.cdp_session_id),
+        })
+    }
+}
+
+impl Drop for WarmStandbyWorker {
+    fn drop(&mut self) {
+        self.terminate_and_cleanup();
+    }
+}
+
 struct SessionRegistry {
     cfg: ServeApiConfig,
     sessions: HashMap<String, ManagedApiSession>,
     active_by_profile: HashMap<String, String>,
     starting_profiles: HashSet<String>,
+    warm_standby: Vec<WarmStandbyWorker>,
+    inflight_warm_spawns: usize,
+    shutting_down: bool,
 }
 
 impl SessionRegistry {
@@ -239,7 +346,29 @@ impl SessionRegistry {
             sessions: HashMap::new(),
             active_by_profile: HashMap::new(),
             starting_profiles: HashSet::new(),
+            warm_standby: Vec::new(),
+            inflight_warm_spawns: 0,
+            shutting_down: false,
         }
+    }
+
+    fn pop_compatible_warm_worker(
+        &mut self,
+        engine: ApiEngine,
+        block_private: bool,
+    ) -> Option<WarmStandbyWorker> {
+        let now = Instant::now();
+        let idle_timeout = self.cfg.idle_timeout;
+        while let Some(mut worker) = self.warm_standby.pop() {
+            if worker.engine == engine
+                && worker.block_private == block_private
+                && worker.is_alive(idle_timeout, now)
+            {
+                return Some(worker);
+            }
+            worker.terminate_and_cleanup();
+        }
+        None
     }
 
     fn reap_dead_and_idle(&mut self) {
@@ -272,6 +401,16 @@ impl SessionRegistry {
                 removed.terminate_and_cleanup();
             }
         }
+        let idle_timeout = self.cfg.idle_timeout;
+        let mut idx = 0;
+        while idx < self.warm_standby.len() {
+            if self.warm_standby[idx].is_alive(idle_timeout, now) {
+                idx += 1;
+            } else {
+                let mut dead = self.warm_standby.swap_remove(idx);
+                dead.terminate_and_cleanup();
+            }
+        }
     }
 
     fn terminate_all(&mut self) {
@@ -281,6 +420,9 @@ impl SessionRegistry {
                 self.active_by_profile.remove(&sess.profile_name);
                 sess.terminate_and_cleanup();
             }
+        }
+        for mut warm in self.warm_standby.drain(..) {
+            warm.terminate_and_cleanup();
         }
     }
 }
@@ -505,6 +647,23 @@ pub(crate) fn find_headless_chrome_binary(explicit: Option<&str>) -> Result<Path
     Err("Could not locate headless Chrome/Chromium executable (pass --chrome <PATH>)".to_string())
 }
 
+pub(crate) fn parse_warm_pool_size(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    let n = trimmed.parse::<usize>().map_err(|_| {
+        format!(
+            "invalid --warm-pool '{}': expected integer in 0..={}",
+            trimmed, MAX_WARM_POOL_SIZE
+        )
+    })?;
+    if n > MAX_WARM_POOL_SIZE {
+        return Err(format!(
+            "--warm-pool must be in 0..={} (got {})",
+            MAX_WARM_POOL_SIZE, n
+        ));
+    }
+    Ok(n)
+}
+
 fn print_serve_api_help() {
     println!(
         "sessfork-mcp serve-api {} — Pure-Rust Loopback CDP Lifecycle REST API\n\n\
@@ -520,6 +679,7 @@ fn print_serve_api_help() {
            --output-dir <PATH>         Hot-reload sandbox root (default: sibling playwright-output/)\n\
            --token-file <PATH>         Bearer token output file (0600; default: sibling api-token)\n\
            --max-sessions <1..64>      Max concurrent isolated sessions (default: 16)\n\
+           --warm-pool <0..4>          Opt-in pre-warmed isolated standby workers (default: 0)\n\
            --idle-timeout-secs <N>     Reap idle sessions after N seconds (default: 300, 0 disables)\n\
            --block-private-networks    Forward --block-private-networks & --block-host-file-access to moli\n\
            -h, --help                  Print help",
@@ -537,6 +697,13 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
     let mut output_dir_arg: Option<PathBuf> = None;
     let mut token_file_arg: Option<PathBuf> = None;
     let mut max_sessions: usize = DEFAULT_MAX_SESSIONS;
+    let mut warm_pool_size: usize = match env::var("SESSFORK_API_WARM_POOL") {
+        Ok(raw) if !raw.trim().is_empty() => parse_warm_pool_size(&raw).map_err(|e| {
+            eprintln!("sessfork-mcp serve-api: {}", e);
+            2
+        })?,
+        _ => 0,
+    };
     let mut idle_timeout: Option<Duration> = Some(Duration::from_secs(DEFAULT_API_IDLE_SECS));
     let mut block_private_networks = false;
 
@@ -638,6 +805,17 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
                 );
                 2
             })?;
+        } else if let Some(val) = a.strip_prefix("--warm-pool=") {
+            warm_pool_size = parse_warm_pool_size(val).map_err(|e| {
+                eprintln!("sessfork-mcp serve-api: {}", e);
+                2
+            })?;
+        } else if a == "--warm-pool" && i + 1 < args.len() {
+            i += 1;
+            warm_pool_size = parse_warm_pool_size(&args[i]).map_err(|e| {
+                eprintln!("sessfork-mcp serve-api: {}", e);
+                2
+            })?;
         } else if let Some(val) = a.strip_prefix("--idle-timeout-secs=") {
             idle_timeout = parse_idle_timeout_secs(val).map_err(|e| {
                 eprintln!("sessfork-mcp serve-api: {}", e);
@@ -708,6 +886,7 @@ pub fn parse_serve_api_args(args: &[String]) -> Result<ServeApiConfig, i32> {
         sessions_dir,
         token_file,
         max_sessions,
+        warm_pool_size,
         idle_timeout,
         block_private_networks,
     })
@@ -898,7 +1077,7 @@ fn spawn_chrome_loopback_process(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(Duration::from_millis(5));
     }
 
     let port = match discovered_port {
@@ -909,6 +1088,13 @@ fn spawn_chrome_loopback_process(
             return Err("Timed out waiting for Chrome DevToolsActivePort".to_string());
         }
     };
+
+    if let Some(ws) = discovered_ws_path
+        .as_deref()
+        .filter(|s| s.starts_with("/devtools/"))
+    {
+        return Ok((child, job, port, ws.to_string()));
+    }
 
     let endpoint = parse_loopback_cdp_endpoint(&format!("http://127.0.0.1:{}", port))?;
     let (resolved_port, resolved_ws) = resolve_loopback_cdp_ws(&endpoint, Duration::from_secs(5))
@@ -972,9 +1158,13 @@ pub(crate) fn find_or_create_target(
         .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
         .to_string();
 
-    for dom in ["Page.enable", "Runtime.enable"] {
-        let _ = cdp.call(dom, json!({}), Some(&session_id), CDP_IO_TIMEOUT);
-    }
+    let _ = cdp.call_pipelined(
+        &[
+            ("Page.enable", json!({}), Some(&session_id)),
+            ("Runtime.enable", json!({}), Some(&session_id)),
+        ],
+        CDP_IO_TIMEOUT,
+    );
     Ok((target_id, session_id))
 }
 
@@ -985,6 +1175,25 @@ fn hydrate_and_emulate_session(
     state: Option<&StorageState>,
     profile: Option<&LoadedProfile>,
 ) -> Result<(), String> {
+    let resolved_ua = if profile.and_then(|p| p.config.accept_language.as_ref()).is_some() {
+        Some(
+            cdp.call("Browser.getVersion", json!({}), None, CDP_IO_TIMEOUT)
+                .ok()
+                .and_then(|v| {
+                    v.get("userAgent")
+                        .and_then(|u| u.as_str())
+                        .map(ToString::to_string)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Mozilla/5.0".to_string()),
+        )
+    } else {
+        None
+    };
+
+    let mut batch: Vec<(&str, Value, Option<&str>)> = Vec::with_capacity(6);
+    let mut must_succeed: Vec<bool> = Vec::with_capacity(6);
+
     if let Some(st) = state {
         let cdp_cookies = cookies_to_cdp_params(&st.cookies);
         if !cdp_cookies.is_empty() {
@@ -997,56 +1206,55 @@ fn hydrate_and_emulate_session(
                     );
                 }
             }
-            cdp.call("Storage.setCookies", params, None, CDP_IO_TIMEOUT)?;
+            batch.push(("Storage.setCookies", params, None));
+            must_succeed.push(true);
         }
         if !st.origins.is_empty() {
-            let init_src = build_local_storage_init_script(&st.origins, 1);
-            let _ = cdp.call(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({ "source": init_src, "worldName": ISOLATED_WORLD_NAME }),
-                Some(session_id),
-                CDP_IO_TIMEOUT,
-            );
+            let scoped_origins = match profile {
+                Some(p) if !p.config.domains.is_empty() => {
+                    filter_origins_for_domains(&st.origins, &p.config.domains)
+                }
+                _ => st.origins.clone(),
+            };
+            if !scoped_origins.is_empty() {
+                let init_src = build_local_storage_init_script(&scoped_origins, 1);
+                batch.push((
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({ "source": init_src, "worldName": ISOLATED_WORLD_NAME }),
+                    Some(session_id),
+                ));
+                must_succeed.push(false);
+            }
         }
     }
 
     if let Some(p) = profile {
         if let Some(ref tz) = p.config.timezone {
-            cdp.call(
+            batch.push((
                 "Emulation.setTimezoneOverride",
                 json!({ "timezoneId": tz }),
                 Some(session_id),
-                CDP_IO_TIMEOUT,
-            )?;
+            ));
+            must_succeed.push(true);
         }
         if let Some(ref loc) = p.config.locale {
-            cdp.call(
+            batch.push((
                 "Emulation.setLocaleOverride",
                 json!({ "locale": loc }),
                 Some(session_id),
-                CDP_IO_TIMEOUT,
-            )?;
+            ));
+            must_succeed.push(true);
         }
-        if let Some(ref lang) = p.config.accept_language {
-            let ua = cdp
-                .call("Browser.getVersion", json!({}), None, CDP_IO_TIMEOUT)
-                .ok()
-                .and_then(|v| {
-                    v.get("userAgent")
-                        .and_then(|u| u.as_str())
-                        .map(ToString::to_string)
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Mozilla/5.0".to_string());
-            cdp.call(
+        if let (Some(ref lang), Some(ua)) = (&p.config.accept_language, resolved_ua) {
+            batch.push((
                 "Emulation.setUserAgentOverride",
                 json!({ "userAgent": ua, "acceptLanguage": lang }),
                 Some(session_id),
-                CDP_IO_TIMEOUT,
-            )?;
+            ));
+            must_succeed.push(true);
         }
         if let Some(ref geo) = p.config.geolocation {
-            cdp.call(
+            batch.push((
                 "Emulation.setGeolocationOverride",
                 json!({
                     "latitude": geo.latitude,
@@ -1054,8 +1262,17 @@ fn hydrate_and_emulate_session(
                     "accuracy": geo.accuracy.unwrap_or(50.0),
                 }),
                 Some(session_id),
-                CDP_IO_TIMEOUT,
-            )?;
+            ));
+            must_succeed.push(true);
+        }
+    }
+
+    if !batch.is_empty() {
+        let results = cdp.call_pipelined(&batch, CDP_IO_TIMEOUT)?;
+        for (res, required) in results.into_iter().zip(must_succeed) {
+            if required {
+                res?;
+            }
         }
     }
     Ok(())
@@ -1108,8 +1325,13 @@ fn run_preflight_on_cdp(
             .and_then(|v| v.as_str())
             .ok_or_else(|| "PROXY_PREFLIGHT_FAILED: missing sessionId".to_string())?
             .to_string();
-        let _ = cdp.call("Page.enable", json!({}), Some(&sid), CDP_IO_TIMEOUT);
-        let _ = cdp.call("Runtime.enable", json!({}), Some(&sid), CDP_IO_TIMEOUT);
+        let _ = cdp.call_pipelined(
+            &[
+                ("Page.enable", json!({}), Some(&sid)),
+                ("Runtime.enable", json!({}), Some(&sid)),
+            ],
+            CDP_IO_TIMEOUT,
+        );
         let prev_seq = cdp.current_load_seq(&sid);
         let nav = cdp
             .call(
@@ -1315,6 +1537,166 @@ impl Drop for StartingProfileGuard {
     }
 }
 
+fn spawn_unhydrated_warm_worker(
+    engine: ApiEngine,
+    block_private: bool,
+    moli_opt: Option<PathBuf>,
+    chrome_opt: Option<PathBuf>,
+    sessions_dir: &Path,
+) -> Result<WarmStandbyWorker, String> {
+    let wseq = WARM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let warm_tag = format!("sfw_{}_{}", std::process::id(), wseq);
+    let (mut child, job, bound_port, ws_path, temp_user_data_dir) = match engine {
+        ApiEngine::Moli => {
+            let moli_bin = moli_opt
+                .or_else(|| find_moli_binary(None).ok())
+                .ok_or_else(|| "Moli binary is not configured or found".to_string())?;
+            let (c, j, p, ws) =
+                spawn_moli_loopback_process(&moli_bin, false, block_private, None, None)?;
+            (c, j, p, ws, None)
+        }
+        ApiEngine::Chrome => {
+            let chrome_bin = chrome_opt
+                .or_else(|| find_headless_chrome_binary(None).ok())
+                .ok_or_else(|| "Chrome headless binary is not configured or found".to_string())?;
+            ensure_dir_no_symlink(sessions_dir, true)?;
+            let tmp_dir = sessions_dir.join(&warm_tag);
+            let (c, j, p, ws) = spawn_chrome_loopback_process(&chrome_bin, &tmp_dir, None, None)?;
+            (c, j, p, ws, Some(tmp_dir))
+        }
+    };
+
+    let cdp_http_url = format!("http://127.0.0.1:{}", bound_port);
+    let cdp_ws_url = format!("ws://127.0.0.1:{}{}", bound_port, ws_path);
+
+    let setup: Result<(CdpPipeClient, String, String), String> = (|| {
+        let cdp = CdpPipeClient::connect_external_cdp_ws(bound_port, &ws_path)?;
+        let (target_id, session_id_cdp) = find_or_create_target(&cdp, None)?;
+        Ok((cdp, target_id, session_id_cdp))
+    })();
+
+    match setup {
+        Ok((cdp, target_id, cdp_session_id)) => Ok(WarmStandbyWorker {
+            engine,
+            block_private,
+            cdp_http_url,
+            cdp_ws_url,
+            cdp: Some(cdp),
+            cdp_session_id,
+            target_id,
+            temp_user_data_dir,
+            child: Some(child),
+            reaped: false,
+            terminated: false,
+            job,
+            spawned_at: Instant::now(),
+        }),
+        Err(err) => {
+            #[cfg(unix)]
+            {
+                let pid = child.id() as libc::pid_t;
+                if pid > 0 {
+                    unsafe {
+                        let _ = libc::killpg(pid, libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = job;
+            if let Some(ref dir) = temp_user_data_dir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            Err(err)
+        }
+    }
+}
+
+fn maybe_trigger_warm_refill(registry: &Arc<Mutex<SessionRegistry>>) {
+    let (
+        needed,
+        engine,
+        block_private,
+        moli_bin,
+        chrome_bin,
+        sessions_dir,
+    ) = {
+        let Ok(mut reg) = registry.lock() else {
+            return;
+        };
+        if reg.shutting_down || reg.cfg.warm_pool_size == 0 {
+            return;
+        }
+        let active_or_starting = reg.sessions.len() + reg.starting_profiles.len();
+        let avail_cap = reg.cfg.max_sessions.saturating_sub(active_or_starting);
+        let target_warm = reg.cfg.warm_pool_size.min(avail_cap);
+        let current_warm = reg.warm_standby.len() + reg.inflight_warm_spawns;
+        if current_warm >= target_warm {
+            return;
+        }
+        let needed = target_warm - current_warm;
+        reg.inflight_warm_spawns += needed;
+        (
+            needed,
+            reg.cfg.default_engine,
+            reg.cfg.block_private_networks,
+            reg.cfg.moli_bin.clone(),
+            reg.cfg.chrome_bin.clone(),
+            reg.cfg.sessions_dir.clone(),
+        )
+    };
+
+    for _ in 0..needed {
+        let reg_bg = Arc::clone(registry);
+        let moli_c = moli_bin.clone();
+        let chrome_c = chrome_bin.clone();
+        let sdir_c = sessions_dir.clone();
+        thread::spawn(move || {
+            let spawned =
+                spawn_unhydrated_warm_worker(engine, block_private, moli_c, chrome_c, &sdir_c);
+            if let Ok(mut reg) = reg_bg.lock() {
+                reg.inflight_warm_spawns = reg.inflight_warm_spawns.saturating_sub(1);
+                if let Ok(mut worker) = spawned {
+                    let cap_left = reg
+                        .cfg
+                        .max_sessions
+                        .saturating_sub(reg.sessions.len() + reg.starting_profiles.len());
+                    let want = reg.cfg.warm_pool_size.min(cap_left);
+                    if !reg.shutting_down && reg.warm_standby.len() < want {
+                        reg.warm_standby.push(worker);
+                    } else {
+                        worker.terminate_and_cleanup();
+                    }
+                }
+            } else if let Ok(mut orphan) = spawned {
+                orphan.terminate_and_cleanup();
+            }
+        });
+    }
+}
+
+fn terminate_raw_child(
+    mut child: Child,
+    job: Option<Win32JobGuardPlaceholder>,
+    temp_user_data_dir: Option<PathBuf>,
+) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::killpg(pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = job;
+    if let Some(ref dir) = temp_user_data_dir {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 fn start_profile_session(
     registry: &Arc<Mutex<SessionRegistry>>,
     raw_profile: &str,
@@ -1355,6 +1737,7 @@ fn start_profile_session(
         chosen_engine,
         block_private,
         ephemeral,
+        warm_candidate,
         mut starting_guard,
     ) = {
         let mut reg = registry
@@ -1443,6 +1826,15 @@ fn start_profile_session(
             },
         };
         let block_private = req_block_private.unwrap_or(reg.cfg.block_private_networks);
+        let has_proxy = loaded.as_ref().is_some_and(|p| p.proxy.is_some());
+        let has_lang = loaded
+            .as_ref()
+            .is_some_and(|p| p.config.locale.is_some() || p.config.accept_language.is_some());
+        let warm_worker = if !layout && !has_proxy && !has_lang {
+            reg.pop_compatible_warm_worker(chosen_engine, block_private)
+        } else {
+            None
+        };
 
         (
             (
@@ -1458,9 +1850,14 @@ fn start_profile_session(
             chosen_engine,
             block_private,
             ephemeral,
+            warm_worker,
             guard,
         )
     };
+
+    if warm_candidate.is_some() {
+        maybe_trigger_warm_refill(registry);
+    }
 
     let (moli_opt, chrome_opt, sessions_dir, max_sessions) = cfg_snapshot;
     let proxy_ref = loaded_opt.as_ref().and_then(|p| p.proxy.as_ref());
@@ -1495,143 +1892,231 @@ fn start_profile_session(
         })
     });
 
-    // Phase 2: spawn isolated browser process outside the registry lock.
-    let (mut child, job, bound_port, ws_path, temp_user_data_dir) = match chosen_engine {
-        ApiEngine::Moli => {
-            let moli_bin = moli_opt
-                .or_else(|| find_moli_binary(None).ok())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        500,
-                        "Internal Server Error",
-                        "Moli binary is not configured or found",
-                    )
-                })?;
-            let (child, job, port, ws_path) = spawn_moli_loopback_process(
-                &moli_bin,
-                layout,
-                block_private,
-                moli_accept_lang,
-                proxy_ref,
+    // Fast Path: hydrate an isolated pre-warmed standby worker (1-process-per-session preserved).
+    let mut warm_hydrated: Option<(
+        Child,
+        Option<Win32JobGuardPlaceholder>,
+        Option<PathBuf>,
+        String,
+        String,
+        CdpPipeClient,
+        Option<String>,
+        String,
+        String,
+    )> = None;
+
+    if let Some(parts) = warm_candidate.and_then(WarmStandbyWorker::into_parts) {
+        let ExtractedWarmParts {
+            cdp,
+            child,
+            job,
+            temp_user_data_dir,
+            cdp_http_url,
+            cdp_ws_url,
+            target_id,
+            cdp_session_id,
+        } = parts;
+
+        let warm_res: Result<(), ApiError> = (|| {
+            hydrate_and_emulate_session(
+                &cdp,
+                &cdp_session_id,
+                None,
+                initial_state.as_ref(),
+                loaded_opt.as_ref(),
             )
             .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-            (child, job, port, ws_path, None)
-        }
-        ApiEngine::Chrome => {
-            let chrome_bin = chrome_opt
-                .or_else(|| find_headless_chrome_binary(None).ok())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        500,
-                        "Internal Server Error",
-                        "Chrome headless binary is not configured or found",
+            if let Some(ref p_loaded) = loaded_opt {
+                if let Some(ref pre_url) = p_loaded.config.preflight_url {
+                    run_preflight_on_cdp(
+                        &cdp,
+                        None,
+                        pre_url,
+                        p_loaded.config.expected_country.as_deref(),
+                        proxy_ref,
                     )
-                })?;
-            ensure_dir_no_symlink(&sessions_dir, true)
-                .map_err(|e| ApiError::new(500, "Internal Server Error", e))?;
-            let tmp_dir = sessions_dir.join(&session_id);
-            let (child, job, port, ws_path) =
-                spawn_chrome_loopback_process(&chrome_bin, &tmp_dir, chrome_lang, proxy_ref)
                     .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-            (child, job, port, ws_path, Some(tmp_dir))
-        }
-    };
-
-    let cdp_http_url = format!("http://127.0.0.1:{}", bound_port);
-    let cdp_ws_url = format!("ws://127.0.0.1:{}{}", bound_port, ws_path);
-
-    // Phase 3: hydrate cookies/LocalStorage, apply Emulation, and run optional preflight over
-    // internal loopback CDP, keeping `cdp` alive inside ManagedApiSession so target-scoped
-    // Emulation overrides and Page.addScriptToEvaluateOnNewDocument persist for external clients.
-    let setup_res: Result<(CdpPipeClient, Option<String>, String, String), ApiError> = (|| {
-        let cdp = CdpPipeClient::connect_external_cdp(&cdp_http_url).map_err(|e| {
-            ApiError::new(
-                502,
-                "Bad Gateway",
-                format!("Failed to connect internal CDP setup client: {}", e),
-            )
-        })?;
-
-        let browser_context_id = if let Some(proxy) = proxy_ref.filter(|p| p.has_auth()) {
-            let mut params = json!({
-                "proxyServer": proxy.cdp_proxy_server_internal()
-            });
-            if let Some(bypass) = proxy.bypass_list() {
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert(
-                        "proxyBypassList".to_string(),
-                        Value::String(bypass.to_string()),
-                    );
                 }
             }
-            let ctx_res = cdp
-                .call("Target.createBrowserContext", params, None, CDP_IO_TIMEOUT)
-                .map_err(|e| ApiError::new(502, "Bad Gateway", proxy.redact_secrets_in_text(&e)))?;
-            let ctx_id = ctx_res
-                .get("browserContextId")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| {
-                    ApiError::new(
-                        502,
-                        "Bad Gateway",
-                        "CDP Target.createBrowserContext returned no browserContextId",
-                    )
-                })?
-                .to_string();
-            Some(ctx_id)
-        } else {
-            None
-        };
+            Ok(())
+        })();
 
-        let (target_id, session_id_cdp) =
-            find_or_create_target(&cdp, browser_context_id.as_deref())
-                .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+        match warm_res {
+            Ok(()) => {
+                warm_hydrated = Some((
+                    child,
+                    job,
+                    temp_user_data_dir,
+                    cdp_http_url,
+                    cdp_ws_url,
+                    cdp,
+                    None,
+                    target_id,
+                    cdp_session_id,
+                ));
+            }
+            Err(err) => {
+                let transport_died = cdp.is_closed();
+                drop(cdp);
+                terminate_raw_child(child, job, temp_user_data_dir);
+                if !transport_died {
+                    return Err(err);
+                }
+            }
+        }
+    }
 
-        hydrate_and_emulate_session(
-            &cdp,
-            &session_id_cdp,
-            browser_context_id.as_deref(),
-            initial_state.as_ref(),
-            loaded_opt.as_ref(),
-        )
-        .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-
-        if let Some(ref p_loaded) = loaded_opt {
-            if let Some(ref pre_url) = p_loaded.config.preflight_url {
-                run_preflight_on_cdp(
-                    &cdp,
-                    browser_context_id.as_deref(),
-                    pre_url,
-                    p_loaded.config.expected_country.as_deref(),
+    let (
+        child,
+        job,
+        temp_user_data_dir,
+        cdp_http_url,
+        cdp_ws_url,
+        cdp_client,
+        browser_context_id,
+        target_id,
+        cdp_session_id,
+    ) = if let Some(ready) = warm_hydrated {
+        ready
+    } else {
+        // Phase 2: spawn isolated browser process outside the registry lock.
+        let (child, job, bound_port, ws_path, temp_user_data_dir) = match chosen_engine {
+            ApiEngine::Moli => {
+                let moli_bin = moli_opt
+                    .or_else(|| find_moli_binary(None).ok())
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            500,
+                            "Internal Server Error",
+                            "Moli binary is not configured or found",
+                        )
+                    })?;
+                let (child, job, port, ws_path) = spawn_moli_loopback_process(
+                    &moli_bin,
+                    layout,
+                    block_private,
+                    moli_accept_lang,
                     proxy_ref,
                 )
                 .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+                (child, job, port, ws_path, None)
             }
-        }
-        Ok((cdp, browser_context_id, target_id, session_id_cdp))
-    })();
+            ApiEngine::Chrome => {
+                let chrome_bin = chrome_opt
+                    .or_else(|| find_headless_chrome_binary(None).ok())
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            500,
+                            "Internal Server Error",
+                            "Chrome headless binary is not configured or found",
+                        )
+                    })?;
+                ensure_dir_no_symlink(&sessions_dir, true)
+                    .map_err(|e| ApiError::new(500, "Internal Server Error", e))?;
+                let tmp_dir = sessions_dir.join(&session_id);
+                let (child, job, port, ws_path) =
+                    spawn_chrome_loopback_process(&chrome_bin, &tmp_dir, chrome_lang, proxy_ref)
+                        .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+                (child, job, port, ws_path, Some(tmp_dir))
+            }
+        };
 
-    let (cdp_client, browser_context_id, target_id, cdp_session_id) = match setup_res {
-        Ok(quad) => quad,
-        Err(err) => {
-            #[cfg(unix)]
-            {
-                let pid = child.id() as libc::pid_t;
-                if pid > 0 {
-                    unsafe {
-                        let _ = libc::killpg(pid, libc::SIGKILL);
+        let cdp_http_url = format!("http://127.0.0.1:{}", bound_port);
+        let cdp_ws_url = format!("ws://127.0.0.1:{}{}", bound_port, ws_path);
+
+        // Phase 3: hydrate cookies/LocalStorage, apply Emulation, and run optional preflight over
+        // internal loopback CDP, keeping `cdp` alive inside ManagedApiSession so target-scoped
+        // Emulation overrides and Page.addScriptToEvaluateOnNewDocument persist for external clients.
+        let setup_res: Result<(CdpPipeClient, Option<String>, String, String), ApiError> = (|| {
+            let cdp = CdpPipeClient::connect_external_cdp_ws(bound_port, &ws_path).map_err(|e| {
+                ApiError::new(
+                    502,
+                    "Bad Gateway",
+                    format!("Failed to connect internal CDP setup client: {}", e),
+                )
+            })?;
+
+            let browser_context_id = if let Some(proxy) = proxy_ref.filter(|p| p.has_auth()) {
+                let mut params = json!({
+                    "proxyServer": proxy.cdp_proxy_server_internal()
+                });
+                if let Some(bypass) = proxy.bypass_list() {
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.insert(
+                            "proxyBypassList".to_string(),
+                            Value::String(bypass.to_string()),
+                        );
                     }
                 }
+                let ctx_res = cdp
+                    .call("Target.createBrowserContext", params, None, CDP_IO_TIMEOUT)
+                    .map_err(|e| {
+                        ApiError::new(502, "Bad Gateway", proxy.redact_secrets_in_text(&e))
+                    })?;
+                let ctx_id = ctx_res
+                    .get("browserContextId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            502,
+                            "Bad Gateway",
+                            "CDP Target.createBrowserContext returned no browserContextId",
+                        )
+                    })?
+                    .to_string();
+                Some(ctx_id)
+            } else {
+                None
+            };
+
+            let (target_id, session_id_cdp) =
+                find_or_create_target(&cdp, browser_context_id.as_deref())
+                    .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+
+            hydrate_and_emulate_session(
+                &cdp,
+                &session_id_cdp,
+                browser_context_id.as_deref(),
+                initial_state.as_ref(),
+                loaded_opt.as_ref(),
+            )
+            .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+
+            if let Some(ref p_loaded) = loaded_opt {
+                if let Some(ref pre_url) = p_loaded.config.preflight_url {
+                    run_preflight_on_cdp(
+                        &cdp,
+                        browser_context_id.as_deref(),
+                        pre_url,
+                        p_loaded.config.expected_country.as_deref(),
+                        proxy_ref,
+                    )
+                    .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = job;
-            if let Some(ref dir) = temp_user_data_dir {
-                let _ = fs::remove_dir_all(dir);
+            Ok((cdp, browser_context_id, target_id, session_id_cdp))
+        })();
+
+        match setup_res {
+            Ok((cdp, ctx_id, tid, sid_cdp)) => (
+                child,
+                job,
+                temp_user_data_dir,
+                cdp_http_url,
+                cdp_ws_url,
+                cdp,
+                ctx_id,
+                tid,
+                sid_cdp,
+            ),
+            Err(err) => {
+                terminate_raw_child(child, job, temp_user_data_dir);
+                return Err(err);
             }
-            return Err(err);
         }
     };
+    #[cfg(not(windows))]
+    let _ = &job;
 
     let last_load_seq = cdp_client.current_load_seq(&cdp_session_id);
     let mut session = ManagedApiSession {
@@ -1750,6 +2235,7 @@ fn stop_session_by_id(
     let sid = sess.session_id.clone();
     let prof = sess.profile_name.clone();
     sess.terminate_and_cleanup();
+    maybe_trigger_warm_refill(registry);
     Ok(json!({
         "ok": true,
         "sessionId": sid,
@@ -2436,6 +2922,7 @@ pub fn run_serve_api(args: &[String]) -> i32 {
     install_shutdown_signal_handlers();
 
     let registry = Arc::new(Mutex::new(SessionRegistry::new(cfg)));
+    maybe_trigger_warm_refill(&registry);
     let shutdown = Arc::new(AtomicBool::new(false));
     let active_handlers = Arc::new(AtomicUsize::new(0));
 
@@ -2447,6 +2934,7 @@ pub fn run_serve_api(args: &[String]) -> i32 {
             if let Ok(mut reg) = reaper_reg.lock() {
                 reg.reap_dead_and_idle();
             }
+            maybe_trigger_warm_refill(&reaper_reg);
         }
     });
 
@@ -2498,7 +2986,22 @@ pub fn run_serve_api(args: &[String]) -> i32 {
     }
 
     shutdown.store(true, Ordering::Release);
+    if let Ok(mut reg) = registry.lock() {
+        reg.shutting_down = true;
+        reg.terminate_all();
+    }
     let _ = reaper_thread.join();
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let inflight = registry
+            .lock()
+            .map(|r| r.inflight_warm_spawns)
+            .unwrap_or(0);
+        if inflight == 0 || Instant::now() >= drain_deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     if let Ok(mut reg) = registry.lock() {
         reg.terminate_all();
     }
@@ -2537,6 +3040,17 @@ mod tests {
             parse_serve_api_args(&["--host=0.0.0.0".to_string()]).err(),
             Some(2)
         );
+        assert_eq!(
+            parse_serve_api_args(&["--warm-pool=5".to_string()]).err(),
+            Some(2)
+        );
+        assert_eq!(
+            parse_serve_api_args(&["--warm-pool=-1".to_string()]).err(),
+            Some(2)
+        );
+        assert_eq!(parse_warm_pool_size("0").ok(), Some(0));
+        assert_eq!(parse_warm_pool_size("4").ok(), Some(4));
+        assert!(parse_warm_pool_size("5").is_err());
         for empty_flag in [
             "--moli=",
             "--chrome=",
@@ -2544,6 +3058,7 @@ mod tests {
             "--profiles-dir=",
             "--output-dir=",
             "--token-file=",
+            "--warm-pool=",
         ] {
             assert_eq!(
                 parse_serve_api_args(&[empty_flag.to_string()]).err(),
@@ -2559,11 +3074,13 @@ mod tests {
             format!("--moli={}", fake_moli.display()),
             "--port=0".to_string(),
             "--max-sessions=4".to_string(),
+            "--warm-pool=2".to_string(),
             "--idle-timeout-secs=60".to_string(),
             "--block-private-networks".to_string(),
         ])
         .expect("valid serve-api args");
         assert_eq!(cfg.max_sessions, 4);
+        assert_eq!(cfg.warm_pool_size, 2);
         assert_eq!(cfg.idle_timeout, Some(Duration::from_secs(60)));
         assert!(cfg.block_private_networks);
         let _ = fs::remove_file(&fake_moli);
@@ -2633,6 +3150,7 @@ mod tests {
             sessions_dir: base.join("sessions"),
             token_file: base.join("token"),
             max_sessions: 4,
+            warm_pool_size: 0,
             idle_timeout: None,
             block_private_networks: false,
         };

@@ -9,7 +9,12 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 from sessfork import __version__
-from sessfork.chrome import BrowserProfileError, extract_browser_session
+from sessfork.chrome import (
+    BrowserProfileError,
+    compute_browser_source_fingerprint,
+    extract_browser_session,
+    normalize_domain_filter,
+)
 from sessfork.crypto import (
     BROWSER_KEYRING_MAP,
     CryptoError,
@@ -39,13 +44,18 @@ from sessfork.profiles import (
 )
 from sessfork.state import (
     DEFAULT_STATE_PATH,
+    build_fork_scope_key,
     clear_state,
     hot_reload_state_path,
     list_state_domains,
+    record_source_fingerprint_cache,
     summarize_state,
+    try_short_circuit_unchanged_fork,
     upsert_session_state,
 )
 from sessfork.ui_server import serve_ui
+
+_DEFAULT_EXTRACT_BROWSER_SESSION = extract_browser_session
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -707,26 +717,110 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise BrowserProfileError(
                     f"Profile '{vault_name}' is ephemeral and cannot persist forked state on disk"
                 )
-            cookies, origins, profile_label = extract_browser_session(
-                domains=domains,
-                browser=args.browser,
-                profile=args.profile,
-                db_path=args.db_path,
-                leveldb_path=args.leveldb_path,
-                include_cookies=not args.no_cookies,
-                include_local_storage=not args.no_local_storage,
-                refresh_key=args.refresh_key,
-                cache_key=args.cache_key,
-                all_domains=args.all_domains,
+            norm_req_domains = (
+                [] if args.all_domains else [normalize_domain_filter(d) for d in domains]
             )
-            saved_path, up_cookies, tot_cookies, up_ls_keys, tot_origins = upsert_session_state(
-                new_cookies=None if args.no_cookies else cookies,
-                new_origins=None if args.no_local_storage else origins,
-                refreshed_domains=domains,
-                state_path=state_path,
-                replace_all=args.replace,
-                mirror_path=mirror_path,
-            )
+            include_cookies = not args.no_cookies
+            include_ls = not args.no_local_storage
+            can_probe_fp = extract_browser_session is _DEFAULT_EXTRACT_BROWSER_SESSION
+            source_fp = ""
+            scope_key = ""
+            short_circuited: Optional[tuple[Path, int, int, int, int]] = None
+
+            if can_probe_fp and not args.replace and not args.refresh_key:
+                source_fp, profile_label = compute_browser_source_fingerprint(
+                    browser=args.browser,
+                    profile=args.profile,
+                    db_path=args.db_path,
+                    leveldb_path=args.leveldb_path,
+                    include_cookies=include_cookies,
+                    include_local_storage=include_ls,
+                )
+                scope_key = build_fork_scope_key(
+                    all_domains=args.all_domains,
+                    browser=args.browser,
+                    profile_label=profile_label,
+                    include_cookies=include_cookies,
+                    include_local_storage=include_ls,
+                    domains=norm_req_domains,
+                )
+                short_circuited = try_short_circuit_unchanged_fork(
+                    scope_key=scope_key,
+                    source_fp=source_fp,
+                    state_path=state_path,
+                    mirror_path=mirror_path,
+                )
+
+            if short_circuited is not None:
+                saved_path, up_cookies, tot_cookies, up_ls_keys, tot_origins = short_circuited
+            else:
+                cookies, origins, profile_label = extract_browser_session(
+                    domains=domains,
+                    browser=args.browser,
+                    profile=args.profile,
+                    db_path=args.db_path,
+                    leveldb_path=args.leveldb_path,
+                    include_cookies=include_cookies,
+                    include_local_storage=include_ls,
+                    refresh_key=args.refresh_key,
+                    cache_key=args.cache_key,
+                    all_domains=args.all_domains,
+                )
+                saved_path, up_cookies, tot_cookies, up_ls_keys, tot_origins = upsert_session_state(
+                    new_cookies=None if args.no_cookies else cookies,
+                    new_origins=None if args.no_local_storage else origins,
+                    refreshed_domains=domains,
+                    state_path=state_path,
+                    replace_all=args.replace,
+                    mirror_path=mirror_path,
+                )
+                if can_probe_fp:
+                    if not source_fp:
+                        source_fp, _ = compute_browser_source_fingerprint(
+                            browser=args.browser,
+                            profile=args.profile,
+                            db_path=args.db_path,
+                            leveldb_path=args.leveldb_path,
+                            include_cookies=include_cookies,
+                            include_local_storage=include_ls,
+                        )
+                    scope_key = build_fork_scope_key(
+                        all_domains=args.all_domains,
+                        browser=args.browser,
+                        profile_label=profile_label,
+                        include_cookies=include_cookies,
+                        include_local_storage=include_ls,
+                        domains=norm_req_domains,
+                    )
+                    record_source_fingerprint_cache(
+                        scope_key=scope_key,
+                        source_fp=source_fp,
+                        upserted_cookies=up_cookies,
+                        upserted_ls_keys=up_ls_keys,
+                        state_path=state_path,
+                    )
+                    if not args.all_domains and norm_req_domains:
+                        saved_doms = list_state_domains(state_path)
+                        if saved_doms and all(
+                            any(sd == rd or sd.endswith("." + rd) for rd in norm_req_domains)
+                            for sd in saved_doms
+                        ):
+                            refresh_scope = build_fork_scope_key(
+                                all_domains=False,
+                                browser=args.browser,
+                                profile_label=profile_label,
+                                include_cookies=include_cookies,
+                                include_local_storage=include_ls,
+                                domains=saved_doms,
+                            )
+                            if refresh_scope != scope_key:
+                                record_source_fingerprint_cache(
+                                    scope_key=refresh_scope,
+                                    source_fp=source_fp,
+                                    upserted_cookies=up_cookies,
+                                    upserted_ls_keys=up_ls_keys,
+                                    state_path=state_path,
+                                )
             if args.target != "none" and vault_name is None:
                 more_mcp = ensure_mcp_configured(
                     [args.target],

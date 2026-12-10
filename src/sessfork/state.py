@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ from sessfork.localstorage import OriginEntry
 DEFAULT_STATE_PATH = real_user_home() / ".sessfork" / "state.json"
 PLAYWRIGHT_OUTPUT_DIRNAME = "playwright-output"
 HOT_RELOAD_STATE_FILENAME = ".sessfork-state.json"
+_MAX_SOURCE_FP_SCOPES = 16
 
 
 def hot_reload_state_path(state_path: Path = DEFAULT_STATE_PATH) -> Path:
@@ -188,8 +190,9 @@ def _ensure_private_target(raw_path: Path, label: str = "state") -> Path:
         raise BrowserProfileError(f"{label.capitalize()} parent is not a regular directory: {raw.parent}")
     if hasattr(os, "getuid") and dir_st.st_uid != os.getuid():
         raise BrowserProfileError(f"{label.capitalize()} directory is not owned by current user: {raw.parent}")
-    os.chmod(raw.parent, 0o700)
-    dir_st = os.lstat(raw.parent)
+    if stat.S_IMODE(dir_st.st_mode) != 0o700:
+        os.chmod(raw.parent, 0o700)
+        dir_st = os.lstat(raw.parent)
     if stat.S_IMODE(dir_st.st_mode) & 0o077:
         raise BrowserProfileError(f"{label.capitalize()} directory has unsafe group/other permissions: {raw.parent}")
     return raw.parent.resolve() / raw.name
@@ -237,16 +240,40 @@ def load_storage_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
     return {"cookies": cookies, "origins": origins}
 
 
-def _write_json_0600(payload: str, target: Path, label: str = "state") -> Path:
+def _write_bytes_0600(payload_bytes: bytes, target: Path, label: str = "state") -> Path:
     safe_target = _ensure_private_target(target, label=label)
+
+    # Content-identical 0600 write elision: if `safe_target` already exists as a regular
+    # user-owned 0600 file with byte-for-byte identical content, skip `mkstemp` + `os.replace`
+    # so mtime/inode stay stable and downstream MCP watchers avoid spurious hot-reloads.
+    try:
+        st = os.lstat(safe_target)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise BrowserProfileError(f"Refusing to use symlinked {label} file: {safe_target}")
+        if (
+            stat.S_ISREG(st.st_mode)
+            and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
+            and stat.S_IMODE(st.st_mode) == 0o600
+            and st.st_size == len(payload_bytes)
+        ):
+            existing_bytes = _read_regular_file_nofollow(
+                safe_target,
+                label=label,
+                max_bytes=max(16 * 1024 * 1024, len(payload_bytes)),
+            )
+            if existing_bytes == payload_bytes:
+                return safe_target
 
     fd, tmp_name = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=str(safe_target.parent))
     fd_owned = True
     try:
         os.fchmod(fd, 0o600)
         fd_owned = False
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload_bytes)
         os.replace(tmp_name, safe_target)
     except BaseException:
         if fd_owned:
@@ -261,6 +288,214 @@ def _write_json_0600(payload: str, target: Path, label: str = "state") -> Path:
                 pass
         raise
     return safe_target
+
+
+def _write_json_0600(payload: str, target: Path, label: str = "state") -> Path:
+    return _write_bytes_0600(payload.encode("utf-8"), target, label=label)
+
+
+def _source_fp_sidecar_path(state_path: Path) -> Path:
+    raw = state_path.expanduser()
+    return raw.parent / f".{raw.name}.src-fp.json"
+
+
+def _remove_source_fp_sidecar_unlocked(state_path: Path) -> None:
+    fp_path = _source_fp_sidecar_path(state_path)
+    if fp_path.is_symlink() or fp_path.parent.is_symlink():
+        raise BrowserProfileError(f"Refusing symlinked source fingerprint sidecar: {fp_path}")
+    if fp_path.exists():
+        try:
+            fp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def build_fork_scope_key(
+    *,
+    all_domains: bool,
+    browser: str,
+    profile_label: str,
+    include_cookies: bool,
+    include_local_storage: bool,
+    domains: Sequence[str],
+) -> str:
+    return json.dumps(
+        {
+            "all": bool(all_domains),
+            "b": str(browser),
+            "c": bool(include_cookies),
+            "d": [] if all_domains else sorted(set(domains)),
+            "ls": bool(include_local_storage),
+            "p": str(profile_label),
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _is_strict_0600_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(st.st_mode)
+        and (not hasattr(os, "getuid") or st.st_uid == os.getuid())
+        and stat.S_IMODE(st.st_mode) == 0o600
+    )
+
+
+def try_short_circuit_unchanged_fork(
+    *,
+    scope_key: str,
+    source_fp: str,
+    state_path: Path = DEFAULT_STATE_PATH,
+    mirror_path: Optional[Path] = None,
+) -> Optional[tuple[Path, int, int, int, int]]:
+    """Return cached fork result when browser source files and 0600 state/mirror digests match."""
+    if not scope_key or not source_fp:
+        return None
+
+    with _exclusive_state_lock(state_path):
+        safe_state = _ensure_private_target(state_path, label="state")
+        effective_mirror = (
+            mirror_path.expanduser()
+            if mirror_path is not None
+            else safe_state.parent / PLAYWRIGHT_OUTPUT_DIRNAME / HOT_RELOAD_STATE_FILENAME
+        )
+        safe_mirror = (
+            _ensure_private_target(effective_mirror, label="hot-reload mirror")
+            if effective_mirror != safe_state
+            else safe_state
+        )
+
+        if not _is_strict_0600_regular_file(safe_state) or not _is_strict_0600_regular_file(
+            safe_mirror
+        ):
+            return None
+
+        fp_path = _source_fp_sidecar_path(state_path)
+        raw_fp = _read_regular_file_nofollow(
+            fp_path, label="source fingerprint sidecar", max_bytes=256 * 1024
+        )
+        if raw_fp is None:
+            return None
+        try:
+            fp_doc = json.loads(raw_fp.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(fp_doc, dict):
+            return None
+        scopes = fp_doc.get("scopes")
+        if not isinstance(scopes, dict):
+            return None
+        entry = scopes.get(scope_key)
+        if not isinstance(entry, dict) or entry.get("source_fp") != source_fp:
+            return None
+        expected_sha = entry.get("state_sha256")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            return None
+
+        state_bytes = _read_regular_file_nofollow(
+            safe_state, label="state", max_bytes=16 * 1024 * 1024
+        )
+        if state_bytes is None:
+            return None
+        if safe_mirror != safe_state:
+            mirror_bytes = _read_regular_file_nofollow(
+                safe_mirror, label="hot-reload mirror", max_bytes=16 * 1024 * 1024
+            )
+            if mirror_bytes != state_bytes:
+                return None
+
+        if hashlib.sha256(state_bytes).hexdigest() != expected_sha:
+            return None
+
+        now = time.time()
+        ttls = _load_ttl_domains(state_path)
+        if any(exp <= now for exp in ttls.values()):
+            return None
+
+        try:
+            state_doc = json.loads(state_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(state_doc, dict):
+            return None
+        cookies = state_doc.get("cookies")
+        origins = state_doc.get("origins")
+        if not isinstance(cookies, list) or not isinstance(origins, list):
+            return None
+        for ck in cookies:
+            if not isinstance(ck, dict):
+                return None
+            exp = ck.get("expires", -1)
+            if isinstance(exp, (int, float)) and exp != -1 and exp <= now:
+                return None
+
+        up_c = entry.get("upserted_cookies")
+        up_ls = entry.get("upserted_ls_keys")
+        if not isinstance(up_c, int) or not isinstance(up_ls, int):
+            return None
+        return safe_state, up_c, len(cookies), up_ls, len(origins)
+
+
+def record_source_fingerprint_cache(
+    *,
+    scope_key: str,
+    source_fp: str,
+    upserted_cookies: int,
+    upserted_ls_keys: int,
+    state_path: Path = DEFAULT_STATE_PATH,
+) -> None:
+    """Persist 0600 source-fingerprint sidecar bound to the current `state.json` SHA-256."""
+    if not scope_key or not source_fp:
+        return
+    with _exclusive_state_lock(state_path):
+        safe_state = _ensure_private_target(state_path, label="state")
+        state_bytes = _read_regular_file_nofollow(
+            safe_state, label="state", max_bytes=16 * 1024 * 1024
+        )
+        if state_bytes is None:
+            return
+        state_sha = hashlib.sha256(state_bytes).hexdigest()
+        fp_path = _source_fp_sidecar_path(state_path)
+
+        kept_scopes: Dict[str, Any] = {}
+        raw_existing = _read_regular_file_nofollow(
+            fp_path, label="source fingerprint sidecar", max_bytes=256 * 1024
+        )
+        if raw_existing is not None:
+            try:
+                prev_doc = json.loads(raw_existing.decode("utf-8"))
+                prev_scopes = prev_doc.get("scopes", {}) if isinstance(prev_doc, dict) else {}
+                if isinstance(prev_scopes, dict):
+                    for k, v in prev_scopes.items():
+                        if (
+                            isinstance(k, str)
+                            and isinstance(v, dict)
+                            and v.get("state_sha256") == state_sha
+                            and k != scope_key
+                        ):
+                            kept_scopes[k] = v
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                kept_scopes = {}
+
+        while len(kept_scopes) >= _MAX_SOURCE_FP_SCOPES:
+            oldest_key = next(iter(kept_scopes))
+            kept_scopes.pop(oldest_key, None)
+
+        kept_scopes[scope_key] = {
+            "source_fp": source_fp,
+            "state_sha256": state_sha,
+            "upserted_cookies": int(upserted_cookies),
+            "upserted_ls_keys": int(upserted_ls_keys),
+        }
+        payload = (
+            json.dumps({"v": 1, "scopes": kept_scopes}, separators=(",", ":"), sort_keys=True)
+            + "\n"
+        ).encode("utf-8")
+        _write_bytes_0600(payload, fp_path, label="source fingerprint sidecar")
 
 
 def _state_lock_path(target: Path) -> Path:
@@ -282,7 +517,8 @@ def _exclusive_state_lock(state_path: Path) -> Iterator[None]:
             raise BrowserProfileError(f"Refusing non-regular state lock file: {lock_path}")
         if hasattr(os, "getuid") and lock_st.st_uid != os.getuid():
             raise BrowserProfileError(f"State lock file is not owned by current user: {lock_path}")
-        os.fchmod(fd, 0o600)
+        if stat.S_IMODE(lock_st.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             yield
@@ -297,15 +533,17 @@ def _save_storage_state_unlocked(
     state_path: Path = DEFAULT_STATE_PATH,
     mirror_path: Optional[Path] = None,
 ) -> Path:
-    payload = json.dumps(state, indent=2, ensure_ascii=False) + "\n"
-    saved = _write_json_0600(payload, state_path, label="state")
+    payload_bytes = (json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+    saved = _write_bytes_0600(payload_bytes, state_path, label="state")
     mirror = (
         mirror_path.expanduser()
         if mirror_path is not None
         else saved.parent / PLAYWRIGHT_OUTPUT_DIRNAME / HOT_RELOAD_STATE_FILENAME
     )
     if mirror != saved:
-        _write_json_0600(payload, mirror, label="hot-reload mirror")
+        _write_bytes_0600(payload_bytes, mirror, label="hot-reload mirror")
     return saved
 
 
@@ -409,6 +647,7 @@ def upsert_session_state(
         saved = _save_storage_state_unlocked(out_state, state_path, mirror_path=mirror_path)
         if replace_all:
             _remove_ttl_domains_unlocked(None, state_path, mirror_path=mirror_path)
+            _remove_source_fp_sidecar_unlocked(state_path)
         elif norm_refreshed:
             _remove_ttl_domains_unlocked(norm_refreshed, state_path, mirror_path=mirror_path)
         return saved, upserted_cookies, len(sorted_cookies), upserted_ls_keys, len(sorted_origins)
@@ -459,6 +698,7 @@ def clear_state(
             state = {"cookies": [], "origins": []}
             _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
             _remove_ttl_domains_unlocked(None, state_path, mirror_path=mirror_path)
+            _remove_source_fp_sidecar_unlocked(state_path)
             return (before_cookies, 0, before_origins, 0)
 
         state = load_storage_state(state_path)
@@ -477,6 +717,7 @@ def clear_state(
 
         _save_storage_state_unlocked(state, state_path, mirror_path=mirror_path)
         _remove_ttl_domains_unlocked(filters, state_path, mirror_path=mirror_path)
+        _remove_source_fp_sidecar_unlocked(state_path)
         rem_cookies = len(state["cookies"])
         rem_origins = len(state["origins"])
         return (

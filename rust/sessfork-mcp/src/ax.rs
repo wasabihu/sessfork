@@ -3,6 +3,17 @@ use std::collections::{HashMap, HashSet};
 
 const MAX_PERSISTENT_REFS: usize = 4096;
 const MAX_YAML_INDENT: usize = 48;
+pub const MAX_CACHED_AX_NODES: usize = 16_384;
+
+#[inline]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SnapshotOptions {
@@ -19,18 +30,254 @@ pub struct SnapshotOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotEntry {
-    /// Structural key without `[ref=eN]` (used when printing `- removed` lines without stale refs).
-    pub key: String,
     /// Full rendered single-line representation WITH `[ref=eN]` when interactive.
-    /// Because `RefRegistry` assigns stable per-node refs across same-document updates,
-    /// diffing on `rendered` stays shift-invariant while still catching DOM remounts and
-    /// duplicate-label insertions accurately.
+    /// Prefix `rendered[..key_len]` is the exact structural key without `[ref=eN]`.
     pub rendered: String,
+    pub key_len: u32,
+    pub hash64: u64,
+}
+
+impl SnapshotEntry {
+    #[inline]
+    pub fn new(rendered: String, key_len: usize) -> Self {
+        debug_assert!(key_len <= rendered.len());
+        let hash64 = fnv1a_64(rendered.as_bytes());
+        Self {
+            rendered,
+            key_len: key_len as u32,
+            hash64,
+        }
+    }
+
+    #[inline]
+    pub fn key(&self) -> &str {
+        &self.rendered[..(self.key_len as usize).min(self.rendered.len())]
+    }
+}
+
+/// Bounded per-tab Accessibility Tree mirror updated incrementally by `Accessibility.nodesUpdated`
+/// and deduplicated across intra-turn read tools via `(ax_seq, load_seq, mutation_seq)`.
+#[derive(Debug, Clone)]
+pub struct CachedAxTree {
+    nodes: Vec<Value>,
+    id_to_idx: HashMap<String, usize>,
+    pub ax_seq: u64,
+    pub load_seq: u64,
+    pub mutation_seq: u64,
+    dirty_deletes: usize,
+}
+
+impl CachedAxTree {
+    pub fn from_full_nodes(
+        nodes: Vec<Value>,
+        ax_seq: u64,
+        load_seq: u64,
+        mutation_seq: u64,
+    ) -> Option<Self> {
+        if nodes.is_empty() || nodes.len() > MAX_CACHED_AX_NODES {
+            return None;
+        }
+        let _root_id = nodes[0]
+            .get("nodeId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let mut id_to_idx = HashMap::with_capacity(nodes.len());
+        for (idx, node) in nodes.iter().enumerate() {
+            if let Some(nid) = node.get("nodeId").and_then(Value::as_str) {
+                if !nid.is_empty() {
+                    id_to_idx.insert(nid.to_string(), idx);
+                }
+            }
+        }
+        if !nodes[0]
+            .get("nodeId")
+            .and_then(Value::as_str)
+            .is_some_and(|rid| id_to_idx.get(rid) == Some(&0))
+        {
+            return None;
+        }
+        Some(Self {
+            nodes,
+            id_to_idx,
+            ax_seq,
+            load_seq,
+            mutation_seq,
+            dirty_deletes: 0,
+        })
+    }
+
+    #[inline]
+    pub fn nodes(&self) -> &[Value] {
+        &self.nodes
+    }
+
+    #[inline]
+    pub fn root_backend_node_id(&self) -> Option<i64> {
+        self.nodes
+            .first()
+            .and_then(|n| n.get("backendDOMNodeId"))
+            .and_then(Value::as_i64)
+    }
+
+    #[inline]
+    pub fn mark_observed(&mut self, load_seq: u64, mutation_seq: u64) {
+        self.load_seq = load_seq;
+        self.mutation_seq = mutation_seq;
+    }
+
+    /// Apply ordered `Accessibility.nodesUpdated` delta batches in O(k) time.
+    /// Returns `false` (forcing a clean `Accessibility.getFullAXTree` reload) if the root node is
+    /// replaced by a new document root, any updated `childIds` points to an unknown `nodeId`, or
+    /// live node count exceeds `MAX_CACHED_AX_NODES`.
+    pub fn apply_nodes_updated(
+        &mut self,
+        patches: &[Vec<Value>],
+        new_ax_seq: u64,
+        load_seq: u64,
+        mutation_seq: u64,
+    ) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let Some(root_nid) = self.nodes[0]
+            .get("nodeId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return false;
+        };
+
+        let mut touched_indices: Vec<usize> = Vec::new();
+        for patch in patches {
+            for new_node in patch {
+                let Some(nid) = new_node
+                    .get("nodeId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return false;
+                };
+                let is_root_role = new_node
+                    .pointer("/role/value")
+                    .and_then(Value::as_str)
+                    .is_some_and(|r| matches!(r, "RootWebArea" | "WebArea"));
+                let has_parent = new_node
+                    .get("parentId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| !p.is_empty());
+                if is_root_role && !has_parent && nid != root_nid {
+                    return false;
+                }
+                if let Some(&idx) = self.id_to_idx.get(nid) {
+                    let old_kids_len = self.nodes[idx]
+                        .get("childIds")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let new_kids_len = new_node
+                        .get("childIds")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if old_kids_len > new_kids_len {
+                        self.dirty_deletes = self
+                            .dirty_deletes
+                            .saturating_add(old_kids_len - new_kids_len);
+                    }
+                    self.nodes[idx] = new_node.clone();
+                    touched_indices.push(idx);
+                } else {
+                    if self.nodes.len() >= MAX_CACHED_AX_NODES {
+                        if !self.gc_unreachable() || self.nodes.len() >= MAX_CACHED_AX_NODES {
+                            return false;
+                        }
+                    }
+                    let idx = self.nodes.len();
+                    self.nodes.push(new_node.clone());
+                    self.id_to_idx.insert(nid.to_string(), idx);
+                    touched_indices.push(idx);
+                }
+            }
+        }
+
+        for idx in touched_indices {
+            let Some(node) = self.nodes.get(idx) else {
+                return false;
+            };
+            if let Some(kids) = node.get("childIds").and_then(Value::as_array) {
+                for cid in kids {
+                    let Some(cid_str) = cid.as_str() else {
+                        return false;
+                    };
+                    if !self.id_to_idx.contains_key(cid_str) {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if self.dirty_deletes >= 2048 && !self.gc_unreachable() {
+            return false;
+        }
+
+        self.ax_seq = new_ax_seq;
+        self.load_seq = load_seq;
+        self.mutation_seq = mutation_seq;
+        true
+    }
+
+    pub fn gc_unreachable(&mut self) -> bool {
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let mut reachable = vec![false; self.nodes.len()];
+        let mut stack = Vec::with_capacity(64);
+        reachable[0] = true;
+        stack.push(0usize);
+        while let Some(idx) = stack.pop() {
+            if let Some(kids) = self.nodes[idx].get("childIds").and_then(Value::as_array) {
+                for cid in kids {
+                    if let Some(s) = cid.as_str() {
+                        if let Some(&c_idx) = self.id_to_idx.get(s) {
+                            if c_idx < reachable.len() && !reachable[c_idx] {
+                                reachable[c_idx] = true;
+                                stack.push(c_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.dirty_deletes = 0;
+        if reachable.iter().all(|&r| r) {
+            return true;
+        }
+        let keep_count = reachable.iter().filter(|&&r| r).count();
+        let mut new_nodes = Vec::with_capacity(keep_count);
+        let mut new_map = HashMap::with_capacity(keep_count);
+        for (old_idx, node) in self.nodes.drain(..).enumerate() {
+            if reachable[old_idx] {
+                let Some(nid) = node
+                    .get("nodeId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    return false;
+                };
+                let new_idx = new_nodes.len();
+                new_nodes.push(node);
+                new_map.insert(nid, new_idx);
+            }
+        }
+        self.nodes = new_nodes;
+        self.id_to_idx = new_map;
+        true
+    }
 }
 
 pub struct AxSnapshot {
     pub yaml: String,
     pub ref_map: HashMap<String, i64>,
+    pub interactive_count: usize,
     pub content_lines: usize,
     pub looks_like_loading_shell: bool,
     pub entries: Vec<SnapshotEntry>,
@@ -950,6 +1197,7 @@ pub fn format_ax_tree_with_options(
         return AxSnapshot {
             yaml: String::new(),
             ref_map: HashMap::new(),
+            interactive_count: 0,
             content_lines: 0,
             looks_like_loading_shell: true,
             entries: Vec::new(),
@@ -1134,21 +1382,16 @@ pub fn format_ax_tree_with_options(
             yaml.push('\n');
 
             if !is_root_doc {
+                let key_len = key_buf.len();
                 if let Some(ref_id) = ref_str_opt {
-                    let mut rendered = String::with_capacity(key_buf.len() + 7 + ref_id.len());
+                    let mut rendered = String::with_capacity(key_len + 7 + ref_id.len());
                     rendered.push_str(&key_buf);
                     rendered.push_str(" [ref=");
                     rendered.push_str(ref_id);
                     rendered.push(']');
-                    entries.push(SnapshotEntry {
-                        key: key_buf.clone(),
-                        rendered,
-                    });
+                    entries.push(SnapshotEntry::new(rendered, key_len));
                 } else {
-                    entries.push(SnapshotEntry {
-                        key: key_buf.clone(),
-                        rendered: key_buf.clone(),
-                    });
+                    entries.push(SnapshotEntry::new(key_buf.clone(), key_len));
                 }
             }
 
@@ -1192,10 +1435,8 @@ pub fn format_ax_tree_with_options(
             yaml.push_str("- ");
             yaml.push_str(&line);
             yaml.push('\n');
-            entries.push(SnapshotEntry {
-                key: line.clone(),
-                rendered: line,
-            });
+            let key_len = line.len();
+            entries.push(SnapshotEntry::new(line, key_len));
             content_lines += 1;
         }
     }
@@ -1207,10 +1448,12 @@ pub fn format_ax_tree_with_options(
 
     let looks_like_loading_shell =
         raw_content_nodes == 0 || (raw_content_nodes <= 2 && saw_loading_placeholder);
+    let interactive_count = ref_map.len();
 
     AxSnapshot {
         yaml,
         ref_map,
+        interactive_count,
         content_lines,
         looks_like_loading_shell,
         entries,
@@ -1218,6 +1461,26 @@ pub fn format_ax_tree_with_options(
         modal_scoped,
         obscured_interactive_count,
         truncated,
+    }
+}
+
+#[derive(Clone, Copy, Eq)]
+struct PrehashedRendered<'a> {
+    hash: u64,
+    s: &'a str,
+}
+
+impl<'a> PartialEq for PrehashedRendered<'a> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.s == other.s
+    }
+}
+
+impl<'a> std::hash::Hash for PrehashedRendered<'a> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
     }
 }
 
@@ -1229,21 +1492,33 @@ pub fn format_ax_tree_with_options(
 /// - Replacing/remounting a DOM node with a new `backendDOMNodeId` emits `- old` and `+ new [ref=eM]`
 ///   so the agent never gets stuck with a stale ref.
 pub fn compute_snapshot_diff(prev: &[SnapshotEntry], next: &[SnapshotEntry]) -> SnapshotDiff {
-    let mut prev_counts: HashMap<&str, usize> = HashMap::with_capacity(prev.len());
+    let mut prev_counts: HashMap<PrehashedRendered<'_>, usize> = HashMap::with_capacity(prev.len());
     for entry in prev {
-        *prev_counts.entry(entry.rendered.as_str()).or_insert(0) += 1;
+        let k = PrehashedRendered {
+            hash: entry.hash64,
+            s: entry.rendered.as_str(),
+        };
+        *prev_counts.entry(k).or_insert(0) += 1;
     }
 
-    let mut next_counts: HashMap<&str, usize> = HashMap::with_capacity(next.len());
+    let mut next_counts: HashMap<PrehashedRendered<'_>, usize> = HashMap::with_capacity(next.len());
     for entry in next {
-        *next_counts.entry(entry.rendered.as_str()).or_insert(0) += 1;
+        let k = PrehashedRendered {
+            hash: entry.hash64,
+            s: entry.rendered.as_str(),
+        };
+        *next_counts.entry(k).or_insert(0) += 1;
     }
 
     // Walk `next` in visual/DOM order: entries not covered by `prev` carry their live `[ref=eN]`.
     let mut remaining_prev = prev_counts;
     let mut added: Vec<SnapshotEntry> = Vec::new();
     for entry in next {
-        if let Some(cnt) = remaining_prev.get_mut(entry.rendered.as_str()) {
+        let k = PrehashedRendered {
+            hash: entry.hash64,
+            s: entry.rendered.as_str(),
+        };
+        if let Some(cnt) = remaining_prev.get_mut(&k) {
             if *cnt > 0 {
                 *cnt -= 1;
                 continue;
@@ -1252,17 +1527,21 @@ pub fn compute_snapshot_diff(prev: &[SnapshotEntry], next: &[SnapshotEntry]) -> 
         added.push(entry.clone());
     }
 
-    // Walk `prev` in original order: removed entries emit `key` only (never stale `[ref=eN]`).
+    // Walk `prev` in original order: removed entries emit `key()` only (never stale `[ref=eN]`).
     let mut remaining_next = next_counts;
     let mut removed: Vec<String> = Vec::new();
     for entry in prev {
-        if let Some(cnt) = remaining_next.get_mut(entry.rendered.as_str()) {
+        let k = PrehashedRendered {
+            hash: entry.hash64,
+            s: entry.rendered.as_str(),
+        };
+        if let Some(cnt) = remaining_next.get_mut(&k) {
             if *cnt > 0 {
                 *cnt -= 1;
                 continue;
             }
         }
-        removed.push(entry.key.clone());
+        removed.push(entry.key().to_string());
     }
 
     SnapshotDiff { added, removed }
@@ -2862,5 +3141,156 @@ mod tests {
             "BENCH compact_us=({:.1},{:.1}) full_us=({:.1},{:.1}) find_us=({:.1},{:.1}) resolve_us=({:.1},{:.1})",
             c_p50, c_p95, f_p50, f_p95, find_p50, find_p95, res_p50, res_p95
         );
+    }
+
+    #[test]
+    fn cached_ax_tree_200_rounds_incremental_delta_matches_full_tree_byte_for_byte() {
+        let base_nodes = make_synthetic_5000_ax_nodes();
+        let mut authoritative: Vec<Value> = base_nodes.clone();
+        let mut id_map: HashMap<String, usize> = HashMap::with_capacity(authoritative.len());
+        for (idx, n) in authoritative.iter().enumerate() {
+            if let Some(nid) = n.get("nodeId").and_then(Value::as_str) {
+                id_map.insert(nid.to_string(), idx);
+            }
+        }
+        let mut cached = CachedAxTree::from_full_nodes(base_nodes, 1, 1, 1)
+            .expect("valid initial CachedAxTree");
+
+        let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_rand = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut next_dynamic_id: usize = 60_000;
+        let opts = SnapshotOptions {
+            interactive_only: true,
+            scope_modal: true,
+            collapse_chrome: true,
+        };
+
+        for round in 1..=200u64 {
+            let mut patch: Vec<Value> = Vec::new();
+            let mode = next_rand() % 4;
+            match mode {
+                0 => {
+                    for _ in 0..3 {
+                        let target_idx = 1304 + ((next_rand() as usize) % 700) * 5 + 2;
+                        if target_idx < authoritative.len() {
+                            authoritative[target_idx]["name"]["value"] =
+                                Value::String(format!("Updated Action {}_{}", round, target_idx));
+                            authoritative[target_idx]["properties"] = json!([
+                                {"name": "focusable", "value": {"value": true}},
+                                {"name": "expanded", "value": {"value": round % 2 == 0}}
+                            ]);
+                            patch.push(authoritative[target_idx].clone());
+                        }
+                    }
+                }
+                1 => {
+                    let main_idx = *id_map.get("1303").expect("main region");
+                    let new_nid = format!("dyn_{}", next_dynamic_id);
+                    let new_bid = (90_000 + next_dynamic_id) as i64;
+                    next_dynamic_id += 1;
+                    let new_node = json!({
+                        "nodeId": new_nid,
+                        "backendDOMNodeId": new_bid,
+                        "ignored": false,
+                        "role": {"value": "button"},
+                        "name": {"value": format!("DynamicMenu {}", round)},
+                        "childIds": []
+                    });
+                    let idx = authoritative.len();
+                    authoritative.push(new_node.clone());
+                    id_map.insert(new_nid.clone(), idx);
+                    if let Some(arr) = authoritative[main_idx]["childIds"].as_array_mut() {
+                        arr.push(Value::String(new_nid));
+                    }
+                    patch.push(new_node);
+                    patch.push(authoritative[main_idx].clone());
+                }
+                2 => {
+                    let main_idx = *id_map.get("1303").expect("main region");
+                    if let Some(arr) = authoritative[main_idx]["childIds"].as_array_mut() {
+                        if arr.len() > 740 {
+                            arr.pop();
+                            patch.push(authoritative[main_idx].clone());
+                        }
+                    }
+                }
+                _ => {
+                    let modal_nid = "dlg_live".to_string();
+                    let modal_btn_nid = "dlg_live_btn".to_string();
+                    if !id_map.contains_key(&modal_nid) {
+                        let btn_node = json!({
+                            "nodeId": modal_btn_nid,
+                            "backendDOMNodeId": 888_888,
+                            "ignored": false,
+                            "role": {"value": "button"},
+                            "name": {"value": "Confirm Live Modal"},
+                            "childIds": []
+                        });
+                        let dlg_node = json!({
+                            "nodeId": modal_nid,
+                            "ignored": false,
+                            "role": {"value": "alertdialog"},
+                            "name": {"value": "Live Security Check"},
+                            "childIds": [modal_btn_nid]
+                        });
+                        let bi = authoritative.len();
+                        authoritative.push(btn_node.clone());
+                        id_map.insert("dlg_live_btn".to_string(), bi);
+                        let di = authoritative.len();
+                        authoritative.push(dlg_node.clone());
+                        id_map.insert(modal_nid.clone(), di);
+                        if let Some(rk) = authoritative[0]["childIds"].as_array_mut() {
+                            rk.push(Value::String(modal_nid));
+                        }
+                        patch.push(btn_node);
+                        patch.push(dlg_node);
+                        patch.push(authoritative[0].clone());
+                    } else {
+                        let di = id_map[&modal_nid];
+                        let hidden = round % 2 == 1;
+                        authoritative[di]["properties"] = json!([
+                            {"name": "hidden", "value": {"value": hidden}}
+                        ]);
+                        patch.push(authoritative[di].clone());
+                    }
+                }
+            }
+
+            if patch.is_empty() {
+                continue;
+            }
+            assert!(cached.apply_nodes_updated(
+                std::slice::from_ref(&patch),
+                round + 1,
+                1,
+                round + 1
+            ));
+
+            if round % 25 == 0 {
+                assert!(cached.gc_unreachable());
+                let mut reg_full = RefRegistry::new();
+                let mut reg_inc = RefRegistry::new();
+                let full_snap =
+                    format_ax_tree_with_options(&authoritative, 200_000, opts, &mut reg_full);
+                let inc_snap =
+                    format_ax_tree_with_options(cached.nodes(), 200_000, opts, &mut reg_inc);
+                assert_eq!(inc_snap.yaml, full_snap.yaml, "mismatch at round {}", round);
+                assert_eq!(inc_snap.ref_map, full_snap.ref_map);
+                assert_eq!(inc_snap.active_modal, full_snap.active_modal);
+            }
+        }
+
+        let bad_patch = vec![json!({
+            "nodeId": "0",
+            "ignored": false,
+            "role": {"value": "RootWebArea"},
+            "childIds": ["missing_ghost_child"]
+        })];
+        assert!(!cached.apply_nodes_updated(&[bad_patch], 999, 1, 999));
     }
 }

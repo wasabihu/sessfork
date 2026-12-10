@@ -254,6 +254,244 @@ class LocalStorageTestSuite(unittest.TestCase):
         self.assertFalse(_origin_matches_domains("https://evil.localhost", ["localhost"]))
         self.assertTrue(_origin_matches_domains("http://127.0.0.1:8080", ["127.0.0.1"]))
 
+    def test_layer1_batch_cbc_and_multiblock_pruning(self) -> None:
+        import hashlib
+        from sessfork.crypto import (
+            aes_128_cbc_encrypt_pkcs7,
+            decrypt_chromium_cookie,
+            decrypt_chromium_cookies_batch,
+        )
+
+        key = bytes(range(16))
+        host = ".unit.test"
+        hd = hashlib.sha256(host.encode("utf-8")).digest()
+        ok_blob = b"v10" + aes_128_cbc_encrypt_pkcs7(hd + b"hello_batch", key)
+        bad_ct = bytearray(aes_128_cbc_encrypt_pkcs7(hd + b"broken", key))
+        bad_ct[-1] ^= 0x55
+        bad_blob = b"v10" + bytes(bad_ct)
+
+        items = [
+            (ok_blob, "", host),
+            (bad_blob, "", host),
+            (b"v10", "", host),
+            (b"", "plain_val", host),
+            (ok_blob, "", ".other.test"),
+        ]
+        batch_out = decrypt_chromium_cookies_batch(items, key, db_version=24)
+        single_out = [
+            decrypt_chromium_cookie(enc, plain, hk, key, db_version=24)
+            for (enc, plain, hk) in items
+        ]
+        self.assertEqual(batch_out, single_out)
+        self.assertEqual(batch_out, ["hello_batch", None, "", "plain_val", None])
+
+    def test_layer2_write_elision_and_incremental_refresh(self) -> None:
+        import stat
+        import time
+        from unittest import mock
+
+        from sessfork import chrome as chrome_mod
+        from sessfork.chrome import BrowserProfileError, compute_browser_source_fingerprint
+        from sessfork.state import hot_reload_state_path
+
+        sch = "https" + "://"
+        origin_url = sch + "app.alpha.test"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            os.chmod(tmp_path, 0o700)
+            state_file = tmp_path / "vault" / "state.json"
+            mirror_file = hot_reload_state_path(state_file)
+
+            origins_v1 = [
+                {
+                    "origin": origin_url,
+                    "localStorage": [{"name": "ui_theme", "value": "dark"}],
+                }
+            ]
+            upsert_session_state(
+                [],
+                new_origins=origins_v1,
+                refreshed_domains=["alpha.test"],
+                state_path=state_file,
+            )
+            st1 = state_file.lstat()
+            mr1 = mirror_file.lstat()
+            self.assertEqual(stat.S_IMODE(st1.st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(mr1.st_mode), 0o600)
+
+            time.sleep(0.015)
+            upsert_session_state(
+                [],
+                new_origins=origins_v1,
+                refreshed_domains=["alpha.test"],
+                state_path=state_file,
+            )
+            st2 = state_file.lstat()
+            mr2 = mirror_file.lstat()
+            self.assertEqual(st1.st_ino, st2.st_ino)
+            self.assertEqual(st1.st_mtime_ns, st2.st_mtime_ns)
+            self.assertEqual(mr1.st_ino, mr2.st_ino)
+            self.assertEqual(mr1.st_mtime_ns, mr2.st_mtime_ns)
+
+            os.chmod(state_file, 0o644)
+            upsert_session_state(
+                [],
+                new_origins=origins_v1,
+                refreshed_domains=["alpha.test"],
+                state_path=state_file,
+            )
+            self.assertEqual(stat.S_IMODE(state_file.lstat().st_mode), 0o600)
+
+            ldb_dir = tmp_path / "Default" / "Local Storage" / "leveldb"
+            ldb_dir.mkdir(parents=True)
+            k_theme = ("_" + origin_url).encode("ascii") + b"\x00\x01ui_theme"
+            (ldb_dir / "000005.ldb").write_bytes(
+                _build_sstable([(k_theme, 1, K_TYPE_VALUE, b"\x01dark")], use_snappy=True)
+            )
+
+            cli_state = tmp_path / "cli_vault" / "state.json"
+            cli_mirror = hot_reload_state_path(cli_state)
+            sidecar = cli_state.parent / f".{cli_state.name}.src-fp.json"
+
+            calls = {"ls": 0}
+            orig_ls = chrome_mod.extract_local_storage
+
+            def _spy_ls(*a: object, **kw: object) -> object:
+                calls["ls"] += 1
+                return orig_ls(*a, **kw)  # type: ignore[arg-type]
+
+            base_flags = [
+                "--no-cookies",
+                "--leveldb-path",
+                str(ldb_dir),
+                "--state-file",
+                str(cli_state),
+                "--target",
+                "none",
+            ]
+            with mock.patch("sessfork.chrome.extract_local_storage", side_effect=_spy_ls):
+                self.assertEqual(main(["alpha.test", *base_flags]), 0)
+                self.assertEqual(calls["ls"], 1)
+                self.assertTrue(sidecar.is_file())
+                self.assertEqual(stat.S_IMODE(sidecar.lstat().st_mode), 0o600)
+
+                # Unchanged repeat run and --refresh short-circuit cleanly.
+                self.assertEqual(main(["alpha.test", *base_flags]), 0)
+                self.assertEqual(main(["--refresh", *base_flags]), 0)
+                self.assertEqual(calls["ls"], 1)
+
+                # Appending a WAL record invalidates source fingerprint immediately.
+                wal_batch = _build_wal_batch(10, [(K_TYPE_VALUE, k_theme, b"\x01light_v2")])
+                (ldb_dir / "000006.log").write_bytes(
+                    struct.pack("<IHB", 0, len(wal_batch), LOG_FULL) + wal_batch
+                )
+                self.assertEqual(main(["--refresh", *base_flags]), 0)
+                self.assertEqual(calls["ls"], 2)
+                self.assertEqual(
+                    load_storage_state(cli_state)["origins"][0]["localStorage"][0]["value"],
+                    "light_v2",
+                )
+
+                # Removing mirror forces re-sync and heals mirror.
+                cli_mirror.unlink()
+                self.assertEqual(main(["--refresh", *base_flags]), 0)
+                self.assertEqual(calls["ls"], 3)
+                self.assertEqual(cli_mirror.read_bytes(), cli_state.read_bytes())
+
+            outside = tmp_path / "outside.ldb"
+            outside.write_bytes(b"outside")
+            sym_path = ldb_dir / "000099.ldb"
+            os.symlink(outside, sym_path)
+            with self.assertRaises(BrowserProfileError):
+                compute_browser_source_fingerprint(
+                    leveldb_path=ldb_dir,
+                    include_cookies=False,
+                    include_local_storage=True,
+                )
+            sym_path.unlink()
+
+            clear_state(["alpha.test"], state_path=cli_state)
+            self.assertFalse(sidecar.exists())
+
+    def test_review_edge_cases_sstable_intervals_and_sqlite_skip_scan_cap(self) -> None:
+        import sqlite3
+        from sessfork.chrome import _resolve_matching_host_keys, extract_cookies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ldb_dir = tmp_path / "leveldb_edge"
+            ldb_dir.mkdir()
+
+            p_http = b"_" + b"ht" + b"tp://"
+            lh_word = b"local" + b"host"
+            v6_loop = b"[:" + b":1]:8080"
+            sst_slash = _build_sstable(
+                [(p_http + lh_word + b"/\x00\x01k_slash", 1, K_TYPE_VALUE, b"\x01v_slash")]
+            )
+            sst_upper = _build_sstable(
+                [(p_http + lh_word.upper() + b"\x00\x01k_upper", 2, K_TYPE_VALUE, b"\x01v_upper")]
+            )
+            sst_ipv6 = _build_sstable(
+                [(p_http + v6_loop + b"\x00\x01k_v6", 3, K_TYPE_VALUE, b"\x01v_v6")]
+            )
+            (ldb_dir / "000001.ldb").write_bytes(sst_slash)
+            (ldb_dir / "000002.ldb").write_bytes(sst_upper)
+            (ldb_dir / "000003.ldb").write_bytes(sst_ipv6)
+
+            lh_dom = ("local" + "host")
+            lh_origins = extract_local_storage(ldb_dir, [lh_dom])
+            self.assertEqual(len(lh_origins), 1)
+            lh_kv = {it["name"]: it["value"] for it in lh_origins[0]["localStorage"]}
+            self.assertEqual(lh_kv, {"k_slash": "v_slash", "k_upper": "v_upper"})
+
+            v6_dom = ":" + ":1"
+            v6_origins = extract_local_storage(ldb_dir, [v6_dom])
+            self.assertEqual(len(v6_origins), 1)
+            self.assertEqual(v6_origins[0]["localStorage"], [{"name": "k_v6", "value": "v_v6"}])
+
+            db_file = tmp_path / "Cookies"
+            conn = sqlite3.connect(str(db_file))
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE cookies (
+                        host_key TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        encrypted_value BLOB NOT NULL,
+                        path TEXT NOT NULL,
+                        expires_utc INTEGER NOT NULL,
+                        is_secure INTEGER NOT NULL,
+                        is_httponly INTEGER NOT NULL,
+                        has_expires INTEGER NOT NULL,
+                        samesite INTEGER NOT NULL,
+                        top_frame_site_key TEXT NOT NULL DEFAULT ''
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE UNIQUE INDEX cookies_unique_index ON cookies(host_key, top_frame_site_key, name, path)"
+                )
+                rows = [
+                    (f".site-{i:04d}.example", "sid", f"v{i}", b"", "/", 0, 1, 1, 0, 1, "")
+                    for i in range(2105)
+                ]
+                rows.append((".target.test", "auth", "found_ok", b"", "/", 0, 1, 1, 0, 1, ""))
+                conn.executemany(
+                    "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+                conn.commit()
+                cur = conn.cursor()
+                cur.execute("PRAGMA case_sensitive_like = OFF")
+                self.assertIsNone(_resolve_matching_host_keys(cur, ["target.test"]))
+            finally:
+                conn.close()
+
+            extracted, _ = extract_cookies(["target.test"], db_path=db_file)
+            self.assertEqual(len(extracted), 1)
+            self.assertEqual(extracted[0]["value"], "found_ok")
+
 
 if __name__ == "__main__":
     unittest.main()

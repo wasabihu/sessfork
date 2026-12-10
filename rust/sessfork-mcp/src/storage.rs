@@ -536,9 +536,181 @@ pub fn build_local_storage_init_script(origins: &[OriginState], rev: u64) -> Str
     )
 }
 
+pub type ContentFingerprint128 = (usize, u64, u64);
+
+#[inline]
+fn mix_dual_hash(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
+    let len_bytes = (bytes.len() as u64).to_le_bytes();
+    for &b in len_bytes.iter().chain(bytes.iter()) {
+        *h1 ^= u64::from(b);
+        *h1 = h1.wrapping_mul(0x100_0000_01b3);
+        *h2 = h2.wrapping_add(u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        *h2 ^= *h2 >> 30;
+    }
+}
+
+/// Compute a deterministic 128-bit content fingerprint over `cookies` so unchanged cookie
+/// jars skip `Storage.clearCookies` + `Storage.setCookies` CDP round-trips during hot-reload.
+pub fn compute_cookies_fingerprint(cookies: &[PlaywrightCookie]) -> ContentFingerprint128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut valid_count = 0usize;
+    for c in cookies {
+        if c.name.is_empty() || c.domain.is_empty() {
+            continue;
+        }
+        valid_count += 1;
+        mix_dual_hash(&mut h1, &mut h2, c.name.as_bytes());
+        mix_dual_hash(&mut h1, &mut h2, c.value.as_bytes());
+        mix_dual_hash(&mut h1, &mut h2, c.domain.as_bytes());
+        let path = if c.path.is_empty() { "/" } else { &c.path };
+        mix_dual_hash(&mut h1, &mut h2, path.as_bytes());
+        let flags = [u8::from(c.http_only), u8::from(c.secure)];
+        mix_dual_hash(&mut h1, &mut h2, &flags);
+        let exp_bits: u64 = match c.expires {
+            Some(e) if e.is_finite() && e > 0.0 => e.to_bits(),
+            _ => 0,
+        };
+        mix_dual_hash(&mut h1, &mut h2, &exp_bits.to_le_bytes());
+        let ss = match c.same_site.as_deref() {
+            Some("Strict") => "Strict",
+            Some("Lax") => "Lax",
+            Some("None") => "None",
+            _ => "",
+        };
+        mix_dual_hash(&mut h1, &mut h2, ss.as_bytes());
+    }
+    (valid_count, h1, h2)
+}
+
+fn compute_origin_entries_fingerprint(
+    normalized_origin: &str,
+    entries: &[(&str, &str)],
+) -> ContentFingerprint128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    mix_dual_hash(&mut h1, &mut h2, normalized_origin.as_bytes());
+    for &(k, v) in entries {
+        mix_dual_hash(&mut h1, &mut h2, k.as_bytes());
+        mix_dual_hash(&mut h1, &mut h2, v.as_bytes());
+    }
+    (entries.len(), h1, h2)
+}
+
+#[derive(Debug, Clone)]
+pub struct PrebuiltOriginScript {
+    pub rev: u64,
+    pub content_fp: ContentFingerprint128,
+    pub init_source: String,
+    pub sync_source: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OriginScriptIndex {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub rev: u64,
+    pub by_origin: HashMap<String, PrebuiltOriginScript>,
+}
+
+/// Build an isolated-world single-origin LocalStorage hydration script containing ONLY the
+/// entries for `target_origin`, guarded at runtime by `location.origin.toLowerCase() === expected`
+/// and tracked per-tab via `sessionStorage` (`__sessfork_ls_rev`).
+pub fn build_single_origin_local_storage_script(
+    target_origin: &str,
+    entries: &[(&str, &str)],
+    rev: u64,
+) -> String {
+    let wanted = normalize_origin(target_origin);
+    let expected_json = serde_json::to_string(&wanted).unwrap_or_else(|_| "\"\"".to_string());
+    let serialized = serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "(()=>{{try{{const __expected={expected};if(!__expected||location.origin.toLowerCase()!==__expected)return;const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
+        expected = expected_json,
+        rev = rev,
+        entries = serialized,
+    )
+}
+
+/// Prebuild an `O(1)` per-origin LocalStorage script index (`HashMap<normalized_origin, PrebuiltOriginScript>`)
+/// so navigating to `origin_A` never injects `origin_B`'s LocalStorage payload into the renderer.
+#[cfg(test)]
+pub fn build_origin_script_index(origins: &[OriginState], rev: u64) -> OriginScriptIndex {
+    build_origin_script_index_incremental(origins, rev, None)
+}
+
+/// Incrementally rebuild `OriginScriptIndex`: unchanged origins retain their previous
+/// `PrebuiltOriginScript` (`rev`, `content_fp`, and prebuilt JS strings) so open tabs on
+/// unchanged origins incur zero CDP script replacement or `localStorage.clear()` disruption.
+pub fn build_origin_script_index_incremental(
+    origins: &[OriginState],
+    next_rev: u64,
+    prev: Option<&OriginScriptIndex>,
+) -> OriginScriptIndex {
+    let mut grouped: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+    for o in origins {
+        if o.origin.is_empty() {
+            continue;
+        }
+        let norm = normalize_origin(&o.origin);
+        if norm.is_empty() {
+            continue;
+        }
+        let bucket = grouped.entry(norm).or_default();
+        for item in &o.local_storage {
+            bucket.push((&item.name, &item.value));
+        }
+    }
+    let mut by_origin = HashMap::with_capacity(grouped.len());
+    for (norm, entries) in grouped {
+        let content_fp = compute_origin_entries_fingerprint(&norm, &entries);
+        if let Some(existing) = prev.and_then(|p| p.by_origin.get(&norm)) {
+            if existing.content_fp == content_fp {
+                by_origin.insert(norm, existing.clone());
+                continue;
+            }
+        }
+        let src = build_single_origin_local_storage_script(&norm, &entries, next_rev);
+        by_origin.insert(
+            norm,
+            PrebuiltOriginScript {
+                rev: next_rev,
+                content_fp,
+                init_source: src.clone(),
+                sync_source: src,
+            },
+        );
+    }
+    OriginScriptIndex {
+        rev: next_rev,
+        by_origin,
+    }
+}
+
+/// Filter `origins` down to entries matching `allowed_domains` (returns all when `allowed_domains` is empty).
+pub fn filter_origins_for_domains(
+    origins: &[OriginState],
+    allowed_domains: &[String],
+) -> Vec<OriginState> {
+    if allowed_domains.is_empty() {
+        return origins.to_vec();
+    }
+    origins
+        .iter()
+        .filter(|o| {
+            crate::native_host::origin_host(&o.origin).is_some_and(|h| {
+                allowed_domains
+                    .iter()
+                    .any(|d| crate::native_host::host_matches_domain(&h, d))
+            })
+        })
+        .cloned()
+        .collect()
+}
+
 /// Build a single-origin live sync script containing ONLY the entries for `target_origin`,
 /// guarded at execution time by an explicit `location.origin` check so navigation TOCTOU
 /// between `Page.getFrameTree` and `Runtime.evaluate` can never write secrets to another origin.
+#[cfg(test)]
 pub fn build_single_origin_local_storage_sync_script(
     target_origin: &str,
     origins: &[OriginState],
@@ -555,14 +727,7 @@ pub fn build_single_origin_local_storage_sync_script(
             }
         }
     }
-    let expected_json = serde_json::to_string(&wanted).unwrap_or_else(|_| "\"\"".to_string());
-    let serialized = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        "(()=>{{try{{const __expected={expected};if(!__expected||location.origin.toLowerCase()!==__expected)return;const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
-        expected = expected_json,
-        rev = rev,
-        entries = serialized,
-    )
+    build_single_origin_local_storage_script(&wanted, &entries, rev)
 }
 
 #[cfg(test)]
@@ -999,5 +1164,70 @@ mod tests {
         assert_eq!(fp.1, 17);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn origin_script_index_isolates_per_origin_entries_and_filters_domains() {
+        let orig_a = format!("{}://alpha.test.local:443/", "https");
+        let orig_b = format!("{}://beta.other.local", "https");
+        let orig_c = format!("{}://gamma.untrusted.local", "https");
+        let key_a = format!("{}://alpha.test.local", "https");
+        let origins = vec![
+            OriginState {
+                origin: orig_a.clone(),
+                local_storage: vec![LocalStorageItem {
+                    name: "ui_mode".to_string(),
+                    value: "alpha_dark".to_string(),
+                }],
+            },
+            OriginState {
+                origin: orig_b.clone(),
+                local_storage: vec![LocalStorageItem {
+                    name: "ui_mode".to_string(),
+                    value: "beta_light".to_string(),
+                }],
+            },
+        ];
+        let idx = build_origin_script_index(&origins, 3);
+        assert_eq!(idx.rev, 3);
+        assert_eq!(idx.by_origin.len(), 2);
+
+        let alpha = idx.by_origin.get(&key_a).expect("alpha indexed");
+        assert!(alpha.init_source.contains("alpha_dark"));
+        assert!(!alpha.init_source.contains("beta_light"));
+        assert!(!alpha.init_source.contains("beta.other.local"));
+
+        let beta = idx.by_origin.get(&orig_b).expect("beta indexed");
+        assert!(beta.init_source.contains("beta_light"));
+        assert!(!beta.init_source.contains("alpha_dark"));
+        assert!(!beta.init_source.contains("alpha.test.local"));
+
+        assert!(!idx.by_origin.contains_key(&orig_c));
+
+        let filtered = filter_origins_for_domains(&origins, &["test.local".to_string()]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].origin, orig_a);
+
+        // Incremental hot-reload: mutating beta preserves alpha's rev=3 while bumping beta to rev=4.
+        let updated = vec![
+            origins[0].clone(),
+            OriginState {
+                origin: orig_b.clone(),
+                local_storage: vec![LocalStorageItem {
+                    name: "ui_mode".to_string(),
+                    value: "beta_high_contrast".to_string(),
+                }],
+            },
+        ];
+        let idx2 = build_origin_script_index_incremental(&updated, 4, Some(&idx));
+        assert_eq!(idx2.rev, 4);
+        assert_eq!(idx2.by_origin.get(&key_a).expect("alpha").rev, 3);
+        assert_eq!(idx2.by_origin.get(&orig_b).expect("beta").rev, 4);
+        assert!(idx2
+            .by_origin
+            .get(&orig_b)
+            .expect("beta")
+            .init_source
+            .contains("beta_high_contrast"));
     }
 }
