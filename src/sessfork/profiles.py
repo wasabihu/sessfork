@@ -29,6 +29,9 @@ PROFILES_DIRNAME = "profiles"
 PROFILE_CONFIG_FILENAME = "profile.json"
 PROFILE_STATE_FILENAME = "state.json"
 PROFILE_USER_DATA_DIRNAME = "user-data"
+CHROMIUM_USER_DATA_SENTINEL_SYMLINKS = frozenset(
+    {"RunningChromeVersion", "SingletonLock", "SingletonCookie", "SingletonSocket"}
+)
 MAX_PROFILE_NAME_LEN = 48
 MAX_PROFILE_JSON_BYTES = 256 * 1024
 MAX_FINGERPRINT_SEED = 2_147_483_647
@@ -879,16 +882,41 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     return out
 
 
-def assert_no_symlinks_recursive(target_dir: Path, label: str) -> None:
-    """Recursively verify `target_dir` and all nested entries contain zero symlinks."""
+def unlink_chromium_sentinel_symlinks(user_data_dir: Path) -> None:
+    """Remove Chromium's own top-level lock/version symlinks inside `user-data/` before deletion."""
+    if user_data_dir.is_symlink() or not user_data_dir.is_dir():
+        return
+    for name in CHROMIUM_USER_DATA_SENTINEL_SYMLINKS:
+        cand = user_data_dir / name
+        if cand.is_symlink():
+            cand.unlink()
+
+
+def assert_no_symlinks_recursive(
+    target_dir: Path,
+    label: str,
+    *,
+    allow_chromium_sentinels_dir: Optional[Path] = None,
+) -> None:
+    """Recursively verify `target_dir` and all nested entries contain zero unexpected symlinks."""
     _reject_symlink(target_dir, label)
     if not target_dir.exists():
         return
     for cur_root, dirnames, filenames in os.walk(target_dir, followlinks=False):
         cur_path = Path(cur_root)
+        in_sentinel_dir = (
+            allow_chromium_sentinels_dir is not None
+            and cur_path == allow_chromium_sentinels_dir
+        )
         for d in dirnames:
             _reject_symlink(cur_path / d, f"{label} subdirectory")
         for f in filenames:
+            if (
+                in_sentinel_dir
+                and f in CHROMIUM_USER_DATA_SENTINEL_SYMLINKS
+                and (cur_path / f).is_symlink()
+            ):
+                continue
             _reject_symlink(cur_path / f, f"{label} file")
 
 
@@ -901,7 +929,13 @@ def delete_profile(name: str, profiles_dir: Optional[Path] = None) -> bool:
     _reject_symlink(pdir, f"profile '{slug}' directory")
     if not pdir.exists():
         return False
-    assert_no_symlinks_recursive(pdir, f"profile '{slug}'")
+    udir = pdir / PROFILE_USER_DATA_DIRNAME
+    assert_no_symlinks_recursive(
+        pdir,
+        f"profile '{slug}'",
+        allow_chromium_sentinels_dir=udir,
+    )
+    unlink_chromium_sentinel_symlinks(udir)
     shutil.rmtree(pdir)
     mirror = profile_hot_reload_mirror_path(slug, root)
     if not mirror.is_symlink() and mirror.exists():

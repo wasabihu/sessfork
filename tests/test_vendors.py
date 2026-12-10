@@ -22,6 +22,7 @@ from sessfork import cli
 from sessfork.chrome import BrowserProfileError
 from sessfork.profiles import (
     create_or_update_profile,
+    delete_profile,
     load_profile,
     profile_config_path,
     profile_dir,
@@ -31,6 +32,7 @@ from sessfork.vendors import (
     build_adspower_launcher,
     build_bitbrowser_launcher,
     build_shardbrowser_launcher,
+    detect_fingerprint_chromium_executable,
     discover_adspower_endpoint,
     discover_and_import_vendors,
     generate_fingerprint_seed,
@@ -176,14 +178,26 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
             self.assertIn("--lang={locale}", args_list)
             self.assertIn("--accept-lang={accept_language}", args_list)
             self.assertIn("--disable-non-proxied-udp", args_list)
+            self.assertIn("--use-mock-keychain", args_list)
+            self.assertIn("--password-store=basic", args_list)
             self.assertIn("--user-data-dir={user_data_dir}", args_list)
 
-            # Create dummy cached files inside user-data/ and verify rotate-seed wipes them cleanly.
+            # Create dummy cached files + Chromium's own top-level lock/version sentinel symlinks
+            # inside user-data/ and verify rotate-seed wipes them cleanly without following targets.
             pdir = profile_dir("shop-us", profiles_dir)
             udir = pdir / "user-data"
             (udir / "Default").mkdir(parents=True, exist_ok=True)
             stale_cookie = udir / "Default" / "Cookies"
             stale_cookie.write_text("old_seed_correlation_data", encoding="utf-8")
+            sentinel_target = tmp_p / "sentinel_target_keep.txt"
+            sentinel_target.write_text("must_keep", encoding="utf-8")
+            for sentinel_name in (
+                "RunningChromeVersion",
+                "SingletonLock",
+                "SingletonCookie",
+                "SingletonSocket",
+            ):
+                os.symlink(sentinel_target, udir / sentinel_name)
 
             rot_out = io.StringIO()
             with redirect_stdout(rot_out):
@@ -205,17 +219,72 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
             self.assertEqual(rot_json["new_seed"], 7654321)
             self.assertTrue(rot_json["wiped_user_data"])
             self.assertFalse(stale_cookie.exists())
+            self.assertEqual(sentinel_target.read_text(encoding="utf-8"), "must_keep")
             self.assertTrue(udir.is_dir())
             self.assertEqual(stat.S_IMODE(os.lstat(udir).st_mode), 0o700)
             self.assertEqual(load_profile("shop-us", profiles_dir)["launcher"]["seed"], 7654321)
 
+            # delete_profile also tolerates Chromium's top-level sentinel symlinks in user-data/.
+            os.symlink("148.0.7778.215:1", udir / "RunningChromeVersion")
+            os.symlink("host-1234", udir / "SingletonLock")
             # Symlink inside user-data/ MUST fail closed without deleting target.
             outside_target = tmp_p / "outside_keep.txt"
             outside_target.write_text("untouched", encoding="utf-8")
             os.symlink(outside_target, udir / "evil_link")
             with self.assertRaises(BrowserProfileError):
                 rotate_profile_seed("shop-us", profiles_dir=profiles_dir, new_seed=999999)
+            with self.assertRaises(BrowserProfileError):
+                delete_profile("shop-us", profiles_dir=profiles_dir)
             self.assertEqual(outside_target.read_text(encoding="utf-8"), "untouched")
+            (udir / "evil_link").unlink()
+            # Nested sentinel name inside subdirectory MUST still be rejected fail-closed.
+            (udir / "Default").mkdir(parents=True, exist_ok=True)
+            os.symlink(outside_target, udir / "Default" / "SingletonLock")
+            with self.assertRaises(BrowserProfileError):
+                rotate_profile_seed("shop-us", profiles_dir=profiles_dir, new_seed=888888)
+            (udir / "Default" / "SingletonLock").unlink()
+            self.assertTrue(delete_profile("shop-us", profiles_dir=profiles_dir))
+
+    def test_detect_fingerprint_chromium_darwin_uses_real_home_and_respects_sessfork_home(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_fp_detect_") as tmp:
+            tmp_p = Path(tmp)
+            real_home = tmp_p / "real_home"
+            sandbox_home = tmp_p / "sandbox_home"
+            exe = real_home / "Applications" / "Ungoogled Chromium.app" / "Contents" / "MacOS" / "Chromium"
+            exe.parent.mkdir(parents=True, exist_ok=True)
+            exe.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            with mock.patch("sessfork.vendors.sys.platform", "darwin"), mock.patch(
+                "sessfork.vendors.real_user_home", return_value=real_home
+            ), mock.patch("sessfork.vendors.Path.home", return_value=sandbox_home), mock.patch.dict(
+                os.environ, {}, clear=False
+            ):
+                os.environ.pop("SESSFORK_FINGERPRINT_CHROMIUM_PATH", None)
+                os.environ.pop("SESSFORK_HOME", None)
+                with mock.patch("sessfork.vendors.Path.is_file", autospec=True) as mock_is_file:
+                    def _only_under_real(p: Path) -> bool:
+                        if str(p).startswith("/Applications/"):
+                            return False
+                        return Path.exists(p) and not p.is_dir()
+                    mock_is_file.side_effect = _only_under_real
+                    self.assertEqual(detect_fingerprint_chromium_executable(), str(exe))
+
+            # When SESSFORK_HOME isolates the environment, real_user_home returns sandbox_home
+            # and must NOT fall back to sandbox-unrelated Path.home().
+            with mock.patch("sessfork.vendors.sys.platform", "darwin"), mock.patch(
+                "sessfork.vendors.real_user_home", return_value=sandbox_home
+            ), mock.patch("sessfork.vendors.Path.home", return_value=real_home), mock.patch.dict(
+                os.environ, {"SESSFORK_HOME": str(sandbox_home)}, clear=False
+            ), mock.patch("sessfork.vendors.shutil.which", return_value=None):
+                os.environ.pop("SESSFORK_FINGERPRINT_CHROMIUM_PATH", None)
+                with mock.patch("sessfork.vendors.Path.is_file", autospec=True) as mock_is_file:
+                    def _no_sys_apps(p: Path) -> bool:
+                        if str(p).startswith("/Applications/"):
+                            return False
+                        return Path.exists(p) and not p.is_dir()
+                    mock_is_file.side_effect = _no_sys_apps
+                    with self.assertRaises(BrowserProfileError):
+                        detect_fingerprint_chromium_executable()
 
     def test_bitbrowser_loopback_discovery_collision_safe_slugs_and_redaction(self) -> None:
         bit_token = "BIT_TOP_SECRET_KEY_54345"

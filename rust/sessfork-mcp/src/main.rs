@@ -26,9 +26,48 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+static MCP_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_mcp_shutdown_signal(_sig: libc::c_int) {
+    MCP_STOP_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_mcp_shutdown_signal_handlers() {
+    MCP_STOP_REQUESTED.store(false, Ordering::Release);
+    // SAFETY: `handle_mcp_shutdown_signal` only stores to an `AtomicBool`, which is async-signal-safe.
+    unsafe {
+        let _ = libc::signal(
+            libc::SIGINT,
+            handle_mcp_shutdown_signal as *const () as libc::sighandler_t,
+        );
+        let _ = libc::signal(
+            libc::SIGTERM,
+            handle_mcp_shutdown_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn mcp_shutdown_requested() -> bool {
+    MCP_STOP_REQUESTED.load(Ordering::Acquire)
+}
+
+#[cfg(not(unix))]
+fn install_mcp_shutdown_signal_handlers() {}
+
+#[cfg(not(unix))]
+fn mcp_shutdown_requested() -> bool {
+    false
+}
 
 #[cfg(any(windows, test))]
 fn local_app_data_moli_candidates(local_app_data: &Path) -> Vec<PathBuf> {
@@ -641,6 +680,8 @@ fn main() {
         Err(code) => process::exit(code),
     };
 
+    install_mcp_shutdown_signal_handlers();
+
     let mut manager = BrowserManager::new_with_default_profile(cfg, preloaded_profile);
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -662,9 +703,14 @@ fn main() {
     });
 
     loop {
+        if mcp_shutdown_requested() {
+            break;
+        }
         let event = match manager.next_idle_deadline() {
             Some(deadline) => {
-                let wait = deadline.saturating_duration_since(Instant::now());
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(100));
                 if wait.is_zero() {
                     manager.reap_if_idle(Instant::now());
                     continue;
@@ -678,9 +724,10 @@ fn main() {
                     Err(mpsc::RecvTimeoutError::Disconnected) => StdinEvent::Eof,
                 }
             }
-            None => match rx.recv() {
+            None => match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(ev) => ev,
-                Err(_) => StdinEvent::Eof,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => StdinEvent::Eof,
             },
         };
 

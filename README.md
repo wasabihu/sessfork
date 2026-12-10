@@ -246,6 +246,8 @@ sessfork github.com linear.app --vault work -p "Profile 4"
 sessfork profile list
 ```
 
+*(See [`docs/fingerprint-browsers.md`](docs/fingerprint-browsers.md) for the open-source license/ARM64 selection matrix, macOS installation & pitfalls, `passthrough` cookie behavior, and 3-engine benchmark comparisons.)*
+
 Inside MCP, switch tabs cleanly across isolated contexts via `browser_tabs(action="new", profile="us-qa")` (MCP parameters never accept raw proxy URLs directly, preventing prompt-injection proxy exfiltration), or pin a vault at launch with `sessfork-mcp --profile us-qa --block-private-networks`.
 
 ### 2. Local CDP Lifecycle REST API (`serve-api` + Zero-Dep Python Client)

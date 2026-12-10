@@ -1399,9 +1399,21 @@ impl BrowserManager {
         self.trace_recorder.purge_ephemeral_rings();
         // Close managed browser cleanly while preserving `active_default_storage_state`
         // so the next tool call transparently respawns with the active auth state.
+        let owned_spawn = self.active_launched.as_ref().is_some_and(|l| l.reap_on_idle);
+        if owned_spawn {
+            if let Some(ref cdp) = self.cdp {
+                if !cdp.is_closed() {
+                    let _ = cdp.call("Browser.close", json!({}), None, Duration::from_millis(1500));
+                }
+            }
+        }
         self.cdp.take();
         if let Some(mut launched) = self.active_launched.take() {
-            launched.cleanup();
+            if owned_spawn {
+                launched.cleanup_after_cdp_close(Duration::from_millis(1500));
+            } else {
+                launched.cleanup();
+            }
         }
         self.contexts.clear();
         self.tabs.clear();
@@ -11385,10 +11397,26 @@ impl BrowserManager {
                 }
             }
         }
+        let owned_spawn = !is_attached_external
+            && self
+                .active_launched
+                .as_ref()
+                .is_some_and(|l| l.reap_on_idle);
+        if owned_spawn {
+            if let Some(ref cdp) = self.cdp {
+                if !cdp.is_closed() {
+                    let _ = cdp.call("Browser.close", json!({}), None, Duration::from_millis(1500));
+                }
+            }
+        }
         self.cdp.take();
         let closed_launcher_driver = self.active_launched.take().map(|mut l| {
             let d = l.driver;
-            l.cleanup();
+            if owned_spawn {
+                l.cleanup_after_cdp_close(Duration::from_millis(1500));
+            } else {
+                l.cleanup();
+            }
             d
         });
         self.contexts.clear();

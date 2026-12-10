@@ -626,6 +626,16 @@ impl LaunchedSession {
     }
 
     pub fn cleanup(&mut self) {
+        self.cleanup_inner(None);
+    }
+
+    /// Wait up to `wait_grace` for a CDP `Browser.close`-notified `spawn` browser to flush
+    /// SQLite cookies/storage and exit cleanly before escalating to `terminate_process_group`.
+    pub fn cleanup_after_cdp_close(&mut self, wait_grace: Duration) {
+        self.cleanup_inner(Some(wait_grace));
+    }
+
+    fn cleanup_inner(&mut self, cdp_closed_grace: Option<Duration>) {
         if self.cleaned_up {
             return;
         }
@@ -641,7 +651,33 @@ impl LaunchedSession {
         }
 
         if let Some(mut child) = self.child.take() {
-            terminate_process_group(&mut child, Duration::from_millis(250));
+            let mut handled_cleanly = false;
+            if let Some(wait_grace) = cdp_closed_grace {
+                #[cfg(unix)]
+                let pgid = child.id() as libc::pid_t;
+                let deadline = Instant::now() + wait_grace;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        handled_cleanly = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if handled_cleanly {
+                    #[cfg(unix)]
+                    if pgid > 0 {
+                        reap_remaining_pgid_helpers(pgid, Duration::from_millis(200));
+                    }
+                }
+            }
+            if !handled_cleanly {
+                let sigterm_grace = if cdp_closed_grace.is_some() {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                terminate_process_group(&mut child, sigterm_grace);
+            }
         }
         #[cfg(windows)]
         {
@@ -651,6 +687,24 @@ impl LaunchedSession {
         if let Some(dir) = self.temp_user_data_dir.take() {
             remove_dir_if_real(&dir);
         }
+    }
+}
+
+#[cfg(unix)]
+fn reap_remaining_pgid_helpers(pgid: libc::pid_t, wait_grace: Duration) {
+    let helper_deadline = Instant::now() + wait_grace;
+    let mut group_alive = true;
+    while Instant::now() < helper_deadline {
+        // SAFETY: `pgid` was created via `setpgid(0, 0)` on `child`; signal `0` probes group liveness.
+        if unsafe { libc::killpg(pgid, 0) } != 0 {
+            group_alive = false;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    if group_alive {
+        // SAFETY: `pgid` still has live helper processes from this child tree; force-reap stragglers.
+        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
 }
 
@@ -670,19 +724,30 @@ pub(crate) fn terminate_process_group(child: &mut Child, grace: Duration) {
     {
         let pgid = child.id() as libc::pid_t;
         if pgid > 0 {
+            let mut leader_exited = false;
             if !grace.is_zero() {
                 // SAFETY: `child` was spawned with `setpgid(0, 0)` and has not been reaped yet.
                 let _ = unsafe { libc::killpg(pgid, libc::SIGTERM) };
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
-                        return;
+                        leader_exited = true;
+                        break;
                     }
                     thread::sleep(Duration::from_millis(15));
                 }
             }
-            // SAFETY: `child` was spawned with `setpgid(0, 0)` and has not been reaped yet.
-            let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            reap_remaining_pgid_helpers(
+                pgid,
+                if grace.is_zero() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(200)
+                },
+            );
+            if leader_exited {
+                return;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -1526,6 +1591,72 @@ mod tests {
         }
 
         srv.join().expect("join mock server");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_group_reaps_leader_and_grandchild_helpers() {
+        use std::os::unix::process::CommandExt;
+
+        let py = ["python3", "/usr/bin/python3"]
+            .into_iter()
+            .map(Path::new)
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| Path::new("python3"));
+        let tmp = std::env::temp_dir().join(format!(
+            "sessfork_pgid_test_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+        let helper_pid_file = tmp.join("helper.pid");
+        let script = format!(
+            "import pathlib, subprocess, sys, time\n\
+             p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n\
+             pathlib.Path({:?}).write_text(str(p.pid))\n\
+             time.sleep(30)\n",
+            helper_pid_file.display().to_string()
+        );
+        let mut cmd = Command::new(py);
+        cmd.arg("-c")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn parent");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut helper_pid: Option<libc::pid_t> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = fs::read_to_string(&helper_pid_file) {
+                if let Ok(pid) = raw.trim().parse::<libc::pid_t>() {
+                    helper_pid = Some(pid);
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let gpid = helper_pid.expect("helper pid recorded");
+        terminate_process_group(&mut child, Duration::from_millis(200));
+
+        // SAFETY: probing PID liveness with signal 0.
+        let helper_alive = unsafe { libc::kill(gpid, 0) == 0 };
+        assert!(
+            !helper_alive,
+            "grandchild helper PID {} survived terminate_process_group",
+            gpid
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }

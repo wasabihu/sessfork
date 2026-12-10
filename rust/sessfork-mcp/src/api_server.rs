@@ -177,9 +177,21 @@ impl ManagedApiSession {
             return;
         }
         self.terminated = true;
+        let owned_spawn = self.launched.as_ref().is_some_and(|l| l.reap_on_idle);
+        if owned_spawn {
+            if let Some(ref cdp) = self.cdp {
+                if !cdp.is_closed() {
+                    let _ = cdp.call("Browser.close", json!({}), None, Duration::from_millis(1500));
+                }
+            }
+        }
         drop(self.cdp.take());
         if let Some(mut launched) = self.launched.take() {
-            launched.cleanup();
+            if owned_spawn {
+                launched.cleanup_after_cdp_close(Duration::from_millis(1500));
+            } else {
+                launched.cleanup();
+            }
         }
         if !self.reaped {
             if let Some(ref mut child) = self.child {

@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urlparse
 
-from sessfork.chrome import BrowserProfileError
+from sessfork.chrome import BrowserProfileError, real_user_home
 from sessfork.profiles import (
     MAX_FINGERPRINT_SEED,
     MAX_PROFILE_NAME_LEN,
@@ -36,6 +36,7 @@ from sessfork.profiles import (
     load_profile,
     profile_dir,
     redact_profile_record,
+    unlink_chromium_sentinel_symlinks,
     validate_external_id,
     validate_fingerprint_seed,
     validate_launcher_config,
@@ -140,6 +141,21 @@ def generate_fingerprint_seed() -> int:
     return secrets.randbelow(MAX_FINGERPRINT_SEED) + 1
 
 
+def _candidate_user_homes() -> List[Path]:
+    """Return candidate home directories, preferring `real_user_home()` over sandboxed `$HOME`."""
+    real_home = real_user_home()
+    homes: List[Path] = [real_home]
+    if not os.environ.get("SESSFORK_HOME"):
+        env_home = Path.home().expanduser()
+        try:
+            if env_home.resolve() != real_home.resolve():
+                homes.append(env_home)
+        except OSError:
+            if env_home != real_home:
+                homes.append(env_home)
+    return homes
+
+
 def detect_fingerprint_chromium_executable(explicit: Optional[str] = None) -> str:
     """Locate `adryfish/fingerprint-chromium` executable or validate an explicit path."""
     if explicit is not None and explicit.strip():
@@ -159,16 +175,21 @@ def detect_fingerprint_chromium_executable(explicit: Optional[str] = None) -> st
 
     candidates: List[Path] = []
     if sys.platform == "darwin":
-        home = Path.home()
         candidates.extend(
             [
                 Path("/Applications/Fingerprint Chromium.app/Contents/MacOS/Chromium"),
                 Path("/Applications/Ungoogled Chromium.app/Contents/MacOS/Chromium"),
                 Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
-                home / "Applications/Fingerprint Chromium.app/Contents/MacOS/Chromium",
-                home / "Applications/Chromium.app/Contents/MacOS/Chromium",
             ]
         )
+        for home in _candidate_user_homes():
+            candidates.extend(
+                [
+                    home / "Applications/Fingerprint Chromium.app/Contents/MacOS/Chromium",
+                    home / "Applications/Ungoogled Chromium.app/Contents/MacOS/Chromium",
+                    home / "Applications/Chromium.app/Contents/MacOS/Chromium",
+                ]
+            )
     elif os.name == "nt":
         local_app = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local")))
         prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
@@ -232,6 +253,8 @@ def build_fingerprint_chromium_launcher(
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
+            "--use-mock-keychain",
+            "--password-store=basic",
             "--user-data-dir={user_data_dir}",
         ]
     )
@@ -313,7 +336,12 @@ def rotate_profile_seed(
         if target_udir.is_symlink():
             raise BrowserProfileError(f"Refusing to wipe symlinked user-data directory: {target_udir}")
         if target_udir.exists():
-            assert_no_symlinks_recursive(target_udir, f"profile '{slug}' user-data")
+            assert_no_symlinks_recursive(
+                target_udir,
+                f"profile '{slug}' user-data",
+                allow_chromium_sentinels_dir=target_udir,
+            )
+            unlink_chromium_sentinel_symlinks(target_udir)
             shutil.rmtree(target_udir)
             _ensure_private_dir(target_udir, f"profile '{slug}' user-data")
             wiped_dir = str(target_udir)
@@ -518,11 +546,10 @@ def _adspower_local_api_candidates(
             out.append(root / "local_api")
         return out
 
-    home = Path.home()
-    cands = [
-        home / "Library/Application Support/adspower_global/cwd_global/source/local_api",
-        home / ".config/adspower_global/cwd_global/source/local_api",
-    ]
+    cands: List[Path] = []
+    for home in _candidate_user_homes():
+        cands.append(home / "Library/Application Support/adspower_global/cwd_global/source/local_api")
+        cands.append(home / ".config/adspower_global/cwd_global/source/local_api")
     appdata = os.environ.get("APPDATA", "").strip()
     if appdata:
         cands.append(Path(appdata) / "adspower_global/cwd_global/source/local_api")

@@ -242,6 +242,8 @@ sessfork github.com linear.app --vault work -p "Profile 4"
 sessfork profile list
 ```
 
+*（开源选型矩阵、macOS `arm64` 安装卸载与避坑、`passthrough` 持久化机制及三引擎同场实测对比，详见 [`docs/fingerprint-browsers.md`](docs/fingerprint-browsers.md)。）*
+
 在 MCP 中可直接通过 `browser_tabs(action="new", profile="us-qa")` 切换不同代理/身份的沙箱上下文（MCP 参数硬禁直接传外网代理 URL，防提示词注入劫持凭证），也可启动时传 `sessfork-mcp --profile us-qa --block-private-networks`。
 
 ### 2. 纯 Rust 本地 CDP 生命周期 REST API（`serve-api` + 零依赖 Python 客户端）
