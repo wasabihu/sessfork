@@ -558,6 +558,19 @@ class ProfileVaultTests(unittest.TestCase):
                 self.assertEqual(out_json["profile"], "fp-eu")
                 self.assertEqual(out_json["state_file"], str(root_state.resolve()))
 
+    def test_select_profile_mode_and_vendor_slug_parity(self) -> None:
+        from sessfork.mcp_setup import _select_profile_mode
+        from sessfork.profiles import validate_vendor_slug
+
+        self.assertEqual(_select_profile_mode(None, True, True), "dual")
+        self.assertEqual(_select_profile_mode(None, False, True), "moli")
+        self.assertEqual(_select_profile_mode("dual", False, True), "moli")
+        self.assertEqual(_select_profile_mode("moli", True, False), "moli")
+
+        self.assertEqual(validate_vendor_slug("Custom.Vendor-1"), "custom.vendor-1")
+        with self.assertRaises(BrowserProfileError):
+            validate_vendor_slug("bad..vendor")
+
 
 if __name__ == "__main__":
     unittest.main()

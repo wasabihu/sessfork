@@ -393,7 +393,12 @@ def build_managed_moli_mcp_entry(
             "env": merged_env,
         }
 
-    assert resolved_moli is not None
+    if resolved_moli is None:
+        raise BrowserProfileError(
+            "Moli binary not found. Install it first with:\n"
+            f"  {MOLI_INSTALL_CMD}\n"
+            "Then re-run `sessfork --engine moli` or `sessfork --engine dual`."
+        )
     cmd = sessfork_cmd or resolve_sessfork_command()
     npx = npx_cmd or resolve_npx_command()
     args = [
@@ -1059,6 +1064,16 @@ def target_mcp_config_paths(target: str, home: Optional[Path] = None) -> List[Pa
     return []
 
 
+def _select_profile_mode(
+    existing_mode: Optional[str],
+    has_moli: bool,
+    has_launcher: bool,
+) -> str:
+    if existing_mode in ("moli", "dual"):
+        return existing_mode if has_moli else ("moli" if has_launcher else existing_mode)
+    return "dual" if has_moli else "moli"
+
+
 def ensure_mcp_configured(
     targets: Iterable[str],
     state_path: Path = DEFAULT_STATE_PATH,
@@ -1246,14 +1261,7 @@ def ensure_mcp_configured(
                     )
                 has_moli = find_moli_binary(moli_bin) is not None
                 existing_mode, _ = _detect_existing_config_mode(cfg_path)
-                if existing_mode in ("moli", "dual"):
-                    chosen_mode = (
-                        existing_mode
-                        if has_moli
-                        else ("moli" if req_profile_has_launcher else existing_mode)
-                    )
-                else:
-                    chosen_mode = "dual" if has_moli else "moli"
+                chosen_mode = _select_profile_mode(existing_mode, has_moli, req_profile_has_launcher)
                 updates = _build_updates_for_mode(
                     chosen_mode,
                     eff_upload_roots=roots_arg,

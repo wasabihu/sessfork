@@ -3,7 +3,10 @@
 //! HTTP/1.1 lifecycle support (zero external crates).
 
 use crate::native_host::ensure_dir_no_symlink;
-use crate::profile::{reject_symlink_if_exists, HttpStep, LauncherConfig, LoadedProfile};
+use crate::profile::{
+    contains_ascii_case_insensitive, reject_symlink_if_exists, HttpStep, LauncherConfig,
+    LoadedProfile,
+};
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
 use serde_json::Value;
@@ -291,32 +294,35 @@ fn set_stream_deadline(stream: &TcpStream, deadline: Instant) -> Result<(), Stri
     Ok(())
 }
 
-fn read_http_line_bounded(
+fn read_http_line_into<'a>(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
-) -> Result<String, String> {
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a str, String> {
     set_stream_deadline(reader.get_ref(), deadline)?;
-    let mut buf = Vec::new();
+    buf.clear();
     let n = reader
         .take((MAX_HTTP_LINE_BYTES + 1) as u64)
-        .read_until(b'\n', &mut buf)
+        .read_until(b'\n', buf)
         .map_err(|e| format!("HTTP read failed: {e}"))?;
     if n == 0 {
-        return Ok(String::new());
+        return Ok("");
     }
     if buf.len() > MAX_HTTP_LINE_BYTES {
         return Err("HTTP response line exceeded 8 KiB safety cap".to_string());
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    std::str::from_utf8(buf)
+        .map_err(|_| "Non-UTF8 bytes in loopback HTTP response framing".to_string())
 }
 
 fn read_chunked_body_bounded(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+    line_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let size_line = read_http_line_bounded(reader, deadline)?;
+        let size_line = read_http_line_into(reader, deadline, line_buf)?;
         if size_line.is_empty() {
             return Err("Unexpected EOF reading chunked HTTP body size".to_string());
         }
@@ -325,7 +331,7 @@ fn read_chunked_body_bounded(
             .map_err(|_| format!("Malformed HTTP chunk size '{hex}'"))?;
         if chunk_len == 0 {
             loop {
-                let trailer = read_http_line_bounded(reader, deadline)?;
+                let trailer = read_http_line_into(reader, deadline, line_buf)?;
                 if trailer.is_empty() || trailer == "\r\n" || trailer == "\n" {
                     break;
                 }
@@ -360,20 +366,13 @@ pub fn execute_loopback_http_step(
     step: &HttpStep,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
-    step.validate("http_step")?;
+    let body_bytes = step.validate_and_encode_body("http_step")?;
     let parsed = validate_loopback_http_url(&step.url)?;
     let deadline = Instant::now() + timeout;
     let (mut stream, _) = connect_verified_loopback(parsed.host, parsed.port, timeout)?;
     set_stream_deadline(&stream, deadline)?;
 
     let method = step.method.trim().to_ascii_uppercase();
-    let body_bytes = match step.body {
-        Some(ref val) => Some(
-            serde_json::to_vec(val)
-                .map_err(|_| "Failed to serialize HTTP JSON request body".to_string())?,
-        ),
-        None => None,
-    };
 
     let has_accept = step
         .headers
@@ -424,30 +423,33 @@ pub fn execute_loopback_http_step(
         .map_err(|e| format!("Loopback HTTP flush failed: {e}"))?;
 
     let mut reader = BufReader::new(stream);
-    let status_line = read_http_line_bounded(&mut reader, deadline)?;
-    if status_line.is_empty() {
-        return Err("Empty HTTP response from loopback endpoint".to_string());
-    }
-    let mut parts = status_line.split_whitespace();
-    let proto = parts.next().unwrap_or("");
-    let code_str = parts.next().unwrap_or("");
-    if !(proto == "HTTP/1.1" || proto == "HTTP/1.0") {
-        return Err(format!(
-            "Unexpected HTTP protocol in loopback response: '{}'",
-            proto
-        ));
-    }
-    let status = code_str
-        .parse::<u16>()
-        .ok()
-        .filter(|c| (100..=599).contains(c))
-        .ok_or_else(|| format!("Invalid HTTP status code '{code_str}'"))?;
+    let mut line_buf = Vec::with_capacity(256);
+    let (status, mut hdr_bytes) = {
+        let status_line = read_http_line_into(&mut reader, deadline, &mut line_buf)?;
+        if status_line.is_empty() {
+            return Err("Empty HTTP response from loopback endpoint".to_string());
+        }
+        let mut parts = status_line.split_whitespace();
+        let proto = parts.next().unwrap_or("");
+        let code_str = parts.next().unwrap_or("");
+        if !(proto == "HTTP/1.1" || proto == "HTTP/1.0") {
+            return Err(format!(
+                "Unexpected HTTP protocol in loopback response: '{}'",
+                proto
+            ));
+        }
+        let status = code_str
+            .parse::<u16>()
+            .ok()
+            .filter(|c| (100..=599).contains(c))
+            .ok_or_else(|| format!("Invalid HTTP status code '{code_str}'"))?;
+        (status, status_line.len())
+    };
 
-    let mut hdr_bytes = status_line.len();
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     loop {
-        let line = read_http_line_bounded(&mut reader, deadline)?;
+        let line = read_http_line_into(&mut reader, deadline, &mut line_buf)?;
         if line.is_empty() {
             return Err("Unexpected EOF inside loopback HTTP response headers".to_string());
         }
@@ -459,9 +461,9 @@ pub fn execute_loopback_http_step(
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            let k_low = k.trim().to_ascii_lowercase();
+            let k_trim = k.trim();
             let v_trim = v.trim();
-            if k_low == "content-length" {
+            if k_trim.eq_ignore_ascii_case("content-length") {
                 let parsed_len = v_trim
                     .parse::<usize>()
                     .map_err(|_| format!("Invalid Content-Length '{v_trim}'"))?;
@@ -469,8 +471,8 @@ pub fn execute_loopback_http_step(
                     return Err("Loopback HTTP response Content-Length exceeds 2 MiB".to_string());
                 }
                 content_length = Some(parsed_len);
-            } else if k_low == "transfer-encoding"
-                && v_trim.to_ascii_lowercase().contains("chunked")
+            } else if k_trim.eq_ignore_ascii_case("transfer-encoding")
+                && contains_ascii_case_insensitive(v_trim, b"chunked")
             {
                 is_chunked = true;
             }
@@ -479,7 +481,7 @@ pub fn execute_loopback_http_step(
 
     set_stream_deadline(reader.get_ref(), deadline)?;
     let body = if is_chunked {
-        read_chunked_body_bounded(&mut reader, deadline)?
+        read_chunked_body_bounded(&mut reader, deadline, &mut line_buf)?
     } else if let Some(len) = content_length {
         let mut buf = vec![0u8; len];
         reader
@@ -574,11 +576,34 @@ fn format_cdp_urls(addr: SocketAddr, ws_path: &str) -> (String, String) {
     )
 }
 
+fn remove_dir_if_real(dir: &Path) {
+    if fs::symlink_metadata(dir)
+        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+struct TempDirGuard(Option<PathBuf>);
+
+impl TempDirGuard {
+    fn disarm(mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            remove_dir_if_real(&dir);
+        }
+    }
+}
+
 pub struct LaunchedSession {
     pub driver: &'static str,
     pub cdp_addr: SocketAddr,
-    #[allow(dead_code)]
-    pub port: u16,
     pub ws_path: String,
     pub ws_url: String,
     pub http_url: String,
@@ -607,11 +632,16 @@ impl LaunchedSession {
         self.cleaned_up = true;
 
         if let Some(stop_step) = self.stop_hook.take() {
-            let _ = execute_loopback_http_step(&stop_step, DEFAULT_HTTP_STOP_TIMEOUT);
+            if let Err(err) = execute_loopback_http_step(&stop_step, DEFAULT_HTTP_STOP_TIMEOUT) {
+                eprintln!(
+                    "sessfork-mcp: warning: '{}' launcher stop hook failed: {}",
+                    self.driver, err
+                );
+            }
         }
 
         if let Some(mut child) = self.child.take() {
-            terminate_spawned_child(&mut child);
+            terminate_process_group(&mut child, Duration::from_millis(250));
         }
         #[cfg(windows)]
         {
@@ -619,12 +649,7 @@ impl LaunchedSession {
         }
 
         if let Some(dir) = self.temp_user_data_dir.take() {
-            if fs::symlink_metadata(&dir)
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false)
-            {
-                let _ = fs::remove_dir_all(&dir);
-            }
+            remove_dir_if_real(&dir);
         }
     }
 }
@@ -635,7 +660,9 @@ impl Drop for LaunchedSession {
     }
 }
 
-fn terminate_spawned_child(child: &mut Child) {
+/// Terminate `child` and its whole process group (`setpgid(0, 0)` on Unix).
+/// When `grace` is non-zero, sends `SIGTERM` first and escalates to `SIGKILL` after timeout.
+pub(crate) fn terminate_process_group(child: &mut Child, grace: Duration) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
@@ -643,18 +670,23 @@ fn terminate_spawned_child(child: &mut Child) {
     {
         let pgid = child.id() as libc::pid_t;
         if pgid > 0 {
-            // SAFETY: `child` was spawned with `setpgid(0, 0)` and has not been reaped yet.
-            let _ = unsafe { libc::killpg(pgid, libc::SIGTERM) };
-            let grace = Instant::now() + Duration::from_millis(250);
-            while Instant::now() < grace {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+            if !grace.is_zero() {
+                // SAFETY: `child` was spawned with `setpgid(0, 0)` and has not been reaped yet.
+                let _ = unsafe { libc::killpg(pgid, libc::SIGTERM) };
+                let deadline = Instant::now() + grace;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(15));
                 }
-                thread::sleep(Duration::from_millis(15));
             }
+            // SAFETY: `child` was spawned with `setpgid(0, 0)` and has not been reaped yet.
             let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
     }
+    #[cfg(not(unix))]
+    let _ = grace;
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -810,7 +842,7 @@ pub fn launch_profile_session(
     match launcher {
         LauncherConfig::Attach { cdp_url } => {
             let target = validate_loopback_attach_url(cdp_url)?;
-            let (cdp_addr, port, ws_path) = match target {
+            let (cdp_addr, _port, ws_path) = match target {
                 LoopbackAttachTarget::DirectWs { host, port, path } => {
                     let addr = primary_cdp_socket_addr(host, port)?;
                     (addr, port, path)
@@ -823,7 +855,6 @@ pub fn launch_profile_session(
             Ok(LaunchedSession {
                 driver: "attach",
                 cdp_addr,
-                port,
                 ws_path,
                 ws_url,
                 http_url,
@@ -870,7 +901,7 @@ pub fn launch_profile_session(
                 })?;
 
             let stop_hook = if *close_on_exit { stop.clone() } else { None };
-            let (cdp_addr, port, ws_path) =
+            let (cdp_addr, _port, ws_path) =
                 match resolve_returned_ws_endpoint(raw_ws, None, DEFAULT_DISCOVERY_TIMEOUT) {
                     Ok(triple) => triple,
                     Err(err) => {
@@ -884,7 +915,6 @@ pub fn launch_profile_session(
             Ok(LaunchedSession {
                 driver: "http",
                 cdp_addr,
-                port,
                 ws_path,
                 ws_url,
                 http_url,
@@ -932,6 +962,7 @@ pub fn launch_profile_session(
                 ensure_dir_no_symlink(&default_udir, true)?;
                 (default_udir, None)
             };
+            let temp_guard = TempDirGuard(temp_user_data_dir);
 
             let active_port_file = resolved_udir.join("DevToolsActivePort");
             reject_symlink_if_exists(&active_port_file, "DevToolsActivePort")?;
@@ -1002,27 +1033,15 @@ pub fn launch_profile_session(
                 });
             }
 
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(ref tmp) = temp_user_data_dir {
-                        let _ = fs::remove_dir_all(tmp);
-                    }
-                    return Err(format!(
-                        "Failed to spawn browser ({}): {e}",
-                        exe_path.display()
-                    ));
-                }
-            };
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to spawn browser ({}): {e}", exe_path.display()))?;
 
             #[cfg(windows)]
             let job = match Win32JobGuard::bind_child(&child) {
                 Ok(j) => Some(j),
                 Err(e) => {
-                    terminate_spawned_child(&mut child);
-                    if let Some(ref tmp) = temp_user_data_dir {
-                        let _ = fs::remove_dir_all(tmp);
-                    }
+                    terminate_process_group(&mut child, Duration::from_millis(250));
                     return Err(format!("Failed to bind Windows Job Object: {e}"));
                 }
             };
@@ -1030,12 +1049,10 @@ pub fn launch_profile_session(
             let deadline = Instant::now() + DEFAULT_SPAWN_TIMEOUT;
             let mut discovered: Option<(SocketAddr, u16, String)> = None;
             let mut last_err = String::from("waiting for DevToolsActivePort");
+            let mut poll_sleep = Duration::from_millis(4);
 
             while Instant::now() < deadline {
                 if let Ok(Some(status)) = child.try_wait() {
-                    if let Some(ref tmp) = temp_user_data_dir {
-                        let _ = fs::remove_dir_all(tmp);
-                    }
                     return Err(format!(
                         "Spawned browser exited prematurely with status {status} before opening CDP"
                     ));
@@ -1061,40 +1078,57 @@ pub fn launch_profile_session(
                         if let (Some(p_line), Some(ws_line)) = (lines.next(), lines.next()) {
                             if let Ok(p) = p_line.trim().parse::<u16>() {
                                 let ws_trim = ws_line.trim();
-                                if p > 0
-                                    && ws_trim.starts_with('/')
-                                    && ws_trim.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
-                                {
-                                    let resolved = discover_ws_from_json_version(
-                                        LoopbackHost::V4Loopback,
-                                        p,
-                                        Duration::from_secs(2),
-                                    )
-                                    .unwrap_or_else(|_| {
-                                        (
-                                            SocketAddr::from(([127, 0, 0, 1], p)),
-                                            p,
-                                            ws_trim.to_string(),
-                                        )
-                                    });
-                                    discovered = Some(resolved);
-                                    break;
+                                let candidate_ws = format!("{WS_SCHEME}://127.0.0.1:{p}{ws_trim}");
+                                match validate_loopback_attach_url(&candidate_ws) {
+                                    Ok(LoopbackAttachTarget::DirectWs {
+                                        port: vp,
+                                        path: vpath,
+                                        ..
+                                    }) => {
+                                        match discover_ws_from_json_version(
+                                            LoopbackHost::V4Loopback,
+                                            vp,
+                                            Duration::from_secs(2),
+                                        ) {
+                                            Ok(triple) => {
+                                                discovered = Some(triple);
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                last_err = e;
+                                                discovered = Some((
+                                                    SocketAddr::from(([127, 0, 0, 1], vp)),
+                                                    vp,
+                                                    vpath,
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        last_err =
+                                            "DevToolsActivePort did not yield a direct ws:// path"
+                                                .to_string();
+                                    }
+                                    Err(e) => {
+                                        last_err = format!(
+                                            "Invalid DevToolsActivePort WebSocket path: {e}"
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
 
-                thread::sleep(Duration::from_millis(30));
+                thread::sleep(poll_sleep);
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
             }
 
-            let Some((cdp_addr, port, ws_path)) = discovered else {
-                terminate_spawned_child(&mut child);
+            let Some((cdp_addr, _port, ws_path)) = discovered else {
+                terminate_process_group(&mut child, Duration::from_millis(250));
                 #[cfg(windows)]
                 drop(job);
-                if let Some(ref tmp) = temp_user_data_dir {
-                    let _ = fs::remove_dir_all(tmp);
-                }
                 return Err(format!(
                     "Timed out waiting for spawned browser CDP endpoint ({last_err})"
                 ));
@@ -1104,7 +1138,6 @@ pub fn launch_profile_session(
             Ok(LaunchedSession {
                 driver: "spawn",
                 cdp_addr,
-                port,
                 ws_path,
                 ws_url,
                 http_url,
@@ -1113,7 +1146,7 @@ pub fn launch_profile_session(
                 #[cfg(windows)]
                 _job: job,
                 stop_hook: None,
-                temp_user_data_dir,
+                temp_user_data_dir: temp_guard.disarm(),
                 cleaned_up: false,
             })
         }
@@ -1309,7 +1342,7 @@ mod tests {
             let sess = launch_profile_session(&loaded, &tmp.join("sessions"))
                 .expect("http launcher start");
             assert_eq!(sess.driver, "http");
-            assert_eq!(sess.port, port);
+            assert_eq!(sess.cdp_addr.port(), port);
             assert_eq!(sess.ws_path, "/devtools/browser/mock-99");
             assert!(!sess.reap_on_idle);
             assert_eq!(stop_hits.load(Ordering::SeqCst), 0);
@@ -1376,7 +1409,7 @@ mod tests {
             None,
         );
         let sess = launch_profile_session(&loaded, &tmp).expect("discover /json/version");
-        assert_eq!(sess.port, port);
+        assert_eq!(sess.cdp_addr.port(), port);
         assert_eq!(sess.ws_path, "/devtools/browser/good-id");
 
         let redirect_err = launch_profile_session(&loaded, &tmp);
@@ -1484,7 +1517,7 @@ mod tests {
             let mut sess =
                 launch_profile_session(&loaded, &tmp.join("sessions")).expect("spawn fake browser");
             assert_eq!(sess.driver, "spawn");
-            assert_eq!(sess.port, mock_port);
+            assert_eq!(sess.cdp_addr.port(), mock_port);
             assert_eq!(sess.ws_path, "/devtools/browser/spawned-ok");
             assert!(sess.reap_on_idle);
             assert!(!sess.has_exited());

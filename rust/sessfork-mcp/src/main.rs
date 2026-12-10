@@ -153,11 +153,13 @@ fn print_help() {
     );
 }
 
-fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
+fn parse_args_with_profile(
+    args: &[String],
+) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
     let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
     let env_guard = env::var("SESSFORK_GUARD_DESTRUCTIVE").ok();
     let env_trace_steps = env::var("SESSFORK_TRACE_STEPS").ok();
-    parse_args_with_all_env(
+    parse_args_with_all_env_and_profile(
         args,
         env_idle.as_deref(),
         env_guard.as_deref(),
@@ -166,20 +168,36 @@ fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
 }
 
 #[cfg(test)]
+fn parse_args(args: &[String]) -> Result<BrowserConfig, i32> {
+    parse_args_with_profile(args).map(|(cfg, _)| cfg)
+}
+
+#[cfg(test)]
 fn parse_args_with_env(
     args: &[String],
     env_idle: Option<&str>,
     env_guard: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
-    parse_args_with_all_env(args, env_idle, env_guard, None)
+    parse_args_with_all_env_and_profile(args, env_idle, env_guard, None).map(|(cfg, _)| cfg)
 }
 
+#[cfg(test)]
 fn parse_args_with_all_env(
     args: &[String],
     env_idle: Option<&str>,
     env_guard: Option<&str>,
     env_trace_steps: Option<&str>,
 ) -> Result<BrowserConfig, i32> {
+    parse_args_with_all_env_and_profile(args, env_idle, env_guard, env_trace_steps)
+        .map(|(cfg, _)| cfg)
+}
+
+fn parse_args_with_all_env_and_profile(
+    args: &[String],
+    env_idle: Option<&str>,
+    env_guard: Option<&str>,
+    env_trace_steps: Option<&str>,
+) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
@@ -491,18 +509,20 @@ fn parse_args_with_all_env(
     });
     let profiles_dir = profile::resolve_profiles_dir(profiles_dir_arg, &out_dir, &default_home);
 
-    let mut default_profile_has_launcher = false;
-    if let Some(ref prof_name) = default_profile_arg {
+    let preloaded_profile = if let Some(ref prof_name) = default_profile_arg {
         match profile::load_named_profile(&profiles_dir, prof_name) {
-            Ok(loaded) => {
-                default_profile_has_launcher = loaded.config.launcher.is_some();
-            }
+            Ok(loaded) => Some(loaded),
             Err(e) => {
                 eprintln!("sessfork-mcp error: {}", e);
                 return Err(2);
             }
         }
-    }
+    } else {
+        None
+    };
+    let default_profile_has_launcher = preloaded_profile
+        .as_ref()
+        .is_some_and(|p| p.config.launcher.is_some());
 
     let moli_bin = if cdp_url_arg.is_some() {
         None
@@ -519,26 +539,29 @@ fn parse_args_with_all_env(
         }
     };
 
-    Ok(BrowserConfig {
-        moli_bin,
-        cdp_url: cdp_url_arg,
-        initial_storage_state: state_arg,
-        output_dir: out_dir,
-        profiles_dir,
-        default_profile: default_profile_arg,
-        block_private_networks,
-        upload_roots,
-        max_upload_bytes,
-        enable_layout,
-        default_compact,
-        default_diff,
-        guard_destructive,
-        idle_timeout,
-        headed_browser,
-        handoff_enabled,
-        handoff_timeout,
-        trace_ring_steps,
-    })
+    Ok((
+        BrowserConfig {
+            moli_bin,
+            cdp_url: cdp_url_arg,
+            initial_storage_state: state_arg,
+            output_dir: out_dir,
+            profiles_dir,
+            default_profile: default_profile_arg,
+            block_private_networks,
+            upload_roots,
+            max_upload_bytes,
+            enable_layout,
+            default_compact,
+            default_diff,
+            guard_destructive,
+            idle_timeout,
+            headed_browser,
+            handoff_enabled,
+            handoff_timeout,
+            trace_ring_steps,
+        },
+        preloaded_profile,
+    ))
 }
 
 enum StdinEvent {
@@ -571,12 +594,12 @@ fn main() {
         }
     }
 
-    let cfg = match parse_args(&args) {
-        Ok(c) => c,
+    let (cfg, preloaded_profile) = match parse_args_with_profile(&args) {
+        Ok(pair) => pair,
         Err(code) => process::exit(code),
     };
 
-    let mut manager = BrowserManager::new(cfg);
+    let mut manager = BrowserManager::new_with_default_profile(cfg, preloaded_profile);
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 

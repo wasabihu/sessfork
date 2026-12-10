@@ -16,8 +16,9 @@ import secrets
 import shutil
 import socket
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urlparse
 
 from sessfork.chrome import BrowserProfileError
@@ -286,19 +287,29 @@ def rotate_profile_seed(
         target_udir = managed_udir
         custom_udir = launcher.get("userDataDir")
         if isinstance(custom_udir, str) and custom_udir.strip():
-            cand = Path(custom_udir.strip()).expanduser()
+            expanded_udir = custom_udir.strip().replace("{profile_dir}", str(pdir))
+            cand = Path(expanded_udir).expanduser()
             _reject_symlink(cand, f"profile '{slug}' userDataDir")
+            probe_anc = cand
+            while not probe_anc.exists() and probe_anc != probe_anc.parent:
+                probe_anc = probe_anc.parent
+            if probe_anc.is_symlink():
+                raise BrowserProfileError(
+                    f"Refusing symlinked userDataDir ancestor: {probe_anc}"
+                )
             pdir_resolved = pdir.resolve()
-            cand_parent_resolved = (
-                cand.parent.resolve() if cand.parent.exists() and not cand.parent.is_symlink() else None
-            )
-            if cand_parent_resolved == pdir_resolved or str(cand).startswith(str(pdir_resolved) + os.sep):
-                target_udir = cand
-            else:
+            cand_resolved = cand.resolve(strict=False)
+            try:
+                cand_resolved.relative_to(pdir_resolved)
+                is_inside = cand_resolved != pdir_resolved
+            except ValueError:
+                is_inside = False
+            if not is_inside:
                 raise BrowserProfileError(
                     f"Refusing to wipe custom userDataDir outside profile vault '{pdir}': "
                     "pass --keep-user-data or use the default vault user-data directory"
                 )
+            target_udir = cand_resolved
         if target_udir.is_symlink():
             raise BrowserProfileError(f"Refusing to wipe symlinked user-data directory: {target_udir}")
         if target_udir.exists():
@@ -321,6 +332,138 @@ def rotate_profile_seed(
     }
 
 
+@dataclass(frozen=True)
+class _HttpVendorSpec:
+    slug: str
+    port_label: str
+    token_label: str
+    default_port: int
+    default_prefix: str
+    ws_pointer: str
+    auth_header_name: str
+    auth_header_prefix: str
+    build_steps: Callable[[int, str], Tuple[Dict[str, Any], Dict[str, Any]]]
+    id_keys: Tuple[str, ...]
+    name_keys: Tuple[str, ...]
+
+
+def _bitbrowser_steps(port: int, clean_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    return (
+        {
+            "method": "POST",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/browser/open",
+            "body": {"id": clean_id, "args": [], "loadExtensions": True},
+        },
+        {
+            "method": "POST",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/browser/close",
+            "body": {"id": clean_id},
+        },
+    )
+
+
+def _adspower_steps(port: int, clean_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    quoted_id = quote(clean_id, safe="")
+    return (
+        {
+            "method": "GET",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/api/v1/browser/start?user_id={quoted_id}&open_tabs=1",
+        },
+        {
+            "method": "GET",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/api/v1/browser/stop?user_id={quoted_id}",
+        },
+    )
+
+
+def _shardbrowser_steps(port: int, clean_id: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    quoted_id = quote(clean_id, safe="")
+    return (
+        {
+            "method": "POST",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/profiles/{quoted_id}/start",
+            "body": {},
+        },
+        {
+            "method": "POST",
+            "url": f"{HTTP_SCHEME}://127.0.0.1:{port}/profiles/{quoted_id}/stop",
+            "body": {},
+        },
+    )
+
+
+_BITBROWSER_SPEC = _HttpVendorSpec(
+    slug="bitbrowser",
+    port_label="BitBrowser port",
+    token_label="BitBrowser API token",
+    default_port=BITBROWSER_DEFAULT_PORT,
+    default_prefix="bit",
+    ws_pointer="/data/ws",
+    auth_header_name="x-api-key",
+    auth_header_prefix="",
+    build_steps=_bitbrowser_steps,
+    id_keys=("id",),
+    name_keys=("name", "remark"),
+)
+
+_ADSPOWER_SPEC = _HttpVendorSpec(
+    slug="adspower",
+    port_label="AdsPower port",
+    token_label="AdsPower API key",
+    default_port=ADSPOWER_DEFAULT_PORT,
+    default_prefix="ads",
+    ws_pointer="/data/ws/puppeteer",
+    auth_header_name="Authorization",
+    auth_header_prefix="Bearer ",
+    build_steps=_adspower_steps,
+    id_keys=("user_id", "id"),
+    name_keys=("name", "remark"),
+)
+
+_SHARDBROWSER_SPEC = _HttpVendorSpec(
+    slug="shardbrowser",
+    port_label="ShardBrowser port",
+    token_label="ShardBrowser Bearer token",
+    default_port=SHARDBROWSER_DEFAULT_PORT,
+    default_prefix="shard",
+    ws_pointer="/cdp/web_socket_debugger_url",
+    auth_header_name="Authorization",
+    auth_header_prefix="Bearer ",
+    build_steps=_shardbrowser_steps,
+    id_keys=("id", "profile_id", "uuid"),
+    name_keys=("name", "title"),
+)
+
+
+def _build_vendor_http_launcher(
+    spec: _HttpVendorSpec,
+    external_id: str,
+    *,
+    port: int,
+    token: Optional[str],
+    close_on_exit: bool,
+) -> Dict[str, Any]:
+    checked_port = _validate_loopback_port(port, spec.port_label)
+    clean_id = validate_external_id(external_id)
+    tok = _sanitize_header_token_value(token, spec.token_label)
+    headers: Dict[str, str] = (
+        {spec.auth_header_name: f"{spec.auth_header_prefix}{tok}"} if tok else {}
+    )
+    start_step, stop_step = spec.build_steps(checked_port, clean_id)
+    if headers:
+        start_step["headers"] = dict(headers)
+        stop_step["headers"] = dict(headers)
+    return validate_launcher_config(
+        {
+            "driver": "http",
+            "start": start_step,
+            "wsPointer": spec.ws_pointer,
+            "stop": stop_step,
+            "closeOnExit": bool(close_on_exit),
+        }
+    )
+
+
 def build_bitbrowser_launcher(
     external_id: str,
     *,
@@ -329,33 +472,8 @@ def build_bitbrowser_launcher(
     close_on_exit: bool = True,
 ) -> Dict[str, Any]:
     """Build an `http` 3-primitive launcher config for BitBrowser (`127.0.0.1:54345`)."""
-    checked_port = _validate_loopback_port(port, "BitBrowser port")
-    clean_id = validate_external_id(external_id)
-    tok = _sanitize_header_token_value(api_token, "BitBrowser API token")
-    headers: Dict[str, str] = {"x-api-key": tok} if tok else {}
-
-    start_step: Dict[str, Any] = {
-        "method": "POST",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/browser/open",
-        "body": {"id": clean_id, "args": [], "loadExtensions": True},
-    }
-    stop_step: Dict[str, Any] = {
-        "method": "POST",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/browser/close",
-        "body": {"id": clean_id},
-    }
-    if headers:
-        start_step["headers"] = dict(headers)
-        stop_step["headers"] = dict(headers)
-
-    return validate_launcher_config(
-        {
-            "driver": "http",
-            "start": start_step,
-            "wsPointer": "/data/ws",
-            "stop": stop_step,
-            "closeOnExit": bool(close_on_exit),
-        }
+    return _build_vendor_http_launcher(
+        _BITBROWSER_SPEC, external_id, port=port, token=api_token, close_on_exit=close_on_exit
     )
 
 
@@ -367,32 +485,8 @@ def build_adspower_launcher(
     close_on_exit: bool = True,
 ) -> Dict[str, Any]:
     """Build an `http` 3-primitive launcher config for AdsPower (`127.0.0.1:50325` or dynamic port)."""
-    checked_port = _validate_loopback_port(port, "AdsPower port")
-    clean_id = validate_external_id(user_id)
-    quoted_id = quote(clean_id, safe="")
-    tok = _sanitize_header_token_value(api_key, "AdsPower API key")
-    headers: Dict[str, str] = {"Authorization": f"Bearer {tok}"} if tok else {}
-
-    start_step: Dict[str, Any] = {
-        "method": "GET",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/api/v1/browser/start?user_id={quoted_id}&open_tabs=1",
-    }
-    stop_step: Dict[str, Any] = {
-        "method": "GET",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/api/v1/browser/stop?user_id={quoted_id}",
-    }
-    if headers:
-        start_step["headers"] = dict(headers)
-        stop_step["headers"] = dict(headers)
-
-    return validate_launcher_config(
-        {
-            "driver": "http",
-            "start": start_step,
-            "wsPointer": "/data/ws/puppeteer",
-            "stop": stop_step,
-            "closeOnExit": bool(close_on_exit),
-        }
+    return _build_vendor_http_launcher(
+        _ADSPOWER_SPEC, user_id, port=port, token=api_key, close_on_exit=close_on_exit
     )
 
 
@@ -404,34 +498,8 @@ def build_shardbrowser_launcher(
     close_on_exit: bool = True,
 ) -> Dict[str, Any]:
     """Build an `http` 3-primitive launcher config for ShardBrowser (`127.0.0.1:40325`)."""
-    checked_port = _validate_loopback_port(port, "ShardBrowser port")
-    clean_id = validate_external_id(profile_id)
-    quoted_id = quote(clean_id, safe="")
-    tok = _sanitize_header_token_value(token, "ShardBrowser Bearer token")
-    headers: Dict[str, str] = {"Authorization": f"Bearer {tok}"} if tok else {}
-
-    start_step: Dict[str, Any] = {
-        "method": "POST",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/profiles/{quoted_id}/start",
-        "body": {},
-    }
-    stop_step: Dict[str, Any] = {
-        "method": "POST",
-        "url": f"{HTTP_SCHEME}://127.0.0.1:{checked_port}/profiles/{quoted_id}/stop",
-        "body": {},
-    }
-    if headers:
-        start_step["headers"] = dict(headers)
-        stop_step["headers"] = dict(headers)
-
-    return validate_launcher_config(
-        {
-            "driver": "http",
-            "start": start_step,
-            "wsPointer": "/cdp/web_socket_debugger_url",
-            "stop": stop_step,
-            "closeOnExit": bool(close_on_exit),
-        }
+    return _build_vendor_http_launcher(
+        _SHARDBROWSER_SPEC, profile_id, port=port, token=token, close_on_exit=close_on_exit
     )
 
 
@@ -734,6 +802,55 @@ def slugify_vendor_profile_name(
     return validate_profile_name(candidate)
 
 
+def _first_nonempty_str(row: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
+    for key in keys:
+        val = row.get(key)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                return s
+    return None
+
+
+def _import_vendor_rows(
+    spec: _HttpVendorSpec,
+    rows: Sequence[Dict[str, Any]],
+    *,
+    root: Path,
+    port: int,
+    token: Optional[str],
+    prefix: Optional[str],
+    close_on_exit: bool,
+    detected_vendors: List[str],
+    imported_profiles: List[Dict[str, Any]],
+) -> None:
+    detected_vendors.append(spec.slug)
+    slug_prefix = prefix or spec.default_prefix
+    for row in rows:
+        ext_id = _first_nonempty_str(row, spec.id_keys)
+        if not ext_id:
+            continue
+        disp = _first_nonempty_str(row, spec.name_keys)
+        slug = slugify_vendor_profile_name(slug_prefix, ext_id, disp)
+        launcher = _build_vendor_http_launcher(
+            spec,
+            ext_id,
+            port=port,
+            token=token,
+            close_on_exit=close_on_exit,
+        )
+        _, summary = create_or_update_profile(
+            slug,
+            profiles_dir=root,
+            require_proxy=False,
+            emulation="passthrough",
+            launcher=launcher,
+            vendor=spec.slug,
+            external_id=ext_id,
+        )
+        imported_profiles.append(summary)
+
+
 def discover_and_import_vendors(
     *,
     vendor: str = "auto",
@@ -758,116 +875,55 @@ def discover_and_import_vendors(
     detected_vendors: List[str] = []
     imported_profiles: List[Dict[str, Any]] = []
     warnings: List[str] = []
-
     strict = mode != "auto"
 
-    # 1. BitBrowser
-    if mode in ("auto", "bitbrowser"):
-        bb_port = port if port is not None else BITBROWSER_DEFAULT_PORT
-        try:
-            bb_rows = probe_bitbrowser(port=bb_port, api_token=token, timeout=timeout, strict=strict)
-        except BrowserProfileError as exc:
-            if strict:
-                raise
-            warnings.append(str(exc))
-            bb_rows = None
-        if bb_rows is not None:
-            detected_vendors.append("bitbrowser")
-            slug_prefix = prefix or "bit"
-            for row in bb_rows:
-                ext_id = str(row["id"]).strip()
-                disp = str(row.get("name") or row.get("remark") or "").strip() or None
-                slug = slugify_vendor_profile_name(slug_prefix, ext_id, disp)
-                launcher = build_bitbrowser_launcher(
-                    ext_id,
-                    port=bb_port,
-                    api_token=token,
-                    close_on_exit=close_on_exit,
-                )
-                _, summary = create_or_update_profile(
-                    slug,
-                    profiles_dir=root,
-                    require_proxy=False,
-                    emulation="passthrough",
-                    launcher=launcher,
-                    vendor="bitbrowser",
-                    external_id=ext_id,
-                )
-                imported_profiles.append(summary)
+    def _probe_bit() -> Optional[Tuple[int, Optional[str], List[Dict[str, Any]]]]:
+        p = port if port is not None else BITBROWSER_DEFAULT_PORT
+        rows = probe_bitbrowser(port=p, api_token=token, timeout=timeout, strict=strict)
+        return (p, token, rows) if rows is not None else None
 
-    # 2. AdsPower
-    if mode in ("auto", "adspower"):
-        try:
-            ads_res = probe_adspower(
-                port=port,
-                api_key=token,
-                timeout=timeout,
-                appdata_roots=appdata_roots,
-                strict=strict,
-            )
-        except BrowserProfileError as exc:
-            if strict:
-                raise
-            warnings.append(str(exc))
-            ads_res = None
-        if ads_res is not None:
-            ads_port, ads_key, ads_rows = ads_res
-            detected_vendors.append("adspower")
-            slug_prefix = prefix or "ads"
-            for row in ads_rows:
-                ext_id = str(row.get("user_id") or row.get("id")).strip()
-                disp = str(row.get("name") or row.get("remark") or "").strip() or None
-                slug = slugify_vendor_profile_name(slug_prefix, ext_id, disp)
-                launcher = build_adspower_launcher(
-                    ext_id,
-                    port=ads_port,
-                    api_key=ads_key,
-                    close_on_exit=close_on_exit,
-                )
-                _, summary = create_or_update_profile(
-                    slug,
-                    profiles_dir=root,
-                    require_proxy=False,
-                    emulation="passthrough",
-                    launcher=launcher,
-                    vendor="adspower",
-                    external_id=ext_id,
-                )
-                imported_profiles.append(summary)
+    def _probe_ads() -> Optional[Tuple[int, Optional[str], List[Dict[str, Any]]]]:
+        return probe_adspower(
+            port=port,
+            api_key=token,
+            timeout=timeout,
+            appdata_roots=appdata_roots,
+            strict=strict,
+        )
 
-    # 3. ShardBrowser
-    if mode in ("auto", "shardbrowser"):
-        sb_port = port if port is not None else SHARDBROWSER_DEFAULT_PORT
+    def _probe_shard() -> Optional[Tuple[int, Optional[str], List[Dict[str, Any]]]]:
+        p = port if port is not None else SHARDBROWSER_DEFAULT_PORT
+        rows = probe_shardbrowser(port=p, token=token, timeout=timeout, strict=strict)
+        return (p, token, rows) if rows is not None else None
+
+    for spec, probe_fn in (
+        (_BITBROWSER_SPEC, _probe_bit),
+        (_ADSPOWER_SPEC, _probe_ads),
+        (_SHARDBROWSER_SPEC, _probe_shard),
+    ):
+        if mode not in ("auto", spec.slug):
+            continue
         try:
-            sb_rows = probe_shardbrowser(port=sb_port, token=token, timeout=timeout, strict=strict)
+            res = probe_fn()
         except BrowserProfileError as exc:
             if strict:
                 raise
             warnings.append(str(exc))
-            sb_rows = None
-        if sb_rows is not None:
-            detected_vendors.append("shardbrowser")
-            slug_prefix = prefix or "shard"
-            for row in sb_rows:
-                ext_id = str(row.get("id") or row.get("profile_id") or row.get("uuid")).strip()
-                disp = str(row.get("name") or row.get("title") or "").strip() or None
-                slug = slugify_vendor_profile_name(slug_prefix, ext_id, disp)
-                launcher = build_shardbrowser_launcher(
-                    ext_id,
-                    port=sb_port,
-                    token=token,
-                    close_on_exit=close_on_exit,
-                )
-                _, summary = create_or_update_profile(
-                    slug,
-                    profiles_dir=root,
-                    require_proxy=False,
-                    emulation="passthrough",
-                    launcher=launcher,
-                    vendor="shardbrowser",
-                    external_id=ext_id,
-                )
-                imported_profiles.append(summary)
+            continue
+        if res is None:
+            continue
+        eff_port, eff_token, rows = res
+        _import_vendor_rows(
+            spec,
+            rows,
+            root=root,
+            port=eff_port,
+            token=eff_token,
+            prefix=prefix,
+            close_on_exit=close_on_exit,
+            detected_vendors=detected_vendors,
+            imported_profiles=imported_profiles,
+        )
 
     return {
         "ok": True,

@@ -4,7 +4,7 @@
 use crate::browser::parse_idle_timeout_secs;
 use crate::cdp::CdpPipeClient;
 use crate::find_moli_binary;
-use crate::launcher::{launch_profile_session, LaunchedSession};
+use crate::launcher::{launch_profile_session, terminate_process_group, LaunchedSession};
 use crate::native_host::{
     default_home_dir, ensure_dir_no_symlink, host_matches_domain, load_existing_state_strict,
     normalize_same_site, sanitize_cookie_domain, save_state_and_mirror, write_file_atomic,
@@ -180,19 +180,7 @@ impl ManagedApiSession {
         }
         if !self.reaped {
             if let Some(ref mut child) = self.child {
-                #[cfg(unix)]
-                {
-                    let pid = child.id() as libc::pid_t;
-                    if pid > 0 {
-                        // SAFETY: Each spawned child is placed in its own process group (`setpgid(0, 0)`)
-                        // and has not yet been reaped (`!self.reaped`), pinning `pid` in the kernel.
-                        unsafe {
-                            let _ = libc::killpg(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_group(child, Duration::ZERO);
             }
             self.reaped = true;
         }
@@ -1520,18 +1508,30 @@ fn start_profile_session(
     const HTTP_SCHEME: &str = "http";
     const WS_SCHEME: &str = "ws";
 
+    struct BackendHandles {
+        child: Option<Child>,
+        job: Option<Win32JobGuardPlaceholder>,
+        cdp_http_url: String,
+        cdp_ws_url: String,
+        cdp_addr: SocketAddr,
+        ws_path: String,
+        temp_user_data_dir: Option<PathBuf>,
+        launched: Option<LaunchedSession>,
+        engine_label: String,
+    }
+
     // Phase 2: spawn or launch isolated browser process outside the registry lock.
-    let (
-        mut child_opt,
+    let BackendHandles {
+        child: mut child_opt,
         job,
         cdp_http_url,
         cdp_ws_url,
         cdp_addr,
         ws_path,
         temp_user_data_dir,
-        mut launched_opt,
+        launched: mut launched_opt,
         engine_label,
-    ) = match chosen_engine {
+    } = match chosen_engine {
         Some(ApiEngine::Moli) => {
             let moli_bin = moli_opt
                 .or_else(|| find_moli_binary(None).ok())
@@ -1550,19 +1550,17 @@ fn start_profile_session(
                 proxy_ref,
             )
             .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-            let http_u = format!("{HTTP_SCHEME}://127.0.0.1:{port}");
-            let ws_u = format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}");
-            (
-                Some(child),
+            BackendHandles {
+                child: Some(child),
                 job,
-                http_u,
-                ws_u,
-                SocketAddr::from(([127, 0, 0, 1], port)),
+                cdp_http_url: format!("{HTTP_SCHEME}://127.0.0.1:{port}"),
+                cdp_ws_url: format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}"),
+                cdp_addr: SocketAddr::from(([127, 0, 0, 1], port)),
                 ws_path,
-                None,
-                None,
-                ApiEngine::Moli.as_str().to_string(),
-            )
+                temp_user_data_dir: None,
+                launched: None,
+                engine_label: ApiEngine::Moli.as_str().to_string(),
+            }
         }
         Some(ApiEngine::Chrome) => {
             let chrome_bin = chrome_opt
@@ -1580,19 +1578,17 @@ fn start_profile_session(
             let (child, job, port, ws_path) =
                 spawn_chrome_loopback_process(&chrome_bin, &tmp_dir, chrome_lang, proxy_ref)
                     .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-            let http_u = format!("{HTTP_SCHEME}://127.0.0.1:{port}");
-            let ws_u = format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}");
-            (
-                Some(child),
+            BackendHandles {
+                child: Some(child),
                 job,
-                http_u,
-                ws_u,
-                SocketAddr::from(([127, 0, 0, 1], port)),
+                cdp_http_url: format!("{HTTP_SCHEME}://127.0.0.1:{port}"),
+                cdp_ws_url: format!("{WS_SCHEME}://127.0.0.1:{port}{ws_path}"),
+                cdp_addr: SocketAddr::from(([127, 0, 0, 1], port)),
                 ws_path,
-                Some(tmp_dir),
-                None,
-                ApiEngine::Chrome.as_str().to_string(),
-            )
+                temp_user_data_dir: Some(tmp_dir),
+                launched: None,
+                engine_label: ApiEngine::Chrome.as_str().to_string(),
+            }
         }
         None => {
             let loaded_prof = loaded_opt.as_ref().ok_or_else(|| {
@@ -1604,22 +1600,22 @@ fn start_profile_session(
             })?;
             let launched = launch_profile_session(loaded_prof, &sessions_dir)
                 .map_err(|e| ApiError::new(502, "Bad Gateway", e))?;
-            let addr = launched.cdp_addr;
-            let ws_p = launched.ws_path.clone();
-            let http_u = launched.http_url.clone();
-            let ws_u = launched.ws_url.clone();
-            let label = launched.driver.to_string();
-            (
-                None,
-                None,
-                http_u,
-                ws_u,
-                addr,
-                ws_p,
-                None,
-                Some(launched),
-                label,
-            )
+            let cdp_addr = launched.cdp_addr;
+            let ws_path = launched.ws_path.clone();
+            let cdp_http_url = launched.http_url.clone();
+            let cdp_ws_url = launched.ws_url.clone();
+            let engine_label = launched.driver.to_string();
+            BackendHandles {
+                child: None,
+                job: None,
+                cdp_http_url,
+                cdp_ws_url,
+                cdp_addr,
+                ws_path,
+                temp_user_data_dir: None,
+                launched: Some(launched),
+                engine_label,
+            }
         }
     };
 
@@ -1701,17 +1697,7 @@ fn start_profile_session(
                 launched.cleanup();
             }
             if let Some(ref mut child) = child_opt {
-                #[cfg(unix)]
-                {
-                    let pid = child.id() as libc::pid_t;
-                    if pid > 0 {
-                        unsafe {
-                            let _ = libc::killpg(pid, libc::SIGKILL);
-                        }
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                terminate_process_group(child, Duration::ZERO);
             }
             let _ = job;
             if let Some(ref dir) = temp_user_data_dir {

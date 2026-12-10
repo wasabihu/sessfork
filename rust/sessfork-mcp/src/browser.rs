@@ -1230,6 +1230,9 @@ pub struct BrowserManager {
     cfg: BrowserConfig,
     cdp: Option<CdpPipeClient>,
     active_launched: Option<LaunchedSession>,
+    default_profile_has_launcher: bool,
+    default_profile_ephemeral: bool,
+    preloaded_default_profile: Option<LoadedProfile>,
     contexts: HashMap<String, ContextState>,
     tabs: Vec<TabState>,
     current_tab: usize,
@@ -1252,14 +1255,38 @@ struct FormBatchOutcome {
 }
 
 impl BrowserManager {
+    #[cfg(test)]
     pub fn new(cfg: BrowserConfig) -> Self {
+        Self::new_with_default_profile(cfg, None)
+    }
+
+    pub fn new_with_default_profile(
+        cfg: BrowserConfig,
+        preloaded_default: Option<LoadedProfile>,
+    ) -> Self {
         let sessfork_root = resolve_sessfork_root(&cfg.profiles_dir, &cfg.output_dir);
         let active_default_storage_state = cfg.initial_storage_state.clone();
         let trace_ring_steps = cfg.trace_ring_steps;
+        let resolved_preloaded = preloaded_default.or_else(|| {
+            cfg.default_profile
+                .as_deref()
+                .and_then(|name| load_named_profile(&cfg.profiles_dir, name).ok())
+        });
+        let default_profile_has_launcher = resolved_preloaded
+            .as_ref()
+            .is_some_and(|p| p.config.launcher.is_some());
+        let default_profile_ephemeral = match (&cfg.default_profile, &resolved_preloaded) {
+            (None, _) => false,
+            (Some(_), Some(p)) => p.config.ephemeral,
+            (Some(_), None) => true,
+        };
         Self {
             cfg,
             cdp: None,
             active_launched: None,
+            default_profile_has_launcher,
+            default_profile_ephemeral,
+            preloaded_default_profile: resolved_preloaded,
             contexts: HashMap::new(),
             tabs: Vec::new(),
             current_tab: 0,
@@ -1276,13 +1303,7 @@ impl BrowserManager {
     }
 
     fn default_profile_uses_launcher(&self) -> bool {
-        self.active_launched.is_some()
-            || self
-                .cfg
-                .default_profile
-                .as_deref()
-                .and_then(|name| load_named_profile(&self.cfg.profiles_dir, name).ok())
-                .is_some_and(|p| p.config.launcher.is_some())
+        self.active_launched.is_some() || self.default_profile_has_launcher
     }
 
     pub fn trace_ring_capacity(&self) -> usize {
@@ -1379,7 +1400,13 @@ impl BrowserManager {
             self.last_activity = None;
         }
         let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
-            Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
+            let loaded = match self.preloaded_default_profile.take() {
+                Some(p) => p,
+                None => load_named_profile(&self.cfg.profiles_dir, prof_name)?,
+            };
+            self.default_profile_has_launcher = loaded.config.launcher.is_some();
+            self.default_profile_ephemeral = loaded.config.ephemeral;
+            Some(loaded)
         } else {
             None
         };
@@ -9525,10 +9552,7 @@ impl BrowserManager {
         }
         if context_name == "default" {
             if let Some(ref prof_name) = self.cfg.default_profile {
-                let ephem = load_named_profile(&self.cfg.profiles_dir, prof_name)
-                    .map(|p| p.config.ephemeral)
-                    .unwrap_or(true);
-                return (ephem, Some(prof_name.clone()));
+                return (self.default_profile_ephemeral, Some(prof_name.clone()));
             }
             return (false, None);
         }
@@ -10971,5 +10995,56 @@ mod tests {
         pass_env.emulation = EmulationMode::Passthrough;
         assert!(mgr.build_context_emulation_calls(&pass_env).is_empty());
         assert!(pass_env.redacted_suffix().contains("passthrough"));
+    }
+
+    #[test]
+    fn preloaded_default_profile_eliminates_hot_path_disk_reads() {
+        let base = std::env::temp_dir().join(format!("sf_preload_cache_{}", std::process::id()));
+        let prof_dir = base.join("profiles").join("fp-cached");
+        std::fs::create_dir_all(&prof_dir).expect("mkdir profile");
+        std::fs::write(
+            prof_dir.join("profile.json"),
+            r#"{
+                "schemaVersion": 1,
+                "name": "fp-cached",
+                "emulation": "passthrough",
+                "ephemeral": true,
+                "launcher": { "driver": "attach", "cdpUrl": "http://127.0.0.1:9222" }
+            }"#,
+        )
+        .expect("write profile");
+
+        let loaded = load_named_profile(&base.join("profiles"), "fp-cached").expect("load");
+        let mgr = BrowserManager::new_with_default_profile(
+            BrowserConfig {
+                moli_bin: None,
+                cdp_url: None,
+                initial_storage_state: None,
+                output_dir: base.join("out"),
+                profiles_dir: base.join("profiles"),
+                default_profile: Some("fp-cached".to_string()),
+                block_private_networks: false,
+                upload_roots: vec![],
+                max_upload_bytes: 1024 * 1024,
+                enable_layout: false,
+                default_compact: true,
+                default_diff: true,
+                guard_destructive: false,
+                idle_timeout: None,
+                headed_browser: None,
+                handoff_enabled: true,
+                handoff_timeout: Duration::from_secs(60),
+                trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            },
+            Some(loaded),
+        );
+
+        // Remove disk profile.json to prove hot-path lookups do zero disk I/O.
+        std::fs::remove_dir_all(&base).expect("cleanup disk profile");
+        assert!(mgr.default_profile_uses_launcher());
+        assert_eq!(
+            mgr.resolve_context_ephemeral_and_profile("default"),
+            (true, Some("fp-cached".to_string()))
+        );
     }
 }

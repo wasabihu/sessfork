@@ -90,22 +90,57 @@ fn is_valid_http_header_name(name: &str) -> bool {
 }
 
 fn is_forbidden_override_header(name: &str) -> bool {
-    let low = name.to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "host" | "content-length" | "transfer-encoding" | "connection"
-    )
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+}
+
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &[u8]) -> bool {
+    !needle_lower.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn is_secret_header_name(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    low.contains("auth")
-        || low.contains("token")
-        || low.contains("key")
-        || low.contains("secret")
-        || low.contains("cookie")
-        || low.contains("password")
+    let trimmed = name.trim();
+    [
+        b"auth".as_slice(),
+        b"token",
+        b"key",
+        b"secret",
+        b"cookie",
+        b"password",
+    ]
+    .into_iter()
+    .any(|tok| contains_ascii_case_insensitive(trimmed, tok))
 }
+
+struct BoundedByteCounter {
+    written: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(buf.len());
+        if next > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::other("byte limit exceeded"));
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+const MAX_HTTP_STEP_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,7 +155,7 @@ pub struct HttpStep {
 }
 
 impl HttpStep {
-    pub fn validate(&self, label: &str) -> Result<(), String> {
+    fn validate_head(&self, label: &str) -> Result<(), String> {
         let method = self.method.trim().to_ascii_uppercase();
         if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH") {
             return Err(format!(
@@ -154,14 +189,40 @@ impl HttpStep {
                 ));
             }
         }
+        Ok(())
+    }
+
+    pub fn validate(&self, label: &str) -> Result<(), String> {
+        self.validate_head(label)?;
         if let Some(ref b) = self.body {
-            let encoded = serde_json::to_vec(b)
-                .map_err(|_| format!("Failed to encode HTTP body in {}", label))?;
-            if encoded.len() > 64 * 1024 {
-                return Err(format!("HTTP body in {} exceeds 64 KiB limit", label));
+            let mut counter = BoundedByteCounter {
+                written: 0,
+                limit: MAX_HTTP_STEP_BODY_BYTES,
+                exceeded: false,
+            };
+            if serde_json::to_writer(&mut counter, b).is_err() {
+                if counter.exceeded {
+                    return Err(format!("HTTP body in {} exceeds 64 KiB limit", label));
+                }
+                return Err(format!("Failed to encode HTTP body in {}", label));
             }
         }
         Ok(())
+    }
+
+    pub fn validate_and_encode_body(&self, label: &str) -> Result<Option<Vec<u8>>, String> {
+        self.validate_head(label)?;
+        match self.body {
+            Some(ref b) => {
+                let encoded = serde_json::to_vec(b)
+                    .map_err(|_| format!("Failed to encode HTTP body in {}", label))?;
+                if encoded.len() > MAX_HTTP_STEP_BODY_BYTES {
+                    return Err(format!("HTTP body in {} exceeds 64 KiB limit", label));
+                }
+                Ok(Some(encoded))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn has_secret_headers(&self) -> bool {
@@ -534,13 +595,13 @@ pub fn validate_accept_language(raw: &str) -> Result<String, String> {
 
 pub fn validate_vendor_slug(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed.len() > 32 {
+    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.contains("..") {
         return Err("Invalid vendor slug: must be 1..=32 characters".to_string());
     }
     if !matches!(trimmed.as_bytes()[0], b'a'..=b'z' | b'0'..=b'9')
         || !trimmed
             .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_'))
     {
         return Err(format!("Invalid vendor slug '{}'", raw));
     }
@@ -1476,12 +1537,33 @@ mod tests {
                     "executable": "/usr/bin/chromium"
                 }
             }),
+            json!({
+                "name": "bad-vendor-dotdot",
+                "vendor": "bad..vendor"
+            }),
+            json!({
+                "name": "bad-body-oversize",
+                "launcher": {
+                    "driver": "http",
+                    "start": {
+                        "method": "POST",
+                        "url": ok_loopback_url,
+                        "body": { "pad": "x".repeat(70_000) }
+                    },
+                    "wsPointer": "/data/ws"
+                }
+            }),
         ] {
             assert!(
                 save_named_profile_from_json(&root, &out, &bad).is_err(),
                 "expected invalid launcher payload to fail: {bad}"
             );
         }
+
+        assert_eq!(
+            validate_vendor_slug("custom.vendor-1").as_deref(),
+            Ok("custom.vendor-1")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

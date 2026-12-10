@@ -20,9 +20,17 @@ from urllib.parse import parse_qs, urlparse
 
 from sessfork import cli
 from sessfork.chrome import BrowserProfileError
-from sessfork.profiles import load_profile, profile_config_path, profile_dir
+from sessfork.profiles import (
+    create_or_update_profile,
+    load_profile,
+    profile_config_path,
+    profile_dir,
+)
 from sessfork.vendors import (
     ADSPOWER_DEFAULT_PORT,
+    build_adspower_launcher,
+    build_bitbrowser_launcher,
+    build_shardbrowser_launcher,
     discover_adspower_endpoint,
     discover_and_import_vendors,
     generate_fingerprint_seed,
@@ -475,6 +483,116 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
             cfg = load_profile("local-attach", profiles_dir)
             self.assertEqual(cfg["emulation"], "passthrough")
             self.assertEqual(cfg["launcher"], {"driver": "attach", "cdpUrl": cdp_ep})
+
+    def test_rotate_seed_blocks_dotdot_traversal_and_wipes_valid_profile_dir_udir(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_rot_trav_") as tmp:
+            tmp_p = Path(tmp)
+            profiles_dir = tmp_p / "profiles"
+            fake_exe = tmp_p / "fake-chromium"
+            fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
+
+            outside_victim = tmp_p / "outside_victim"
+            outside_victim.mkdir()
+            victim_file = outside_victim / "keep.txt"
+            victim_file.write_text("must_survive", encoding="utf-8")
+
+            pdir = profile_dir("trav-fp", profiles_dir)
+            traversal_udir = str(pdir / "sub" / ".." / ".." / ".." / "outside_victim")
+            create_or_update_profile(
+                "trav-fp",
+                profiles_dir=profiles_dir,
+                launcher={
+                    "driver": "spawn",
+                    "executable": str(fake_exe),
+                    "seed": 11111,
+                    "userDataDir": traversal_udir,
+                },
+            )
+            with self.assertRaises(BrowserProfileError):
+                rotate_profile_seed("trav-fp", profiles_dir=profiles_dir, wipe_user_data=True)
+            self.assertEqual(victim_file.read_text(encoding="utf-8"), "must_survive")
+
+            # Positive control: `{profile_dir}/custom-udir` resolves inside vault and wipes cleanly
+            create_or_update_profile(
+                "valid-udir",
+                profiles_dir=profiles_dir,
+                launcher={
+                    "driver": "spawn",
+                    "executable": str(fake_exe),
+                    "seed": 22222,
+                    "userDataDir": "{profile_dir}/custom-udir",
+                },
+            )
+            custom_udir = profile_dir("valid-udir", profiles_dir) / "custom-udir"
+            custom_udir.mkdir(parents=True, exist_ok=True)
+            stale = custom_udir / "old.txt"
+            stale.write_text("wipe_me", encoding="utf-8")
+
+            rot = rotate_profile_seed("valid-udir", profiles_dir=profiles_dir, new_seed=33333, wipe_user_data=True)
+            self.assertEqual(rot["old_seed"], 22222)
+            self.assertEqual(rot["new_seed"], 33333)
+            self.assertTrue(rot["wiped_user_data"])
+            self.assertFalse(stale.exists())
+            self.assertTrue(custom_udir.is_dir())
+
+    def test_table_driven_vendor_launchers_exact_schema_parity(self) -> None:
+        self.assertEqual(
+            build_bitbrowser_launcher("bit-1", port=54345, api_token="bb-tok", close_on_exit=True),
+            {
+                "driver": "http",
+                "start": {
+                    "method": "POST",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:54345/browser/open",
+                    "headers": {"x-api-key": "bb-tok"},
+                    "body": {"id": "bit-1", "args": [], "loadExtensions": True},
+                },
+                "wsPointer": "/data/ws",
+                "stop": {
+                    "method": "POST",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:54345/browser/close",
+                    "headers": {"x-api-key": "bb-tok"},
+                    "body": {"id": "bit-1"},
+                },
+                "closeOnExit": True,
+            },
+        )
+        self.assertEqual(
+            build_adspower_launcher("ads 1", port=50325, api_key="ads-key", close_on_exit=False),
+            {
+                "driver": "http",
+                "start": {
+                    "method": "GET",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:50325/api/v1/browser/start?user_id=ads%201&open_tabs=1",
+                    "headers": {"Authorization": "Bearer ads-key"},
+                },
+                "wsPointer": "/data/ws/puppeteer",
+                "stop": {
+                    "method": "GET",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:50325/api/v1/browser/stop?user_id=ads%201",
+                    "headers": {"Authorization": "Bearer ads-key"},
+                },
+                "closeOnExit": False,
+            },
+        )
+        self.assertEqual(
+            build_shardbrowser_launcher("sb/1", port=40325, token=None, close_on_exit=True),
+            {
+                "driver": "http",
+                "start": {
+                    "method": "POST",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:40325/profiles/sb%2F1/start",
+                    "body": {},
+                },
+                "wsPointer": "/cdp/web_socket_debugger_url",
+                "stop": {
+                    "method": "POST",
+                    "url": f"{HTTP_SCHEME}://127.0.0.1:40325/profiles/sb%2F1/stop",
+                    "body": {},
+                },
+                "closeOnExit": True,
+            },
+        )
 
 
 if __name__ == "__main__":

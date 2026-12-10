@@ -232,7 +232,7 @@ def validate_emulation_mode(raw: Optional[str]) -> str:
 
 def validate_vendor_slug(raw: str) -> str:
     trimmed = raw.strip().lower()
-    if not trimmed or len(trimmed) > 32 or not _VENDOR_SLUG_RE.match(trimmed):
+    if not trimmed or len(trimmed) > 32 or ".." in trimmed or not _VENDOR_SLUG_RE.match(trimmed):
         raise BrowserProfileError(
             f"Invalid vendor identifier {raw!r}: expected 1..=32 lowercase alphanumeric/._- chars"
         )
