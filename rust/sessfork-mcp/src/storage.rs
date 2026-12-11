@@ -453,20 +453,122 @@ pub fn load_storage_state_file(path: &Path) -> Result<StorageState, String> {
     Ok(state)
 }
 
+fn is_valid_cookie_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.contains("..")
+        && !host.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7F
+                || matches!(
+                    b,
+                    b'/' | b'?'
+                        | b'#'
+                        | b'@'
+                        | b':'
+                        | b'\\'
+                        | b'['
+                        | b']'
+                        | b';'
+                        | b'"'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                )
+        })
+}
+
+fn parse_cookie_ipv6_host(domain: &str) -> Option<&str> {
+    let has_open = domain.starts_with('[');
+    let has_close = domain.ends_with(']');
+    if has_open != has_close {
+        return None;
+    }
+    let inner = if has_open {
+        &domain[1..domain.len() - 1]
+    } else {
+        domain
+    };
+    if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+        Some(inner)
+    } else {
+        None
+    }
+}
+
 pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
     let mut out = Vec::with_capacity(cookies.len());
     for c in cookies {
-        if c.name.is_empty() || c.domain.is_empty() {
+        let name = c.name.trim();
+        let domain = c.domain.trim();
+        if name.is_empty()
+            || domain.is_empty()
+            || name
+                .bytes()
+                .any(|b| b <= 0x1F || b == 0x7F || b == b';' || b == b'=')
+            || c.value
+                .bytes()
+                .any(|b| (b <= 0x1F && b != b'\t') || b == 0x7F)
+        {
             continue;
         }
+        let path = if c.path.is_empty() {
+            "/"
+        } else {
+            c.path.as_str()
+        };
+        if !path.starts_with('/') || path.bytes().any(|b| b <= 0x1F || b == 0x7F || b == b';') {
+            continue;
+        }
+        // Enforce RFC 6265bis prefix & SameSite=None invariants fail-closed so one malformed cookie
+        // cannot abort a whole CDP `Storage.setCookies` batch with `-32602 Invalid cookie fields`.
+        let is_host_prefix = name
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"));
+        if is_host_prefix && (domain.starts_with('.') || !c.secure || path != "/") {
+            continue;
+        }
+        let is_secure_prefix = name
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"__secure-"));
+        if is_secure_prefix && !c.secure {
+            continue;
+        }
+        if c.same_site.as_deref() == Some("None") && !c.secure {
+            continue;
+        }
+
         let mut obj = serde_json::Map::new();
-        obj.insert("name".to_string(), json!(c.name));
+        obj.insert("name".to_string(), json!(name));
         obj.insert("value".to_string(), json!(c.value));
-        obj.insert("domain".to_string(), json!(c.domain));
-        obj.insert(
-            "path".to_string(),
-            json!(if c.path.is_empty() { "/" } else { &c.path }),
-        );
+        if let Some(bare) = domain.strip_prefix('.') {
+            if !is_valid_cookie_hostname(bare) {
+                continue;
+            }
+            obj.insert("domain".to_string(), json!(domain));
+        } else {
+            let scheme = if c.secure { "https" } else { "http" };
+            let url = if domain.contains(':') || domain.contains('[') || domain.contains(']') {
+                let Some(ip_str) = parse_cookie_ipv6_host(domain) else {
+                    continue;
+                };
+                format!("{scheme}://[{ip_str}]/")
+            } else {
+                if !is_valid_cookie_hostname(domain) {
+                    continue;
+                }
+                format!("{scheme}://{domain}/")
+            };
+            // Emit `url` without `domain` for host-only cookies: Moli coerces any cookie carrying
+            // `domain` (even without a leading dot) into a `.domain` cookie and silently drops
+            // `__Host-` cookies, whereas `url` preserves exact host-only semantics in both Moli
+            // and Chromium.
+            obj.insert("url".to_string(), json!(url));
+        }
+        obj.insert("path".to_string(), json!(path));
         obj.insert("httpOnly".to_string(), json!(c.http_only));
         obj.insert("secure".to_string(), json!(c.secure));
         if let Some(exp) = c.expires {
@@ -544,7 +646,9 @@ fn mix_dual_hash(h1: &mut u64, h2: &mut u64, bytes: &[u8]) {
     for &b in len_bytes.iter().chain(bytes.iter()) {
         *h1 ^= u64::from(b);
         *h1 = h1.wrapping_mul(0x100_0000_01b3);
-        *h2 = h2.wrapping_add(u64::from(b)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        *h2 = h2
+            .wrapping_add(u64::from(b))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
         *h2 ^= *h2 >> 30;
     }
 }
@@ -798,6 +902,321 @@ mod tests {
         let trusted =
             build_single_origin_local_storage_sync_script("http://127.0.0.1:8080", &st.origins, 2);
         assert!(trusted.contains("v1"));
+    }
+
+    #[test]
+    fn cookies_to_cdp_params_preserves_host_only_and_prefix_cookies() {
+        let cookies = vec![
+            PlaywrightCookie {
+                name: "__Host-user_session_same_site".to_string(),
+                value: "strict_tok".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: Some(1800000000.0),
+                http_only: true,
+                secure: true,
+                same_site: Some("Strict".to_string()),
+            },
+            PlaywrightCookie {
+                name: "_gh_sess".to_string(),
+                value: "sess_tok".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "__Secure-sub".to_string(),
+                value: "sub_tok".to_string(),
+                domain: "example.com".to_string(),
+                path: "/admin".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "dotcom_user".to_string(),
+                value: "wasabihu".to_string(),
+                domain: ".github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "local_v4".to_string(),
+                value: "v4".to_string(),
+                domain: "127.0.0.1".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "local_v6_bare".to_string(),
+                value: "v6a".to_string(),
+                domain: "::1".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "local_v6_bracket".to_string(),
+                value: "v6b".to_string(),
+                domain: "[::1]".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("Lax".to_string()),
+            },
+            PlaywrightCookie {
+                name: "user[id]".to_string(),
+                value: "42".to_string(),
+                domain: "app.example.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: Some("None".to_string()),
+            },
+            // Negative controls: malformed prefix / URL-injection / SameSite=None+!secure / host:port
+            // cookies must be dropped fail-closed.
+            PlaywrightCookie {
+                name: "__Host-dot".to_string(),
+                value: "bad1".to_string(),
+                domain: ".github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "__Host-insec".to_string(),
+                value: "bad2".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "__Host-badpath".to_string(),
+                value: "bad3".to_string(),
+                domain: "github.com".to_string(),
+                path: "/sub".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "__Secure-insec".to_string(),
+                value: "bad4".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "evil_inject".to_string(),
+                value: "bad5".to_string(),
+                domain: "github.com/evil".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "host_port_1".to_string(),
+                value: "bad6".to_string(),
+                domain: "localhost:3000".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "host_port_2".to_string(),
+                value: "bad7".to_string(),
+                domain: "127.0.0.1:8080".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "bad_bracket_v6".to_string(),
+                value: "bad8".to_string(),
+                domain: "[not-an-ipv6]".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "unbalanced_bracket".to_string(),
+                value: "bad9".to_string(),
+                domain: "[::1".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "dot_inject".to_string(),
+                value: "bad10".to_string(),
+                domain: ".github.com/evil".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "lone_dot".to_string(),
+                value: "bad11".to_string(),
+                domain: ".".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "double_dot".to_string(),
+                value: "bad12".to_string(),
+                domain: "..github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "rel_path".to_string(),
+                value: "bad13".to_string(),
+                domain: "github.com".to_string(),
+                path: "admin".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "ctl_path".to_string(),
+                value: "bad14".to_string(),
+                domain: "github.com".to_string(),
+                path: "/ok\nevil".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "none_insec".to_string(),
+                value: "bad15".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("None".to_string()),
+            },
+            PlaywrightCookie {
+                name: "__host-lower".to_string(),
+                value: "bad16".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "bad=name".to_string(),
+                value: "bad17".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+            PlaywrightCookie {
+                name: "bad_ctl_val".to_string(),
+                value: "bad\r\nval".to_string(),
+                domain: "github.com".to_string(),
+                path: "/".to_string(),
+                expires: None,
+                http_only: true,
+                secure: true,
+                same_site: None,
+            },
+        ];
+
+        let out = cookies_to_cdp_params(&cookies);
+        let names: Vec<&str> = out
+            .iter()
+            .filter_map(|v| v.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "__Host-user_session_same_site",
+                "_gh_sess",
+                "__Secure-sub",
+                "dotcom_user",
+                "local_v4",
+                "local_v6_bare",
+                "local_v6_bracket",
+                "user[id]",
+            ]
+        );
+
+        assert_eq!(out[0]["url"], "https://github.com/");
+        assert!(out[0].get("domain").is_none());
+        assert_eq!(out[0]["path"], "/");
+        assert_eq!(out[0]["sameSite"], "Strict");
+
+        assert_eq!(out[1]["url"], "https://github.com/");
+        assert!(out[1].get("domain").is_none());
+
+        assert_eq!(out[2]["url"], "https://example.com/");
+        assert_eq!(out[2]["path"], "/admin");
+        assert!(out[2].get("domain").is_none());
+
+        assert_eq!(out[3]["domain"], ".github.com");
+        assert!(out[3].get("url").is_none());
+
+        assert_eq!(out[4]["url"], "http://127.0.0.1/");
+        assert!(out[4].get("domain").is_none());
+
+        assert_eq!(out[5]["url"], "http://[::1]/");
+        assert!(out[5].get("domain").is_none());
+
+        assert_eq!(out[6]["url"], "http://[::1]/");
+        assert!(out[6].get("domain").is_none());
+
+        assert_eq!(out[7]["url"], "https://app.example.com/");
+        assert_eq!(out[7]["sameSite"], "None");
+        assert!(out[7].get("domain").is_none());
     }
 
     #[test]

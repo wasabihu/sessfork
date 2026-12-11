@@ -1387,14 +1387,20 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
             partial.click();
             await sleep(40);
             dispatchBlur(inputEl || el);
-            return { ok: true, available: seenLabels, matchedLabel };
+            const optionGone = !partial.isConnected || !isVisible(partial);
+            const expandedStillTrue = Boolean(
+              (el.getAttribute && el.getAttribute("aria-expanded") === "true")
+              || (inputEl && inputEl !== el && inputEl.getAttribute && inputEl.getAttribute("aria-expanded") === "true")
+            );
+            const popupClosed = Boolean(optionGone && !expandedStillTrue);
+            return { ok: true, available: seenLabels, matchedLabel, popupClosed };
           }
           // Static dropdown already rendered visible options without a match: fail fast if alias fallback is available.
           if (aliasLow && attempt >= 1 && seenLabels.length > 0 && !inputEl) {
             break;
           }
         }
-        return { ok: false, available: seenLabels, matchedLabel: null };
+        return { ok: false, available: seenLabels, matchedLabel: null, popupClosed: false };
       };
       let picked = await pollOptions(wantText, aliasLow ? 8 : 16);
       let usedAlias = false;
@@ -1422,7 +1428,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
           : "";
         return { applyError: "No combobox option matched within 800ms" + hint };
       }
-      return { matchedLabel: picked.matchedLabel, usedAlias };
+      return { matchedLabel: picked.matchedLabel, usedAlias, popupClosed: Boolean(picked.popupClosed) };
     }
     const rawVal = String(spec.value || "");
     const nextVal = spec.clear === false ? ((el.value || "") + rawVal) : rawVal;
@@ -1430,7 +1436,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
     setNativeVal(el, nextVal);
     dispatchBlur(el);
   };
-  const verifyOnceOn = (el, tag, mode, spec) => {
+  const verifyOnceOn = (el, tag, mode, spec, applyMeta) => {
     if (mode === "checkbox" || mode === "radio") {
       const want = spec.checked !== null && spec.checked !== undefined
         ? Boolean(spec.checked)
@@ -1466,16 +1472,37 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
         ? el.querySelector("input, textarea")
         : null;
       const widgetRoot = (el.closest && el.closest(".ant-select, .el-select, .arco-select")) || el;
-      const candidateTexts = [
-        innerInput ? innerInput.value : "",
-        el.value || "",
-        el.innerText || el.textContent || "",
-        widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : ""
-      ].map((t) => clean(t)).filter(Boolean);
+      let autoCompleteGroupText = "";
+      const autoCompleteHost = el.closest && el.closest("auto-complete");
+      if (autoCompleteHost) {
+        let scope = autoCompleteHost;
+        for (let depth = 0; depth < 2; depth++) {
+          const parent = scope.parentElement;
+          if (!parent || parent.tagName === "FORM" || parent.tagName === "BODY") break;
+          const visibleInputs = parent.querySelectorAll("input:not([type=hidden]), textarea, select").length;
+          if (visibleInputs > 1) break;
+          scope = parent;
+        }
+        autoCompleteGroupText = clean(scope.innerText || scope.textContent || "");
+      }
+      const inputNode = innerInput || ((tag === "INPUT" || tag === "TEXTAREA") ? el : null);
+      const rawInputVal = inputNode ? clean(inputNode.value || "") : null;
       const matchesTarget = (t) => {
         const low = t.toLowerCase();
         return Boolean((wantLow && low.includes(wantLow)) || (aliasLow && low.includes(aliasLow)));
       };
+      const appliedLabel = clean((applyMeta && applyMeta.matchedLabel) || "");
+      const popupClosed = Boolean(applyMeta && applyMeta.popupClosed);
+      const candidateTexts = [
+        innerInput ? innerInput.value : "",
+        el.value || "",
+        el.innerText || el.textContent || "",
+        widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : "",
+        autoCompleteGroupText
+      ].map((t) => clean(t)).filter(Boolean);
+      if (appliedLabel && matchesTarget(appliedLabel) && inputNode !== null && rawInputVal === "" && popupClosed) {
+        candidateTexts.push(appliedLabel);
+      }
       const bestText = candidateTexts.find(matchesTarget) || candidateTexts[0] || "";
       const ok = (wantLow || aliasLow) ? matchesTarget(bestText) : true;
       const usedAlias = Boolean(ok && aliasLow && (!wantLow || !bestText.toLowerCase().includes(wantLow)) && bestText.toLowerCase().includes(aliasLow));
@@ -1489,10 +1516,22 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
 "##;
 
 const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
-  const findControlByLabel = (rawLabel) => {
+  const findControlByLabel = (rawLabel, preferMode) => {
     const needle = String(rawLabel || "").replace(/\s+/g, " ").trim().toLowerCase();
     if (!needle) return null;
     const candidates = Array.from(document.querySelectorAll("input:not([type=hidden]), textarea, select, [contenteditable='true'], [contenteditable=''], .CodeMirror, [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']"));
+    const isEffectivelyVisible = (el) => {
+      if (isVisible(el)) return true;
+      const t = String(el.tagName || "").toUpperCase();
+      const rawType = t === "INPUT" ? String(el.type || "").toLowerCase() : "";
+      const role = el.getAttribute ? String(el.getAttribute("role") || "").toLowerCase() : "";
+      if (rawType === "checkbox" || rawType === "radio" || role === "checkbox" || role === "radio" || role === "switch") {
+        const assoc = findAssociatedLabel(el);
+        if (assoc && isVisible(assoc)) return true;
+      }
+      return false;
+    };
+    const visibleCandidates = candidates.filter(isEffectivelyVisible);
     const labelOf = (el) => {
       if (el.id) {
         try {
@@ -1521,9 +1560,25 @@ const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
         || ""
       ).toLowerCase();
     };
-    const exact = candidates.find((el) => labelOf(el) === needle);
-    if (exact) return exact;
-    return candidates.find((el) => labelOf(el).includes(needle)) || null;
+    const isComboboxLike = (el) => Boolean(
+      (el.getAttribute && (el.getAttribute("role") === "combobox" || el.hasAttribute("aria-autocomplete")))
+      || (el.closest && el.closest("auto-complete, .ant-select, .el-select, .arco-select"))
+    );
+    const matchIn = (list) => {
+      const exact = list.find((el) => labelOf(el) === needle);
+      if (exact) return exact;
+      return list.find((el) => labelOf(el).includes(needle)) || null;
+    };
+    if (preferMode === "combobox") {
+      const visibleCombo = matchIn(visibleCandidates.filter(isComboboxLike));
+      if (visibleCombo) return visibleCombo;
+      const visibleAny = matchIn(visibleCandidates);
+      if (visibleAny) return visibleAny;
+      const hiddenCombo = matchIn(candidates.filter(isComboboxLike));
+      if (hiddenCombo) return hiddenCombo;
+      return matchIn(candidates);
+    }
+    return matchIn(visibleCandidates) || matchIn(candidates);
   };
 "##;
 
@@ -1545,7 +1600,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
     return {{ ok: false, verified: false, retried: false, actualLen: 0, formSelector, controlKey, mode, error: r1.applyError }};
   }}
   await sleep(50);
-  let v = verifyOnceOn(this, tag, mode, spec);
+  let v = verifyOnceOn(this, tag, mode, spec, r1);
   let retried = false;
   let lastApply = r1;
   if (!v.ok) {{
@@ -1556,7 +1611,7 @@ pub fn single_field_fill_function_decl() -> &'static str {
     }}
     lastApply = r2;
     await sleep(50);
-    v = verifyOnceOn(this, tag, mode, spec);
+    v = verifyOnceOn(this, tag, mode, spec, r2);
   }}
   const safeMatched = mode === "combobox" ? ((lastApply && lastApply.matchedLabel) || v.matchedLabel || null) : null;
   const usedAlias = mode === "combobox" ? Boolean((lastApply && lastApply.usedAlias) || v.usedAlias) : false;
@@ -1621,7 +1676,7 @@ pub fn batch_fill_form_function_decl() -> &'static str {
       }}
     }} else if (item.kind === "label") {{
       const lbl = String(item.label || "");
-      el = findControlByLabel(lbl);
+      el = findControlByLabel(lbl, item.spec && item.spec.mode);
       if (!el) {{
         results[i] = {{ ok: false, verified: false, retried: false, error: "No form control matched label '" + lbl + "'" }};
         continue;
@@ -1648,7 +1703,7 @@ pub fn batch_fill_form_function_decl() -> &'static str {
     await sleep(50);
     const retryList = [];
     for (const p of pending) {{
-      const v = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
+      const v = verifyOnceOn(p.el, p.tag, p.mode, p.spec, p.applyMeta);
       if (v.ok) {{
         const safeMatched = p.mode === "combobox" ? ((p.applyMeta && p.applyMeta.matchedLabel) || v.matchedLabel || null) : null;
         const usedAlias = p.mode === "combobox" ? Boolean((p.applyMeta && p.applyMeta.usedAlias) || v.usedAlias) : false;
@@ -1691,7 +1746,7 @@ pub fn batch_fill_form_function_decl() -> &'static str {
       if (verifySecond.length > 0) {{
         await sleep(50);
         for (const p of verifySecond) {{
-          const v2 = verifyOnceOn(p.el, p.tag, p.mode, p.spec);
+          const v2 = verifyOnceOn(p.el, p.tag, p.mode, p.spec, p.applyMeta);
           const safeMatched = p.mode === "combobox" ? ((p.applyMeta && p.applyMeta.matchedLabel) || v2.matchedLabel || null) : null;
           const usedAlias = p.mode === "combobox" ? Boolean((p.applyMeta && p.applyMeta.usedAlias) || v2.usedAlias) : false;
           results[p.idx] = {{
@@ -2339,5 +2394,23 @@ mod tests {
             assert!(js.contains("mode = \"richtext\""));
             assert!(js.contains("controlKey"));
         }
+    }
+
+    #[test]
+    fn combobox_verify_supports_auto_complete_chips_and_label_prefers_combobox_role() {
+        let single_js = single_field_fill_function_decl();
+        let batch_js = batch_fill_form_function_decl();
+        for js in [single_js, batch_js] {
+            assert!(js.contains("auto-complete"));
+            assert!(js.contains("autoCompleteGroupText"));
+            assert!(js.contains("verifyOnceOn("));
+            assert!(js.contains("popupClosed"));
+            assert!(js.contains(r#"inputNode !== null && rawInputVal === "" && popupClosed"#));
+        }
+        assert!(batch_js.contains("findControlByLabel(lbl, item.spec && item.spec.mode)"));
+        assert!(batch_js.contains("isComboboxLike"));
+        assert!(batch_js.contains("aria-autocomplete"));
+        assert!(batch_js.contains("isEffectivelyVisible"));
+        assert!(batch_js.contains("matchIn(visibleCandidates) || matchIn(candidates)"));
     }
 }

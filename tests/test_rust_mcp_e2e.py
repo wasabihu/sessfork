@@ -288,6 +288,36 @@ setTimeout(() => {
   </div>
   <div id="status" role="status">IDLE</div>
 </div></body></html>"""
+        elif parsed.path == "/form-edge":
+            html = """<!doctype html><html><head><title>FormEdge</title></head><body>
+<h1>Form Edge Cases</h1>
+<form id="edge-form">
+  <label for="vis-title">Item Title</label>
+  <input id="vis-title" name="title" type="text" />
+
+  <label for="agree-hidden" style="display:inline-block;cursor:pointer">
+    <input id="agree-hidden" type="checkbox" style="display:none" /> Accept Terms
+  </label>
+
+  <div id="broken-combo" role="combobox" tabindex="0" aria-label="Broken Combo"
+       onclick="document.getElementById('broken-list').style.display='block'">Select...</div>
+  <ul id="broken-list" role="listbox" style="display:none">
+    <li role="option" onclick="document.getElementById('broken-list').style.display='none'">Unapplied Option</li>
+  </ul>
+
+  <div class="ac-wrap">
+    <auto-complete>
+      <input id="ac-input" role="combobox" aria-label="Tags" aria-expanded="false"
+             onfocus="this.setAttribute('aria-expanded','true');document.getElementById('ac-list').style.display='block'"
+             onclick="this.setAttribute('aria-expanded','true');document.getElementById('ac-list').style.display='block'" />
+    </auto-complete>
+    <span id="ac-chips"></span>
+  </div>
+  <ul id="ac-list" role="listbox" style="display:none">
+    <li role="option" onclick="var i=document.getElementById('ac-input');i.value='';i.setAttribute('aria-expanded','false');document.getElementById('ac-list').style.display='none';document.getElementById('ac-chips').textContent='Rust';">Rust</li>
+  </ul>
+</form>
+</body></html>"""
         else:
             html = "<!doctype html><html><head><title>Home</title></head><body><p>Hello</p></body></html>"
 
@@ -1748,6 +1778,149 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     moli_proc.kill()
                     moli_proc.wait(timeout=2)
+
+    def test_12_form_combobox_hidden_checkbox_and_cookie_batch_resilience(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_e2e_edge_") as tmp:
+            td_p = Path(tmp)
+            out_dir = td_p / "out"
+            out_dir.mkdir(mode=0o700)
+            state_path = out_dir / "mixed_cookies_state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "cookies": [
+                            {
+                                "name": "__Host-sess",
+                                "value": "host_ok",
+                                "domain": "example.com",
+                                "path": "/",
+                                "httpOnly": True,
+                                "secure": True,
+                                "sameSite": "Strict",
+                            },
+                            {
+                                "name": "dot_tok",
+                                "value": "dot_ok",
+                                "domain": ".example.com",
+                                "path": "/",
+                                "httpOnly": False,
+                                "secure": False,
+                                "sameSite": "Lax",
+                            },
+                            {
+                                "name": "local_ok",
+                                "value": "v127",
+                                "domain": "127.0.0.1",
+                                "path": "/",
+                                "httpOnly": False,
+                                "secure": False,
+                                "sameSite": "Lax",
+                            },
+                            # Malformed entries that must be dropped fail-closed without breaking the batch:
+                            {
+                                "name": "bad_host_port",
+                                "value": "bad1",
+                                "domain": "localhost:3000",
+                                "path": "/",
+                                "httpOnly": False,
+                                "secure": False,
+                                "sameSite": "Lax",
+                            },
+                            {
+                                "name": "__Host-bad",
+                                "value": "bad2",
+                                "domain": "example.com",
+                                "path": "/sub",
+                                "httpOnly": True,
+                                "secure": True,
+                                "sameSite": "Lax",
+                            },
+                            {
+                                "name": "bad_none",
+                                "value": "bad3",
+                                "domain": "127.0.0.1",
+                                "path": "/",
+                                "httpOnly": False,
+                                "secure": False,
+                                "sameSite": "None",
+                            },
+                        ],
+                        "origins": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(state_path, 0o600)
+
+            client = _MCPClient(
+                RUST_MCP_BIN,
+                [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}"],
+            )
+            try:
+                client.initialize()
+
+                # 1. Cookie batch resilience: valid cookies apply without -32602 even with mixed malformed cookies.
+                is_err, set_res = client.call_tool("browser_set_storage_state", {"filename": str(state_path)})
+                self.assertFalse(is_err, set_res)
+                is_err, whoami = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
+                self.assertFalse(is_err, whoami)
+                title = _page_title(whoami)
+                self.assertTrue(title.startswith("WHOAMI:"), whoami)
+                payload = json.loads(title[len("WHOAMI:") :])
+                self.assertIn("local_ok=v127", payload["cookie"])
+                self.assertNotIn("bad_none", payload["cookie"])
+
+                # 2. Form edge cases on /form-edge.
+                is_err, nav_edge = client.call_tool("browser_navigate", {"url": f"{self.origin}/form-edge"})
+                self.assertFalse(is_err, nav_edge)
+
+                # 2a. Non-input <div role="combobox"> whose text does not update MUST fail verification.
+                is_err, broken_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {
+                                "selector": "#broken-combo",
+                                "mode": "combobox",
+                                "optionLabel": "Unapplied Option",
+                            }
+                        ],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, broken_res)
+                self.assertIn("0/1 verified", broken_res)
+                self.assertIn("FAILED", broken_res)
+
+                # 2b. <auto-complete> <input role="combobox"> + hidden custom checkbox by label alongside visible input.
+                is_err, ok_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {"label": "Item Title", "value": "Widget"},
+                            {"label": "Accept Terms", "checked": True},
+                            {
+                                "label": "Tags",
+                                "mode": "combobox",
+                                "value": "Rust",
+                                "optionLabel": "Rust",
+                            },
+                        ],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, ok_res)
+                self.assertIn("3/3 verified", ok_res)
+
+                is_err, chk_res = client.call_tool(
+                    "browser_evaluate",
+                    {"function": "() => document.getElementById('agree-hidden').checked"},
+                )
+                self.assertFalse(is_err, chk_res)
+                self.assertEqual(chk_res.strip(), "true")
+            finally:
+                client.close()
 
 
 if __name__ == "__main__":
