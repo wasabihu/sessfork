@@ -446,10 +446,23 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
     p_prune.add_argument("domains", nargs="*", help="Optional domains to prune (omit for all)")
     _add_common(p_prune)
 
+    extra_tail: List[str] = []
+    if "--" in profile_argv:
+        dd_idx = profile_argv.index("--")
+        extra_tail = profile_argv[dd_idx + 1 :]
+        profile_argv = profile_argv[:dd_idx]
+
     args = parser.parse_args(profile_argv)
     if not args.profile_action:
+        if extra_tail:
+            parser.error(f"unrecognized arguments: {' '.join(extra_tail)}")
         parser.print_help()
         return 0
+    if extra_tail:
+        if args.profile_action in ("fork", "refresh", "clear", "prune"):
+            args.domains = list(args.domains) + extra_tail
+        else:
+            parser.error(f"unrecognized arguments: {' '.join(extra_tail)}")
 
     as_json = bool(getattr(args, "as_json", False))
     profiles_dir = default_profiles_dir(args.state_file.expanduser())
