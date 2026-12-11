@@ -319,7 +319,11 @@ pub fn extract_request_header_hints(
         let lower_k = trimmed_k.to_ascii_lowercase();
         if header_name_is_auth(&lower_k) {
             hints.had_auth = true;
-            push_sorted_capped(&mut hints.auth_header_names, lower_k.clone(), MAX_CAPTURED_HEADER_NAMES);
+            push_sorted_capped(
+                &mut hints.auth_header_names,
+                lower_k.clone(),
+                MAX_CAPTURED_HEADER_NAMES,
+            );
             if lower_k == "authorization" && hints.auth_scheme.is_none() {
                 if let Some(raw_val) = v.as_str() {
                     if let Some(scheme) = classify_auth_scheme(raw_val) {
@@ -350,7 +354,11 @@ pub fn extract_request_header_hints(
 pub fn merge_hints_into(dst: &mut RequestHeaderHints, src: &RequestHeaderHints) {
     dst.had_auth |= src.had_auth;
     for name in &src.auth_header_names {
-        push_sorted_capped(&mut dst.auth_header_names, name.clone(), MAX_CAPTURED_HEADER_NAMES);
+        push_sorted_capped(
+            &mut dst.auth_header_names,
+            name.clone(),
+            MAX_CAPTURED_HEADER_NAMES,
+        );
     }
     if dst.auth_scheme.is_none() {
         dst.auth_scheme = src.auth_scheme.clone();
@@ -884,6 +892,86 @@ pub fn is_static_resource(resource_type: &str, redacted_url: &str) -> bool {
         .any(|ext| pb.len() >= ext.len() && pb[pb.len() - ext.len()..].eq_ignore_ascii_case(ext))
 }
 
+fn is_background_script(e: &NetworkEntry) -> bool {
+    e.resource_type.eq_ignore_ascii_case("script")
+        && !e.failed
+        && e.status.is_none_or(|c| c < 400)
+        && !contains_ascii_ignore_case(&e.mime_type, b"json")
+        && !contains_ascii_ignore_case(&e.mime_type, b"graphql")
+}
+
+fn is_api_priority_entry(e: &NetworkEntry) -> bool {
+    e.resource_type.eq_ignore_ascii_case("fetch")
+        || e.resource_type.eq_ignore_ascii_case("xhr")
+        || e.resource_type.eq_ignore_ascii_case("eventsource")
+        || e.resource_type.eq_ignore_ascii_case("websocket")
+        || contains_ascii_ignore_case(&e.mime_type, b"json")
+        || contains_ascii_ignore_case(&e.mime_type, b"graphql")
+        || e.failed
+        || e.status.is_some_and(|c| c >= 400)
+        || e.login_wall_hint().is_some()
+}
+
+/// Select network entries for `browser_network`, hiding noisy non-failing JS bundles by default
+/// and prioritizing `Fetch`/`XHR`/JSON/error entries when more than `max_entries` match.
+pub fn select_network_entries_for_display<'a>(
+    matched: &[&'a NetworkEntry],
+    max_entries: usize,
+    include_static: bool,
+    has_filter: bool,
+) -> (Vec<&'a NetworkEntry>, usize) {
+    if max_entries == 0 || matched.is_empty() {
+        return (Vec::new(), 0);
+    }
+    if include_static || has_filter {
+        let start = matched.len().saturating_sub(max_entries);
+        return (matched[start..].to_vec(), 0);
+    }
+
+    let mut primary: Vec<&'a NetworkEntry> = Vec::with_capacity(matched.len());
+    let mut bg_scripts: Vec<&'a NetworkEntry> = Vec::new();
+    for &entry in matched {
+        if is_background_script(entry) {
+            bg_scripts.push(entry);
+        } else {
+            primary.push(entry);
+        }
+    }
+
+    if primary.is_empty() {
+        let start = bg_scripts.len().saturating_sub(max_entries);
+        return (bg_scripts[start..].to_vec(), 0);
+    }
+
+    let hidden_scripts = bg_scripts.len();
+    if primary.len() <= max_entries {
+        return (primary, hidden_scripts);
+    }
+
+    let mut priority: Vec<&'a NetworkEntry> = Vec::new();
+    let mut secondary: Vec<&'a NetworkEntry> = Vec::new();
+    for entry in primary {
+        if is_api_priority_entry(entry) {
+            priority.push(entry);
+        } else {
+            secondary.push(entry);
+        }
+    }
+
+    let mut selected: Vec<&'a NetworkEntry> = Vec::with_capacity(max_entries);
+    if priority.len() >= max_entries {
+        let start = priority.len() - max_entries;
+        selected.extend_from_slice(&priority[start..]);
+    } else {
+        let rem = max_entries - priority.len();
+        let sec_start = secondary.len().saturating_sub(rem);
+        selected.extend_from_slice(&secondary[sec_start..]);
+        selected.extend_from_slice(&priority);
+        selected.sort_by_key(|e| e.seq);
+    }
+    (selected, hidden_scripts)
+}
+
 fn is_safe_js_ident(key: &str) -> bool {
     let mut bytes = key.bytes();
     let Some(first) = bytes.next() else {
@@ -1119,7 +1207,11 @@ fn pick_field_priority(field: &str) -> (u8, u8, &str) {
             _ => 2,
         },
     };
-    let leaf = field.rsplit('.').next().unwrap_or(field).to_ascii_lowercase();
+    let leaf = field
+        .rsplit('.')
+        .next()
+        .unwrap_or(field)
+        .to_ascii_lowercase();
     let rank = match leaf.as_str() {
         "id" => 0,
         "name" | "title" => 1,
@@ -1218,13 +1310,15 @@ pub fn suggest_cli_projection(value: &Value) -> CliProjectionHint {
     let (root, target_opt) = if let Some((r, obj)) = find_primary_object_array(value) {
         (r, Some(obj))
     } else if let Value::Object(map) = value {
-        if let Some(Value::Object(data_obj)) = map.get("data").filter(|v| {
-            v.as_object().is_some_and(|m| !m.is_empty())
-        }) {
+        if let Some(Value::Object(data_obj)) = map
+            .get("data")
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
             (Some("data".to_string()), Some(data_obj))
-        } else if let Some(Value::Object(res_obj)) = map.get("result").filter(|v| {
-            v.as_object().is_some_and(|m| !m.is_empty())
-        }) {
+        } else if let Some(Value::Object(res_obj)) = map
+            .get("result")
+            .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+        {
             (Some("result".to_string()), Some(res_obj))
         } else {
             (None, Some(map))
@@ -1319,7 +1413,9 @@ pub fn url_looks_like_readonly_query_post(redacted_url: &str) -> bool {
     let without_scheme = redacted_url
         .split_once("://")
         .map_or(redacted_url, |(_, rest)| rest);
-    let path_start = without_scheme.find('/').map_or("", |idx| &without_scheme[idx..]);
+    let path_start = without_scheme
+        .find('/')
+        .map_or("", |idx| &without_scheme[idx..]);
     let path_no_q = path_start.split_once('?').map_or(path_start, |(p, _)| p);
     let path_clean = path_no_q
         .split_once('#')
@@ -1790,8 +1886,14 @@ mod tests {
             flood.insert(format!("X-Token-{:02}", idx), json!("s"));
         }
         let flood_hints = extract_request_header_hints(&flood);
-        assert_eq!(flood_hints.auth_header_names.len(), MAX_CAPTURED_HEADER_NAMES);
-        assert_eq!(flood_hints.custom_header_names.len(), MAX_CAPTURED_HEADER_NAMES);
+        assert_eq!(
+            flood_hints.auth_header_names.len(),
+            MAX_CAPTURED_HEADER_NAMES
+        );
+        assert_eq!(
+            flood_hints.custom_header_names.len(),
+            MAX_CAPTURED_HEADER_NAMES
+        );
     }
 
     #[test]
@@ -1817,7 +1919,10 @@ mod tests {
         assert!(hint.pick.contains(&"id".to_string()));
         assert!(hint.pick.contains(&"title".to_string()));
         assert!(hint.pick.contains(&"status".to_string()));
-        assert!(!hint.pick.iter().any(|k| k.contains("password") || k.contains("email") || k.contains("token")));
+        assert!(!hint
+            .pick
+            .iter()
+            .any(|k| k.contains("password") || k.contains("email") || k.contains("token")));
         assert!(!format!("{:?}", hint).contains("SENSITIVE_ITEM_VALUE_NEVER_ECHO"));
 
         // Nested 1-level schema like Juejin list responses
@@ -1880,7 +1985,9 @@ mod tests {
 
     #[test]
     fn readonly_query_post_classifier_allows_queries_and_blocks_telemetry_or_mutations() {
-        assert!(url_looks_like_readonly_query_post("https://api.example.com/graphql"));
+        assert!(url_looks_like_readonly_query_post(
+            "https://api.example.com/graphql"
+        ));
         assert!(url_looks_like_readonly_query_post(
             "https://api.juejin.cn/content_api/v1/article/list"
         ));
@@ -1899,5 +2006,101 @@ mod tests {
         assert!(!url_looks_like_readonly_query_post(
             "https://api.example.com/v1/search/delete"
         ));
+    }
+
+    fn mk_entry(
+        seq: u64,
+        rtype: &str,
+        status: Option<u16>,
+        mime: &str,
+        failed: bool,
+    ) -> NetworkEntry {
+        NetworkEntry {
+            seq,
+            request_id: Arc::from(format!("req-{}", seq)),
+            method: "GET".to_string(),
+            url: format!("https://example.com/item/{}", seq),
+            resource_type: rtype.to_string(),
+            status,
+            mime_type: mime.to_string(),
+            failed,
+            error_text: None,
+            encoded_data_length: Some(128),
+            request_had_auth: false,
+            request_auth_header_names: Vec::new(),
+            request_auth_scheme: None,
+            request_custom_header_names: Vec::new(),
+            request_content_type: None,
+            safe_response_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn select_network_entries_hides_healthy_scripts_and_prioritizes_apis_by_default() {
+        let mut owned = Vec::new();
+        owned.push(mk_entry(1, "Document", Some(200), "text/html", false));
+        owned.push(mk_entry(2, "Fetch", Some(200), "application/json", false));
+        for s in 3..=52 {
+            owned.push(mk_entry(
+                s,
+                "Script",
+                Some(200),
+                "application/javascript",
+                false,
+            ));
+        }
+        owned.push(mk_entry(
+            53,
+            "Script",
+            Some(500),
+            "application/javascript",
+            false,
+        ));
+        owned.push(mk_entry(54, "Script", None, "application/javascript", true));
+        owned.push(mk_entry(55, "XHR", Some(200), "application/json", false));
+
+        let refs: Vec<&NetworkEntry> = owned.iter().collect();
+        let (shown, hidden_scripts) = select_network_entries_for_display(&refs, 40, false, false);
+        assert_eq!(hidden_scripts, 50);
+        assert_eq!(
+            shown.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2, 53, 54, 55]
+        );
+
+        let (shown_static, hidden_with_static) =
+            select_network_entries_for_display(&refs, 40, true, false);
+        assert_eq!(hidden_with_static, 0);
+        assert_eq!(shown_static.len(), 40);
+
+        let (shown_filtered, hidden_with_filter) =
+            select_network_entries_for_display(&refs, 40, false, true);
+        assert_eq!(hidden_with_filter, 0);
+        assert_eq!(shown_filtered.len(), 40);
+    }
+
+    #[test]
+    fn select_network_entries_falls_back_on_script_only_and_prioritizes_over_cap() {
+        let script_only = [
+            mk_entry(1, "Script", Some(200), "application/javascript", false),
+            mk_entry(2, "Script", Some(200), "application/javascript", false),
+        ];
+        let s_refs: Vec<&NetworkEntry> = script_only.iter().collect();
+        let (shown_s, hidden_s) = select_network_entries_for_display(&s_refs, 10, false, false);
+        assert_eq!(hidden_s, 0);
+        assert_eq!(shown_s.len(), 2);
+
+        let mut many = Vec::new();
+        many.push(mk_entry(1, "Fetch", Some(200), "application/json", false));
+        for seq in 2..=8 {
+            many.push(mk_entry(seq, "Other", Some(200), "text/plain", false));
+        }
+        many.push(mk_entry(9, "XHR", Some(200), "application/json", false));
+        let m_refs: Vec<&NetworkEntry> = many.iter().collect();
+        let (shown_m, hidden_m) = select_network_entries_for_display(&m_refs, 4, false, false);
+        assert_eq!(hidden_m, 0);
+        assert_eq!(
+            shown_m.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 7, 8, 9]
+        );
     }
 }

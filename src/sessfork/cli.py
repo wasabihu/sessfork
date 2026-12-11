@@ -78,6 +78,7 @@ from sessfork.state import (
     clear_state,
     hot_reload_state_path,
     list_state_domains,
+    prune_state,
     record_source_fingerprint_cache,
     summarize_state,
     try_short_circuit_unchanged_fork,
@@ -285,6 +286,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clear saved cookies and LocalStorage origins (for specified domains, or all if omitted)",
     )
     parser.add_argument(
+        "--prune",
+        action="store_true",
+        help="Prune expired cookies and oversized non-auth LocalStorage cache blobs from state file",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --prune byte savings without modifying disk",
+    )
+    parser.add_argument(
+        "--max-ls-kb",
+        type=int,
+        default=32,
+        metavar="KB",
+        help="Max LocalStorage value size in KiB retained by --prune (1..4096, default 32)",
+    )
+    parser.add_argument(
         "--cache-key",
         action="store_true",
         help=(
@@ -420,6 +438,13 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
     p_clear.add_argument("name", help="Target profile slug")
     p_clear.add_argument("domains", nargs="*", help="Optional domains to clear (omit to clear all)")
     _add_common(p_clear)
+
+    p_prune = sub.add_parser("prune", help="Prune expired cookies & oversized LocalStorage blobs in a vault")
+    p_prune.add_argument("name", help="Target profile slug")
+    p_prune.add_argument("--max-ls-kb", type=int, default=32, help="Max retained LocalStorage value size in KiB (1..4096)")
+    p_prune.add_argument("--dry-run", action="store_true", help="Preview savings without modifying disk")
+    p_prune.add_argument("domains", nargs="*", help="Optional domains to prune (omit for all)")
+    _add_common(p_prune)
 
     args = parser.parse_args(profile_argv)
     if not args.profile_action:
@@ -606,7 +631,7 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
             _emit(payload, as_json, f"Deleted profile '{args.name}'.")
             return 0
 
-        if args.profile_action in ("fork", "refresh", "clear"):
+        if args.profile_action in ("fork", "refresh", "clear", "prune"):
             forwarded: List[str] = [
                 "--vault",
                 args.name,
@@ -620,6 +645,14 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
             if args.profile_action == "clear":
                 forwarded.append("--clear")
                 forwarded.extend(args.domains)
+                return main(forwarded)
+            if args.profile_action == "prune":
+                forwarded.extend(["--prune", "--max-ls-kb", str(args.max_ls_kb)])
+                if args.dry_run:
+                    forwarded.append("--dry-run")
+                if args.domains:
+                    forwarded.append("--")
+                    forwarded.extend(args.domains)
                 return main(forwarded)
 
             forwarded.extend(["--browser", args.browser])
@@ -1123,6 +1156,46 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"sessfork error: {exc}", file=sys.stderr)
             return 1
 
+    if args.prune:
+        try:
+            if vault_cfg is not None and vault_cfg.get("ephemeral"):
+                raise BrowserProfileError(
+                    f"Profile '{vault_name}' is ephemeral and does not store persistent state on disk"
+                )
+            if args.max_ls_kb < 1 or args.max_ls_kb > 4096:
+                raise ValueError("--max-ls-kb must be between 1 and 4096")
+            report = prune_state(
+                state_path=state_path,
+                max_ls_value_bytes=args.max_ls_kb * 1024,
+                domains=args.domains if args.domains else None,
+                dry_run=args.dry_run,
+                mirror_path=mirror_path,
+            )
+            payload = {"action": "prune", **report}
+            if vault_name is not None:
+                payload["vault"] = vault_name
+            if not report["exists"]:
+                msg = f"No state file at {report['path']}."
+            else:
+                mode_tag = "Dry-run preview" if report["dry_run"] else "Pruned"
+                before_mb = report["before_bytes"] / 1048576.0
+                after_mb = report["after_bytes"] / 1048576.0
+                saved_kb = report["saved_bytes"] / 1024.0
+                msg = (
+                    f"{mode_tag} {report['path']}: {before_mb:.2f} MiB -> {after_mb:.2f} MiB "
+                    f"(saved {saved_kb:.1f} KiB; dropped {report['removed_expired_cookies']} expired cookie(s), "
+                    f"{report['removed_ls_keys']} oversized LocalStorage key(s) > {args.max_ls_kb} KiB, "
+                    f"protected {report['protected_auth_keys']} auth-like key(s))"
+                )
+            _emit(payload, args.as_json, msg)
+            return 0
+        except (CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"sessfork error: {exc}", file=sys.stderr)
+            return 1
+
     if args.purge_keys:
         try:
             purged = clear_cached_aes_keys()
@@ -1576,8 +1649,24 @@ def _emit_status(info: dict, as_json: bool) -> None:
         f"({info['total_cookies']} cookies, {info['total_local_storage_keys']} LocalStorage keys "
         f"across {info['total_origins']} origin(s))"
     )
+    if "file_bytes" in info:
+        print(
+            f"State size: {info['file_bytes'] / 1048576:.2f} MiB / {info['max_bytes'] / 1048576:.1f} MiB "
+            f"({info['utilization_pct']:.1f}% used; cookies={info['cookies_bytes'] / 1024:.1f} KiB, "
+            f"origins={info['origins_bytes'] / 1048576:.2f} MiB)"
+        )
+    if info.get("size_warning"):
+        print(f"Warning: {info['size_warning']}")
     if info.get("hot_reload_path"):
         print(f"Hot-reload path: {info['hot_reload_path']}")
+    top_origins = info.get("top_origins") or []
+    if top_origins and (info.get("file_bytes", 0) >= 1024 * 1024 or info.get("oversized_ls_keys", 0) > 0):
+        print("Top LocalStorage origins by size:")
+        for row in top_origins:
+            print(
+                f"  - {row['origin']}: {row['bytes'] / 1024:.1f} KiB "
+                f"({row['keys']} key(s), {row['oversized_keys']} > 32 KiB)"
+            )
     if info["domains"]:
         print("Cookies:")
         for dom, counts in info["domains"].items():

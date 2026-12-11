@@ -173,6 +173,64 @@ pub fn build_extract_table_expression(
     if (pagination.length >= 8) break;
   }}
 
+  const otherTables = [];
+  if (tables.length > 1) {{
+    const preferredClasses = ["wikitable", "sortable", "datatable", "dataTable"];
+    for (let i = 0; i < tables.length; i++) {{
+      if (i === tableIdx) continue;
+      const ot = tables[i];
+      const otNative = String(ot.tagName || "").toUpperCase() === "TABLE";
+      let otRows = 0;
+      let otHeaders = [];
+      if (otNative) {{
+        otRows = Array.from(ot.querySelectorAll("tr")).filter((tr) => !isHiddenEl(tr) && tr.closest("table") === ot).length;
+        const oHead = ot.querySelector("thead tr");
+        const firstTr = oHead || ot.querySelector("tr");
+        if (firstTr) {{
+          otHeaders = Array.from(firstTr.children)
+            .filter((c) => !isHiddenEl(c) && (c.tagName === "TH" || c.tagName === "TD"))
+            .map((c) => clean(c.innerText || c.textContent).slice(0, 28))
+            .filter((s) => s.length > 0)
+            .slice(0, 3);
+        }}
+      }} else {{
+        const aRows = Array.from(ot.querySelectorAll('[role="row"]')).filter((r) => !isHiddenEl(r));
+        otRows = aRows.length;
+        if (aRows.length > 0) {{
+          otHeaders = Array.from(aRows[0].querySelectorAll('[role="columnheader"], [role="cell"], [role="gridcell"]'))
+            .filter((c) => !isHiddenEl(c))
+            .map((c) => clean(c.innerText || c.textContent).slice(0, 28))
+            .filter((s) => s.length > 0)
+            .slice(0, 3);
+        }}
+      }}
+      const capEl = otNative ? ot.querySelector("caption") : null;
+      const caption = clean(
+        (capEl && (capEl.innerText || capEl.textContent))
+        || (ot.getAttribute && ot.getAttribute("aria-label"))
+        || ""
+      ).slice(0, 48);
+      let selectorHint = "";
+      if (ot.id && /^[a-zA-Z0-9_-]{{1,40}}$/.test(ot.id)) {{
+        selectorHint = "#" + ot.id;
+      }} else if (otNative && ot.classList && ot.classList.length) {{
+        const classes = Array.from(ot.classList).filter((c) => /^[a-zA-Z][a-zA-Z0-9_-]{{1,31}}$/.test(c));
+        const pref = classes.find((c) => preferredClasses.includes(c));
+        const picked = pref || classes[0] || "";
+        if (picked) selectorHint = "table." + picked;
+      }}
+      otherTables.push({{
+        index: i,
+        rows: otRows,
+        caption,
+        selectorHint,
+        headers: otHeaders
+      }});
+    }}
+    otherTables.sort((a, b) => (b.rows - a.rows) || (a.index - b.index));
+  }}
+  const otherTablesTotal = tables.length > 1 ? tables.length - 1 : 0;
+
   return {{
     ok: true,
     tableCount: tables.length,
@@ -182,7 +240,9 @@ pub fn build_extract_table_expression(
     truncated,
     headers,
     rows,
-    pagination
+    pagination,
+    otherTablesTotal,
+    otherTables: otherTables.slice(0, 10)
   }};
 }})()"##,
         sel_json = sel_json,
@@ -193,7 +253,112 @@ pub fn build_extract_table_expression(
 }
 
 fn escape_md_cell(s: &str) -> String {
-    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+    s.chars()
+        .map(|c| {
+            if c == '|' {
+                return "\\|".to_string();
+            }
+            if c.is_control() {
+                " ".to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sanitize_single_line_capped(s: &str, max_chars: usize) -> String {
+    let cleaned = escape_md_cell(s);
+    if cleaned.chars().count() <= max_chars {
+        cleaned
+    } else {
+        cleaned.chars().take(max_chars).collect()
+    }
+}
+
+fn append_other_tables_section(out: &mut String, parsed: &Value, max_chars: usize) {
+    let Some(others) = parsed.get("otherTables").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if others.is_empty() {
+        return;
+    }
+    let total = parsed
+        .get("otherTablesTotal")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(others.len() as u64);
+    let header = format!(
+        "\n### Other Tables on Page ({} more; pass tableIndex=N or selector=...)\n",
+        total
+    );
+    if out.len() + header.len() > max_chars {
+        return;
+    }
+    out.push_str(&header);
+
+    let mut section_bytes = header.len();
+    let mut shown_count = 0u64;
+    for entry in others.iter().take(10) {
+        let Some(idx) = entry.get("index").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let rows = entry.get("rows").and_then(|v| v.as_u64()).unwrap_or(0);
+        let hint = entry
+            .get("selectorHint")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_single_line_capped(s, 48))
+            .filter(|s| !s.is_empty());
+        let caption = entry
+            .get("caption")
+            .and_then(|v| v.as_str())
+            .map(|s| sanitize_single_line_capped(s, 48))
+            .filter(|s| !s.is_empty());
+        let hdrs: Vec<String> = entry
+            .get("headers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| sanitize_single_line_capped(s, 28))
+                    .filter(|s| !s.is_empty())
+                    .take(3)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let hint_part = hint.map(|h| format!(", {}", h)).unwrap_or_default();
+        let desc = if let Some(cap) = caption {
+            if hdrs.is_empty() {
+                cap
+            } else {
+                format!("{} [cols: {}]", cap, hdrs.join(" | "))
+            }
+        } else if !hdrs.is_empty() {
+            format!("cols: {}", hdrs.join(" | "))
+        } else {
+            "(no headers)".to_string()
+        };
+        let line = format!(
+            "- [tableIndex={}] ({} rows{}) {}\n",
+            idx, rows, hint_part, desc
+        );
+        if section_bytes + line.len() > 900 || out.len() + line.len() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+        section_bytes += line.len();
+        shown_count += 1;
+    }
+
+    if total > shown_count {
+        let rem_line = format!("- ... (+{} more smaller table(s))\n", total - shown_count);
+        if out.len() + rem_line.len() <= max_chars {
+            out.push_str(&rem_line);
+        }
+    }
 }
 
 pub fn format_extract_table_response(
@@ -279,6 +444,7 @@ pub fn format_extract_table_response(
 
     if rows.is_empty() && headers.is_empty() {
         out.push_str("(empty table)\n");
+        append_other_tables_section(&mut out, parsed, max_chars);
         return Ok(out);
     }
 
@@ -366,6 +532,8 @@ pub fn format_extract_table_response(
         }
     }
 
+    append_other_tables_section(&mut out, parsed, max_chars);
+
     Ok(out)
 }
 
@@ -436,5 +604,55 @@ mod tests {
         let unicode_expr =
             build_extract_table_expression(None, 0, Some("Настройки"), 10).expect("unicode");
         assert!(unicode_expr.contains(r#"const filterLow = "настройки";"#));
+    }
+
+    #[test]
+    fn appends_sorted_multi_table_catalog_and_sanitizes_untrusted_text() {
+        let payload = json!({
+            "ok": true,
+            "tableCount": 12,
+            "tableIndex": 0,
+            "totalRows": 1,
+            "matchedRows": 1,
+            "truncated": false,
+            "headers": [],
+            "rows": [],
+            "pagination": [],
+            "otherTablesTotal": 11,
+            "otherTables": [
+                {
+                    "index": 3,
+                    "rows": 206,
+                    "caption": "Comparison\nof browsers | list",
+                    "selectorHint": "table.wikitable",
+                    "headers": ["Browser", "Developer\nOrg", "Engine"]
+                },
+                {
+                    "index": 1,
+                    "rows": 4,
+                    "caption": "",
+                    "selectorHint": "",
+                    "headers": ["Nav"]
+                }
+            ]
+        });
+        let mut map = HashMap::new();
+        let out = format_extract_table_response(
+            "https://en.wikipedia.org/wiki/Browsers",
+            &payload,
+            8_000,
+            &mut map,
+        )
+        .expect("multi table empty");
+        assert!(out.contains("(empty table)"));
+        assert!(
+            out.contains("### Other Tables on Page (11 more; pass tableIndex=N or selector=...)")
+        );
+        assert!(out.contains(
+            "- [tableIndex=3] (206 rows, table.wikitable) Comparison of browsers \\| list [cols: Browser | Developer Org | Engine]"
+        ));
+        assert!(out.contains("- [tableIndex=1] (4 rows) cols: Nav"));
+        assert!(out.contains("- ... (+9 more smaller table(s))"));
+        assert!(!out.contains("Comparison\nof"));
     }
 }

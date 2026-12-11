@@ -9,6 +9,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import stat
 import tempfile
 import time
@@ -28,6 +29,73 @@ DEFAULT_STATE_PATH = real_user_home() / ".sessfork" / "state.json"
 PLAYWRIGHT_OUTPUT_DIRNAME = "playwright-output"
 HOT_RELOAD_STATE_FILENAME = ".sessfork-state.json"
 _MAX_SOURCE_FP_SCOPES = 16
+STATE_MAX_BYTES = 16 * 1024 * 1024
+STATE_WARN_BYTES = 8 * 1024 * 1024
+DEFAULT_PRUNE_MAX_LS_VALUE_BYTES = 32 * 1024
+MIN_PRUNE_MAX_LS_VALUE_BYTES = 1024
+_AUTH_LS_KEY_KEYWORDS = (
+    "token",
+    "auth",
+    "jwt",
+    "session",
+    "csrf",
+    "xsrf",
+    "oauth",
+    "refresh",
+    "credential",
+    "secret",
+    "sso",
+    "bearer",
+    "cookie",
+    "login",
+    "passport",
+    "oidc",
+    "saml",
+    "apikey",
+    "api_key",
+    "api-key",
+    "pkce",
+    "code_verifier",
+    "passkey",
+)
+
+_JWT_VALUE_RE = re.compile(
+    r"(?:^|[\"' \t:=,])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"
+)
+_AUTH_JSON_FIELD_RE = re.compile(
+    r'\\?"(?:access_?token|refresh_?token|id_?token|auth_?token|session_?token|csrf_?token|client_?secret)\\?"\s*:',
+    re.IGNORECASE,
+)
+_AUTH_PREFIX_RE = re.compile(
+    r"^\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/-]{8,}",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_auth_ls_key(name: str) -> bool:
+    """Return True when a LocalStorage key name resembles auth/session state (case-insensitive)."""
+    low = name.strip().lower()
+    if not low:
+        return False
+    return any(kw in low for kw in _AUTH_LS_KEY_KEYWORDS)
+
+
+def _looks_like_auth_ls_value(value: str) -> bool:
+    """Return True when an oversized LocalStorage value directly carries JWT/Bearer/OAuth credentials."""
+    if not value:
+        return False
+    if _AUTH_PREFIX_RE.match(value):
+        return True
+    if "eyJ" in value and _JWT_VALUE_RE.search(value):
+        return True
+    if (
+        "oken" in value
+        or "OKEN" in value
+        or "ecret" in value
+        or "ECRET" in value
+    ) and _AUTH_JSON_FIELD_RE.search(value):
+        return True
+    return False
 
 
 def hot_reload_state_path(state_path: Path = DEFAULT_STATE_PATH) -> Path:
@@ -198,10 +266,14 @@ def _ensure_private_target(raw_path: Path, label: str = "state") -> Path:
     return raw.parent.resolve() / raw.name
 
 
-def load_storage_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
+def load_storage_state(
+    state_path: Path = DEFAULT_STATE_PATH,
+    *,
+    max_bytes: int = STATE_MAX_BYTES,
+) -> Dict[str, Any]:
     """Load an existing Playwright storageState JSON (fail-closed on corruption or symlinks)."""
     path = state_path.expanduser()
-    raw_bytes = _read_regular_file_nofollow(path, label="state", max_bytes=16 * 1024 * 1024)
+    raw_bytes = _read_regular_file_nofollow(path, label="state", max_bytes=max_bytes)
     if raw_bytes is None:
         return {"cookies": [], "origins": []}
     try:
@@ -528,14 +600,18 @@ def _exclusive_state_lock(state_path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _serialize_state_bytes(state: Dict[str, Any]) -> bytes:
+    return (json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+        "utf-8"
+    )
+
+
 def _save_storage_state_unlocked(
     state: Dict[str, Any],
     state_path: Path = DEFAULT_STATE_PATH,
     mirror_path: Optional[Path] = None,
 ) -> Path:
-    payload_bytes = (json.dumps(state, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
-        "utf-8"
-    )
+    payload_bytes = _serialize_state_bytes(state)
     saved = _write_bytes_0600(payload_bytes, state_path, label="state")
     mirror = (
         mirror_path.expanduser()
@@ -776,6 +852,148 @@ def list_state_domains(state_path: Path = DEFAULT_STATE_PATH) -> List[str]:
     return sorted(collapsed)
 
 
+def prune_state(
+    state_path: Path = DEFAULT_STATE_PATH,
+    *,
+    max_ls_value_bytes: int = DEFAULT_PRUNE_MAX_LS_VALUE_BYTES,
+    domains: Optional[Iterable[str]] = None,
+    dry_run: bool = False,
+    include_auth_keys: bool = False,
+    mirror_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Prune expired cookies and oversized non-auth LocalStorage cache blobs safely.
+
+    By default, oversized keys whose names match common auth/token/session keywords are preserved
+    so pruning large frontend bundle caches never invalidates logins. Fails closed on symlinks or
+    corrupt JSON.
+    """
+    if (
+        isinstance(max_ls_value_bytes, bool)
+        or not isinstance(max_ls_value_bytes, int)
+        or max_ls_value_bytes < MIN_PRUNE_MAX_LS_VALUE_BYTES
+    ):
+        raise ValueError(
+            f"max_ls_value_bytes must be an integer >= {MIN_PRUNE_MAX_LS_VALUE_BYTES}"
+        )
+
+    raw_domains = None if domains is None else list(domains)
+    filters = [normalize_domain_filter(d) for d in raw_domains] if raw_domains else None
+
+    raw_path = state_path.expanduser()
+    if raw_path.is_symlink() or raw_path.parent.is_symlink():
+        raise BrowserProfileError(f"Refusing to prune symlinked state file: {raw_path}")
+
+    with _exclusive_state_lock(state_path):
+        if not raw_path.is_file():
+            return {
+                "exists": False,
+                "path": str(raw_path),
+                "dry_run": bool(dry_run),
+                "max_ls_value_bytes": max_ls_value_bytes,
+                "before_bytes": 0,
+                "after_bytes": 0,
+                "saved_bytes": 0,
+                "removed_expired_cookies": 0,
+                "removed_ls_keys": 0,
+                "removed_ls_bytes": 0,
+                "protected_auth_keys": 0,
+                "removed_empty_origins": 0,
+                "remaining_cookies": 0,
+                "remaining_origins": 0,
+            }
+
+        before_bytes = raw_path.stat().st_size
+        state = load_storage_state(raw_path, max_bytes=STATE_MAX_BYTES * 4)
+        now = time.time()
+
+        kept_cookies: List[CookieDict] = []
+        removed_expired_cookies = 0
+        for item in state["cookies"]:
+            dom = str(item.get("domain", ""))
+            in_scope = filters is None or _origin_matches_filters(dom, filters)
+            exp = item.get("expires", -1)
+            if in_scope and isinstance(exp, (int, float)) and exp != -1 and exp <= now:
+                removed_expired_cookies += 1
+                continue
+            kept_cookies.append(item)
+
+        kept_origins: List[OriginEntry] = []
+        removed_ls_keys = 0
+        removed_ls_bytes = 0
+        protected_auth_keys = 0
+        removed_empty_origins = 0
+
+        for entry in state.get("origins", []):
+            if not isinstance(entry, dict):
+                continue
+            orig_url = str(entry.get("origin", "")).strip()
+            ls_items = entry.get("localStorage", [])
+            if not orig_url or not isinstance(ls_items, list):
+                continue
+            in_scope = filters is None or _origin_matches_filters(orig_url, filters)
+            if not in_scope:
+                if ls_items:
+                    kept_origins.append({"origin": orig_url, "localStorage": ls_items})
+                continue
+
+            kept_ls: List[Dict[str, str]] = []
+            for item in ls_items:
+                if not isinstance(item, dict):
+                    continue
+                raw_val = str(item.get("value", ""))
+                val_bytes = len(raw_val.encode("utf-8"))
+                key_name = str(item.get("name", ""))
+                if val_bytes > max_ls_value_bytes:
+                    if not include_auth_keys and (
+                        _looks_like_auth_ls_key(key_name) or _looks_like_auth_ls_value(raw_val)
+                    ):
+                        protected_auth_keys += 1
+                        kept_ls.append(item)
+                    else:
+                        removed_ls_keys += 1
+                        removed_ls_bytes += val_bytes
+                else:
+                    kept_ls.append(item)
+
+            if kept_ls:
+                kept_origins.append({"origin": orig_url, "localStorage": kept_ls})
+            elif ls_items:
+                removed_empty_origins += 1
+
+        out_state = {"cookies": kept_cookies, "origins": kept_origins}
+        changed = (
+            removed_expired_cookies > 0
+            or removed_ls_keys > 0
+            or removed_empty_origins > 0
+        )
+        if not dry_run and changed:
+            saved = _save_storage_state_unlocked(out_state, raw_path, mirror_path=mirror_path)
+            after_bytes = saved.stat().st_size
+            resolved_path = str(saved.resolve())
+        else:
+            after_bytes = (
+                len(_serialize_state_bytes(out_state)) if changed else before_bytes
+            )
+            resolved_path = str(raw_path.resolve())
+
+        return {
+            "exists": True,
+            "path": resolved_path,
+            "dry_run": bool(dry_run),
+            "max_ls_value_bytes": max_ls_value_bytes,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "saved_bytes": max(0, before_bytes - after_bytes),
+            "removed_expired_cookies": removed_expired_cookies,
+            "removed_ls_keys": removed_ls_keys,
+            "removed_ls_bytes": removed_ls_bytes,
+            "protected_auth_keys": protected_auth_keys,
+            "removed_empty_origins": removed_empty_origins,
+            "remaining_cookies": len(kept_cookies),
+            "remaining_origins": len(kept_origins),
+        }
+
+
 def summarize_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
     """Return safe metadata summary (never exposes raw cookie or LocalStorage values)."""
     path = state_path.expanduser()
@@ -785,6 +1003,15 @@ def summarize_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
             "exists": False,
             "path": str(path),
             "hot_reload_path": hot_path,
+            "file_bytes": 0,
+            "max_bytes": STATE_MAX_BYTES,
+            "utilization_pct": 0.0,
+            "cookies_bytes": 0,
+            "origins_bytes": 0,
+            "oversized_ls_keys": 0,
+            "oversized_ls_bytes": 0,
+            "top_origins": [],
+            "size_warning": None,
             "total_cookies": 0,
             "total_origins": 0,
             "total_local_storage_keys": 0,
@@ -793,7 +1020,17 @@ def summarize_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
         }
 
     now = time.time()
-    state = load_storage_state(path)
+    file_bytes = path.stat().st_size
+    utilization_pct = round(file_bytes * 100.0 / STATE_MAX_BYTES, 1)
+    state = load_storage_state(path, max_bytes=STATE_MAX_BYTES * 4)
+    cookies_bytes = len(
+        json.dumps(state["cookies"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    origins_bytes = len(
+        json.dumps(state.get("origins", []), ensure_ascii=False, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
     domain_stats: Dict[str, Dict[str, int]] = {}
 
     for item in state["cookies"]:
@@ -808,7 +1045,10 @@ def summarize_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
             bucket["http_only"] += 1
 
     origin_stats: Dict[str, int] = {}
+    origin_ranks: List[Dict[str, Any]] = []
     total_ls_keys = 0
+    oversized_ls_keys = 0
+    oversized_ls_bytes = 0
     for entry in state.get("origins", []):
         if not isinstance(entry, dict):
             continue
@@ -817,11 +1057,51 @@ def summarize_state(state_path: Path = DEFAULT_STATE_PATH) -> Dict[str, Any]:
         if orig and isinstance(items, list):
             origin_stats[orig] = len(items)
             total_ls_keys += len(items)
+            entry_bytes = len(
+                json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            )
+            over_cnt = 0
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                vbytes = len(str(it.get("value", "")).encode("utf-8"))
+                if vbytes > DEFAULT_PRUNE_MAX_LS_VALUE_BYTES:
+                    over_cnt += 1
+                    oversized_ls_keys += 1
+                    oversized_ls_bytes += vbytes
+            origin_ranks.append(
+                {
+                    "origin": orig,
+                    "bytes": entry_bytes,
+                    "keys": len(items),
+                    "oversized_keys": over_cnt,
+                }
+            )
+
+    origin_ranks.sort(key=lambda r: (-r["bytes"], r["origin"]))
+    top_origins = origin_ranks[:5]
+    size_warning = None
+    if file_bytes >= STATE_WARN_BYTES:
+        size_warning = (
+            f"State file is {file_bytes / 1048576:.2f} MiB ({utilization_pct:.1f}% of "
+            f"{STATE_MAX_BYTES // 1048576} MiB limit); {oversized_ls_keys} LocalStorage key(s) > "
+            f"{DEFAULT_PRUNE_MAX_LS_VALUE_BYTES // 1024} KiB account for "
+            f"{oversized_ls_bytes / 1048576:.2f} MiB. Run 'sessfork --prune' to reclaim space."
+        )
 
     return {
         "exists": True,
         "path": str(path.resolve()),
         "hot_reload_path": hot_path,
+        "file_bytes": file_bytes,
+        "max_bytes": STATE_MAX_BYTES,
+        "utilization_pct": utilization_pct,
+        "cookies_bytes": cookies_bytes,
+        "origins_bytes": origins_bytes,
+        "oversized_ls_keys": oversized_ls_keys,
+        "oversized_ls_bytes": oversized_ls_bytes,
+        "top_origins": top_origins,
+        "size_warning": size_warning,
         "total_cookies": len(state["cookies"]),
         "total_origins": len(origin_stats),
         "total_local_storage_keys": total_ls_keys,

@@ -42,8 +42,8 @@ use crate::native_host::{
 use crate::network::{
     detect_login_wall, format_batch_failure, format_shape_lines, infer_json_shape,
     is_obviously_binary_mime, is_static_resource, parse_network_handle_seq, redact_text,
-    sanitize_inline, shell_quote_if_needed, shell_single_quote, suggest_cli_projection,
-    url_looks_like_readonly_query_post, CliProjectionHint, ShapeOptions,
+    sanitize_inline, select_network_entries_for_display, shell_quote_if_needed, shell_single_quote,
+    suggest_cli_projection, url_looks_like_readonly_query_post, CliProjectionHint, ShapeOptions,
     MAX_NETWORK_BODY_BYTES, MAX_NETWORK_TOTAL_BUFFER_BYTES,
 };
 use crate::profile::{
@@ -64,11 +64,10 @@ use crate::trace::{
     load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
     record_combobox_alias, record_playbook_outcome, record_site_captcha,
     record_site_interaction_quirks, record_site_markdown_view, record_site_navigation,
-    record_site_wait_success,
-    remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path, sanitize_site_token,
-    update_site_memory, upsert_site_playbook, validate_param_key, validate_playbook_id,
-    validate_site_host, KnownCaptcha, PlaybookStepTemplate, SitePlaybook, SiteWaitPreset,
-    TargetAnchor, TraceAction, TraceRecorder,
+    record_site_wait_success, remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path,
+    sanitize_site_token, update_site_memory, upsert_site_playbook, validate_param_key,
+    validate_playbook_id, validate_site_host, KnownCaptcha, PlaybookStepTemplate, SitePlaybook,
+    SiteWaitPreset, TargetAnchor, TraceAction, TraceRecorder,
 };
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
@@ -1402,11 +1401,19 @@ impl BrowserManager {
         self.trace_recorder.purge_ephemeral_rings();
         // Close managed browser cleanly while preserving `active_default_storage_state`
         // so the next tool call transparently respawns with the active auth state.
-        let owned_spawn = self.active_launched.as_ref().is_some_and(|l| l.reap_on_idle);
+        let owned_spawn = self
+            .active_launched
+            .as_ref()
+            .is_some_and(|l| l.reap_on_idle);
         if owned_spawn {
             if let Some(ref cdp) = self.cdp {
                 if !cdp.is_closed() {
-                    let _ = cdp.call("Browser.close", json!({}), None, Duration::from_millis(1500));
+                    let _ = cdp.call(
+                        "Browser.close",
+                        json!({}),
+                        None,
+                        Duration::from_millis(1500),
+                    );
                 }
             }
         }
@@ -1630,8 +1637,8 @@ impl BrowserManager {
         ls_candidates: &[String],
         proj_hint: Option<&CliProjectionHint>,
     ) -> Option<String> {
-        let is_get = entry.method.eq_ignore_ascii_case("GET")
-            || entry.method.eq_ignore_ascii_case("HEAD");
+        let is_get =
+            entry.method.eq_ignore_ascii_case("GET") || entry.method.eq_ignore_ascii_case("HEAD");
         let is_json_post = entry.method.eq_ignore_ascii_case("POST")
             && entry
                 .request_content_type
@@ -2186,8 +2193,6 @@ impl BrowserManager {
             ));
             init_tags.push(TabInitOp::BestEffort);
         }
-
-
 
         if self.cfg.guard_destructive {
             init_calls.push((
@@ -2748,11 +2753,8 @@ impl BrowserManager {
     ) -> Result<(usize, usize), String> {
         let ctx_id = self.ensure_context(context_name)?;
         let new_cookies_fp = compute_cookies_fingerprint(&state.cookies);
-        let cookies_unchanged = self
-            .contexts
-            .get(context_name)
-            .and_then(|c| c.cookies_fp)
-            == Some(new_cookies_fp);
+        let cookies_unchanged =
+            self.contexts.get(context_name).and_then(|c| c.cookies_fp) == Some(new_cookies_fp);
         let valid_cookie_count = new_cookies_fp.0;
 
         if !cookies_unchanged {
@@ -2847,12 +2849,9 @@ impl BrowserManager {
                     let already_synced = match desired_live.as_ref() {
                         Some((target_rev, _)) => {
                             self.tabs[idx].init_script_id.is_some()
-                                && self.tabs[idx]
-                                    .installed_init_origin
-                                    .as_ref()
-                                    .is_some_and(|(orig, r)| {
-                                        orig == &cur_origin && *r == *target_rev
-                                    })
+                                && self.tabs[idx].installed_init_origin.as_ref().is_some_and(
+                                    |(orig, r)| orig == &cur_origin && *r == *target_rev,
+                                )
                         }
                         None => {
                             self.tabs[idx].init_script_id.is_none()
@@ -3377,7 +3376,12 @@ impl BrowserManager {
                 Some(sid),
                 DEFAULT_CDP_TIMEOUT,
             )?;
-            (s_seq, val, c.current_load_seq(sid), c.current_mutation_seq(sid))
+            (
+                s_seq,
+                val,
+                c.current_load_seq(sid),
+                c.current_mutation_seq(sid),
+            )
         };
         if self.store_ax_full_value_in_cache(&ax, sync_seq, f_load, f_mut) {
             Ok(None)
@@ -3565,7 +3569,10 @@ impl BrowserManager {
         let is_http = url.starts_with("http://") || url.starts_with("https://");
         if settle_spa && is_http && (snap.looks_like_loading_shell || ready_state != "complete") {
             let deadline = Instant::now() + SPA_HYDRATION_SETTLE_TIMEOUT;
-            let mut last_mut_seq = self.cdp().map(|c| c.current_mutation_seq(&sid)).unwrap_or(0);
+            let mut last_mut_seq = self
+                .cdp()
+                .map(|c| c.current_mutation_seq(&sid))
+                .unwrap_or(0);
             let mut last_load_seq = self.cdp().map(|c| c.current_load_seq(&sid)).unwrap_or(0);
             while Instant::now() < deadline
                 && (snap.looks_like_loading_shell || ready_state != "complete")
@@ -3585,7 +3592,8 @@ impl BrowserManager {
                             let q_wait = coalesce_cap
                                 .saturating_duration_since(Instant::now())
                                 .min(Duration::from_millis(12));
-                            if q_wait.is_zero() || !c.wait_for_mutation_advance(&sid, cur_m, q_wait) {
+                            if q_wait.is_zero() || !c.wait_for_mutation_advance(&sid, cur_m, q_wait)
+                            {
                                 break;
                             }
                         }
@@ -3595,8 +3603,14 @@ impl BrowserManager {
                     thread::sleep(step_wait);
                     (false, false)
                 };
-                let cur_load_seq = self.cdp().map(|c| c.current_load_seq(&sid)).unwrap_or(last_load_seq);
-                last_mut_seq = self.cdp().map(|c| c.current_mutation_seq(&sid)).unwrap_or(last_mut_seq);
+                let cur_load_seq = self
+                    .cdp()
+                    .map(|c| c.current_load_seq(&sid))
+                    .unwrap_or(last_load_seq);
+                last_mut_seq = self
+                    .cdp()
+                    .map(|c| c.current_mutation_seq(&sid))
+                    .unwrap_or(last_mut_seq);
                 let load_advanced = cur_load_seq != last_load_seq;
                 last_load_seq = cur_load_seq;
 
@@ -3962,9 +3976,7 @@ impl BrowserManager {
                 match snap.active_modal.as_deref() {
                     Some(m) if snap.modal_scoped => parts.push(format!(
                         "Modal opened: \"{}\" | Scoped ({} interactive, {} background suppressed)",
-                        m,
-                        snap.interactive_count,
-                        snap.obscured_interactive_count
+                        m, snap.interactive_count, snap.obscured_interactive_count
                     )),
                     Some(m) => parts.push(format!("Modal opened: \"{}\"", m)),
                     None => parts.push("Modal closed".to_string()),
@@ -4509,9 +4521,7 @@ impl BrowserManager {
             if let Some(ref mem) = pre_mem {
                 if mem.habits.auth_wall_on_default {
                     if let Some(ref pref_name) = mem.habits.preferred_profile {
-                        if let Ok(loaded) =
-                            load_named_profile(&self.cfg.profiles_dir, pref_name)
-                        {
+                        if let Ok(loaded) = load_named_profile(&self.cfg.profiles_dir, pref_name) {
                             if loaded.config.launcher.is_none() && !loaded.config.ephemeral {
                                 let target_ctx = format!("profile:{}", loaded.config.name);
                                 if let Some(existing_idx) =
@@ -4972,7 +4982,13 @@ impl BrowserManager {
                 let y = r.get("y")?.as_f64()?;
                 let w = r.get("w")?.as_f64()?;
                 let h = r.get("h")?.as_f64()?;
-                if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+                if x.is_finite()
+                    && y.is_finite()
+                    && w.is_finite()
+                    && h.is_finite()
+                    && w > 0.0
+                    && h > 0.0
+                {
                     let cx = x + w * 0.5;
                     let cy = y + h * 0.5;
                     if cx >= 0.0 && cy >= 0.0 {
@@ -5049,7 +5065,10 @@ impl BrowserManager {
                 ("Input.dispatchMouseEvent", press_ev, Some(sid)),
                 ("Input.dispatchMouseEvent", release_ev, Some(sid)),
             ];
-            for r in self.cdp()?.call_pipelined(&click_batch, DEFAULT_CDP_TIMEOUT)? {
+            for r in self
+                .cdp()?
+                .call_pipelined(&click_batch, DEFAULT_CDP_TIMEOUT)?
+            {
                 r?;
             }
         } else {
@@ -5058,7 +5077,10 @@ impl BrowserManager {
                 ("Input.dispatchMouseEvent", press_ev, Some(sid)),
                 ("Input.dispatchMouseEvent", release_ev, Some(sid)),
             ];
-            for r in self.cdp()?.call_pipelined(&full_batch, DEFAULT_CDP_TIMEOUT)? {
+            for r in self
+                .cdp()?
+                .call_pipelined(&full_batch, DEFAULT_CDP_TIMEOUT)?
+            {
                 r?;
             }
         }
@@ -6387,13 +6409,18 @@ impl BrowserManager {
         if !ref_lookups.is_empty() {
             let calls: Vec<(&str, Value, Option<&str>)> = ref_lookups
                 .iter()
-                .map(|&(_, bid)| (
-                    "DOM.resolveNode",
-                    json!({ "backendNodeId": bid }),
-                    Some(sid),
-                ))
+                .map(|&(_, bid)| {
+                    (
+                        "DOM.resolveNode",
+                        json!({ "backendNodeId": bid }),
+                        Some(sid),
+                    )
+                })
                 .collect();
-            let Ok(pipe_res) = self.cdp().and_then(|c| c.call_pipelined(&calls, DEFAULT_CDP_TIMEOUT)) else {
+            let Ok(pipe_res) = self
+                .cdp()
+                .and_then(|c| c.call_pipelined(&calls, DEFAULT_CDP_TIMEOUT))
+            else {
                 return Ok(0);
             };
             for ((off, _), item_res) in ref_lookups.into_iter().zip(pipe_res) {
@@ -6556,7 +6583,10 @@ impl BrowserManager {
 
         let ev = match raw_call {
             Ok(v) if v.get("exceptionDetails").is_none() => v,
-            Err(ref e) if Self::is_destroyed_during_exec_error(e) && matches!(steps.get(end - 1), Some(BatchStep::Click { .. })) => {
+            Err(ref e)
+                if Self::is_destroyed_during_exec_error(e)
+                    && matches!(steps.get(end - 1), Some(BatchStep::Click { .. })) =>
+            {
                 for off in 0..(seg_len - 1) {
                     let s_idx = start + off;
                     let step_no = s_idx + 1;
@@ -6591,9 +6621,17 @@ impl BrowserManager {
                 let click_idx = end - 1;
                 let click_no = click_idx + 1;
                 let is_last = click_no == steps.len();
-                if let BatchStep::Click { target, allow_navigation } = &steps[click_idx] {
-                    let (step_settle, _) =
-                        self.wait_after_interaction(sid, last_step_url, (prev_seq, prev_nav_seq), 200);
+                if let BatchStep::Click {
+                    target,
+                    allow_navigation,
+                } = &steps[click_idx]
+                {
+                    let (step_settle, _) = self.wait_after_interaction(
+                        sid,
+                        last_step_url,
+                        (prev_seq, prev_nav_seq),
+                        200,
+                    );
                     *mutated_dispatched += 1;
                     *should_settle |= step_settle;
                     *page_reloaded = true;
@@ -6648,7 +6686,10 @@ impl BrowserManager {
             }
         };
 
-        let Some(res_arr) = ev.pointer("/result/value/results").and_then(Value::as_array) else {
+        let Some(res_arr) = ev
+            .pointer("/result/value/results")
+            .and_then(Value::as_array)
+        else {
             return Ok(0);
         };
 
@@ -6657,21 +6698,42 @@ impl BrowserManager {
             let s_idx = start + off;
             let step_no = s_idx + 1;
             let is_last = step_no == steps.len();
-            let status = item.get("status").and_then(Value::as_str).unwrap_or("fallback_rust");
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("fallback_rust");
             if status == "fallback_rust" {
                 break;
             }
             match (&steps[s_idx], status) {
-                (BatchStep::Type { target, text, allow_navigation, .. }, "ok") => {
+                (
+                    BatchStep::Type {
+                        target,
+                        text,
+                        allow_navigation,
+                        ..
+                    },
+                    "ok",
+                ) => {
                     *mutated_dispatched += 1;
-                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    let js_nav = item
+                        .get("navigated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     if js_nav {
                         if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
                             if !auth_url.is_empty() {
                                 *last_step_url = auth_url;
                             }
                         }
-                        self.on_batch_step_navigated(sid, prev_seq, false, *allow_navigation, last_step_url, batch_start);
+                        self.on_batch_step_navigated(
+                            sid,
+                            prev_seq,
+                            false,
+                            *allow_navigation,
+                            last_step_url,
+                            batch_start,
+                        );
                     }
                     logs.push(format!(
                         "step {}: type({}, {} chars) -> OK{}",
@@ -6691,7 +6753,11 @@ impl BrowserManager {
                     }
                 }
                 (BatchStep::Type { target, text, .. }, "blocked") => {
-                    let reason = item.get("reason").and_then(Value::as_str).unwrap_or("disabled").to_string();
+                    let reason = item
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("disabled")
+                        .to_string();
                     logs.push(format!(
                         "step {}: type({}, {} chars) -> BLOCKED ({})",
                         step_no,
@@ -6712,14 +6778,24 @@ impl BrowserManager {
                 }
                 (BatchStep::Select { target, .. }, "ok") => {
                     *mutated_dispatched += 1;
-                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    let js_nav = item
+                        .get("navigated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     if js_nav {
                         if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
                             if !auth_url.is_empty() {
                                 *last_step_url = auth_url;
                             }
                         }
-                        self.on_batch_step_navigated(sid, prev_seq, false, false, last_step_url, batch_start);
+                        self.on_batch_step_navigated(
+                            sid,
+                            prev_seq,
+                            false,
+                            false,
+                            last_step_url,
+                            batch_start,
+                        );
                     }
                     logs.push(format!(
                         "step {}: select({}) -> OK{}",
@@ -6739,14 +6815,24 @@ impl BrowserManager {
                 }
                 (BatchStep::Check { target, checked }, "ok") => {
                     *mutated_dispatched += 1;
-                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
+                    let js_nav = item
+                        .get("navigated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     if js_nav {
                         if let Ok((auth_url, _, _)) = self.sync_current_page_meta() {
                             if !auth_url.is_empty() {
                                 *last_step_url = auth_url;
                             }
                         }
-                        self.on_batch_step_navigated(sid, prev_seq, false, false, last_step_url, batch_start);
+                        self.on_batch_step_navigated(
+                            sid,
+                            prev_seq,
+                            false,
+                            false,
+                            last_step_url,
+                            batch_start,
+                        );
                     }
                     logs.push(format!(
                         "step {}: check({}, {}) -> OK{}",
@@ -6765,10 +6851,23 @@ impl BrowserManager {
                         break;
                     }
                 }
-                (BatchStep::Click { target, allow_navigation }, "ok") => {
-                    let js_nav = item.get("navigated").and_then(Value::as_bool).unwrap_or(false);
-                    let (step_settle, step_reloaded) =
-                        self.wait_after_interaction(sid, last_step_url, (prev_seq, prev_nav_seq), 200);
+                (
+                    BatchStep::Click {
+                        target,
+                        allow_navigation,
+                    },
+                    "ok",
+                ) => {
+                    let js_nav = item
+                        .get("navigated")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let (step_settle, step_reloaded) = self.wait_after_interaction(
+                        sid,
+                        last_step_url,
+                        (prev_seq, prev_nav_seq),
+                        200,
+                    );
                     if self.cfg.guard_destructive && !step_reloaded {
                         if let Some(intercept) = self.drain_guard_fence(sid, 0) {
                             logs.push(format!(
@@ -6831,7 +6930,8 @@ impl BrowserManager {
                 }
                 (BatchStep::Click { target, .. }, "guarded") => {
                     if let Some(guard_val) = item.get("intercept") {
-                        if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate") {
+                        if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate")
+                        {
                             logs.push(format!(
                                 "step {}: click({}) -> BLOCKED (GUARDED_DESTRUCTIVE: {} [{}])",
                                 step_no,
@@ -6853,7 +6953,11 @@ impl BrowserManager {
                     break;
                 }
                 (BatchStep::Click { target, .. }, "blocked") => {
-                    let reason = item.get("reason").and_then(Value::as_str).unwrap_or("disabled").to_string();
+                    let reason = item
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("disabled")
+                        .to_string();
                     logs.push(format!(
                         "step {}: click({}) -> BLOCKED ({})",
                         step_no,
@@ -6872,8 +6976,14 @@ impl BrowserManager {
                     break;
                 }
                 (step_ref, "error") => {
-                    let err_msg = item.get("error").and_then(Value::as_str).unwrap_or("step failed");
-                    let dispatched = item.get("dispatched").and_then(Value::as_bool).unwrap_or(false);
+                    let err_msg = item
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("step failed");
+                    let dispatched = item
+                        .get("dispatched")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let detail = match step_ref {
                         BatchStep::Type { target, text, .. } => format!(
                             "type({}, {} chars) failed: {}",
@@ -7605,7 +7715,8 @@ impl BrowserManager {
                     .pointer(&format!("/entries/{}/url", cur - 1))
                     .and_then(|v| v.as_str())
                 {
-                    let _ = self.prepare_tab_init_script_for_origin(self.current_tab, target_hist_url);
+                    let _ =
+                        self.prepare_tab_init_script_for_origin(self.current_tab, target_hist_url);
                 }
                 let prev_seq = self.cdp()?.current_load_seq(&sid);
                 self.clear_current_tab_fresh_meta();
@@ -8801,8 +8912,7 @@ impl BrowserManager {
                 .request_auth_header_names
                 .iter()
                 .any(|h| h != "cookie");
-            let (cookie_candidates, ls_candidates) =
-                self.collect_vault_auth_key_names(&entry.url);
+            let (cookie_candidates, ls_candidates) = self.collect_vault_auth_key_names(&entry.url);
             if has_non_cookie_auth && (!cookie_candidates.is_empty() || !ls_candidates.is_empty()) {
                 let mut key_parts = Vec::new();
                 if !cookie_candidates.is_empty() {
@@ -8919,9 +9029,12 @@ impl BrowserManager {
                 }
             }
 
-            if let Some(hint_cmd) =
-                self.format_cli_replay_hint(entry, &cookie_candidates, &ls_candidates, proj_hint.as_ref())
-            {
+            if let Some(hint_cmd) = self.format_cli_replay_hint(
+                entry,
+                &cookie_candidates,
+                &ls_candidates,
+                proj_hint.as_ref(),
+            ) {
                 out.push_str(&format!("- CLI Replay Hint: {}\n", hint_cmd));
             }
             out.push_str(&body_section);
@@ -8968,17 +9081,33 @@ impl BrowserManager {
         }
 
         let total_matched = matched.len();
-        let start = total_matched.saturating_sub(max_entries);
-        let shown = &matched[start..];
+        let (shown, hidden_scripts) = select_network_entries_for_display(
+            &matched,
+            max_entries,
+            include_static,
+            needle_low.is_some(),
+        );
 
         let mut out = String::new();
-        out.push_str(&format!(
-            "### Network Requests (showing {}/{} matched, {} total captured, {} static hidden)\n",
-            shown.len(),
-            total_matched,
-            entries.len(),
-            hidden_static
-        ));
+        if hidden_scripts > 0 {
+            let api_matched = total_matched.saturating_sub(hidden_scripts);
+            out.push_str(&format!(
+                "### Network Requests (showing {}/{} API/doc matched, {} total captured, {} static + {} script hidden)\n",
+                shown.len(),
+                api_matched,
+                entries.len(),
+                hidden_static,
+                hidden_scripts
+            ));
+        } else {
+            out.push_str(&format!(
+                "### Network Requests (showing {}/{} matched, {} total captured, {} static hidden)\n",
+                shown.len(),
+                total_matched,
+                entries.len(),
+                hidden_static
+            ));
+        }
         if shown.is_empty() {
             out.push_str("(no matching requests; pass includeStatic=true or broaden filter)\n");
             if clear {
@@ -9025,7 +9154,13 @@ impl BrowserManager {
                 err_tag
             ));
         }
-        out.push_str("Tip: call browser_network(requestId=\"rN\") to inspect a JSON response's 2KB-budgeted structural shape (zero raw secret values).");
+        if hidden_scripts > 0 {
+            out.push_str(
+                "Tip: call browser_network(requestId=\"rN\") to inspect a JSON response's 2KB-budgeted structural shape (zero raw secret values); pass includeStatic=true or filter=\"script\" to inspect hidden JS bundles.",
+            );
+        } else {
+            out.push_str("Tip: call browser_network(requestId=\"rN\") to inspect a JSON response's 2KB-budgeted structural shape (zero raw secret values).");
+        }
         if clear {
             let _ = self.cdp()?.clear_network_entries(&sid);
         }
@@ -11511,7 +11646,11 @@ impl BrowserManager {
             http_401_403_hits,
             http_429_hits,
         );
-        if is_clean_ok && matches!(tool_name, "browser_click" | "browser_type" | "browser_press_key")
+        if is_clean_ok
+            && matches!(
+                tool_name,
+                "browser_click" | "browser_type" | "browser_press_key"
+            )
         {
             let _ = self
                 .trace_recorder
@@ -11782,7 +11921,12 @@ impl BrowserManager {
         if owned_spawn {
             if let Some(ref cdp) = self.cdp {
                 if !cdp.is_closed() {
-                    let _ = cdp.call("Browser.close", json!({}), None, Duration::from_millis(1500));
+                    let _ = cdp.call(
+                        "Browser.close",
+                        json!({}),
+                        None,
+                        Duration::from_millis(1500),
+                    );
                 }
             }
         }
@@ -11939,9 +12083,15 @@ mod tests {
     fn auth_wall_url_detection_handles_nested_login_paths() {
         assert!(url_looks_like_auth_wall("http://127.0.0.1:8080/login"));
         assert!(url_looks_like_auth_wall("http://127.0.0.1:8080/w5/login"));
-        assert!(url_looks_like_auth_wall("https://app.example.com/tenant/signin?next=/"));
-        assert!(!url_looks_like_auth_wall("http://127.0.0.1:8080/w5/console/billing/invoices"));
-        assert!(!url_looks_like_auth_wall("http://127.0.0.1:8080/api/session"));
+        assert!(url_looks_like_auth_wall(
+            "https://app.example.com/tenant/signin?next=/"
+        ));
+        assert!(!url_looks_like_auth_wall(
+            "http://127.0.0.1:8080/w5/console/billing/invoices"
+        ));
+        assert!(!url_looks_like_auth_wall(
+            "http://127.0.0.1:8080/api/session"
+        ));
     }
 
     #[test]
