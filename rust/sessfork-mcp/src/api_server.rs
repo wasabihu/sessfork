@@ -18,7 +18,7 @@ use crate::profile::{
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
-    build_local_storage_init_script, cookies_to_cdp_params, filter_origins_for_domains,
+    build_local_storage_init_script, cookies_to_cdp_params_with_stats, filter_origins_for_domains,
     load_storage_state_file, PlaywrightCookie, StorageState,
 };
 #[cfg(windows)]
@@ -1216,7 +1216,14 @@ fn hydrate_and_emulate_session(
     let mut must_succeed: Vec<bool> = Vec::with_capacity(6);
 
     if let Some(st) = state {
-        let cdp_cookies = cookies_to_cdp_params(&st.cookies);
+        let cookie_batch = cookies_to_cdp_params_with_stats(&st.cookies);
+        if cookie_batch.dropped_invalid > 0 {
+            eprintln!(
+                "sessfork-mcp serve-api: dropped {} invalid cookie(s) during session hydration",
+                cookie_batch.dropped_invalid
+            );
+        }
+        let cdp_cookies = cookie_batch.cookies;
         if !cdp_cookies.is_empty() {
             let mut params = json!({ "cookies": cdp_cookies });
             if let Some(ctx_id) = browser_context_id {

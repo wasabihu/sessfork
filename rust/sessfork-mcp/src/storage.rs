@@ -497,8 +497,15 @@ fn parse_cookie_ipv6_host(domain: &str) -> Option<&str> {
     }
 }
 
-pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
+#[derive(Debug, Clone, Default)]
+pub struct CdpCookieBatch {
+    pub cookies: Vec<Value>,
+    pub dropped_invalid: usize,
+}
+
+pub fn cookies_to_cdp_params_with_stats(cookies: &[PlaywrightCookie]) -> CdpCookieBatch {
     let mut out = Vec::with_capacity(cookies.len());
+    let mut dropped_invalid = 0usize;
     for c in cookies {
         let name = c.name.trim();
         let domain = c.domain.trim();
@@ -511,6 +518,7 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
                 .bytes()
                 .any(|b| (b <= 0x1F && b != b'\t') || b == 0x7F)
         {
+            dropped_invalid += 1;
             continue;
         }
         let path = if c.path.is_empty() {
@@ -519,6 +527,7 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
             c.path.as_str()
         };
         if !path.starts_with('/') || path.bytes().any(|b| b <= 0x1F || b == 0x7F || b == b';') {
+            dropped_invalid += 1;
             continue;
         }
         // Enforce RFC 6265bis prefix & SameSite=None invariants fail-closed so one malformed cookie
@@ -528,6 +537,7 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
             .get(..7)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"__host-"));
         if is_host_prefix && (domain.starts_with('.') || !c.secure || path != "/") {
+            dropped_invalid += 1;
             continue;
         }
         let is_secure_prefix = name
@@ -535,9 +545,14 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
             .get(..9)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"__secure-"));
         if is_secure_prefix && !c.secure {
+            dropped_invalid += 1;
             continue;
         }
+        // Unlike Python chrome.py:_convert_samesite (which downgrades insecure SameSite=None to Lax
+        // during Chrome SQLite export), Rust drops it fail-closed here so invalid third-party state
+        // files never silently alter cross-site semantics or abort a CDP batch with -32602.
         if c.same_site.as_deref() == Some("None") && !c.secure {
+            dropped_invalid += 1;
             continue;
         }
 
@@ -546,6 +561,7 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
         obj.insert("value".to_string(), json!(c.value));
         if let Some(bare) = domain.strip_prefix('.') {
             if !is_valid_cookie_hostname(bare) {
+                dropped_invalid += 1;
                 continue;
             }
             obj.insert("domain".to_string(), json!(domain));
@@ -553,11 +569,13 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
             let scheme = if c.secure { "https" } else { "http" };
             let url = if domain.contains(':') || domain.contains('[') || domain.contains(']') {
                 let Some(ip_str) = parse_cookie_ipv6_host(domain) else {
+                    dropped_invalid += 1;
                     continue;
                 };
                 format!("{scheme}://[{ip_str}]/")
             } else {
                 if !is_valid_cookie_hostname(domain) {
+                    dropped_invalid += 1;
                     continue;
                 }
                 format!("{scheme}://{domain}/")
@@ -586,7 +604,10 @@ pub fn cookies_to_cdp_params(cookies: &[PlaywrightCookie]) -> Vec<Value> {
         }
         out.push(Value::Object(obj));
     }
-    out
+    CdpCookieBatch {
+        cookies: out,
+        dropped_invalid,
+    }
 }
 
 pub fn normalize_origin(raw: &str) -> String {
@@ -881,7 +902,9 @@ mod tests {
             ]
         }"#;
         let st: StorageState = serde_json::from_str(raw).expect("valid json");
-        let cdp_cookies = cookies_to_cdp_params(&st.cookies);
+        let batch = cookies_to_cdp_params_with_stats(&st.cookies);
+        assert_eq!(batch.dropped_invalid, 0);
+        let cdp_cookies = batch.cookies;
         assert_eq!(cdp_cookies.len(), 1);
         assert!(cdp_cookies[0].get("expires").is_none());
         assert_eq!(cdp_cookies[0]["sameSite"], "Lax");
@@ -1171,7 +1194,10 @@ mod tests {
             },
         ];
 
-        let out = cookies_to_cdp_params(&cookies);
+        let batch = cookies_to_cdp_params_with_stats(&cookies);
+        assert_eq!(batch.dropped_invalid, 18);
+        assert_eq!(batch.cookies.len() + batch.dropped_invalid, cookies.len());
+        let out = batch.cookies;
         let names: Vec<&str> = out
             .iter()
             .filter_map(|v| v.get("name").and_then(Value::as_str))

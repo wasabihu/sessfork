@@ -311,11 +311,39 @@ setTimeout(() => {
              onfocus="this.setAttribute('aria-expanded','true');document.getElementById('ac-list').style.display='block'"
              onclick="this.setAttribute('aria-expanded','true');document.getElementById('ac-list').style.display='block'" />
     </auto-complete>
+    <span class="ac-hint">Hint: Rust</span>
     <span id="ac-chips"></span>
   </div>
   <ul id="ac-list" role="listbox" style="display:none">
     <li role="option" onclick="var i=document.getElementById('ac-input');i.value='';i.setAttribute('aria-expanded','false');document.getElementById('ac-list').style.display='none';document.getElementById('ac-chips').textContent='Rust';">Rust</li>
   </ul>
+
+  <input id="blur-close-combo" role="combobox" aria-label="Blur Close Combo" aria-expanded="false"
+         onfocus="this.setAttribute('aria-expanded','true');document.getElementById('blur-close-list').style.display='block'"
+         onclick="this.setAttribute('aria-expanded','true');document.getElementById('blur-close-list').style.display='block'"
+         onblur="this.value='';this.setAttribute('aria-expanded','false');document.getElementById('blur-close-list').style.display='none'" />
+  <ul id="blur-close-list" role="listbox" style="display:none">
+    <li role="option" onclick="void 0">Ghost Option</li>
+  </ul>
+
+  <div class="ac-static-wrap">
+    <auto-complete>
+      <input id="ac-static-input" role="combobox" aria-label="Static Hint Tags" aria-expanded="false"
+             onfocus="this.setAttribute('aria-expanded','true');document.getElementById('ac-static-list').style.display='block'"
+             onclick="this.setAttribute('aria-expanded','true');document.getElementById('ac-static-list').style.display='block'"
+             onblur="this.value='';this.setAttribute('aria-expanded','false');document.getElementById('ac-static-list').style.display='none'" />
+    </auto-complete>
+    <p class="ac-hint">Example tags: Rust, Python</p>
+    <span id="ac-static-chips"></span>
+  </div>
+  <ul id="ac-static-list" role="listbox" style="display:none">
+    <li role="option" onclick="void 0">Rust</li>
+  </ul>
+
+  <div style="display:none">
+    <label for="honeypot-field">Secret Honeypot</label>
+    <input id="honeypot-field" name="honeypot" type="text" />
+  </div>
 </form>
 </body></html>"""
         else:
@@ -1860,9 +1888,29 @@ class RustMcpE2ETestSuite(unittest.TestCase):
             try:
                 client.initialize()
 
-                # 1. Cookie batch resilience: valid cookies apply without -32602 even with mixed malformed cookies.
+                # 1. Cookie batch resilience: valid cookies apply without -32602 even with mixed malformed cookies,
+                #    reporting applied vs dropped invalid counts without leaking any cookie names/values.
                 is_err, set_res = client.call_tool("browser_set_storage_state", {"filename": str(state_path)})
                 self.assertFalse(is_err, set_res)
+                self.assertIn("3 cookie(s), 0 origin(s) (droppedInvalidCookies=3).", set_res)
+                for secret_tok in (
+                    "bad_host_port",
+                    "__Host-bad",
+                    "bad_none",
+                    "bad1",
+                    "bad2",
+                    "bad3",
+                    "host_ok",
+                    "dot_ok",
+                    "v127",
+                ):
+                    self.assertNotIn(secret_tok, set_res)
+
+                # Repeating the identical file hits cookies_unchanged == true and must preserve counts.
+                is_err, set_res_cached = client.call_tool("browser_set_storage_state", {"filename": str(state_path)})
+                self.assertFalse(is_err, set_res_cached)
+                self.assertIn("3 cookie(s), 0 origin(s) (droppedInvalidCookies=3).", set_res_cached)
+
                 is_err, whoami = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami"})
                 self.assertFalse(is_err, whoami)
                 title = _page_title(whoami)
@@ -1919,6 +1967,62 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 )
                 self.assertFalse(is_err, chk_res)
                 self.assertEqual(chk_res.strip(), "true")
+
+                # 2c. Blur closing popup without selecting an option MUST fail verification.
+                is_err, blur_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {
+                                "selector": "#blur-close-combo",
+                                "mode": "combobox",
+                                "value": "Ghost",
+                                "optionLabel": "Ghost Option",
+                            }
+                        ],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, blur_res)
+                self.assertIn("0/1 verified", blur_res)
+                self.assertIn("FAILED", blur_res)
+
+                # 2d. Static helper text inside <auto-complete> wrapper must NOT falsely pass verification.
+                is_err, static_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {
+                                "selector": "#ac-static-input",
+                                "mode": "combobox",
+                                "value": "Rust",
+                                "optionLabel": "Rust",
+                            }
+                        ],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, static_res)
+                self.assertIn("0/1 verified", static_res)
+                self.assertIn("FAILED", static_res)
+
+                # 2e. Hidden honeypot text input must NOT be matched when visible controls exist.
+                is_err, honey_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [{"label": "Secret Honeypot", "value": "bot"}],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, honey_res)
+                self.assertIn("0/1 verified", honey_res)
+                self.assertIn("No form control matched label 'Secret Honeypot'", honey_res)
+                is_err, honey_val = client.call_tool(
+                    "browser_evaluate",
+                    {"function": "() => document.getElementById('honeypot-field').value"},
+                )
+                self.assertFalse(is_err, honey_val)
+                self.assertEqual(honey_val.strip().strip('"'), "")
             finally:
                 client.close()
 

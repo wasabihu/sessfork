@@ -15,8 +15,8 @@ use crate::native_host::{
 };
 use crate::profile::LoadedProfile;
 use crate::storage::{
-    build_local_storage_init_script, cookies_to_cdp_params, normalize_origin, LocalStorageItem,
-    OriginState, PlaywrightCookie, StorageState,
+    build_local_storage_init_script, cookies_to_cdp_params_with_stats, normalize_origin,
+    LocalStorageItem, OriginState, PlaywrightCookie, StorageState,
 };
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
@@ -544,7 +544,14 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
             let _ = cdp.call(domain, json!({}), Some(&session_id), HANDOFF_CDP_TIMEOUT);
         }
 
-        let cdp_cookies = cookies_to_cdp_params(&req.initial_state.cookies);
+        let cookie_batch = cookies_to_cdp_params_with_stats(&req.initial_state.cookies);
+        if cookie_batch.dropped_invalid > 0 {
+            eprintln!(
+                "sessfork-mcp handoff: dropped {} invalid cookie(s) before Storage.setCookies",
+                cookie_batch.dropped_invalid
+            );
+        }
+        let cdp_cookies = cookie_batch.cookies;
         if !cdp_cookies.is_empty() {
             cdp.call(
                 "Storage.setCookies",

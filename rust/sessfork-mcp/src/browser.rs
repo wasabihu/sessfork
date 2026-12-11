@@ -52,7 +52,7 @@ use crate::profile::{
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
     build_origin_script_index_incremental, build_single_origin_local_storage_script,
-    compute_cookies_fingerprint, cookies_to_cdp_params, file_mtime_fingerprint,
+    compute_cookies_fingerprint, cookies_to_cdp_params_with_stats, file_mtime_fingerprint,
     load_storage_state_file, normalize_origin, read_form_value_file, validate_allowed_path,
     validate_upload_path, ContentFingerprint128, OriginScriptIndex, OriginState, StorageState,
 };
@@ -1160,9 +1160,17 @@ impl ContextEnv {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StorageApplySummary {
+    applied_cookies: usize,
+    dropped_invalid_cookies: usize,
+    origins: usize,
+}
+
 struct ContextState {
     browser_context_id: String,
     cookies_fp: Option<ContentFingerprint128>,
+    last_cookie_counts: (usize, usize),
     origin_index: OriginScriptIndex,
     ever_hydrated_origins: std::collections::HashSet<String>,
     removed_origins_rev: HashMap<String, u64>,
@@ -1520,7 +1528,13 @@ impl BrowserManager {
                     if state_path.is_file() {
                         let st = load_storage_state_file(state_path)?;
                         self.record_default_state_meta(state_path, &st);
-                        self.apply_storage_state_to_context("default", &st)?;
+                        let summary = self.apply_storage_state_to_context("default", &st)?;
+                        if summary.dropped_invalid_cookies > 0 {
+                            eprintln!(
+                                "sessfork-mcp: dropped {} invalid cookie(s) while hydrating context 'default'",
+                                summary.dropped_invalid_cookies
+                            );
+                        }
                     }
                 }
             }
@@ -2034,6 +2048,7 @@ impl BrowserManager {
             ContextState {
                 browser_context_id: ctx_id.clone(),
                 cookies_fp: None,
+                last_cookie_counts: (0, 0),
                 origin_index: OriginScriptIndex::default(),
                 ever_hydrated_origins: std::collections::HashSet::new(),
                 removed_origins_rev: HashMap::new(),
@@ -2307,7 +2322,13 @@ impl BrowserManager {
                         self.record_default_state_meta(&p, st);
                     }
                 }
-                self.apply_storage_state_to_context(context_name, st)?;
+                let summary = self.apply_storage_state_to_context(context_name, st)?;
+                if summary.dropped_invalid_cookies > 0 {
+                    eprintln!(
+                        "sessfork-mcp: dropped {} invalid cookie(s) while hydrating context '{}'",
+                        summary.dropped_invalid_cookies, context_name
+                    );
+                }
             }
         }
         Ok(idx)
@@ -2750,15 +2771,16 @@ impl BrowserManager {
         &mut self,
         context_name: &str,
         state: &StorageState,
-    ) -> Result<(usize, usize), String> {
+    ) -> Result<StorageApplySummary, String> {
         let ctx_id = self.ensure_context(context_name)?;
         let new_cookies_fp = compute_cookies_fingerprint(&state.cookies);
         let cookies_unchanged =
             self.contexts.get(context_name).and_then(|c| c.cookies_fp) == Some(new_cookies_fp);
-        let valid_cookie_count = new_cookies_fp.0;
 
-        if !cookies_unchanged {
-            let cdp_cookies = cookies_to_cdp_params(&state.cookies);
+        let (applied_cookies, dropped_invalid_cookies) = if !cookies_unchanged {
+            let cookie_batch = cookies_to_cdp_params_with_stats(&state.cookies);
+            let applied = cookie_batch.cookies.len();
+            let dropped = cookie_batch.dropped_invalid;
             // Never wipe cookies on the primary non-incognito browser context (`ctx_id.is_empty()`),
             // so nurtured cookies inside a fingerprint/vendor profile's user-data-dir survive.
             if !ctx_id.is_empty() {
@@ -2770,13 +2792,13 @@ impl BrowserManager {
                 )?;
             }
 
-            if !cdp_cookies.is_empty() {
+            if !cookie_batch.cookies.is_empty() {
                 let set_params = if ctx_id.is_empty() {
-                    json!({ "cookies": cdp_cookies })
+                    json!({ "cookies": cookie_batch.cookies })
                 } else {
                     json!({
                         "browserContextId": &ctx_id,
-                        "cookies": cdp_cookies,
+                        "cookies": cookie_batch.cookies,
                     })
                 };
                 self.cdp()?
@@ -2784,8 +2806,15 @@ impl BrowserManager {
             }
             if let Some(ctx) = self.contexts.get_mut(context_name) {
                 ctx.cookies_fp = Some(new_cookies_fp);
+                ctx.last_cookie_counts = (applied, dropped);
             }
-        }
+            (applied, dropped)
+        } else {
+            self.contexts
+                .get(context_name)
+                .map(|c| c.last_cookie_counts)
+                .unwrap_or((new_cookies_fp.0, 0))
+        };
         if let Some(ctx) = self.contexts.get_mut(context_name) {
             ctx.state_rev += 1;
             let next_rev = ctx.state_rev;
@@ -2876,7 +2905,11 @@ impl BrowserManager {
             }
         }
 
-        Ok((valid_cookie_count, state.origins.len()))
+        Ok(StorageApplySummary {
+            applied_cookies,
+            dropped_invalid_cookies,
+            origins: state.origins.len(),
+        })
     }
 
     fn prepare_tab_init_script_for_origin(
@@ -3197,10 +3230,19 @@ impl BrowserManager {
             Ok(st) => {
                 self.record_default_state_meta(&state_path, &st);
                 match self.apply_storage_state_to_context("default", &st) {
-                    Ok((nc, _)) => Some(format!(
-                        "auto-reloaded {} cookie(s) from updated state file",
-                        nc
-                    )),
+                    Ok(summary) => {
+                        if summary.dropped_invalid_cookies > 0 {
+                            Some(format!(
+                                "auto-reloaded {} cookie(s) from updated state file (droppedInvalidCookies={})",
+                                summary.applied_cookies, summary.dropped_invalid_cookies
+                            ))
+                        } else {
+                            Some(format!(
+                                "auto-reloaded {} cookie(s) from updated state file",
+                                summary.applied_cookies
+                            ))
+                        }
+                    }
                     Err(_) => None,
                 }
             }
@@ -4451,15 +4493,22 @@ impl BrowserManager {
             .get(self.current_tab)
             .map(|t| t.context_name.clone())
             .unwrap_or_else(|| "default".to_string());
-        let (n_cookies, n_origins) = self.apply_storage_state_to_context(&ctx_name, &st)?;
+        let summary = self.apply_storage_state_to_context(&ctx_name, &st)?;
         if ctx_name == "default" {
             self.record_default_state_meta(&validated, &st);
             self.active_default_storage_state = Some(validated);
         }
-        Ok(format!(
-            "Loaded storage state into context '{}': {} cookie(s), {} origin(s).",
-            ctx_name, n_cookies, n_origins
-        ))
+        if summary.dropped_invalid_cookies > 0 {
+            Ok(format!(
+                "Loaded storage state into context '{}': {} cookie(s), {} origin(s) (droppedInvalidCookies={}).",
+                ctx_name, summary.applied_cookies, summary.origins, summary.dropped_invalid_cookies
+            ))
+        } else {
+            Ok(format!(
+                "Loaded storage state into context '{}': {} cookie(s), {} origin(s).",
+                ctx_name, summary.applied_cookies, summary.origins
+            ))
+        }
     }
 
     pub fn tool_navigate(
@@ -11321,7 +11370,8 @@ impl BrowserManager {
                     cookies: merged_cookies,
                     origins: merged_origins,
                 };
-                self.apply_storage_state_to_context(&src_context_name, &merged_ctx_state)?;
+                let apply_summary =
+                    self.apply_storage_state_to_context(&src_context_name, &merged_ctx_state)?;
 
                 if let Some((ref state_path, ref mirror_opt)) = persist_targets {
                     let _lock = StateLockGuard::acquire(state_path)?;
@@ -11364,13 +11414,22 @@ impl BrowserManager {
                     None,
                 )?;
                 let sanitized_end = sanitize_url_for_receipt(&collected.end_url);
+                let invalid_suffix = if apply_summary.dropped_invalid_cookies > 0 {
+                    format!(
+                        " droppedInvalidCookies={}",
+                        apply_summary.dropped_invalid_cookies
+                    )
+                } else {
+                    String::new()
+                };
                 Ok(format!(
-                    "HANDOFF_COMPLETED id={} url={} restoredCookies={} restoredOrigins={} droppedForeignCookies={} persisted={}\n\n{}",
+                    "HANDOFF_COMPLETED id={} url={} restoredCookies={} restoredOrigins={} droppedForeignCookies={}{} persisted={}\n\n{}",
                     req_id,
                     sanitized_end,
                     collected.state.cookies.len(),
                     collected.state.origins.len(),
                     collected.dropped_foreign_cookies,
+                    invalid_suffix,
                     persist,
                     nav_out
                 ))

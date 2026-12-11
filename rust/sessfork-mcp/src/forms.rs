@@ -1185,6 +1185,53 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
       el.dispatchEvent(new Event("focusout", { bubbles: true }));
     }
   };
+  const countOccurrences = (haystackLow, needleLow) => {
+    if (!haystackLow || !needleLow) return 0;
+    let count = 0;
+    let pos = 0;
+    while (true) {
+      const idx = haystackLow.indexOf(needleLow, pos);
+      if (idx === -1) break;
+      count++;
+      pos = idx + needleLow.length;
+    }
+    return count;
+  };
+  const readAutoCompleteGroupText = (el) => {
+    const autoCompleteHost = el && el.closest && el.closest("auto-complete");
+    if (!autoCompleteHost) return "";
+    let scope = autoCompleteHost;
+    for (let depth = 0; depth < 2; depth++) {
+      const parent = scope.parentElement;
+      if (!parent || parent.tagName === "FORM" || parent.tagName === "BODY") break;
+      const visibleInputs = parent.querySelectorAll("input:not([type=hidden]), textarea, select").length;
+      if (visibleInputs > 1) break;
+      scope = parent;
+    }
+    if (typeof document.createTreeWalker === "function" && typeof NodeFilter !== "undefined") {
+      const chunks = [];
+      const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const txt = clean(node.nodeValue || "");
+        if (!txt) continue;
+        const parentEl = node.parentElement;
+        if (!parentEl || !isVisible(parentEl)) continue;
+        if (typeof window.getComputedStyle === "function") {
+          const cs = window.getComputedStyle(parentEl);
+          if (cs && (cs.display === "none" || cs.visibility === "hidden")) continue;
+        }
+        if (parentEl.closest && parentEl.closest('[role="listbox"], [role="option"], [role="menu"], [role="menuitem"], .el-select-dropdown, .ant-select-dropdown')) {
+          continue;
+        }
+        chunks.push(txt);
+      }
+      return clean(chunks.join(" "));
+    }
+    return typeof scope.innerText === "string"
+      ? clean(scope.innerText)
+      : clean(scope.textContent || "");
+  };
   const prepareControl = (el, spec) => {
     const ownerFormEl = el.form || (el.closest && el.closest("form, [role='form'], [role='dialog']")) || null;
     const formSelector = buildUniqueOwnerSelector(ownerFormEl);
@@ -1354,6 +1401,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
       return;
     }
     if (mode === "combobox") {
+      const preAutoCompleteGroupText = readAutoCompleteGroupText(el);
       const filterText = spec.value !== null && spec.value !== undefined ? String(spec.value) : "";
       const wantText = clean(spec.optionLabel || filterText).toLowerCase();
       const aliasRaw = spec.aliasOptionLabel ? String(spec.aliasOptionLabel) : "";
@@ -1386,13 +1434,13 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
             partial.scrollIntoView && partial.scrollIntoView({ block: "nearest" });
             partial.click();
             await sleep(40);
-            dispatchBlur(inputEl || el);
             const optionGone = !partial.isConnected || !isVisible(partial);
             const expandedStillTrue = Boolean(
               (el.getAttribute && el.getAttribute("aria-expanded") === "true")
               || (inputEl && inputEl !== el && inputEl.getAttribute && inputEl.getAttribute("aria-expanded") === "true")
             );
             const popupClosed = Boolean(optionGone && !expandedStillTrue);
+            dispatchBlur(inputEl || el);
             return { ok: true, available: seenLabels, matchedLabel, popupClosed };
           }
           // Static dropdown already rendered visible options without a match: fail fast if alias fallback is available.
@@ -1428,7 +1476,7 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
           : "";
         return { applyError: "No combobox option matched within 800ms" + hint };
       }
-      return { matchedLabel: picked.matchedLabel, usedAlias, popupClosed: Boolean(picked.popupClosed) };
+      return { matchedLabel: picked.matchedLabel, usedAlias, popupClosed: Boolean(picked.popupClosed), preAutoCompleteGroupText };
     }
     const rawVal = String(spec.value || "");
     const nextVal = spec.clear === false ? ((el.value || "") + rawVal) : rawVal;
@@ -1472,19 +1520,15 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
         ? el.querySelector("input, textarea")
         : null;
       const widgetRoot = (el.closest && el.closest(".ant-select, .el-select, .arco-select")) || el;
-      let autoCompleteGroupText = "";
-      const autoCompleteHost = el.closest && el.closest("auto-complete");
-      if (autoCompleteHost) {
-        let scope = autoCompleteHost;
-        for (let depth = 0; depth < 2; depth++) {
-          const parent = scope.parentElement;
-          if (!parent || parent.tagName === "FORM" || parent.tagName === "BODY") break;
-          const visibleInputs = parent.querySelectorAll("input:not([type=hidden]), textarea, select").length;
-          if (visibleInputs > 1) break;
-          scope = parent;
-        }
-        autoCompleteGroupText = clean(scope.innerText || scope.textContent || "");
-      }
+      const preAutoCompleteGroupText = clean((applyMeta && applyMeta.preAutoCompleteGroupText) || "");
+      const postAutoCompleteGroupText = readAutoCompleteGroupText(el);
+      const autoCompleteDeltaMatched = (needleLow) => {
+        if (!needleLow || !postAutoCompleteGroupText) return false;
+        const postCount = countOccurrences(postAutoCompleteGroupText.toLowerCase(), needleLow);
+        if (postCount === 0) return false;
+        const preCount = countOccurrences(preAutoCompleteGroupText.toLowerCase(), needleLow);
+        return postCount > preCount;
+      };
       const inputNode = innerInput || ((tag === "INPUT" || tag === "TEXTAREA") ? el : null);
       const rawInputVal = inputNode ? clean(inputNode.value || "") : null;
       const matchesTarget = (t) => {
@@ -1497,9 +1541,21 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
         innerInput ? innerInput.value : "",
         el.value || "",
         el.innerText || el.textContent || "",
-        widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : "",
-        autoCompleteGroupText
+        widgetRoot && widgetRoot !== el ? (widgetRoot.innerText || widgetRoot.textContent || "") : ""
       ].map((t) => clean(t)).filter(Boolean);
+      if (autoCompleteDeltaMatched(wantLow)) {
+        candidateTexts.push(
+          (appliedLabel && appliedLabel.toLowerCase().includes(wantLow))
+            ? appliedLabel
+            : (clean(spec.optionLabel || spec.value || "") || postAutoCompleteGroupText)
+        );
+      } else if (autoCompleteDeltaMatched(aliasLow)) {
+        candidateTexts.push(
+          (appliedLabel && appliedLabel.toLowerCase().includes(aliasLow))
+            ? appliedLabel
+            : (clean(spec.aliasOptionLabel || "") || postAutoCompleteGroupText)
+        );
+      }
       if (appliedLabel && matchesTarget(appliedLabel) && inputNode !== null && rawInputVal === "" && popupClosed) {
         candidateTexts.push(appliedLabel);
       }
@@ -1569,16 +1625,13 @@ const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
       if (exact) return exact;
       return list.find((el) => labelOf(el).includes(needle)) || null;
     };
+    const pool = visibleCandidates.length > 0 ? visibleCandidates : candidates;
     if (preferMode === "combobox") {
-      const visibleCombo = matchIn(visibleCandidates.filter(isComboboxLike));
-      if (visibleCombo) return visibleCombo;
-      const visibleAny = matchIn(visibleCandidates);
-      if (visibleAny) return visibleAny;
-      const hiddenCombo = matchIn(candidates.filter(isComboboxLike));
-      if (hiddenCombo) return hiddenCombo;
-      return matchIn(candidates);
+      const comboMatch = matchIn(pool.filter(isComboboxLike));
+      if (comboMatch) return comboMatch;
+      return matchIn(pool);
     }
-    return matchIn(visibleCandidates) || matchIn(candidates);
+    return matchIn(pool);
   };
 "##;
 
@@ -2402,15 +2455,28 @@ mod tests {
         let batch_js = batch_fill_form_function_decl();
         for js in [single_js, batch_js] {
             assert!(js.contains("auto-complete"));
-            assert!(js.contains("autoCompleteGroupText"));
+            assert!(js.contains("readAutoCompleteGroupText"));
+            assert!(js.contains("preAutoCompleteGroupText"));
+            assert!(js.contains("countOccurrences"));
+            assert!(js.contains("autoCompleteDeltaMatched"));
             assert!(js.contains("verifyOnceOn("));
             assert!(js.contains("popupClosed"));
             assert!(js.contains(r#"inputNode !== null && rawInputVal === "" && popupClosed"#));
+            let popup_idx = js
+                .find("const popupClosed = Boolean(optionGone && !expandedStillTrue);")
+                .expect("popupClosed check");
+            let blur_idx = js
+                .find("dispatchBlur(inputEl || el);")
+                .expect("dispatchBlur call");
+            assert!(
+                popup_idx < blur_idx,
+                "popupClosed must be measured before dispatchBlur"
+            );
         }
         assert!(batch_js.contains("findControlByLabel(lbl, item.spec && item.spec.mode)"));
         assert!(batch_js.contains("isComboboxLike"));
         assert!(batch_js.contains("aria-autocomplete"));
         assert!(batch_js.contains("isEffectivelyVisible"));
-        assert!(batch_js.contains("matchIn(visibleCandidates) || matchIn(candidates)"));
+        assert!(batch_js.contains("visibleCandidates.length > 0 ? visibleCandidates : candidates"));
     }
 }
