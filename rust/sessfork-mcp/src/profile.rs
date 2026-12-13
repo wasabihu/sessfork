@@ -1369,20 +1369,18 @@ fn assert_chromium_user_data_not_running(udir: &Path, profile_name: &str) -> Res
         if fs::symlink_metadata(&win_lock)
             .map(|m| !m.file_type().is_symlink() && m.is_file())
             .unwrap_or(false)
-        {
-            if fs::OpenOptions::new()
+            && fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .share_mode(0)
                 .open(&win_lock)
                 .is_err()
-            {
-                return Err(format!(
-                    "Refusing to delete profile '{}': browser process holds active lockfile in '{}'. Close the browser first.",
-                    profile_name,
-                    udir.display()
-                ));
-            }
+        {
+            return Err(format!(
+                "Refusing to delete profile '{}': browser process holds active lockfile in '{}'. Close the browser first.",
+                profile_name,
+                udir.display()
+            ));
         }
     }
     Ok(())
