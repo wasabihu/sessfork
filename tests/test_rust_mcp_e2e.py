@@ -2023,6 +2023,63 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 )
                 self.assertFalse(is_err, honey_val)
                 self.assertEqual(honey_val.strip().strip('"'), "")
+
+                # 2f. Exact label on hidden Radix-like <select> MUST win over prefix-matching visible combobox.
+                is_err, inject_res = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "function": """() => {
+                          const form = document.getElementById('edge-form');
+                          const wrap = document.createElement('div');
+                          wrap.innerHTML = '<label id="radix-city-lbl" for="radix-city" style="display:inline-block">City</label>'
+                            + '<select id="radix-city" aria-hidden="true" style="display:none"><option value="">--</option><option value="sea">Seattle</option><option value="nyc">New York</option></select>'
+                            + '<input id="city-code-combo" role="combobox" aria-label="City code" value="" />';
+                          form.appendChild(wrap);
+                          return true;
+                        }"""
+                    },
+                )
+                self.assertFalse(is_err, inject_res)
+
+                is_err, city_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [{"label": "City", "mode": "combobox", "optionLabel": "Seattle"}],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, city_res)
+                self.assertIn("1/1 verified", city_res)
+                is_err, city_state = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "function": "() => ({ sel: document.getElementById('radix-city').value, combo: document.getElementById('city-code-combo').value })"
+                    },
+                )
+                self.assertFalse(is_err, city_state)
+                self.assertEqual(json.loads(city_state), {"sel": "sea", "combo": ""})
+
+                is_err, city_mix_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [
+                            {"label": "City", "value": "New York"},
+                            {"label": "Secret Honeypot", "value": "bot"},
+                        ],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, city_mix_res)
+                self.assertIn("1/2 verified", city_mix_res)
+                self.assertIn("No form control matched label 'Secret Honeypot'", city_mix_res)
+                is_err, city_state2 = client.call_tool(
+                    "browser_evaluate",
+                    {
+                        "function": "() => ({ sel: document.getElementById('radix-city').value, combo: document.getElementById('city-code-combo').value, hp: document.getElementById('honeypot-field').value })"
+                    },
+                )
+                self.assertFalse(is_err, city_state2)
+                self.assertEqual(json.loads(city_state2), {"sel": "nyc", "combo": "", "hp": ""})
             finally:
                 client.close()
 

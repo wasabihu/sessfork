@@ -1440,6 +1440,8 @@ pub fn url_looks_like_readonly_query_post(redacted_url: &str) -> bool {
         "pay",
         "checkout",
         "order",
+        "buy",
+        "purchase",
         "login",
         "logout",
         "signin",
@@ -1461,6 +1463,50 @@ pub fn url_looks_like_readonly_query_post(redacted_url: &str) -> bool {
         "write",
         "save",
         "mutate",
+        "like",
+        "unlike",
+        "follow",
+        "unfollow",
+        "star",
+        "unstar",
+        "vote",
+        "upvote",
+        "downvote",
+        "subscribe",
+        "unsubscribe",
+        "publish",
+        "unpublish",
+        "approve",
+        "reject",
+        "archive",
+        "unarchive",
+        "restore",
+        "share",
+        "mark",
+        "read",
+        "unread",
+        "ack",
+        "dismiss",
+        "close",
+        "reopen",
+        "merge",
+        "cancel",
+        "revoke",
+        "reset",
+        "clear",
+        "toggle",
+        "enable",
+        "disable",
+        "pin",
+        "unpin",
+        "mute",
+        "unmute",
+        "block",
+        "unblock",
+        "bookmark",
+        "favorite",
+        "comment",
+        "reply",
     ];
     const QUERY_TOKENS: &[&str] = &[
         "graphql",
@@ -1479,7 +1525,6 @@ pub fn url_looks_like_readonly_query_post(redacted_url: &str) -> bool {
         "metrics",
         "report",
         "reports",
-        "read",
         "get",
         "fetch",
         "inspect",
@@ -2005,6 +2050,24 @@ mod tests {
         ));
         assert!(!url_looks_like_readonly_query_post(
             "https://api.example.com/v1/search/delete"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/notifications/read"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/messages/mark-read"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/feed/123/like"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/repos/star"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/list/subscribe"
+        ));
+        assert!(!url_looks_like_readonly_query_post(
+            "https://api.example.com/api/query/approve"
         ));
     }
 

@@ -1673,7 +1673,7 @@ impl BrowserManager {
             format!("sessfork api get {}", quoted_url)
         } else {
             format!(
-                "sessfork api request -X POST --allow-write {} --json-body '{{}}'",
+                "sessfork api request -X POST {} --json-body '{{}}'",
                 quoted_url
             )
         };
@@ -9488,7 +9488,10 @@ impl BrowserManager {
                 Err(e) => return Err(e),
             }
         } else if let Some(lbl) = label.filter(|s| !s.trim().is_empty()) {
-            let expr = build_find_control_by_label_expression(lbl)?;
+            let expr = build_find_control_by_label_expression(
+                lbl,
+                spec.get("mode").and_then(|v| v.as_str()),
+            )?;
             let ev = cdp.call(
                 "Runtime.evaluate",
                 json!({ "expression": expr, "returnByValue": false }),
@@ -13096,5 +13099,76 @@ mod tests {
             mgr.resolve_context_ephemeral_and_profile("default"),
             (true, Some("fp-cached".to_string()))
         );
+    }
+
+    #[test]
+    fn cli_replay_hint_omits_allow_write_and_skips_mutating_post_paths() {
+        let base = std::env::temp_dir().join(format!("sf_replay_hint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+
+        let mk = |method: &str, url: &str| crate::network::NetworkEntry {
+            seq: 1,
+            request_id: std::sync::Arc::from("req-1"),
+            method: method.to_string(),
+            url: url.to_string(),
+            resource_type: "Fetch".to_string(),
+            status: Some(200),
+            mime_type: "application/json".to_string(),
+            failed: false,
+            error_text: None,
+            encoded_data_length: Some(128),
+            request_had_auth: false,
+            request_auth_header_names: Vec::new(),
+            request_auth_scheme: None,
+            request_custom_header_names: Vec::new(),
+            request_content_type: Some("application/json".to_string()),
+            safe_response_headers: Vec::new(),
+        };
+
+        let gql_entry = mk("POST", "https://api.example.com/graphql");
+        let gql_hint = mgr
+            .format_cli_replay_hint(&gql_entry, &[], &[], None)
+            .expect("readonly graphql hint");
+        assert!(gql_hint.contains("sessfork api request -X POST 'https://api.example.com/graphql'"));
+        assert!(
+            !gql_hint.contains("--allow-write"),
+            "POST replay hint must never include --allow-write: {}",
+            gql_hint
+        );
+
+        let read_entry = mk("POST", "https://api.example.com/api/notifications/read");
+        assert_eq!(mgr.format_cli_replay_hint(&read_entry, &[], &[], None), None);
+
+        let like_entry = mk("POST", "https://api.example.com/api/feed/123/like");
+        assert_eq!(mgr.format_cli_replay_hint(&like_entry, &[], &[], None), None);
+
+        let get_entry = mk("GET", "https://api.example.com/v1/items");
+        let get_hint = mgr
+            .format_cli_replay_hint(&get_entry, &[], &[], None)
+            .expect("GET hint");
+        assert!(get_hint.starts_with("sessfork api get 'https://api.example.com/v1/items'"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

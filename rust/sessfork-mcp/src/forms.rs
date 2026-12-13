@@ -1259,6 +1259,8 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
       else mode = "text";
     } else if (mode === "select" && tag !== "SELECT" && roleAttr === "combobox") {
       mode = "combobox";
+    } else if (mode === "combobox" && tag === "SELECT" && roleAttr !== "combobox") {
+      mode = "select";
     } else if (
       mode === "text"
       && tag !== "INPUT"
@@ -1576,14 +1578,33 @@ const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
     const needle = String(rawLabel || "").replace(/\s+/g, " ").trim().toLowerCase();
     if (!needle) return null;
     const candidates = Array.from(document.querySelectorAll("input:not([type=hidden]), textarea, select, [contenteditable='true'], [contenteditable=''], .CodeMirror, [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']"));
+    const hasVisibleLabel = (el) => {
+      const assoc = findAssociatedLabel(el);
+      if (assoc && isVisible(assoc)) return true;
+      const lby = el.getAttribute && el.getAttribute("aria-labelledby");
+      if (lby) {
+        const anyVis = lby.split(/\s+/).some((id) => {
+          const refEl = id ? document.getElementById(id) : null;
+          return Boolean(refEl && isVisible(refEl));
+        });
+        if (anyVis) return true;
+      }
+      return false;
+    };
     const isEffectivelyVisible = (el) => {
       if (isVisible(el)) return true;
       const t = String(el.tagName || "").toUpperCase();
       const rawType = t === "INPUT" ? String(el.type || "").toLowerCase() : "";
       const role = el.getAttribute ? String(el.getAttribute("role") || "").toLowerCase() : "";
-      if (rawType === "checkbox" || rawType === "radio" || role === "checkbox" || role === "radio" || role === "switch") {
-        const assoc = findAssociatedLabel(el);
-        if (assoc && isVisible(assoc)) return true;
+      if (
+        t === "SELECT"
+        || rawType === "checkbox"
+        || rawType === "radio"
+        || role === "checkbox"
+        || role === "radio"
+        || role === "switch"
+      ) {
+        if (hasVisibleLabel(el)) return true;
       }
       return false;
     };
@@ -1620,18 +1641,14 @@ const FIND_CONTROL_BY_LABEL_HELPER_JS: &str = r##"
       (el.getAttribute && (el.getAttribute("role") === "combobox" || el.hasAttribute("aria-autocomplete")))
       || (el.closest && el.closest("auto-complete, .ant-select, .el-select, .arco-select"))
     );
-    const matchIn = (list) => {
-      const exact = list.find((el) => labelOf(el) === needle);
-      if (exact) return exact;
-      return list.find((el) => labelOf(el).includes(needle)) || null;
-    };
+    const findExact = (list) => list.find((el) => labelOf(el) === needle) || null;
+    const findIncludes = (list) => list.find((el) => labelOf(el).includes(needle)) || null;
     const pool = visibleCandidates.length > 0 ? visibleCandidates : candidates;
     if (preferMode === "combobox") {
-      const comboMatch = matchIn(pool.filter(isComboboxLike));
-      if (comboMatch) return comboMatch;
-      return matchIn(pool);
+      const comboPool = pool.filter(isComboboxLike);
+      return findExact(comboPool) || findExact(pool) || findIncludes(comboPool) || findIncludes(pool);
     }
-    return matchIn(pool);
+    return findExact(pool) || findIncludes(pool);
   };
 "##;
 
@@ -1884,41 +1901,25 @@ pub fn build_batch_fill_evaluate_expression(payload: &Value) -> Result<String, S
     ))
 }
 
-/// Resolve a control by fuzzy label/name/placeholder when caller passes only `label` without `ref`/`selector`.
-pub fn build_find_control_by_label_expression(label: &str) -> Result<String, String> {
+/// Resolve a control by label/name/placeholder when caller passes only `label` without `ref`/`selector`.
+pub fn build_find_control_by_label_expression(
+    label: &str,
+    prefer_mode: Option<&str>,
+) -> Result<String, String> {
     let label_json =
         serde_json::to_string(label).map_err(|e| format!("Invalid label encoding: {}", e))?;
+    let mode_json = serde_json::to_string(&prefer_mode)
+        .map_err(|e| format!("Invalid mode encoding: {}", e))?;
     Ok(format!(
         r#"(() => {{
-  const needle = String({label_json}).replace(/\s+/g, " ").trim().toLowerCase();
-  if (!needle) return null;
-  const clean = (s) => String(s || "").replace(/[\uE000-\uF8FF]/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
-  const candidates = Array.from(document.querySelectorAll("input:not([type=hidden]), textarea, select, [contenteditable='true'], [contenteditable=''], .CodeMirror, [role='combobox'], [role='checkbox'], [role='radio'], [role='switch']"));
-  const labelOf = (el) => {{
-    if (el.id) {{
-      try {{
-        const esc = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(el.id) : el.id;
-        const l = document.querySelector('label[for="' + esc + '"]');
-        if (l) {{ const t = clean(l.innerText || l.textContent); if (t) return t; }}
-      }} catch (_) {{}}
-    }}
-    const wrap = el.closest && el.closest("label");
-    if (wrap) {{
-      const c = wrap.cloneNode(true);
-      c.querySelectorAll("input,select,textarea,button").forEach((n) => n.remove());
-      const t = clean(c.innerText || c.textContent);
-      if (t) return t;
-    }}
-    return clean(
-      (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("name") || el.getAttribute("title")))
-      || ""
-    );
-  }};
-  const exact = candidates.find((el) => labelOf(el) === needle);
-  if (exact) return exact;
-  return candidates.find((el) => labelOf(el).includes(needle)) || null;
+{common_helpers}
+{label_helper}
+  return findControlByLabel({label_json}, {mode_json});
 }})()"#,
-        label_json = label_json
+        common_helpers = FILL_COMMON_HELPERS_JS,
+        label_helper = FIND_CONTROL_BY_LABEL_HELPER_JS,
+        label_json = label_json,
+        mode_json = mode_json,
     ))
 }
 
@@ -2478,5 +2479,22 @@ mod tests {
         assert!(batch_js.contains("aria-autocomplete"));
         assert!(batch_js.contains("isEffectivelyVisible"));
         assert!(batch_js.contains("visibleCandidates.length > 0 ? visibleCandidates : candidates"));
+    }
+
+    #[test]
+    fn label_matching_prioritizes_exact_over_includes_and_supports_hidden_select_with_visible_label() {
+        let batch_js = batch_fill_form_function_decl();
+        assert!(batch_js.contains(
+            "findExact(comboPool) || findExact(pool) || findIncludes(comboPool) || findIncludes(pool)"
+        ));
+        assert!(batch_js.contains("hasVisibleLabel"));
+        assert!(batch_js.contains(r#"t === "SELECT""#));
+        assert!(batch_js.contains(r#"mode === "combobox" && tag === "SELECT" && roleAttr !== "combobox""#));
+
+        let single_expr =
+            build_find_control_by_label_expression("City", Some("combobox")).expect("single expr");
+        assert!(single_expr.contains("findControlByLabel"));
+        assert!(single_expr.contains("isEffectivelyVisible"));
+        assert!(single_expr.contains(r#"findControlByLabel("City", "combobox")"#));
     }
 }
