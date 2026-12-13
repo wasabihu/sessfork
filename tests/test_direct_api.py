@@ -917,6 +917,149 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(rc_r, EXIT_OK)
         self.assertEqual(json.loads(_MockApiHandler.received[-1]["body"]), {"keyword": "", "page_no": 1})
 
+    def test_ssrf_blocks_cgnat_nat64_v4mapped_and_numeric_tld_hosts(self) -> None:
+        for ip_addr, host in (
+            ("100.64.0.1", "api.example.com"),
+            ("100.100.100.200", "100.100.100.200"),
+            ("100.100.100.200", "ecs.example.com"),
+            ("::ffff:100.100.100.200", "api.example.com"),
+            ("::ffff:169.254.169.254", "api.example.com"),
+            ("64:ff9b::a9fe:a9fe", "api.example.com"),
+            ("64:ff9b::6464:64c8", "api.example.com"),
+            ("64:ff9b:1::1", "api.example.com"),
+            ("2002:7f00:0001::", "api.example.com"),
+            ("192.0.2.1", "api.example.com"),
+            ("198.18.0.73", "0177.0.0.1"),
+            ("198.18.0.73", "127.1"),
+            ("198.18.0.73", "2130706433"),
+        ):
+            self.assertTrue(
+                _ip_is_non_public(ip_addr, host=host),
+                f"expected non-public block for ip={ip_addr} host={host}",
+            )
+
+        with self.assertRaises(DirectApiError):
+            validate_url_and_resolve("http://100.100.100.200/latest/meta-data/", allow_private=False)
+
+        for ip_addr, host in (
+            ("93.184.216.34", "api.example.com"),
+            ("1.1.1.1", "api.example.com"),
+            ("2606:4700:4700::1111", "api.example.com"),
+            ("198.18.0.73", "api.github.com"),
+        ):
+            self.assertFalse(
+                _ip_is_non_public(ip_addr, host=host),
+                f"expected public allowance for ip={ip_addr} host={host}",
+            )
+
+    def test_write_request_never_replays_to_second_ip_after_dispatch_but_allows_preconnect_failover(self) -> None:
+        from urllib.parse import urlparse as _urlparse
+
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        parsed = _urlparse("https://api.example.com/v1/orders")
+        resolved = [
+            (socket.AF_INET, "93.184.216.34", 443),
+            (socket.AF_INET, "93.184.216.35", 443),
+        ]
+
+        class _OkResp:
+            status = 200
+
+            def __init__(self):
+                self._buf = io.BytesIO(b'{"ok":true}')
+
+            def getheaders(self):
+                return [("Content-Type", "application/json")]
+
+            def getheader(self, name: str, default: Any = None) -> Any:
+                return "application/json" if name.lower() == "content-type" else default
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+        # Subcase A: post-connect failure on write request MUST NOT try 2nd IP
+        dispatched: list[tuple[str, str, Any]] = []
+
+        class _PostDispatchTimeoutConn:
+            def __init__(self, host, port, resolved_ip, timeout=15.0, context=None):
+                self.ip = resolved_ip
+
+            def connect(self):
+                return None
+
+            def request(self, method, target, body=None, headers=None):
+                dispatched.append((self.ip, method, body))
+
+            def getresponse(self):
+                if self.ip == "93.184.216.34":
+                    raise TimeoutError("read timed out")
+                return _OkResp()
+
+            def close(self):
+                pass
+
+        for mut_method, json_body in (("POST", '{"qty":1}'), ("DELETE", None)):
+            dispatched.clear()
+            with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+                "sessfork.direct_api._PinnedHTTPSConnection", _PostDispatchTimeoutConn
+            ), mock.patch("sessfork.direct_api.time.sleep"):
+                with self.assertRaises(DirectApiError):
+                    execute_direct_request(
+                        url="https://api.example.com/v1/orders",
+                        method=mut_method,
+                        allow_write=True,
+                        json_body=json_body,
+                        state_file=self.state_file,
+                    )
+            self.assertEqual(len(dispatched), 1, f"{mut_method} replayed to second IP: {dispatched}")
+            self.assertEqual(dispatched[0][0], "93.184.216.34")
+
+        # Subcase B: pre-connect TCP failure before dispatch STILL fails over to 2nd IP
+        dispatched.clear()
+
+        class _PreConnectRefusedConn:
+            def __init__(self, host, port, resolved_ip, timeout=15.0, context=None):
+                self.ip = resolved_ip
+
+            def connect(self):
+                if self.ip == "93.184.216.34":
+                    raise ConnectionRefusedError("connection refused")
+
+            def request(self, method, target, body=None, headers=None):
+                dispatched.append((self.ip, method, body))
+
+            def getresponse(self):
+                return _OkResp()
+
+            def close(self):
+                pass
+
+        with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+            "sessfork.direct_api._PinnedHTTPSConnection", _PreConnectRefusedConn
+        ), mock.patch("sessfork.direct_api.time.sleep"):
+            res_post = execute_direct_request(
+                url="https://api.example.com/v1/orders",
+                method="POST",
+                allow_write=True,
+                json_body='{"qty":1}',
+                state_file=self.state_file,
+            )
+        self.assertTrue(res_post["ok"])
+        self.assertEqual(dispatched, [("93.184.216.35", "POST", b'{"qty":1}')])
+
+        # Subcase C: negative control - read-only GET still fails over on post-connect timeout
+        dispatched.clear()
+        with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
+            "sessfork.direct_api._PinnedHTTPSConnection", _PostDispatchTimeoutConn
+        ), mock.patch("sessfork.direct_api.time.sleep"):
+            res_get = execute_direct_request(
+                url="https://api.example.com/v1/orders",
+                method="GET",
+                state_file=self.state_file,
+            )
+        self.assertTrue(res_get["ok"])
+        self.assertEqual([item[0] for item in dispatched], ["93.184.216.34", "93.184.216.35"])
+
 
 if __name__ == "__main__":
     unittest.main()

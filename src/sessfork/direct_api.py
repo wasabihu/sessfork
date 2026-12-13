@@ -389,6 +389,10 @@ def extract_ls_value(origins: Sequence[Dict[str, Any]], url: str, key_path: str)
 
 
 _TUN_FAKE_IP_NET = ipaddress.IPv4Network("198.18.0.0/15")
+_NAT64_NETS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
 _NON_PUBLIC_HOST_SUFFIXES = (
     ".local",
     ".localhost",
@@ -408,6 +412,9 @@ def _is_public_fqdn(host: str) -> bool:
         return False
     except ValueError:
         pass
+    tld = clean.rsplit(".", 1)[-1]
+    if not tld or tld.isdigit() or not any(c.isascii() and c.isalpha() for c in tld):
+        return False
     return not any(clean.endswith(suf) for suf in _NON_PUBLIC_HOST_SUFFIXES)
 
 
@@ -416,10 +423,16 @@ def _ip_is_non_public(ip_str: str, *, host: str = "") -> bool:
     addr = ipaddress.ip_address(clean)
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _NAT64_NETS):
+            return True
+        if addr.sixtofour is not None:
+            addr = addr.sixtofour
     if isinstance(addr, ipaddress.IPv4Address) and addr in _TUN_FAKE_IP_NET and _is_public_fqdn(host):
         return False
     return bool(
-        addr.is_private
+        not addr.is_global
+        or addr.is_private
         or addr.is_loopback
         or addr.is_link_local
         or addr.is_multicast
@@ -772,7 +785,9 @@ def execute_direct_request(
         resp_headers_low: Dict[str, str] = {}
         raw_body = b""
 
-        max_attempts = 2 if norm_method in READ_ONLY_METHODS else 1
+        is_readonly = norm_method in READ_ONLY_METHODS
+        max_attempts = 2 if is_readonly else 1
+        abort_ip_failover = False
         for _family, ip_str, _port in resolved_ips:
             for attempt in range(max_attempts):
                 conn: http.client.HTTPConnection
@@ -788,7 +803,14 @@ def execute_direct_request(
                     )
                 else:
                     conn = _PinnedHTTPConnection(host, port, ip_str, timeout=timeout_secs)
+                request_dispatched = False
                 try:
+                    # Establish TCP/TLS before marking dispatched so mutating requests can still
+                    # fail over on connect errors but never replay bytes after socket send starts.
+                    connect_fn = getattr(conn, "connect", None)
+                    if callable(connect_fn):
+                        connect_fn()
+                    request_dispatched = True
                     conn.request(norm_method, req_target, body=body_bytes, headers=req_headers)
                     resp = conn.getresponse()
                     status = int(resp.status)
@@ -805,6 +827,9 @@ def execute_direct_request(
                     ) from None
                 except (OSError, ssl.SSLError, http.client.HTTPException, zlib.error) as exc:
                     last_exc = exc
+                    if not is_readonly and request_dispatched:
+                        abort_ip_failover = True
+                        break
                     if attempt + 1 < max_attempts and _is_transient_disconnect(exc):
                         time.sleep(0.15)
                         continue
@@ -812,7 +837,7 @@ def execute_direct_request(
                 finally:
                     with contextlib.suppress(OSError, http.client.HTTPException):
                         conn.close()
-            if last_exc is None:
+            if last_exc is None or abort_ip_failover:
                 break
 
         if last_exc is not None:
