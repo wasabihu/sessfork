@@ -885,17 +885,58 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
 
 def _local_singleton_hostnames() -> set[str]:
     names: set[str] = set()
-    for probe in (socket.gethostname, socket.getfqdn):
-        try:
-            raw = (probe() or "").strip().lower()
-        except OSError:
-            raw = ""
-        if raw:
-            names.add(raw)
-            short = raw.split(".", 1)[0]
-            if short:
-                names.add(short)
+    try:
+        raw = (socket.gethostname() or "").strip().lower()
+    except OSError:
+        raw = ""
+    if raw:
+        names.add(raw)
+        short = raw.split(".", 1)[0]
+        if short:
+            names.add(short)
     return names
+
+
+def _resolve_in_vault_user_data_dirs(pdir: Path) -> List[Path]:
+    """Return candidate Chromium user-data dirs inside `pdir` (default plus custom in-vault userDataDir)."""
+    udirs: List[Path] = [pdir / PROFILE_USER_DATA_DIRNAME]
+    cfg_path = pdir / PROFILE_CONFIG_FILENAME
+    if cfg_path.is_symlink() or not cfg_path.is_file():
+        return udirs
+    try:
+        if cfg_path.stat().st_size > MAX_PROFILE_JSON_BYTES:
+            return udirs
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return udirs
+    if not isinstance(data, dict):
+        return udirs
+    launcher = data.get("launcher")
+    if not isinstance(launcher, dict):
+        return udirs
+    raw_udir = launcher.get("userDataDir") if "userDataDir" in launcher else launcher.get("user_data_dir")
+    if not isinstance(raw_udir, str) or not raw_udir.strip():
+        return udirs
+    expanded = raw_udir.strip().replace("{profile_dir}", str(pdir))
+    cand = Path(expanded).expanduser()
+    if cand.is_symlink():
+        return udirs
+    probe_anc = cand
+    while not probe_anc.exists() and probe_anc != probe_anc.parent:
+        probe_anc = probe_anc.parent
+    if probe_anc.is_symlink():
+        return udirs
+    try:
+        pdir_res = pdir.resolve()
+        cand_res = cand.resolve(strict=False)
+        rel = cand_res.relative_to(pdir_res)
+    except (OSError, ValueError):
+        return udirs
+    if cand_res != pdir_res:
+        resolved_inside = pdir / rel
+        if resolved_inside not in udirs:
+            udirs.append(resolved_inside)
+    return udirs
 
 
 def assert_chromium_profile_not_running(
@@ -920,7 +961,10 @@ def assert_chromium_profile_not_running(
                     try:
                         os.kill(pid, 0)
                         alive = True
-                    except (ProcessLookupError, PermissionError, OSError):
+                    except PermissionError:
+                        # EPERM means a live process owned by another UID exists with this PID.
+                        alive = True
+                    except (ProcessLookupError, OSError):
                         alive = False
                     if alive:
                         raise BrowserProfileError(
@@ -951,11 +995,14 @@ def assert_chromium_profile_not_running(
 def unlink_chromium_sentinel_symlinks(
     user_data_dir: Path,
     label: str = "profile user-data",
+    *,
+    _skip_running_check: bool = False,
 ) -> None:
     """Remove Chromium's own top-level lock/version symlinks inside `user-data/` before deletion."""
     if user_data_dir.is_symlink() or not user_data_dir.is_dir():
         return
-    assert_chromium_profile_not_running(user_data_dir, label=label)
+    if not _skip_running_check:
+        assert_chromium_profile_not_running(user_data_dir, label=label)
     for name in CHROMIUM_USER_DATA_SENTINEL_SYMLINKS:
         cand = user_data_dir / name
         if cand.is_symlink():
@@ -967,17 +1014,21 @@ def assert_no_symlinks_recursive(
     label: str,
     *,
     allow_chromium_sentinels_dir: Optional[Path] = None,
+    allow_chromium_sentinels_dirs: Optional[Sequence[Path]] = None,
 ) -> None:
     """Recursively verify `target_dir` and all nested entries contain zero unexpected symlinks."""
     _reject_symlink(target_dir, label)
     if not target_dir.exists():
         return
+    allowed_dirs: set[Path] = set()
+    if allow_chromium_sentinels_dir is not None:
+        allowed_dirs.add(allow_chromium_sentinels_dir.resolve(strict=False))
+    if allow_chromium_sentinels_dirs:
+        for d in allow_chromium_sentinels_dirs:
+            allowed_dirs.add(d.resolve(strict=False))
     for cur_root, dirnames, filenames in os.walk(target_dir, followlinks=False):
         cur_path = Path(cur_root)
-        in_sentinel_dir = (
-            allow_chromium_sentinels_dir is not None
-            and cur_path == allow_chromium_sentinels_dir
-        )
+        in_sentinel_dir = bool(allowed_dirs) and cur_path.resolve(strict=False) in allowed_dirs
         for d in dirnames:
             _reject_symlink(cur_path / d, f"{label} subdirectory")
         for f in filenames:
@@ -999,14 +1050,20 @@ def delete_profile(name: str, profiles_dir: Optional[Path] = None) -> bool:
     _reject_symlink(pdir, f"profile '{slug}' directory")
     if not pdir.exists():
         return False
-    udir = pdir / PROFILE_USER_DATA_DIRNAME
-    assert_chromium_profile_not_running(udir, label=f"profile '{slug}' user-data")
+    udirs = _resolve_in_vault_user_data_dirs(pdir)
+    for udir in udirs:
+        assert_chromium_profile_not_running(udir, label=f"profile '{slug}' user-data")
     assert_no_symlinks_recursive(
         pdir,
         f"profile '{slug}'",
-        allow_chromium_sentinels_dir=udir,
+        allow_chromium_sentinels_dirs=udirs,
     )
-    unlink_chromium_sentinel_symlinks(udir, label=f"profile '{slug}' user-data")
+    for udir in udirs:
+        unlink_chromium_sentinel_symlinks(
+            udir,
+            label=f"profile '{slug}' user-data",
+            _skip_running_check=True,
+        )
     shutil.rmtree(pdir)
     mirror = profile_hot_reload_mirror_path(slug, root)
     if not mirror.is_symlink() and mirror.exists():

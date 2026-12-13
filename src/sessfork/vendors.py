@@ -349,6 +349,7 @@ def rotate_profile_seed(
             unlink_chromium_sentinel_symlinks(
                 target_udir,
                 label=f"profile '{slug}' user-data",
+                _skip_running_check=True,
             )
             shutil.rmtree(target_udir)
             _ensure_private_dir(target_udir, f"profile '{slug}' user-data")

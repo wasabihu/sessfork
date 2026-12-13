@@ -705,11 +705,19 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
             # Hyphenated hostname parsing (must split on rightmost '-')
             lock_path.unlink()
             os.symlink(f"my-macbook-pro.local-{os.getpid()}", lock_path)
+            with mock.patch("sessfork.profiles.socket.gethostname", return_value="my-macbook-pro.local"):
+                with self.assertRaises(BrowserProfileError):
+                    rotate_profile_seed("shop-live", profiles_dir=profiles_dir, new_seed=2222222)
+
+            # PermissionError (EPERM) from os.kill means live PID owned by another UID -> fail closed
             with mock.patch("sessfork.profiles.socket.gethostname", return_value="my-macbook-pro.local"), mock.patch(
-                "sessfork.profiles.socket.getfqdn", return_value="my-macbook-pro.local"
+                "sessfork.profiles.os.kill",
+                side_effect=PermissionError(errno.EPERM, "Operation not permitted"),
             ):
                 with self.assertRaises(BrowserProfileError):
                     rotate_profile_seed("shop-live", profiles_dir=profiles_dir, new_seed=2222222)
+                with self.assertRaises(BrowserProfileError):
+                    delete_profile("shop-live", profiles_dir=profiles_dir)
 
             # Negative control 1: wipe_user_data=False succeeds even while running
             res_keep = rotate_profile_seed(
@@ -726,8 +734,6 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
             with mock.patch(
                 "sessfork.profiles.socket.gethostname", return_value="my-macbook-pro.local"
             ), mock.patch(
-                "sessfork.profiles.socket.getfqdn", return_value="my-macbook-pro.local"
-            ), mock.patch(
                 "sessfork.profiles.os.kill",
                 side_effect=ProcessLookupError(errno.ESRCH, "No such process"),
             ):
@@ -741,6 +747,38 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
                 self.assertFalse(cookies_file.exists())
                 self.assertTrue(delete_profile("shop-live", profiles_dir=profiles_dir))
                 self.assertFalse(pdir.exists())
+
+            # Custom in-vault launcher.userDataDir: delete_profile must also block live PID and clean stale sentinels
+            create_or_update_profile(
+                "shop-custom",
+                profiles_dir=profiles_dir,
+                require_proxy=False,
+                engine="spawn",
+                launcher={
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium",
+                    "args": ["--fingerprint={seed}", "--user-data-dir={profile_dir}/custom-udir"],
+                    "seed": 4444444,
+                    "userDataDir": "{profile_dir}/custom-udir",
+                },
+            )
+            custom_pdir = profiles_dir / "shop-custom"
+            custom_udir = custom_pdir / "custom-udir"
+            custom_udir.mkdir(parents=True, exist_ok=True)
+            os.symlink(f"{socket.gethostname()}-{os.getpid()}", custom_udir / "SingletonLock")
+            keep_sentinel_target = tmp_p / "custom_sentinel_target.txt"
+            keep_sentinel_target.write_text("keep_me", encoding="utf-8")
+            os.symlink(keep_sentinel_target, custom_udir / "RunningChromeVersion")
+            with self.assertRaises(BrowserProfileError):
+                delete_profile("shop-custom", profiles_dir=profiles_dir)
+            self.assertTrue(custom_udir.is_dir())
+            with mock.patch(
+                "sessfork.profiles.os.kill",
+                side_effect=ProcessLookupError(errno.ESRCH, "No such process"),
+            ):
+                self.assertTrue(delete_profile("shop-custom", profiles_dir=profiles_dir))
+            self.assertFalse(custom_pdir.exists())
+            self.assertEqual(keep_sentinel_target.read_text(encoding="utf-8"), "keep_me")
 
 
 if __name__ == "__main__":

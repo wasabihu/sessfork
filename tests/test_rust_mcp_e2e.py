@@ -2041,6 +2041,12 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 )
                 self.assertFalse(is_err, inject_res)
 
+                is_err, inspected_edge = client.call_tool("browser_inspect_forms", {})
+                self.assertFalse(is_err, inspected_edge)
+                self.assertIn('select "City"', inspected_edge)
+                self.assertIn("Seattle", inspected_edge)
+                self.assertNotIn("Secret Honeypot", inspected_edge)
+
                 is_err, city_res = client.call_tool(
                     "browser_fill_form",
                     {

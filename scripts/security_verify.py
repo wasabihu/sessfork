@@ -3776,7 +3776,8 @@ def verify_d16_direct_api_and_network_auth_hints(
                     and f"CLI Replay Hint: sessfork api get '{origin_url}/api/items?q=$(curl_evil_d16)'" in cmdi_txt
                     and '"http' not in cmdi_txt
                     and "CLI Replay Hint:" not in tel_txt
-                    and f"CLI Replay Hint: sessfork api request -X POST --allow-write '{origin_url}/api/items/search'" in qpost_txt
+                    and f"CLI Replay Hint: sessfork api request -X POST '{origin_url}/api/items/search'" in qpost_txt
+                    and "--allow-write" not in qpost_txt
                 )
                 runner.record(
                     domain,

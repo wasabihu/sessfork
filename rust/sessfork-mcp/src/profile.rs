@@ -1229,18 +1229,191 @@ pub fn save_named_profile_from_json(
     load_named_profile(profiles_dir, &name)
 }
 
-fn reject_symlinks_recursive(dir: &Path, label: &str) -> Result<(), String> {
+const CHROMIUM_USER_DATA_SENTINELS: &[&str] = &[
+    "RunningChromeVersion",
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+];
+
+fn resolve_in_vault_user_data_dirs(pdir: &Path) -> Vec<PathBuf> {
+    let mut udirs = vec![pdir.join("user-data")];
+    let cfg_path = pdir.join("profile.json");
+    let Ok(meta) = fs::symlink_metadata(&cfg_path) else {
+        return udirs;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PROFILE_JSON_BYTES {
+        return udirs;
+    }
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return udirs;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return udirs;
+    };
+    let Some(launcher) = val.get("launcher").and_then(|v| v.as_object()) else {
+        return udirs;
+    };
+    let Some(raw_udir) = launcher
+        .get("userDataDir")
+        .or_else(|| launcher.get("user_data_dir"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return udirs;
+    };
+    let expanded = raw_udir.replace("{profile_dir}", &pdir.to_string_lossy());
+    let Ok(rel) = Path::new(&expanded).strip_prefix(pdir) else {
+        return udirs;
+    };
+    let mut has_normal = false;
+    let mut cur = pdir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                has_normal = true;
+                cur.push(seg);
+                if fs::symlink_metadata(&cur)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return udirs;
+                }
+            }
+            _ => return udirs,
+        }
+    }
+    if has_normal && !udirs.contains(&cur) {
+        udirs.push(cur);
+    }
+    udirs
+}
+
+fn assert_chromium_user_data_not_running(udir: &Path, profile_name: &str) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(udir) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let lock_path = udir.join("SingletonLock");
+        if fs::symlink_metadata(&lock_path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            if let Ok(target) = fs::read_link(&lock_path) {
+                let raw = target.to_string_lossy();
+                if !raw.is_empty() && !raw.contains('/') && !raw.contains('\\') {
+                    if let Some((host_part, pid_str)) = raw.rsplit_once('-') {
+                        if !host_part.trim().is_empty()
+                            && !pid_str.is_empty()
+                            && pid_str.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            if let Ok(pid) = pid_str.parse::<libc::pid_t>() {
+                                if pid > 0 {
+                                    let mut host_buf = [0u8; 256];
+                                    // SAFETY: `host_buf` is valid writable memory of 256 bytes;
+                                    // we force a trailing NUL byte before reading it with `CStr`.
+                                    let host_rc = unsafe {
+                                        libc::gethostname(
+                                            host_buf.as_mut_ptr().cast::<libc::c_char>(),
+                                            host_buf.len() - 1,
+                                        )
+                                    };
+                                    if host_rc == 0 {
+                                        host_buf[255] = 0;
+                                        // SAFETY: `host_buf` is guaranteed NUL-terminated.
+                                        let local_host = unsafe {
+                                            std::ffi::CStr::from_ptr(host_buf.as_ptr().cast())
+                                        }
+                                        .to_string_lossy()
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                        let short_host =
+                                            local_host.split('.').next().unwrap_or("");
+                                        let lock_host = host_part.trim().to_ascii_lowercase();
+                                        if !local_host.is_empty()
+                                            && (lock_host == local_host || lock_host == short_host)
+                                        {
+                                            // SAFETY: `kill(pid, 0)` sends signal 0 (no signal delivered)
+                                            // to probe process existence on POSIX.
+                                            let rc = unsafe { libc::kill(pid, 0) };
+                                            let alive = rc == 0
+                                                || std::io::Error::last_os_error().raw_os_error()
+                                                    == Some(libc::EPERM);
+                                            if alive {
+                                                return Err(format!(
+                                                    "Refusing to delete profile '{}': browser process (PID {}) is still running in '{}'. Close the browser first.",
+                                                    profile_name,
+                                                    pid,
+                                                    udir.display()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let win_lock = udir.join("lockfile");
+        if fs::symlink_metadata(&win_lock)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
+            if fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&win_lock)
+                .is_err()
+            {
+                return Err(format!(
+                    "Refusing to delete profile '{}': browser process holds active lockfile in '{}'. Close the browser first.",
+                    profile_name,
+                    udir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_symlinks_recursive_allowing_sentinels(
+    dir: &Path,
+    label: &str,
+    allowed_sentinel_dirs: &[PathBuf],
+) -> Result<(), String> {
     reject_symlink_if_exists(dir, label)?;
+    let in_sentinel_dir = allowed_sentinel_dirs.iter().any(|d| d == dir);
     let entries = fs::read_dir(dir)
         .map_err(|e| format!("Cannot list {} ({}): {}", label, dir.display(), e))?;
     for entry in entries.flatten() {
         let ep = entry.path();
-        reject_symlink_if_exists(&ep, label)?;
-        if fs::symlink_metadata(&ep)
-            .map(|m| !m.file_type().is_symlink() && m.is_dir())
-            .unwrap_or(false)
-        {
-            reject_symlinks_recursive(&ep, label)?;
+        let meta = fs::symlink_metadata(&ep)
+            .map_err(|e| format!("Cannot inspect {} ({}): {}", label, ep.display(), e))?;
+        if meta.file_type().is_symlink() {
+            let is_sentinel = in_sentinel_dir
+                && ep
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| CHROMIUM_USER_DATA_SENTINELS.contains(&n));
+            if is_sentinel {
+                continue;
+            }
+            return Err(format!("Refusing symlinked {}: {}", label, ep.display()));
+        }
+        if meta.is_dir() {
+            reject_symlinks_recursive_allowing_sentinels(&ep, label, allowed_sentinel_dirs)?;
         }
     }
     Ok(())
@@ -1263,7 +1436,22 @@ pub fn delete_named_profile(
     if !dir_meta.is_dir() {
         return Err(format!("Profile '{}' is not a regular directory", name));
     }
-    reject_symlinks_recursive(&pdir, "profile entry")?;
+    let allowed_udirs = resolve_in_vault_user_data_dirs(&pdir);
+    for udir in &allowed_udirs {
+        assert_chromium_user_data_not_running(udir, &name)?;
+    }
+    reject_symlinks_recursive_allowing_sentinels(&pdir, "profile entry", &allowed_udirs)?;
+    for udir in &allowed_udirs {
+        for sentinel in CHROMIUM_USER_DATA_SENTINELS {
+            let cand = udir.join(sentinel);
+            if fs::symlink_metadata(&cand)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_file(&cand);
+            }
+        }
+    }
     fs::remove_dir_all(&pdir).map_err(|e| format!("Failed to remove profile '{}': {}", name, e))?;
 
     let mirror = profile_hot_reload_mirror_path(output_dir, &name);
@@ -1564,6 +1752,87 @@ mod tests {
             validate_vendor_slug("custom.vendor-1").as_deref(),
             Ok("custom.vendor-1")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_named_profile_blocks_live_singleton_lock_and_cleans_stale_sentinels_including_custom_udir(
+    ) {
+        let root = unique_tmp_dir("delete_lock");
+        let profiles = root.join("profiles");
+        let out = root.join("out");
+        let pdir = profiles.join("live-custom");
+        let udir = pdir.join("custom-udir");
+        fs::create_dir_all(udir.join("Default")).expect("mkdir custom udir");
+        fs::write(
+            pdir.join("profile.json"),
+            r#"{
+              "schemaVersion": 1,
+              "name": "live-custom",
+              "requireProxy": false,
+              "launcher": {
+                "driver": "spawn",
+                "executable": "/usr/bin/chromium",
+                "userDataDir": "{profile_dir}/custom-udir"
+              }
+            }"#,
+        )
+        .expect("write profile");
+        let cookies = udir.join("Default").join("Cookies");
+        fs::write(&cookies, "keep").expect("write cookies");
+
+        let mut host_buf = [0u8; 256];
+        // SAFETY: valid 256-byte buffer with trailing NUL termination.
+        assert_eq!(
+            unsafe {
+                libc::gethostname(
+                    host_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    host_buf.len() - 1,
+                )
+            },
+            0
+        );
+        host_buf[255] = 0;
+        // SAFETY: `host_buf` is NUL-terminated.
+        let local_host = unsafe { std::ffi::CStr::from_ptr(host_buf.as_ptr().cast()) }
+            .to_string_lossy()
+            .trim()
+            .to_string();
+
+        let lock_path = udir.join("SingletonLock");
+        std::os::unix::fs::symlink(format!("{}-{}", local_host, std::process::id()), &lock_path)
+            .expect("create live SingletonLock");
+        let err = delete_named_profile(&profiles, &out, "live-custom")
+            .expect_err("live browser SingletonLock must refuse delete");
+        assert!(err.contains("still running"), "unexpected error: {}", err);
+        assert!(cookies.is_file());
+
+        // Replace with stale/foreign SingletonLock + sentinel + evil symlink checks.
+        fs::remove_file(&lock_path).expect("unlink live lock");
+        let outside = root.join("outside.txt");
+        fs::write(&outside, "untouched").expect("write outside");
+        std::os::unix::fs::symlink(&outside, udir.join("evil_link")).expect("evil link");
+        assert!(delete_named_profile(&profiles, &out, "live-custom").is_err());
+        assert_eq!(fs::read_to_string(&outside).expect("read outside"), "untouched");
+        fs::remove_file(udir.join("evil_link")).expect("remove evil link");
+
+        // Nested sentinel symlink under subdirectory must still fail closed.
+        std::os::unix::fs::symlink(&outside, udir.join("Default").join("SingletonLock"))
+            .expect("nested sentinel");
+        assert!(delete_named_profile(&profiles, &out, "live-custom").is_err());
+        fs::remove_file(udir.join("Default").join("SingletonLock")).expect("remove nested");
+
+        // Top-level stale SingletonLock + RunningChromeVersion inside custom-udir succeed cleanly.
+        std::os::unix::fs::symlink("other-host-999999", &lock_path).expect("stale lock");
+        std::os::unix::fs::symlink(&outside, udir.join("RunningChromeVersion"))
+            .expect("sentinel version");
+        assert!(
+            delete_named_profile(&profiles, &out, "live-custom").expect("delete stale custom")
+        );
+        assert!(!pdir.exists());
+        assert_eq!(fs::read_to_string(&outside).expect("outside intact"), "untouched");
 
         let _ = fs::remove_dir_all(&root);
     }

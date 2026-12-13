@@ -635,12 +635,17 @@ pub fn build_inspect_forms_expression(selector: Option<&str>) -> Result<String, 
   }}
 
   function isHiddenEl(el) {{
-    if (!el) return true;
-    if (el.hidden) return true;
-    const ariaHidden = el.getAttribute && el.getAttribute("aria-hidden");
-    if (ariaHidden === "true") return true;
-    const st = el.style;
-    if (st && (st.display === "none" || st.visibility === "hidden")) return true;
+    if (!el || el.nodeType !== 1) return true;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {{
+      if (cur.hidden) return true;
+      const ariaHidden = cur.getAttribute && cur.getAttribute("aria-hidden");
+      if (ariaHidden === "true") return true;
+      const st = cur.style;
+      if (st && (st.display === "none" || st.visibility === "hidden")) return true;
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }}
     return false;
   }}
 
@@ -738,11 +743,19 @@ pub fn build_inspect_forms_expression(selector: Option<&str>) -> Result<String, 
       if (tag === "INPUT" && rawType === "hidden") continue;
       const isFile = tag === "INPUT" && rawType === "file";
       if (!isFile && isHiddenEl(el)) {{
-        const hasLabel = Boolean(
-          (el.id && document.querySelector('label[for="' + cssEscape(el.id) + '"]'))
-          || el.closest("label")
-        );
-        if (!((rawType === "checkbox" || rawType === "radio") && hasLabel)) continue;
+        const role = String((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+        const assocLbl = (el.id && document.querySelector('label[for="' + cssEscape(el.id) + '"]')) || el.closest("label");
+        let hasVisLbl = Boolean(assocLbl && !isHiddenEl(assocLbl));
+        if (!hasVisLbl) {{
+          const lby = el.getAttribute && el.getAttribute("aria-labelledby");
+          if (lby) {{
+            hasVisLbl = lby.split(/\s+/).some((id) => {{
+              const refEl = id ? document.getElementById(id) : null;
+              return Boolean(refEl && !isHiddenEl(refEl));
+            }});
+          }}
+        }}
+        if (!((tag === "SELECT" || rawType === "checkbox" || rawType === "radio" || role === "checkbox" || role === "radio" || role === "switch") && hasVisLbl)) continue;
       }}
       seen.add(el);
 
@@ -2496,5 +2509,9 @@ mod tests {
         assert!(single_expr.contains("findControlByLabel"));
         assert!(single_expr.contains("isEffectivelyVisible"));
         assert!(single_expr.contains(r#"findControlByLabel("City", "combobox")"#));
+
+        let inspect_js = build_inspect_forms_expression(None).expect("inspect expr");
+        assert!(inspect_js.contains(r#"tag === "SELECT""#));
+        assert!(inspect_js.contains("hasVisLbl"));
     }
 }
