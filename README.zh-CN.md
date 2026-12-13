@@ -1,6 +1,6 @@
 # sessfork
 
-**一键把本地 Chrome 登录态（Cookies + LocalStorage）无锁分叉到 AI 后台无头浏览器 —— 零窗口抢焦点、零运行时依赖。**
+**Claude Code / Cursor 的下一代纯 Rust 浏览器 MCP —— 比官方 Playwright MCP 省 85% Token、省 90% 内存，还自带零抢焦点 Chrome 登录态分叉。**
 
 [![CI](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml/badge.svg)](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,63 +13,90 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-一键安装扩展-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计报告](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/)
+[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`40/40`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/)
 
-![sessfork 使用前后对比示意图](docs/assets/hero-zh.svg)
-
-当你让 AI 编程助手（[Google Antigravity](https://antigravity.google/docs/commands/browser/)、Claude Code、Cursor）直接连接你正在用的 Chrome 来复用登录态时，AI 会频繁把浏览器窗口抢到前台、乱切标签页，直接打断你写代码或看文档的节奏。
-
-`sessfork` 把**前台阅读视图**与**登录凭证状态**彻底解耦：只需一行命令，它就能无锁快照 Chromium 的 SQLite `Cookies` 与 LevelDB `Local Storage/leveldb`，通过系统原生 API 在内存中解密，完成 SPA/JWT `localStorage` 的 MVCC 墓碑消解，生成严格 `0600` 权限的 [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) 文件，并自动为本机 AI 工具配置静默后台无头浏览器（`sessfork-browser`）。
-
-> [!TIP]
-> **`v0.7.0` 新特性 · 同源站点肌肉记忆、三层第一性原理性能优化（`~2.25 MiB` 纯 Rust MCP，27 工具）、指纹浏览器接管与 40/40 对抗安全全绿：**
-> - **同源站点操作记忆与改版自愈（`~/.sessfork/sites/{host}.json`）：** 零 LLM、严格 `0600` (`O_NOFOLLOW`) 落盘的站点肌肉记忆（`SitePlaybook`、`comboboxAliases`、`SiteWaitPreset`、`preferredProfile`、`knownCaptcha`、`preferTrustedClick`），单次导航仅增 **`+0.33 ms`** / `~46` tokens；强模型 `gpt-6.2-sol` 在 W1 场景二次访问起调用直降 **`-69.2%`**、输入 Token 降 **`-54.7%`**，页面改版漂移后 1 轮自动降级自愈，6 大陷阱靶场全通（`@playwright/mcp` 在 W2 0% / W4 0%–16.7% 翻车；注：低推理轻量模型若跳过 Playbook 仅吃到别名与点击偏好红利）。
-> - **第一至第三层底层性能飞跃 + `--toolset core`（精简 `83.1%` Schema）：** LevelDB 尾部索引剪枝提速 **`13.4×`**、600 站点增量 `--refresh` 指纹短路 **`296.0×`**、按 Origin 隔离脚本装载缩小 **`475.8×`**、50 标签页差分热重载提速 **`54.0×`**（指令 **`50.7×`**）、5,043 节点无障碍树增量同步 **`80.2×`**（字节 **`-99.5%`**，`200/200` 逐字节等价）、`4 ms` 微围栏 **`11.7×`**、6 步融合批处理 **`7.2×`**、`serve-api` 预热池，以及 `--toolset core`（`9` 个正交核心工具，Schema 仅 **`1,096` tk vs 全量 `6,486` tk**）。
-> - **三原语指纹浏览器接管（`attach` / `binary` / `http`）：** 支持 `sessfork profile create --preset fingerprint-chromium` 或 `sessfork profile import` 自动发现 **BitBrowser / AdsPower / ShardBrowser**，`passthrough` 模式保留桌面端养成 Cookie，并支持 `sessfork --setup --vault <name>` 一键挂入 MCP。
-> - **128 步飞行黑匣子、`--guard-destructive` 与 `carryDomState`：** 默认仅驻留内存（`--trace-steps 1..1024`，零默认写盘），严格脱敏并支持按需写 `0600` `.jsonl`；可选高危护栏拦截误删除/提交；人工接管自动带入未脱敏脏表单与同源预上传文件，**严守永不自动点提交**。
-> - **语义检索 + 并发 `browser_scout`（`5.55×`）+ 脱敏 `browser_network` + 原生下载：** `browser_find`、`browser_extract_table`、`mainOnly` 正文、`--compact --diff`（仪表盘导出提速 **`13.3×`** / 峰值上下文 **`-87.6%`**），`4.1×` 级联填表提速（输出省 `58%`）。
-> - **独立使用纯 Rust MCP（无需 Python / Node.js）：** 直达 **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)**（`install.sh --rust-mcp-only` + 一行 `claude mcp add`）。
-> - **Chrome 登录态分叉 + Moli/Chrome 双通道引擎：** 执行 `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp` 与 `sessfork --engine dual`（完整基准见 [docs/benchmarks.md](docs/benchmarks.md) 与 [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md)；GenericAgent 静默浏览器 SOP 见 [examples/genericagent-sop/](examples/genericagent-sop/)）。
->
-> ![sessfork v0.3.2 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
->
-> ![Sessfork 站点记忆学习曲线与抗改版自愈 (gpt-6.2-sol)](docs/assets/benchmark-learning-zh.svg)
->
-> ![sessfork v0.3.0 Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
+![sessfork 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
 
 ---
 
-## 懒人 10 秒上手（装一次，以后只管对 AI 说话）
+## 为什么换掉常规浏览器 MCP？
 
-![sessfork 三步懒人使用流程](docs/assets/lazy-flow-zh.svg)
+让 AI 编程助手操作网页通常踩三个坑：**官方 Playwright MCP 动辄烧掉 10 万+ Token 和几 GB 内存**、**空白无头浏览器每次进站都撞登录/2FA 墙**、**直连前台 Chrome 又会疯狂抢焦点乱切标签页**。
 
-### 方式一 · 一键全自动安装配置（推荐，无需预先装 `uv` 或三方包）
+| 核心痛点 | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.7.0`)** |
+| :--- | :---: | :---: | :--- |
+| **直接带登录态（免重登 / 免 2FA）？** | 空白环境（撞登录墙） | 暴露整个 Chrome | **按域名白名单最小权限分叉** |
+| **会抢占你正在看的 Chrome 窗口？** | 独立窗口 | 会（打断前台操作） | **绝不抢焦点** — 纯后台静默无头 |
+| **工具 Schema 与页面 Token 消耗** | `7,242` tk / `174k` 单任务 | 原始 DOM/AX 膨胀 | **`1,096` tk (`--toolset core`) / 省 85% Token** |
+| **12 路重型 DOM 内存与冷启动** | `2.44 GB` / `1,788 ms` | 复用主 Chrome 内存 | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` 提速)** |
+| **运行时依赖** | Node.js + Playwright | Node.js + Chrome | **零依赖**（`~2.25 MiB` Rust MCP + 标准库 CLI） |
 
-自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，自动注册 `sessfork-browser` 无头 MCP 服务并安装全局 Agent `SKILL.md`：
+*（12 路重型 DOM 数据已由 `lexmount/moli` 团队在 Apple M4 上独立复现验证 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839)。）*
+
+> [!NOTE]
+> **两种独立用法，按需选用 —— 100% 本地运行、零云端、零遥测、`40/40` 对抗安全验证全绿（[docs/security-report.md](docs/security-report.md)）：**
+> 1. **纯 Rust 浏览器 MCP 模式 *（完全不碰 Chrome Cookie 或系统钥匙串）*：** 直接替代 `@playwright/mcp`（`~2.25 MiB` 单文件、省 85% Token、省 90% 内存），支持 [`moli`](https://github.com/lexmount/moli) 或 `--cdp-url` 接入任意本地 Chromium。
+> 2. **+ Chrome 登录态无感分叉 *（可选，域名白名单最小权限）*：** 只提取你显式指定的域名（如 `sessfork github.com linear.app`）写入 `0600` 隔离 `storageState`，绝不把网银、邮箱、公司 SSO 和整个 Chrome 目录交给 AI。不想弹钥匙串授权？SPA 站加 `--no-cookies`，或直接用开源可审的 Chrome/Edge 伴生扩展手动点一下授权。
+
+<details>
+<summary><strong>查看 <code>v0.7.0</code> 完整更新亮点</strong> — 同源站点记忆、三层底层加速、指纹浏览器接管、飞行黑匣子与 <code>40/40</code> 安全验证</summary>
+
+- **同源站点操作记忆与改版自愈（`~/.sessfork/sites/{host}.json`）：** 零 LLM、严格 `0600` (`O_NOFOLLOW`) 落盘的站点肌肉记忆（`SitePlaybook`、`comboboxAliases`、`SiteWaitPreset`、`preferredProfile`、`knownCaptcha`、`preferTrustedClick`），单次导航仅增 **`+0.33 ms`** / `~46` tokens；`gpt-6.2-sol` 二次访问起调用直降 **`-69.2%`**、输入 Token 降 **`-54.7%`**，改版漂移后自动降级自愈，6 大陷阱靶场全通。
+- **第一至第三层底层性能飞跃 + `--toolset core`（精简 `83.1%` Schema）：** LevelDB 尾部索引剪枝提速 **`13.4×`**、600 站点增量 `--refresh` 短路 **`296.0×`**、按 Origin 隔离脚本缩小 **`475.8×`**、50 标签页差分热重载 **`54.0×`**、5,043 节点无障碍树增量同步 **`80.2×`**（字节 **`-99.5%`**，`200/200` 逐字节等价）、`4 ms` 微围栏 **`11.7×`**、6 步融合批处理 **`7.2×`**、`serve-api` 预热池，以及 `--toolset core`（`9` 个核心工具，仅 **`1,096` tk vs Playwright `7,242` tk**）。
+- **三原语指纹浏览器接管（`attach` / `binary` / `http`）：** 支持 `sessfork profile create --preset fingerprint-chromium` 或 `sessfork profile import` 自动发现 **BitBrowser / AdsPower / ShardBrowser**，`passthrough` 模式保留桌面端养成 Cookie，并支持 `sessfork --setup --vault <name>` 挂入 MCP。
+- **128 步飞行黑匣子、`--guard-destructive` 与 `carryDomState`：** 内存环形缓存（`--trace-steps 1..1024`，零默认写盘），高危操作确认护栏，人工接管自动带入脏表单与预上传文件（**永不自动点提交**）。
+- **语义检索 + 并发 `browser_scout`（`5.55×`）+ 脱敏 `browser_network` + L1 零浏览器 `sessfork api`：** `browser_find`、`browser_extract_table`、`mainOnly` 正文、`--compact --diff`、原生下载与免启动浏览器的 JSON 接口直连重放。完整细节见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+
+</details>
+
+---
+
+## 30 秒极速上手（二选一）
+
+### 模式 A · 独立使用纯 Rust 浏览器 MCP *（免 Python、不碰 Chrome 密码）*
+
+只想立刻给 Claude Code / Cursor / Codex CLI 省 85% Token 和 90% 内存？通过 **`npx`** 或 **Homebrew** 一行接入（自动校验 SHA-256 预编译 Rust 二进制）：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash
+# Claude Code（npx 一行接入，自动下载并校验 SHA-256 预编译 Rust 二进制）
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+
+# 或通过 Homebrew 安装 ~2.25 MiB 原生二进制（macOS & Linux）
+brew install wasabihu/tap/sessfork-mcp
+claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
 ```
 
-如果你想顺手把常用网站登录态也一起同步好，直接把域名接在后面即可：
+**Cursor / Windsurf / Antigravity / VS Code（`mcpServers` JSON）：**
 
-```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
+```json
+{
+  "mcpServers": {
+    "sessfork-mcp": {
+      "command": "npx",
+      "args": ["-y", "sessfork-mcp", "--toolset", "core"]
+    }
+  }
+}
 ```
 
-*(提示：每次提取 Cookie 时，macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可。如果目标网站只用 LocalStorage JWT 登录，加 `--no-cookies` 可做到全程零弹窗。想免弹窗可参考 FAQ 里的 `--cache-key`（需自行权衡）。)*
+*（默认自动接入 [`moli`](https://github.com/lexmount/moli)，也可通过 `--cdp-url http://127.0.0.1:9222` 直连任意本地 Chromium/Chrome —— 详见 [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)。）*
 
-### 方式二 · 免安装直接运行（`uvx`）
+### 模式 B · 完整版 *（+ 零抢焦点 Chrome 登录态分叉）*
+
+![sessfork 使用前后对比示意图](docs/assets/hero-zh.svg)
+
+#### 方式一 · 免安装直接试用（`uvx` PyPI 官方包）
 
 ```bash
-uvx --from git+https://github.com/wasabihu/sessfork sessfork github.com
+uvx sessfork github.com
 ```
 
-### 方式三 · `uv tool` 全局安装或源码克隆
+#### 方式二 · 通过 `uv` 全局安装或源码安装
 
 ```bash
-# 通过 uv 全局安装
-uv tool install git+https://github.com/wasabihu/sessfork.git
+# 通过 uv 从 PyPI 全局安装
+uv tool install sessfork
+sessfork --setup
 
 # 或克隆到本地安装
 git clone https://github.com/wasabihu/sessfork.git
@@ -77,7 +104,23 @@ cd sessfork
 uv tool install -e .
 ```
 
-*(安装完成后，在编辑器里重载一次 MCP 服务或终端输入 `/mcp`，即可激活后台浏览器。)*
+#### 方式三 · 一键全自动配置脚本 *（自动装配 8 大 AI 编程工具）*
+
+自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，注册后台 MCP 服务并安装全局 `SKILL.md`（可先查阅 [`install.sh`](install.sh)）：
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp
+```
+
+想顺手同步常用网站登录态，直接把域名接在后面：
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
+```
+
+*（提示：提取 Cookie 时 macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可；纯 SPA/JWT 站点加 `--no-cookies` 全程零弹窗。装完在编辑器重载一次 MCP 或终端输入 `/mcp` 生效。）*
+
+![sessfork 三步懒人使用流程](docs/assets/lazy-flow-zh.svg)
 
 ---
 
@@ -181,6 +224,10 @@ asyncio.run(main())
 ## 实测压测数据（Chrome vs Node+Moli vs 全 Rust `sessfork-mcp`+Moli）
 
 ![单台 24 GB 笔记本并发极限：56 路 Chrome / 160 路 Moli（纯 Rust sessfork-mcp）](docs/assets/benchmark-v022-zh.png)
+
+![sessfork Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
+
+![Sessfork 站点记忆学习曲线与抗改版自愈 (gpt-6.2-sol)](docs/assets/benchmark-learning-zh.svg)
 
 在 Apple Silicon 本机（`macOS 26.6.2 arm64` / M5 24 GB / Python 3.14.7 / `@playwright/mcp@0.0.85` / `moli 1.1.27` / `sessfork-mcp 0.1.4`）通过 [`scripts/stress_test.py`](scripts/stress_test.py) 全本地同场实测（零外部网络请求），完整方法论见 **[docs/benchmarks.md](docs/benchmarks.md)**：
 

@@ -45,14 +45,17 @@ sessfork-mcp --cdp-url http://127.0.0.1:9222
 ### 1. Install `moli` & `sessfork-mcp`
 
 ```bash
-# Install Moli (if not already installed)
+# Option A · Zero-install via npx (downloads SHA-256 verified prebuilt Rust binary on first run)
+claude mcp add moli-browser -- npx -y sessfork-mcp --toolset core
+
+# Install Moli (if not already installed — or use --cdp-url with any local Chromium)
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
 
-# Install prebuilt ~2.25 MiB sessfork-mcp via Homebrew (macOS & Linux)
+# Option B · Install prebuilt ~2.25 MiB sessfork-mcp via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
-# Or install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
+# Option C · Install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --rust-mcp-only
 ```
 

@@ -1,0 +1,45 @@
+{
+  "name": "sessfork-mcp",
+  "version": "0.7.0",
+  "description": "Drop-in Rust browser MCP server for Claude Code, Cursor, and AI agents — 85% fewer tokens & 90% less RAM than Playwright MCP, with optional zero-focus-theft Chrome session forking.",
+  "license": "MIT",
+  "author": "wasabihu",
+  "homepage": "https://wasabihu.github.io/sessfork/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wasabihu/sessfork.git",
+    "directory": "npm/sessfork-mcp"
+  },
+  "bugs": {
+    "url": "https://github.com/wasabihu/sessfork/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "browser-automation",
+    "playwright",
+    "cdp",
+    "chrome",
+    "claude-code",
+    "cursor",
+    "ai-agent",
+    "rust",
+    "sessfork"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "sessfork-mcp": "bin/sessfork-mcp.js"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/launcher.test.js"
+  }
+}

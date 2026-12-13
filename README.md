@@ -1,6 +1,6 @@
 # sessfork
 
-**Fork live Chrome auth sessions (Cookies + LocalStorage) into headless AI agent browsers — zero window focus theft, zero runtime dependencies.**
+**Drop-in Rust browser MCP for Claude Code, Cursor & AI agents — 85% fewer tokens & 90% less RAM than Playwright MCP, plus zero-focus-theft Chrome session forking.**
 
 [![CI](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml/badge.svg)](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,67 +13,92 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Stress&nbsp;Benchmarks](docs/benchmarks.md) · [Security Audit Report](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
+**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
 
-![sessfork Before vs After](docs/assets/hero-en.svg)
-
-When AI coding agents ([Google Antigravity](https://antigravity.google/docs/commands/browser/), Claude Code, or Cursor) connect directly to your main Chrome instance to reuse logged-in sessions, they hijack your active window, switch tabs, and break your flow.
-
-`sessfork` decouples **your UI viewport** from **browser auth state** in a single command: it takes lock-free snapshots of your live Chromium SQLite `Cookies` database and LevelDB `Local Storage/leveldb` store, decrypts cookies in memory via native OS APIs, reconciles MVCC sequence numbers for SPA/JWT `localStorage` tokens, writes a strict `0600` [Playwright `storageState`](https://playwright.dev/docs/api/class-browser) file, and wires a silent background [Playwright MCP](https://github.com/microsoft/playwright-mcp) server (`sessfork-browser`) across your installed AI agents.
-
-> [!TIP]
-> **New in `v0.7.0` · Same-Origin Site Memory, 3-Layer First-Principles Perf (`~2.25 MiB` pure Rust MCP, `27` tools), Fingerprint Browser Launchers & `40/40` Security Checks:**
-> - **Same-Origin Site Memory & Drift Self-Heal (`~/.sessfork/sites/{host}.json`):** Zero-LLM, `0600` (`O_NOFOLLOW`) procedural memory (`SitePlaybook`, `comboboxAliases`, `SiteWaitPreset`, `preferredProfile`, `knownCaptcha`, `preferTrustedClick`) adds only **`+0.33 ms`** / `~46` tk overhead (`- Site Hint:`). Collapses recurring SPA workflows by **`-69.2%` calls / `-54.7%` input tokens** (`gpt-6.2-sol` W1) and degrades/self-heals automatically on UI drift (`100%` pass across all 6 trap scenarios vs. `19/30` / `6/10` on `@playwright/mcp`; note: low-reasoning models that skip Playbooks gain passive alias/click hints only).
-> - **Layer 1–3 First-Principles Speedups + `--toolset core` (`-83.1%` Live Schema):** LevelDB `os.pread` tail-index pruning (**`13.4×`**), 600-origin `--refresh` source-fingerprint short-circuit (**`296.0×`**), per-origin script isolation (**`475.8×`** smaller init JS), 50-tab differential hot-reload (**`54.0×` IPC / `50.7×` cmds**), incremental `CachedAxTree` delta sync (**`80.2×`** / **`-99.5%` bytes**, `200/200` bit-exact), `4 ms` `--guard-destructive` micro-fence (**`11.7×`**), 6-step fused `browser_batch` (**`7.2×`**), `serve-api` warm standby pool, and `--toolset core` (`9` orthogonal tools, **`1,096` tk vs. `6,486` tk** full / `7,242` tk Playwright).
-> - **3-Primitive Fingerprint Browser Launchers (`attach` / `binary` / `http`):** Run `sessfork profile create --preset fingerprint-chromium` or `sessfork profile import` (auto-discovers **BitBrowser / AdsPower / ShardBrowser**), preserve nurtured `user-data-dir` cookies (`passthrough` emulation), and pin any vault to MCP with `sessfork --setup --vault <name>`.
-> - **128-Step Flight Recorder, `--guard-destructive` & `carryDomState`:** Configurable RAM ring buffer (`--trace-steps 1..1024`, zero default disk writes) with strict redaction, `--guard-destructive` fence, and prefilled human handoff (`browser_handoff(carryDomState=true)` — **never** auto-submits).
-> - **Semantic Lookup, Tables, Parallel `browser_scout` (`5.55×`) & Redacted `browser_network`:** `browser_find`, `browser_extract_table`, `mainOnly` Markdown, `--compact --diff`, native CDP downloads (`13.3×` faster dashboard CSV export), and `4.1×` faster cascading forms (`-58%` output tokens).
-> - **Standalone Rust MCP (no Python required):** see **[rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)** (`install.sh --rust-mcp-only` + 1-line `claude mcp add`).
-> - **Chrome session forking + Dual Moli/Chrome engine:** run `curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp` and `sessfork --engine dual` (full breakdown in [docs/benchmarks.md](docs/benchmarks.md) & [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md); GenericAgent SOP bundle in [examples/genericagent-sop/](examples/genericagent-sop/)).
->
-> ![sessfork v0.3.2 Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
->
-> ![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6.2-sol)](docs/assets/benchmark-learning-en.svg)
->
-> ![sessfork v0.3.0 Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
+![sessfork Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
 
 ---
 
-## 10-Second Lazy Quickstart
+## Why `sessfork`?
 
-**Install once, then just talk to your AI agent in plain language.**
+AI coding agents hit three walls when automating the web: **Playwright MCP burns 100k+ tokens and gigabytes of RAM**, **fresh headless profiles hit login/2FA walls**, and **attaching directly to your live Chrome steals your window focus and exposes every open tab**.
 
-![3-Step Lazy Workflow](docs/assets/lazy-flow-en.svg)
+| Pain Point | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.7.0`)** |
+| :--- | :---: | :---: | :--- |
+| **Already logged in (no 2FA wall)?** | Fresh profile (login wall) | Shares entire Chrome | **Domain-allowlist fork** *(only sites you name)* |
+| **Steals your Chrome window focus?** | Separate browser | Yes (hijacks active tabs) | **Never** — silent background headless |
+| **MCP Schema & Page Token Cost** | `7,242` tk schema / `174k` run | Raw DOM / AX bloat | **`1,096` tk (`--toolset core`) / `-85%` tokens** |
+| **12× Heavy-DOM RAM & Cold Start** | `2.44 GB` / `1,788 ms` | Main Chrome RSS | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` faster)** |
+| **Runtime Dependencies** | Node.js + Playwright | Node.js + Chrome | **Zero** (`~2.25 MiB` Rust MCP + stdlib Python CLI) |
 
-### Option A · One-Click Auto-Setup (Recommended — zero prerequisites)
+*(12× Heavy-DOM numbers independently verified by the `lexmount/moli` team on Apple M4 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839).)*
 
-Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background `sessfork-browser` MCP server, and installs the global Agent `SKILL.md`:
+> [!NOTE]
+> **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `40/40` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
+> 1. **Pure Rust Browser MCP only *(never touches Chrome cookies or OS Keychain)*:** Use `sessfork-mcp` as a drop-in, token-saving replacement for `@playwright/mcp` over [`moli`](https://github.com/lexmount/moli) or any local Chromium `--cdp-url`.
+> 2. **+ Chrome Session Forking *(optional, least-privilege)*:** Fork **only** the domains you allowlist (`sessfork github.com linear.app`) into an isolated `0600` Playwright `storageState` — never hand an agent your entire Chrome profile, banking tabs, or corporate SSO. Prefer zero Keychain prompts? Pass `--no-cookies` (SPA/JWT) or use the auditable Chrome/Edge Companion Extension.
+
+<details>
+<summary><strong>What's new in <code>v0.7.0</code></strong> — Same-Origin Site Memory, Layer 1–3 Perf, Fingerprint Launchers, Flight Recorder &amp; <code>40/40</code> Security</summary>
+
+- **Same-Origin Site Memory & Drift Self-Heal (`~/.sessfork/sites/{host}.json`):** Zero-LLM, `0600` (`O_NOFOLLOW`) procedural memory (`SitePlaybook`, `comboboxAliases`, `SiteWaitPreset`, `preferredProfile`, `knownCaptcha`, `preferTrustedClick`) adds only **`+0.33 ms`** / `~46` tk overhead. Collapses recurring SPA workflows by **`-69.2%` calls / `-54.7%` input tokens** (`gpt-6.2-sol` W1) and self-heals automatically on UI drift (`100%` pass across all 6 trap scenarios vs. `19/30` / `6/10` on `@playwright/mcp`).
+- **Layer 1–3 First-Principles Speedups + `--toolset core` (`-83.1%` Schema):** LevelDB tail-index pruning (**`13.4×`**), 600-origin `--refresh` fingerprint short-circuit (**`296.0×`**), per-origin script isolation (**`475.8×`**), 50-tab differential hot-reload (**`54.0×` IPC / `50.7×` cmds**), incremental `CachedAxTree` delta sync (**`80.2×`** / **`-99.5%` bytes**, `200/200` bit-exact), `4 ms` `--guard-destructive` fence (**`11.7×`**), 6-step fused `browser_batch` (**`7.2×`**), `serve-api` warm standby pool, and `--toolset core` (`9` orthogonal tools, **`1,096` tk vs. `7,242` tk** Playwright).
+- **3-Primitive Fingerprint Browser Launchers (`attach` / `binary` / `http`):** `sessfork profile create --preset fingerprint-chromium` or `sessfork profile import` (auto-discovers **BitBrowser / AdsPower / ShardBrowser**), `passthrough` cookie preservation, and `sessfork --setup --vault <name>`.
+- **128-Step Flight Recorder, `--guard-destructive` & `carryDomState`:** RAM ring buffer (`--trace-steps 1..1024`, zero default disk writes) with strict redaction, destructive action gate, and prefilled human handoff (`browser_handoff(carryDomState=true)` — **never** auto-submits).
+- **Semantic Lookup, Tables, Parallel `browser_scout` (`5.55×`), Redacted `browser_network` & L1 `sessfork api`:** `browser_find`, `browser_extract_table`, `mainOnly` Markdown, `--compact --diff`, native CDP downloads (`13.3×` faster), and 0-browser JSON replay via `sessfork api`. Full breakdown in [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [CHANGELOG.md](CHANGELOG.md).
+
+</details>
+
+---
+
+## 30-Second Quickstart (Pick Your Mode)
+
+### Mode A · Drop-in Rust Browser MCP *(No Python, Never Touches Chrome Cookies)*
+
+Want `-85%` tokens and `-90%` RAM in Claude Code, Cursor, or Codex CLI right now? Run the prebuilt, SHA-256 verified Rust MCP via **`npx`** or **Homebrew**:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash
+# Claude Code (one-liner via npx — downloads SHA-256 verified prebuilt Rust binary)
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+
+# Or install the ~2.25 MiB native binary via Homebrew (macOS & Linux)
+brew install wasabihu/tap/sessfork-mcp
+claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
 ```
 
-Want to fork your first domains in the very same command? Pass them right after `--`:
+**Cursor / Windsurf / Antigravity / VS Code (`mcpServers`):**
 
-```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
+```json
+{
+  "mcpServers": {
+    "sessfork-mcp": {
+      "command": "npx",
+      "args": ["-y", "sessfork-mcp", "--toolset", "core"]
+    }
+  }
+}
 ```
 
-*(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. See the FAQ for the opt-in `--cache-key`.)*
+*(Works out of the box with [`moli`](https://github.com/lexmount/moli) or attach directly to any local Chromium/Chrome CDP port via `--cdp-url http://127.0.0.1:9222` — see [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md).)*
 
-### Option B · Zero-Install One-Shot (`uvx`)
+### Mode B · Full Stack *(+ Zero-Focus-Theft Chrome Session Forking)*
 
-Try `sessfork` immediately without touching global binaries:
+![sessfork Before vs After](docs/assets/hero-en.svg)
+
+#### Option 1 · Zero-Install One-Shot (`uvx` from PyPI)
+
+Try forking a single domain without touching global binaries:
 
 ```bash
-uvx --from git+https://github.com/wasabihu/sessfork sessfork github.com
+uvx sessfork github.com
 ```
 
-### Option C · Global `uv tool` or Editable Local Checkout
+#### Option 2 · Install Globally via `uv` or Git
 
 ```bash
-# Install globally via uv
-uv tool install git+https://github.com/wasabihu/sessfork.git
+# Install globally from PyPI via uv
+uv tool install sessfork
+sessfork --setup
 
 # Or clone locally
 git clone https://github.com/wasabihu/sessfork.git
@@ -81,7 +106,23 @@ cd sessfork
 uv tool install -e .
 ```
 
-*(Tip: Once installed, reload MCP servers once in your AI editor or run `/mcp` in CLI so `sessfork-browser` becomes active.)*
+#### Option 3 · One-Command Auto-Setup Script *(Auto-wires 8 AI Tools)*
+
+Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background MCP server, and installs the global Agent `SKILL.md` (inspect [`install.sh`](install.sh) first if you prefer):
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- --with-rust-mcp
+```
+
+Want to fork your first domains in the very same command? Append them directly:
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.7.0/install.sh | bash -s -- github.com linear.app
+```
+
+*(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. Once installed, reload MCP servers once in your AI editor or run `/mcp` in CLI.)*
+
+![3-Step Lazy Workflow](docs/assets/lazy-flow-en.svg)
 
 ---
 
@@ -185,6 +226,10 @@ asyncio.run(main())
 ## Stress Benchmarks (`chrome-headless-shell` vs. `moli` + Node vs. `moli` + Rust `sessfork-mcp`)
 
 ![Single-Host AI Browser Ceiling: 56 Chrome vs 160 Moli Parallel Agents with Rust sessfork-mcp](docs/assets/benchmark-v022-en.png)
+
+![sessfork Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
+
+![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6.2-sol)](docs/assets/benchmark-learning-en.svg)
 
 Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7, `@playwright/mcp@0.0.85`, `moli 1.1.27`, `sessfork-mcp 0.1.4`) via [`scripts/stress_test.py`](scripts/stress_test.py) (zero external requests). Full methodology & 3-way breakdown in **[docs/benchmarks.md](docs/benchmarks.md)**.
 
