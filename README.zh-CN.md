@@ -13,9 +13,9 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-一键安装扩展-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`40/40`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/)
+[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`40/40`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/) · [商业支持与安全审计](#商业支持与异步工程定制)
 
-![sessfork 分屏实景演示](docs/assets/sessfork-demo-v032.gif)
+![sessfork 30 秒 npx 纯 Rust MCP 实测演示](docs/assets/sessfork-demo-npx.gif)
 
 ---
 
@@ -522,9 +522,17 @@ python3 scripts/stress_test.py
 
 实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、增量 AX 同步 `80.2×`、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D15` `40/40` 对抗验证全绿）。
 
-## 上线前安全审计与商业支持
+## 商业支持与异步工程定制
 
-如果你的 SaaS、多租户鉴权 / RLS 边界或 AI / MCP Agent 工具链需要上线前独立安全复核，我提供固定范围的 **48 小时纯文字异步安全审计**（免开会、脱敏 PoC 报告与可选可合入修复补丁）：[安全审计说明](https://wasabihu.github.io/blog/audit/) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/)。
+如果你的团队正在构建 AI 浏览器、本地 Agent 沙箱或高并发 MCP 运行时，希望彻底消掉 Node.js 内存膨胀、冷启动延迟、孤儿进程残留或跨上下文安全缺口，我承接 **100% 纯文字异步跨时区技术交付**（架构规格书、可复现基准测试与可直接合入的 PR，全程 GitHub/邮件沟通，无需开会）：
+
+| 服务范围 | 交付物 | 常规周期 |
+| :--- | :--- | :---: |
+| **Rust MCP 极速瘦身冲刺** | 将重型 Node.js / Python MCP 封装替换为 `<2.5 MiB` 纯 Rust 单二进制（macOS/Linux/Windows CI + 改造前后 Token 与内存可复现对比报告） | **1 周** |
+| **浏览器 / 沙箱 CDP 与鉴权集成** | 将原生 Rust MCP（`moli` 管道、`--cdp-url`、`serve-api`、Win32 Job Object）接入你的 Chromium / CEF / 指纹浏览器或 Agent 沙箱，配隔离 Profile 金库、零凭据回显工具面与对抗安全验证套件 | **1–2 周** |
+| **[48 小时上线前 AI & SaaS 安全审计](https://wasabihu.github.io/blog/audit/)** | 固定范围的鉴权、多租户 IDOR/RLS、Webhook 与 MCP/Agent 边界审计（`$799` 上线快检 / `$1,199` 深度审计含可合入修复补丁 + 1 次免费复测） | **48 小时** |
+
+**异步联系**：[`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/) · [48 小时安全审计详情](https://wasabihu.github.io/blog/audit/)
 
 ## 开源协议
 

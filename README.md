@@ -13,9 +13,9 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
+**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
 
-![sessfork Split-Screen Demo](docs/assets/sessfork-demo-v032.gif)
+![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
 
 ---
 
@@ -524,9 +524,17 @@ python3 scripts/stress_test.py
 
 See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `40/40 PASS` across `D1..D15`).
 
-## Security Audits & Commercial Support
+## Commercial Support & Async Engineering
 
-Need an independent pre-launch security review for your SaaS, multi-tenant auth/RLS boundaries, or AI/MCP agent stack? I offer fixed-scope **48-hour async written security audits** (zero calls, redacted PoCs, and optional merge-ready patches): [wasabihu.github.io/blog/audit](https://wasabihu.github.io/blog/audit/) · [All open-source & commercial work](https://wasabihu.github.io/blog/work/).
+Building an AI browser, local agent sandbox, or high-concurrency MCP runtime and want to eliminate Node.js bloat, cold-start latency, orphan processes, or cross-context security gaps? I take on focused, **100% async written engagements** across time zones (architecture specs, reproducible benchmarks, and merge-ready PRs via GitHub & email — no live calls required):
+
+| Engagement | What You Get | Typical Cadence |
+| :--- | :--- | :---: |
+| **Rust MCP Slim-Down Sprint** | Replace a heavy Node.js / Python MCP wrapper with a `<2.5 MiB` pure-Rust binary (macOS/Linux/Windows CI + reproducible before/after token & RAM benchmarks) | **1 week** |
+| **Browser / Sandbox CDP & Auth Integration** | Wire native Rust MCP (`moli` pipe, `--cdp-url`, `serve-api`, Win32 Job Objects) into your Chromium / CEF / stealth browser with isolated profile vaults, zero-secret-echo tool surfaces, and an adversarial verification suite | **1–2 weeks** |
+| **[48h Pre-Launch AI & SaaS Security Audit](https://wasabihu.github.io/blog/audit/)** | Fixed-scope auth, multi-tenant IDOR/RLS, webhook & MCP/Agent boundary audit (`$799` Launch Pre-Check / `$1,199` Deep Audit with merge-ready fix diffs + 1 free re-check) | **48 hours** |
+
+**Async inquiries:** [`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [Work With Me](https://wasabihu.github.io/blog/work/) · [48h Security Audit Details](https://wasabihu.github.io/blog/audit/)
 
 ## License
 
