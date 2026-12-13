@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import stat
 from datetime import datetime, timezone
 from pathlib import Path
@@ -882,10 +883,79 @@ def list_profiles(profiles_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
     return out
 
 
-def unlink_chromium_sentinel_symlinks(user_data_dir: Path) -> None:
+def _local_singleton_hostnames() -> set[str]:
+    names: set[str] = set()
+    for probe in (socket.gethostname, socket.getfqdn):
+        try:
+            raw = (probe() or "").strip().lower()
+        except OSError:
+            raw = ""
+        if raw:
+            names.add(raw)
+            short = raw.split(".", 1)[0]
+            if short:
+                names.add(short)
+    return names
+
+
+def assert_chromium_profile_not_running(
+    user_data_dir: Path,
+    label: str = "profile user-data",
+) -> None:
+    """Refuse destructive wipe/delete if Chromium's `SingletonLock` points to a live local PID."""
+    if user_data_dir.is_symlink() or not user_data_dir.is_dir():
+        return
+    lock_path = user_data_dir / "SingletonLock"
+    if lock_path.is_symlink():
+        try:
+            raw_target = os.readlink(lock_path)
+        except OSError:
+            raw_target = ""
+        if raw_target and "/" not in raw_target and "\\" not in raw_target:
+            host_part, sep, pid_part = raw_target.rpartition("-")
+            if sep == "-" and host_part.strip() and pid_part.isdigit():
+                pid = int(pid_part)
+                if pid > 0 and host_part.strip().lower() in _local_singleton_hostnames():
+                    alive = False
+                    try:
+                        os.kill(pid, 0)
+                        alive = True
+                    except (ProcessLookupError, PermissionError, OSError):
+                        alive = False
+                    if alive:
+                        raise BrowserProfileError(
+                            f"Refusing to modify {label}: browser process (PID {pid}) is still running in '{user_data_dir}'. Close the browser first."
+                        )
+    if os.name == "nt":
+        win_lock = user_data_dir / "lockfile"
+        if not win_lock.is_symlink() and win_lock.is_file():
+            try:
+                import msvcrt
+
+                fd = os.open(win_lock, os.O_RDWR)
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError as exc:
+                    raise BrowserProfileError(
+                        f"Refusing to modify {label}: browser process holds active lockfile in '{user_data_dir}'. Close the browser first."
+                    ) from exc
+                finally:
+                    os.close(fd)
+            except BrowserProfileError:
+                raise
+            except OSError:
+                pass
+
+
+def unlink_chromium_sentinel_symlinks(
+    user_data_dir: Path,
+    label: str = "profile user-data",
+) -> None:
     """Remove Chromium's own top-level lock/version symlinks inside `user-data/` before deletion."""
     if user_data_dir.is_symlink() or not user_data_dir.is_dir():
         return
+    assert_chromium_profile_not_running(user_data_dir, label=label)
     for name in CHROMIUM_USER_DATA_SENTINEL_SYMLINKS:
         cand = user_data_dir / name
         if cand.is_symlink():
@@ -930,12 +1000,13 @@ def delete_profile(name: str, profiles_dir: Optional[Path] = None) -> bool:
     if not pdir.exists():
         return False
     udir = pdir / PROFILE_USER_DATA_DIRNAME
+    assert_chromium_profile_not_running(udir, label=f"profile '{slug}' user-data")
     assert_no_symlinks_recursive(
         pdir,
         f"profile '{slug}'",
         allow_chromium_sentinels_dir=udir,
     )
-    unlink_chromium_sentinel_symlinks(udir)
+    unlink_chromium_sentinel_symlinks(udir, label=f"profile '{slug}' user-data")
     shutil.rmtree(pdir)
     mirror = profile_hot_reload_mirror_path(slug, root)
     if not mirror.is_symlink() and mirror.exists():

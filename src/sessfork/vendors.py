@@ -30,6 +30,7 @@ from sessfork.profiles import (
     _ensure_private_dir,
     _reject_symlink,
     _utc_now_iso,
+    assert_chromium_profile_not_running,
     assert_no_symlinks_recursive,
     create_or_update_profile,
     default_profiles_dir,
@@ -336,12 +337,19 @@ def rotate_profile_seed(
         if target_udir.is_symlink():
             raise BrowserProfileError(f"Refusing to wipe symlinked user-data directory: {target_udir}")
         if target_udir.exists():
+            assert_chromium_profile_not_running(
+                target_udir,
+                label=f"profile '{slug}' user-data",
+            )
             assert_no_symlinks_recursive(
                 target_udir,
                 f"profile '{slug}' user-data",
                 allow_chromium_sentinels_dir=target_udir,
             )
-            unlink_chromium_sentinel_symlinks(target_udir)
+            unlink_chromium_sentinel_symlinks(
+                target_udir,
+                label=f"profile '{slug}' user-data",
+            )
             shutil.rmtree(target_udir)
             _ensure_private_dir(target_udir, f"profile '{slug}' user-data")
             wiped_dir = str(target_udir)

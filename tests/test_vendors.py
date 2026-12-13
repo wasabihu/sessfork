@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
 import io
 import json
@@ -662,6 +663,84 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
                 "closeOnExit": True,
             },
         )
+
+    def test_rotate_seed_and_delete_profile_refuse_active_browser_process(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_running_prof_") as tmp:
+            tmp_p = Path(tmp)
+            profiles_dir = tmp_p / "profiles"
+            pdir = profiles_dir / "shop-live"
+            udir = pdir / "user-data"
+            (udir / "Default").mkdir(parents=True, exist_ok=True)
+            create_or_update_profile(
+                "shop-live",
+                profiles_dir=profiles_dir,
+                require_proxy=False,
+                engine="spawn",
+                launcher={
+                    "driver": "spawn",
+                    "executable": "/usr/bin/chromium",
+                    "args": ["--fingerprint={seed}", "--user-data-dir={profile_dir}/user-data"],
+                    "seed": 1111111,
+                },
+            )
+            cookies_file = udir / "Default" / "Cookies"
+            cookies_file.write_text("active_cookie", encoding="utf-8")
+            lock_path = udir / "SingletonLock"
+            os.symlink(f"{socket.gethostname()}-{os.getpid()}", lock_path)
+
+            with self.assertRaises(BrowserProfileError) as rot_cm:
+                rotate_profile_seed("shop-live", profiles_dir=profiles_dir, new_seed=2222222)
+            self.assertIn("still running", str(rot_cm.exception))
+            self.assertIn(str(os.getpid()), str(rot_cm.exception))
+            self.assertEqual(cookies_file.read_text(encoding="utf-8"), "active_cookie")
+            self.assertTrue(lock_path.is_symlink())
+            self.assertEqual(load_profile("shop-live", profiles_dir)["launcher"]["seed"], 1111111)
+
+            with self.assertRaises(BrowserProfileError) as del_cm:
+                delete_profile("shop-live", profiles_dir=profiles_dir)
+            self.assertIn("still running", str(del_cm.exception))
+            self.assertTrue(pdir.is_dir())
+            self.assertEqual(cookies_file.read_text(encoding="utf-8"), "active_cookie")
+
+            # Hyphenated hostname parsing (must split on rightmost '-')
+            lock_path.unlink()
+            os.symlink(f"my-macbook-pro.local-{os.getpid()}", lock_path)
+            with mock.patch("sessfork.profiles.socket.gethostname", return_value="my-macbook-pro.local"), mock.patch(
+                "sessfork.profiles.socket.getfqdn", return_value="my-macbook-pro.local"
+            ):
+                with self.assertRaises(BrowserProfileError):
+                    rotate_profile_seed("shop-live", profiles_dir=profiles_dir, new_seed=2222222)
+
+            # Negative control 1: wipe_user_data=False succeeds even while running
+            res_keep = rotate_profile_seed(
+                "shop-live",
+                profiles_dir=profiles_dir,
+                new_seed=2222222,
+                wipe_user_data=False,
+            )
+            self.assertFalse(res_keep["wiped_user_data"])
+            self.assertEqual(load_profile("shop-live", profiles_dir)["launcher"]["seed"], 2222222)
+            self.assertEqual(cookies_file.read_text(encoding="utf-8"), "active_cookie")
+
+            # Negative control 2: stale PID on same host (ESRCH) is treated as dead and cleaned
+            with mock.patch(
+                "sessfork.profiles.socket.gethostname", return_value="my-macbook-pro.local"
+            ), mock.patch(
+                "sessfork.profiles.socket.getfqdn", return_value="my-macbook-pro.local"
+            ), mock.patch(
+                "sessfork.profiles.os.kill",
+                side_effect=ProcessLookupError(errno.ESRCH, "No such process"),
+            ):
+                res_wipe = rotate_profile_seed(
+                    "shop-live",
+                    profiles_dir=profiles_dir,
+                    new_seed=3333333,
+                    wipe_user_data=True,
+                )
+                self.assertTrue(res_wipe["wiped_user_data"])
+                self.assertFalse(cookies_file.exists())
+                self.assertTrue(delete_profile("shop-live", profiles_dir=profiles_dir))
+                self.assertFalse(pdir.exists())
 
 
 if __name__ == "__main__":
