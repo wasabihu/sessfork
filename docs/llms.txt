@@ -1,0 +1,25 @@
+# sessfork
+
+> Open-source CLI and MCP browser suite that forks live Chrome authentication sessions (SQLite HttpOnly Cookies and LevelDB LocalStorage JWT/SPA state) into a background headless browser for AI agents with zero foreground window focus theft.
+
+Canonical site: https://sessfork.tidyuse.com/
+Sitemap: https://sessfork.tidyuse.com/sitemap.xml
+Source repository: https://github.com/wasabihu/sessfork
+License: MIT (free, $0 open source)
+
+## What sessfork Solves
+
+- AI coding agents (Claude Code, Codex, Antigravity, Cursor) normally have to attach to your foreground Chrome via CDP or log in from scratch, stealing window focus or hitting 2FA/bot walls.
+- `sessfork` snapshots only the target domain's Cookies and LocalStorage read-only from your active Chrome profile and injects them into an isolated background headless browser (`sessfork-moli` Rust MCP or `sessfork-browser` Playwright MCP) or replays authenticated JSON API calls directly via `sessfork api` with zero browser overhead.
+
+## Core Capabilities
+
+- **Zero Focus Theft**: Foreground Chrome stays untouched while agents browse authenticated sites in the background.
+- **Layer 1 Direct API Replay (`sessfork api`)**: Replays authenticated GET/JSON endpoints directly with domain-scoped cookies and zero browser startup cost.
+- **Layer 2 Native Rust MCP (`sessfork-moli`)**: Compact accessibility snapshots, form inspection, table extraction, and batch actions over Chrome DevTools Protocol.
+- **Domain-Scoped Security**: Never exports `--all-domains` by default; keeps cookie/token raw values out of agent prompts and supports clean human handoff for 2FA/CAPTCHA.
+
+## Pages
+
+- [sessfork Home & Workbench](https://sessfork.tidyuse.com/): Overview, architecture benchmarks, interactive command generator, and installation guide.
+- [Privacy Policy](https://sessfork.tidyuse.com/privacy.html): Local-only credential handling and zero-telemetry disclosure.
