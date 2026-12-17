@@ -13,7 +13,7 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
+**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
 
 ![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
 
@@ -77,6 +77,15 @@ claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
     }
   }
 }
+```
+
+**OpenClaw (`mcp.servers` + guarded triage Skill — see [docs/openclaw.md](docs/openclaw.md) & [examples/openclaw-triage-desk](examples/openclaw-triage-desk/README.md)):**
+
+```bash
+brew install wasabihu/tap/sessfork-mcp
+openclaw mcp set sessfork '{"command":"sessfork-mcp","args":["--guard-destructive"]}'
+openclaw mcp probe sessfork   # verifies 27 tools discovered
+openclaw skills install ./examples/openclaw-triage-desk
 ```
 
 *(Works out of the box with [`moli`](https://github.com/lexmount/moli) or attach directly to any local Chromium/Chrome CDP port via `--cdp-url http://127.0.0.1:9222` — see [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md).)*
