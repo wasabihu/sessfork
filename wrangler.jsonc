@@ -1,0 +1,13 @@
+{
+  "name": "sessfork-web",
+  "compatibility_date": "2026-12-12",
+  "assets": {
+    "directory": "./.site-dist"
+  },
+  "routes": [
+    {
+      "pattern": "sessfork.tidyuse.com",
+      "custom_domain": true
+    }
+  ]
+}

@@ -26,3 +26,10 @@ rust/*/target/
 .DS_Store
 .idea/
 .vscode/
+
+# Cloudflare Workers static deploy staging
+.site-dist/
+.wrangler/
+
+# Local redacted real-site arena snapshots (Real-8, keep out of git)
+scripts/arena/custom/*.json

@@ -33,6 +33,7 @@ const MAX_SITE_PLAYBOOKS: usize = 8;
 const MAX_PLAYBOOK_STEPS: usize = 12;
 const MAX_PLAYBOOK_PARAMS: usize = 12;
 const MAX_COMBOBOX_ALIASES: usize = 24;
+const MAX_WAIT_PRESETS: usize = 8;
 const MAX_WAIT_TEXT_ITEMS: usize = 4;
 const MAX_SITE_TOKEN_CHARS: usize = 64;
 const PLAYBOOK_DEGRADE_CONSECUTIVE_FAILS: u64 = 2;
@@ -1555,9 +1556,15 @@ impl TraceRecorder {
             ));
         }
 
+        let route = if current_url.starts_with("http://") || current_url.starts_with("https://") {
+            Some(sanitize_habit_path(current_url))
+        } else {
+            None
+        };
         Ok(SitePlaybook {
             id: clean_id,
             name: clean_name,
+            route,
             params,
             steps,
             success_count: 1,
@@ -1781,12 +1788,13 @@ impl TraceRecorder {
                     .filter(|n| !looks_like_secret_or_pii(n))
                     .unwrap_or_else(|| "auto flow".to_string());
                 let wait_preset = mem
-                    .wait
-                    .clone()
+                    .wait_for_route(Some(route.as_str()))
+                    .cloned()
                     .filter(|w| w.path.as_deref() == Some(route.as_str()));
                 let promoted = SitePlaybook {
                     id: auto_id.clone(),
                     name: pb_name,
+                    route: Some(route.clone()),
                     params: params.clone(),
                     steps: steps.clone(),
                     success_count: new_count,
@@ -2023,6 +2031,8 @@ pub struct PlaybookStepTemplate {
 pub struct SitePlaybook {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
     #[serde(default)]
     pub params: Vec<String>,
     #[serde(default)]
@@ -2062,6 +2072,31 @@ impl SitePlaybook {
             || (now_secs.saturating_sub(self.updated_at_secs) > PLAYBOOK_STALE_TTL_SECS
                 && self.fail_count > 0)
     }
+
+    pub fn effective_route(&self) -> Option<&str> {
+        self.route
+            .as_deref()
+            .or_else(|| self.wait_preset.as_ref().and_then(|w| w.path.as_deref()))
+    }
+
+    pub fn route_affinity_tier(&self, current_route: Option<&str>) -> u8 {
+        let Some(cur) = current_route else {
+            return 0;
+        };
+        let Some(pb_route) = self.effective_route() else {
+            return 2;
+        };
+        if pb_route == cur {
+            return 0;
+        }
+        let cur_top = cur.split('/').find(|s| !s.is_empty());
+        let pb_top = pb_route.split('/').find(|s| !s.is_empty());
+        if cur_top.is_some() && cur_top == pb_top {
+            1
+        } else {
+            3
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2076,6 +2111,8 @@ pub struct SiteMemory {
     pub quirks: SiteQuirks,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<SiteWaitPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wait_presets: Vec<SiteWaitPreset>,
     #[serde(default)]
     pub known_captcha: KnownCaptcha,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -2095,11 +2132,71 @@ impl SiteMemory {
             habits: SiteHabits::default(),
             quirks: SiteQuirks::default(),
             wait: None,
+            wait_presets: Vec::new(),
             known_captcha: KnownCaptcha::None,
             combobox_aliases: std::collections::BTreeMap::new(),
             playbooks: Vec::new(),
             auto_candidates: Vec::new(),
         }
+    }
+
+    pub fn upsert_wait_preset(&mut self, mut preset: SiteWaitPreset) {
+        preset.sanitize_in_place();
+        if preset.is_empty() {
+            if let Some(ref p) = preset.path {
+                self.wait_presets.retain(|w| w.path.as_deref() != Some(p.as_str()));
+                if self.wait.as_ref().and_then(|w| w.path.as_deref()) == Some(p.as_str()) {
+                    self.wait = self.wait_presets.last().cloned();
+                }
+            } else {
+                self.wait = None;
+                self.wait_presets.clear();
+            }
+            return;
+        }
+        self.wait_presets.retain(|w| w.path != preset.path);
+        while self.wait_presets.len() >= MAX_WAIT_PRESETS {
+            self.wait_presets.remove(0);
+        }
+        self.wait = Some(preset.clone());
+        self.wait_presets.push(preset);
+    }
+
+    pub fn wait_for_route(&self, target_route: Option<&str>) -> Option<&SiteWaitPreset> {
+        match target_route {
+            Some(tr) => self
+                .wait_presets
+                .iter()
+                .rev()
+                .find(|w| w.path.as_deref() == Some(tr))
+                .or_else(|| {
+                    self.wait
+                        .as_ref()
+                        .filter(|w| w.path.as_deref() == Some(tr))
+                })
+                .or_else(|| {
+                    self.wait_presets
+                        .iter()
+                        .rev()
+                        .find(|w| w.path.is_none())
+                })
+                .or_else(|| self.wait.as_ref().filter(|w| w.path.is_none())),
+            None => self.wait.as_ref().or_else(|| self.wait_presets.last()),
+        }
+    }
+
+    pub fn prefers_dom_content_loaded(&self, target_route: Option<&str>) -> bool {
+        self.quirks.dom_content_loaded_fallbacks > 0
+            || self
+                .wait_for_route(target_route)
+                .and_then(|w| w.wait_until.as_deref())
+                == Some("domcontentloaded")
+            || self
+                .wait
+                .as_ref()
+                .filter(|w| w.path.is_none())
+                .and_then(|w| w.wait_until.as_deref())
+                == Some("domcontentloaded")
     }
 
     pub fn sanitize_in_place(&mut self) {
@@ -2124,6 +2221,20 @@ impl SiteMemory {
                 self.wait = None;
             }
         }
+        let mut clean_waits: Vec<SiteWaitPreset> = Vec::new();
+        for mut wp in self.wait_presets.drain(..) {
+            wp.sanitize_in_place();
+            if wp.is_empty() {
+                continue;
+            }
+            clean_waits.retain(|existing| existing.path != wp.path);
+            clean_waits.push(wp);
+        }
+        if clean_waits.len() > MAX_WAIT_PRESETS {
+            let drop_n = clean_waits.len() - MAX_WAIT_PRESETS;
+            clean_waits.drain(0..drop_n);
+        }
+        self.wait_presets = clean_waits;
         let mut clean_aliases = std::collections::BTreeMap::new();
         for (k, v) in &self.combobox_aliases {
             if clean_aliases.len() >= MAX_COMBOBOX_ALIASES {
@@ -2149,6 +2260,11 @@ impl SiteMemory {
             }
             pb.id = clean_id;
             pb.name = clean_name;
+            pb.route = pb
+                .route
+                .as_deref()
+                .and_then(|r| sanitize_site_token(r, 96))
+                .filter(|r| r.starts_with('/'));
             pb.params = pb
                 .params
                 .into_iter()
@@ -2899,32 +3015,46 @@ pub fn record_site_wait_success(
     }
     let route = sanitize_habit_path(page_url);
     let has_text_conds = !new_any.is_empty() || new_gone.is_some();
+    let target_path = if has_text_conds {
+        Some(route.clone())
+    } else {
+        None
+    };
     let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
-        let w = mem.wait.get_or_insert_with(SiteWaitPreset::default);
+        let mut merged = mem
+            .wait_presets
+            .iter()
+            .find(|w| w.path == target_path)
+            .cloned()
+            .or_else(|| {
+                mem.wait
+                    .as_ref()
+                    .filter(|w| w.path == target_path)
+                    .cloned()
+            })
+            .unwrap_or_else(|| SiteWaitPreset {
+                path: target_path.clone(),
+                ..SiteWaitPreset::default()
+            });
         if let Some(wu) = clean_wu {
-            w.wait_until = Some(wu);
-        }
-        if has_text_conds && w.path.as_deref() != Some(route.as_str()) {
-            w.wait_for_any_text.clear();
-            w.wait_for_text_gone.clear();
-            w.path = Some(route);
+            merged.wait_until = Some(wu);
         }
         for item in new_any {
-            if w.wait_for_any_text.len() >= MAX_WAIT_TEXT_ITEMS {
+            if merged.wait_for_any_text.len() >= MAX_WAIT_TEXT_ITEMS {
                 break;
             }
-            if !w.wait_for_any_text.contains(&item) {
-                w.wait_for_any_text.push(item);
+            if !merged.wait_for_any_text.contains(&item) {
+                merged.wait_for_any_text.push(item);
             }
         }
         if let Some(gone) = new_gone {
-            if w.wait_for_text_gone.len() < MAX_WAIT_TEXT_ITEMS
-                && !w.wait_for_text_gone.contains(&gone)
+            if merged.wait_for_text_gone.len() < MAX_WAIT_TEXT_ITEMS
+                && !merged.wait_for_text_gone.contains(&gone)
             {
-                w.wait_for_text_gone.push(gone);
+                merged.wait_for_text_gone.push(gone);
             }
         }
-        w.sanitize_in_place();
+        mem.upsert_wait_preset(merged);
     });
 }
 
@@ -3021,6 +3151,11 @@ pub fn upsert_site_playbook(
             "Playbook '{}' must have 1..={} steps",
             playbook.id, MAX_PLAYBOOK_STEPS
         ));
+    }
+    if playbook.route.is_none()
+        && (url_or_host.starts_with("http://") || url_or_host.starts_with("https://"))
+    {
+        playbook.route = Some(sanitize_habit_path(url_or_host));
     }
     playbook.consecutive_fails = 0;
     playbook.degraded = false;
@@ -3136,8 +3271,21 @@ fn quote_hint_item(raw: &str) -> String {
 
 /// Format a compact, strictly single-line `- Site Hint (local host preset): ...` header
 /// suitable for automatic injection into `browser_navigate` / tab-switch responses.
+#[cfg(test)]
 pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
+    format_site_hint_line_for_url(mem, None)
+}
+
+/// Route-aware variant of `format_site_hint_line` that surfaces the current route's learned
+/// `SiteWaitPreset` and prioritizes route-matching active `SitePlaybook`s inside `.take(4)`.
+pub fn format_site_hint_line_for_url(
+    mem: &SiteMemory,
+    current_url: Option<&str>,
+) -> Option<String> {
     let now = now_unix_secs();
+    let current_route = current_url
+        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        .map(sanitize_habit_path);
     let mut parts: Vec<String> = Vec::new();
     if mem.habits.visit_count > 0 {
         parts.push(format!("visits={}", mem.habits.visit_count));
@@ -3168,7 +3316,7 @@ pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
     if !quirks.is_empty() {
         parts.push(format!("quirks=[{}]", quirks.join(", ")));
     }
-    if let Some(ref w) = mem.wait {
+    if let Some(w) = mem.wait_for_route(current_route.as_deref()) {
         let mut w_parts: Vec<String> = Vec::new();
         if let Some(ref wu) = w.wait_until {
             w_parts.push(format!("waitUntil={}", wu));
@@ -3211,12 +3359,21 @@ pub fn format_site_hint_line(mem: &SiteMemory) -> Option<String> {
             .collect();
         parts.push(format!("topRoutes=[{}]", routes.join(", ")));
     }
-    let active_playbooks: Vec<String> = mem
+    let mut ranked_pbs: Vec<(usize, &SitePlaybook)> = mem
         .playbooks
         .iter()
-        .filter(|pb| !pb.is_effectively_degraded(now))
+        .enumerate()
+        .filter(|(_, pb)| !pb.is_effectively_degraded(now))
+        .collect();
+    if current_route.is_some() {
+        ranked_pbs.sort_by_key(|(idx, pb)| {
+            (pb.route_affinity_tier(current_route.as_deref()), *idx)
+        });
+    }
+    let active_playbooks: Vec<String> = ranked_pbs
+        .into_iter()
         .take(4)
-        .map(|pb| {
+        .map(|(_, pb)| {
             if pb.params.is_empty() {
                 format!("{}({}ok/{}fail)", pb.id, pb.success_count, pb.fail_count)
             } else {
@@ -3347,7 +3504,26 @@ fn format_site_memory_section(mem: &SiteMemory) -> String {
         mem.quirks.http_429_count,
         mem.known_captcha.as_str()
     ));
-    if let Some(ref w) = mem.wait {
+    if !mem.wait_presets.is_empty() {
+        let items: Vec<String> = mem
+            .wait_presets
+            .iter()
+            .map(|w| {
+                format!(
+                    "{}(waitUntil={}, anyText={:?}, textGone={:?})",
+                    w.path.as_deref().unwrap_or("*"),
+                    w.wait_until.as_deref().unwrap_or("load"),
+                    w.wait_for_any_text,
+                    w.wait_for_text_gone
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "- Wait Presets ({}): {}\n",
+            items.len(),
+            items.join("; ")
+        ));
+    } else if let Some(ref w) = mem.wait {
         out.push_str(&format!(
             "- Wait Preset: waitUntil={}, anyText={:?}, textGone={:?}\n",
             w.wait_until.as_deref().unwrap_or("load"),
@@ -4382,6 +4558,114 @@ mod tests {
             .maybe_auto_promote_playbook("default", dash_url, false, None)
             .expect("trailing clicks after browser_evaluate must promote on visit 2");
         assert!(promoted_after_eval.starts_with("auto_"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_host_multi_route_wait_presets_coexist_and_route_matched_playbooks_rank_first() {
+        let root = temp_root("multi_route_site_memory");
+        let host = "console.arena.example.com";
+        let orders_url = format!("https://{}/orders/list?tab=all", host);
+        let refunds_url = format!("https://{}/refunds/list?tab=pending", host);
+        let plain_url = format!("https://{}/plain", host);
+
+        // 1. Learn distinct route-scoped wait presets on /orders/list and /refunds/list;
+        //    second route MUST NOT wipe out first route's learned wait preset!
+        record_site_wait_success(
+            &root,
+            &orders_url,
+            false,
+            Some("domcontentloaded"),
+            Some("ORDERS_READY"),
+            Some("LOADING_ORDERS"),
+            &[],
+        );
+        record_site_wait_success(
+            &root,
+            &refunds_url,
+            false,
+            None,
+            Some("REFUNDS_READY"),
+            Some("LOADING_REFUNDS"),
+            &[],
+        );
+
+        let mem = load_site_memory(&root, host).unwrap().unwrap();
+        assert_eq!(mem.wait_presets.len(), 2);
+        let w_orders = mem.wait_for_route(Some("/orders/list")).expect("orders wait");
+        assert_eq!(w_orders.wait_for_any_text, vec!["ORDERS_READY".to_string()]);
+        assert_eq!(w_orders.wait_for_text_gone, vec!["LOADING_ORDERS".to_string()]);
+        assert!(mem.prefers_dom_content_loaded(Some("/orders/list")));
+
+        let w_refunds = mem.wait_for_route(Some("/refunds/list")).expect("refunds wait");
+        assert_eq!(w_refunds.wait_for_any_text, vec!["REFUNDS_READY".to_string()]);
+        assert_eq!(w_refunds.wait_for_text_gone, vec!["LOADING_REFUNDS".to_string()]);
+
+        // Unrelated route /plain must NOT inherit /orders/list or /refunds/list text conditions.
+        assert!(mem.wait_for_route(Some("/plain")).is_none());
+
+        // 2. Register 6 active playbooks across different routes on the same host.
+        //    Without route affinity, playbooks #5 and #6 would be truncated by .take(4).
+        let dummy_step = PlaybookStepTemplate {
+            action: "click".to_string(),
+            anchor: TargetAnchor::sanitized(None, Some("button"), Some("Export"), Some("#exp")),
+            ..PlaybookStepTemplate::default()
+        };
+        for (pb_id, route_url) in [
+            ("export_users", format!("https://{}/users/list", host)),
+            ("export_invoices", format!("https://{}/billing/invoices", host)),
+            ("rotate_webhook", format!("https://{}/settings/webhooks", host)),
+            ("export_orders", orders_url.clone()),
+            ("export_audit_logs", format!("https://{}/audit/logs", host)),
+            ("export_refunds", refunds_url.clone()),
+        ] {
+            let pb = SitePlaybook {
+                id: pb_id.to_string(),
+                name: pb_id.replace('_', " "),
+                route: None,
+                params: Vec::new(),
+                steps: vec![dummy_step.clone()],
+                success_count: 2,
+                fail_count: 0,
+                updated_at_secs: now_unix_secs(),
+                consecutive_fails: 0,
+                degraded: false,
+                auto_generated: false,
+                wait_preset: None,
+            };
+            upsert_site_playbook(&root, &route_url, false, pb).expect("upsert");
+        }
+
+        let mem6 = load_site_memory(&root, host).unwrap().unwrap();
+        assert_eq!(mem6.playbooks.len(), 6);
+
+        // On /refunds/list, export_refunds (#6) MUST be promoted to the front of playbooks=[...]!
+        let hint_refunds = format_site_hint_line_for_url(&mem6, Some(&refunds_url)).unwrap();
+        assert!(
+            hint_refunds.contains("playbooks=[export_refunds(2ok/0fail),"),
+            "expected export_refunds first in: {}",
+            hint_refunds
+        );
+        assert!(
+            hint_refunds.contains("REFUNDS_READY"),
+            "expected refunds wait preset in: {}",
+            hint_refunds
+        );
+        assert!(!hint_refunds.contains("ORDERS_READY"));
+
+        // On /orders/list, export_orders (#4) MUST be promoted to the front with ORDERS_READY wait!
+        let hint_orders = format_site_hint_line_for_url(&mem6, Some(&orders_url)).unwrap();
+        assert!(
+            hint_orders.contains("playbooks=[export_orders(2ok/0fail),"),
+            "expected export_orders first in: {}",
+            hint_orders
+        );
+        assert!(hint_orders.contains("ORDERS_READY"));
+
+        // On /plain, no unrelated route wait condition leaks into the hint line.
+        let hint_plain = format_site_hint_line_for_url(&mem6, Some(&plain_url)).unwrap();
+        assert!(!hint_plain.contains("wait={"));
 
         let _ = fs::remove_dir_all(&root);
     }

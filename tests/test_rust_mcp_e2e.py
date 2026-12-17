@@ -34,6 +34,7 @@ class _E2ETestHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        status = 200
         cookie_hdr = self.headers.get("Cookie", "")
 
         if parsed.path == "/whoami":
@@ -49,6 +50,52 @@ const data = {{ cookie: {json.dumps(cookie_hdr)}, ls }};
 document.getElementById('out').textContent = JSON.stringify(data);
 document.title = 'WHOAMI:' + JSON.stringify(data);
 </script></body></html>"""
+        elif parsed.path == "/read":
+            case = parse_qs(parsed.query).get("case", ["late"])[0]
+            initial = {
+                "loading": "加载中…", "short": "OK", "stuck": "Loading...",
+                "long": "文" * 800, "busy": "Preview", "error": "Service unavailable",
+                "heading": "<h1>Report</h1><p>加载中…</p>",
+                "heading-wait": '<h1>Report</h1><progress></progress>',
+                "heading-late": '<h1>Report</h1><div class="skeleton"></div>',
+                "heading-static": '<h1>Report</h1><div hidden><progress></progress></div>',
+                "nested": '<h1>Report</h1><section aria-busy="true">Preview</section>',
+                "pages": ("中🌱A " * 320) + "终",
+                "notice": "今日休息。", "spinner": "<strong>Loading...</strong>",
+                "zero-width": "\u200b\ufeff", "divider": "<hr>",
+                "code": "<code>Loading...</code>", "controls": "<input>",
+                "late-notice": "正在加载…",
+                "second-busy": '<div hidden><span aria-busy="true"></span></div><div aria-busy="true"></div>',
+            }.get(case, "")
+            if case == "error":
+                status = 503
+            busy = ' aria-busy="true"' if case == "busy" else ""
+            header = "<header>Site name</header>" if case in ("notice", "blank", "late-notice") else ""
+            if case in ("menu-only", "menu-late", "menu-article"):
+                header = '<div><header><ul><li>Solutions</li><li><a href="/doc">Docs</a></li></ul></header></div>'
+            if case == "chrome-busy":
+                header = '<nav><div aria-busy="true"></div></nav>'
+            html = f'<!doctype html><title>Read</title>{header}<main id="article"{busy}>{initial}</main>'
+            if case == "body-busy":
+                html += '<section><div aria-busy="true"></div></section>'
+            elif case == "menu-article":
+                html += "<article><header><h1>Article</h1></header><p>Final text.</p></article>"
+            elif case in ("outside-only", "outside-late"):
+                html += '<p id="message">Site <strong>announcement</strong></p>'
+            elif case == "outside-status":
+                html += '<div role="status"><p>News</p><p>Announcement</p></div>'
+            elif case == "outside-document":
+                html += '<section><p>First paragraph.</p><p>Second paragraph.</p></section>'
+            if case in ("late", "loading", "busy", "heading", "nested", "late-notice", "menu-late",
+                        "heading-late", "outside-late"):
+                html += """<script>setTimeout(() => {
+                  document.querySelector('main').removeAttribute('aria-busy');
+                  document.querySelector('main').innerHTML='<h1>Report ready</h1><p>Final text.</p>';
+                }, 330)</script>"""
+            elif case == "asset":
+                html += """<script>fetch('/read?case=error').then(response => {
+                  document.querySelector('main').textContent='Article with asset status ' + response.status;
+                })</script>"""
         elif parsed.path == "/form":
             html = """<!doctype html><html><head><title>FormPage</title></head><body>
 <h1>Test Form</h1>
@@ -350,7 +397,7 @@ setTimeout(() => {
             html = "<!doctype html><html><head><title>Home</title></head><body><p>Hello</p></body></html>"
 
         body = html.encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -891,6 +938,151 @@ class RustMcpE2ETestSuite(unittest.TestCase):
             finally:
                 client.close()
 
+    def test_markdown_readiness_and_learning(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_read_") as tmp:
+            root = Path(tmp)
+            client = _MCPClient(RUST_MCP_BIN, [
+                f"--moli={MOLI_BIN}", f"--output-dir={root / 'out'}",
+                f"--profiles-dir={root / 'profiles'}", "--no-handoff",
+            ])
+            try:
+                client.initialize()
+
+                def read(case: str, **extra: Any) -> str:
+                    err, text = client.call_tool("browser_navigate", {
+                        "url": f"{self.origin}/read?case={case}", "extract": "markdown",
+                        "snapshot": False, "waitUntil": "domcontentloaded", "timeoutMs": 1500,
+                        **extra,
+                    })
+                    self.assertFalse(err, text)
+                    return text
+
+                for case, status in (("stuck", "LOADING"), ("empty", "EMPTY"), ("blank", "EMPTY"),
+                                     ("spinner", "LOADING"), ("zero-width", "EMPTY"), ("divider", "EMPTY"),
+                                     ("body-busy", "LOADING"), ("second-busy", "LOADING"),
+                                     ("chrome-busy", "EMPTY")):
+                    start = time.monotonic()
+                    text = read(case, timeoutMs=1000)
+                    self.assertLess(time.monotonic() - start, 1.9)
+                    self.assertIn(f"Read Status: {status}", text)
+                    self.assertEqual(text.split("### Markdown\n", 1)[1].strip(), "")
+                controls = read("controls", timeoutMs=1000)
+                self.assertIn("Read Status: PARTIAL", controls)
+                self.assertIn("Read Hint: controls_only", controls)
+                for case in ("outside-only", "outside-status", "heading-wait"):
+                    text = read(case, timeoutMs=1000)
+                    self.assertIn("Read Status: PARTIAL", text)
+                    self.assertIn("Read Hint: unconfirmed_body", text)
+                    self.assertEqual(text.split("### Markdown\n", 1)[1].strip(), "")
+                    if case == "outside-only":
+                        err, requested = client.call_tool("browser_extract_markdown", {"selector": "#message"})
+                        self.assertFalse(err, requested)
+                        self.assertIn("Site **announcement**", requested.split("### Markdown\n", 1)[1])
+                menu = read("menu-only", timeoutMs=1000)
+                self.assertIn("Read Status: PARTIAL", menu)
+                self.assertIn("Read Hint: navigation_only", menu)
+                self.assertEqual(menu.split("### Markdown\n", 1)[1].strip(), "")
+                err, requested = client.call_tool("browser_extract_markdown", {"selector": "header"})
+                self.assertFalse(err, requested)
+                self.assertIn("Solutions", requested.split("### Markdown\n", 1)[1])
+                missed = read("short", waitForText="NotYetReady", waitTimeoutSecs=0.5)
+                self.assertIn("Read Status: PARTIAL", missed)
+                error_page = read("error")
+                self.assertIn("Read Status: HTTP_ERROR", error_page)
+                self.assertIn("HTTP Status: 503", error_page)
+                self.assertNotIn("Service unavailable", error_page)
+                err, retry = client.call_tool("browser_extract_markdown", {})
+                self.assertFalse(err, retry)
+                self.assertIn("Read Status: HTTP_ERROR", retry)
+                self.assertIn("Page URL:", retry)
+                self.assertFalse(list((root / "sites").glob("*.json")))
+                for case in ("late", "loading", "busy", "heading", "nested"):
+                    text = read(case, snapshot=case == "late")
+                    self.assertIn("Read Status: SUCCESS", text)
+                    self.assertIn("Final text.", text.split("### Markdown\n", 1)[1])
+                    if case == "late":
+                        self.assertIn("Report ready", text.split("### Markdown\n", 1)[0])
+                self.assertTrue(list((root / "sites").glob("*.json")))
+                for case, body in (("notice", "今日休息。"), ("code", "`Loading...`"),
+                                   ("heading-static", "# Report"),
+                                   ("heading-late", "# Report ready\n\nFinal text."),
+                                   ("outside-late", "# Report ready\n\nFinal text."),
+                                   ("menu-late", "# Report ready\n\nFinal text."),
+                                   ("menu-article", "# Article\n\nFinal text."),
+                                   ("late-notice", "# Report ready\n\nFinal text.")):
+                    text = read(case)
+                    self.assertIn("Read Status: SUCCESS", text)
+                    self.assertEqual(text.split("### Markdown\n", 1)[1].strip(), body)
+                err, nav = client.call_tool("browser_navigate", {
+                    "url": f"{self.origin}/read?case=late",
+                    "snapshot": False, "waitUntil": "domcontentloaded",
+                })
+                self.assertFalse(err, nav)
+                err, standalone = client.call_tool("browser_extract_markdown", {})
+                self.assertFalse(err, standalone)
+                self.assertIn("Final text.", standalone)
+                self.assertIn("### Markdown\nOK", read("short"))
+                first = read("pages", maxChars=512)
+                chunks = []
+                current = first
+                for _ in range(3):
+                    meta, body = current.split("### Markdown\n", 1)
+                    length = re.search(r"(?m)^- Segment chars: (\d+)$", meta)
+                    self.assertIsNotNone(length, meta)
+                    chunks.append(body[:int(length[1])])
+                    cursor = re.search(r"(?m)^- Next cursor: (\S+)$", meta)
+                    if not cursor:
+                        break
+                    err, current = client.call_tool("browser_extract_markdown", {
+                        "cursor": cursor[1], "maxChars": 512,
+                    })
+                    self.assertFalse(err, current)
+                self.assertEqual(len(chunks), 3)
+                self.assertEqual("".join(chunks), "中🌱A " * 320 + "终")
+                self.assertIn("Read Status: SUCCESS", current)
+                token = re.search(r"(?m)^- Next cursor: (\S+)$", first)[1]
+                read("short")
+                err, changed = client.call_tool("browser_extract_markdown", {"cursor": token})
+                self.assertTrue(err, changed)
+                self.assertIn("cursor", changed)
+                asset = read("asset", waitForText="Article with asset status 503")
+                self.assertIn("Read Status: SUCCESS", asset)
+                self.assertIn("Article with asset status 503", asset.split("### Markdown\n", 1)[1])
+                # A learned condition applies to the whole path, including different query strings.
+                stale = read("long", maxChars=512, waitTimeoutSecs=0.5)
+                self.assertIn("site preset not met", stale)
+                self.assertIn("Read Status: PARTIAL", stale)
+                self.assertIn("truncated at 512 chars", stale)
+                recovered = read("long", maxChars=512)
+                self.assertIn("preset paused", recovered)
+                self.assertIn("Read Status: TRUNCATED", recovered)
+                explicit = read("long", waitForText="missing", waitTimeoutSecs=0.5)
+                self.assertIn("Read Status: PARTIAL", explicit)
+                self.assertNotIn("preset paused", explicit)
+                # A different query on this path must keep its own working wait.
+                self.assertIn("Read Status: SUCCESS", read("asset"))
+                fresh = read("long", maxChars=512, useSiteHints=False)
+                self.assertIn("Read Status: TRUNCATED", fresh)
+                err, scout = client.call_tool("browser_scout", {
+                    "urls": [f"{self.origin}/read?case={c}" for c in ("loading", "late", "error")],
+                    "extract": "markdown", "timeoutMs": 2000,
+                })
+                self.assertFalse(err, scout)
+                self.assertEqual(scout.count("Final text."), 2, scout)
+                self.assertIn("Read Status: HTTP_ERROR", scout)
+                outside = read("outside-document", useSiteHints=False)
+                self.assertIn("Read Status: SUCCESS", outside)
+                self.assertEqual(outside.split("### Markdown\n", 1)[1].strip(), "First paragraph.\n\nSecond paragraph.")
+                timing = re.findall(r"(?m)^- Transport ms: (.+)$", outside)
+                self.assertEqual(len(timing), int("SESSFORK_READ_TIMING" in os.environ))
+                if timing:
+                    values = json.loads(timing[0])
+                    self.assertEqual(set(values), {"dns", "tcp", "tls"})
+                    self.assertTrue(all(v is None or isinstance(v, (float, int)) and v > 0 for v in values.values()))
+            finally:
+                client.close()
+
     def test_08_webmcp_authenticated_declarative_and_markdown_extraction(self) -> None:
         assert RUST_MCP_BIN is not None and MOLI_BIN is not None
         with tempfile.TemporaryDirectory(prefix="sf_e2e_webmcp_") as tmp:
@@ -1172,6 +1364,27 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertIn("### Diff", type_diff)
                 self.assertIn('value="ord-99"', type_diff)
                 self.assertNotIn("### Snapshot", type_diff)
+
+                # 7b. browser_fill_form MUST silently sync last_snapshot so an immediate inert click
+                #     reports WARNING: NO_OP without misattributing the fill change to the click diff
+                #     and without invalidating previously issued [ref=eN] handles.
+                is_err, fill_res = client.call_tool(
+                    "browser_fill_form",
+                    {
+                        "fields": [{"selector": "#qbox", "value": "ord-100"}],
+                        "scrollToSubmit": False,
+                    },
+                )
+                self.assertFalse(is_err, fill_res)
+                self.assertIn("1/1 verified", fill_res)
+                is_err, inert_after_fill = client.call_tool(
+                    "browser_click", {"ref": m_inert.group(1)}
+                )
+                self.assertFalse(is_err, inert_after_fill)
+                self.assertIn("WARNING: NO_OP", inert_after_fill)
+                self.assertNotIn('value="ord-100"', inert_after_fill)
+                self.assertNotIn("### Diff", inert_after_fill)
+                self.assertNotIn("### Snapshot", inert_after_fill)
 
                 # 8. Plain-text page in --compact mode MUST NOT stall 2.5s waiting for interactive nodes
                 t_plain = time.perf_counter()

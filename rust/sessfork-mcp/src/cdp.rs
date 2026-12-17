@@ -1921,7 +1921,10 @@ impl CdpPipeClient {
                 }
                 Ok(msg.get("result").cloned().unwrap_or(Value::Null))
             }
-            Err(_) => {
+            // mark_closed drops the pending senders. A local disconnect
+            // is not evidence that the remote page timed out.
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err("CDP transport is closed".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     pending.remove(&id);
                 }
@@ -2018,11 +2021,14 @@ impl CdpPipeClient {
                         out.push(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
                     }
                 }
-                Err(_) => {
+                Err(err) => {
                     if let Ok(mut pending) = self.shared.pending.lock() {
                         for &(rem_id, _, _) in &rxs[idx..] {
                             pending.remove(&rem_id);
                         }
+                    }
+                    if err == mpsc::RecvTimeoutError::Disconnected {
+                        return Err("CDP transport is closed".to_string());
                     }
                     return Err(format!(
                         "CDP {} timed out after {}ms",
@@ -3715,6 +3721,39 @@ mod tests {
         );
         assert!(!shared.has_inflight_network(sid));
         assert!(shared.wait_for_mutation_advance(sid, mut1, Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closed_command_channel_is_not_a_navigation_timeout() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        for batched in [false, true] {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let cdp = CdpPipeClient::from_pipe_files_for_test(
+                File::from(OwnedFd::from(client.try_clone().unwrap())),
+                File::from(OwnedFd::from(client)),
+            );
+            let timeout = Duration::from_secs(2);
+            let server = thread::spawn(move || {
+                let mut bytes = [0; 1024];
+                assert!(peer.read(&mut bytes).unwrap() > 0);
+            });
+            let error = if batched {
+                let calls = [
+                    ("Page.enable", json!({}), None),
+                    ("DOM.enable", json!({}), None),
+                ];
+                cdp.call_pipelined(&calls, timeout).unwrap_err()
+            } else {
+                cdp.call("Page.navigate", json!({}), None, timeout)
+                    .unwrap_err()
+            };
+            server.join().unwrap();
+            assert_eq!(error, "CDP transport is closed");
+            assert!(cdp.shared.pending.lock().unwrap().is_empty());
+        }
     }
 
     #[cfg(unix)]

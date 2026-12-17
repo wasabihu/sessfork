@@ -1579,7 +1579,8 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
       const usedAlias = Boolean(ok && aliasLow && (!wantLow || !bestText.toLowerCase().includes(wantLow)) && bestText.toLowerCase().includes(aliasLow));
       return { ok, actualLen: Array.from(bestText).length, matchedLabel: ok ? bestText.slice(0, 64) : null, usedAlias };
     }
-    const expected = String(spec.value || "");
+    const rawExpected = String(spec.value || "");
+    const expected = tag === "INPUT" ? rawExpected.replace(/[\r\n]+/g, "") : rawExpected;
     const actual = String(el.value || "");
     const ok = spec.clear === false ? actual.endsWith(expected) : (actual === expected);
     return { ok, actualLen: actual.length };

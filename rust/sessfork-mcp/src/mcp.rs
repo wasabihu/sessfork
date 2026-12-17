@@ -198,7 +198,8 @@ pub fn tools_manifest() -> Value {
                     "trusted": { "type": "boolean", "description": "Dispatch real CDP mouseMoved/mousePressed/mouseReleased events at the box-model quad center (requires --layout or --cdp-url; satisfies isTrusted=true listeners)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" },
+                    "extract": { "type": "string", "enum": ["markdown"], "description": "Append 'markdown' body text" }
                 }
             }
         }),
@@ -370,6 +371,7 @@ pub fn tools_manifest() -> Value {
                 "properties": {
                     "selector": { "type": "string", "description": "Optional CSS selector to scope extraction (e.g. 'main', 'article')" },
                     "mainOnly": { "type": "boolean", "description": "Focus on <main>/<article> and skip <nav>/<footer>/<aside> when selector is omitted (default: true)" },
+                    "cursor": { "type": "string", "description": "Continue a truncated Markdown read on the same page using Next cursor. Keep the same selector and mainOnly. Append only Segment chars characters of each Markdown body." },
                     "maxChars": { "type": "integer", "description": "Max Markdown characters (default: 32000)" }
                 }
             }
@@ -547,7 +549,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot.",
+            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot (optional extract='markdown' to include card/body text).",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -556,7 +558,8 @@ pub fn core_tools_manifest() -> Value {
                     "selector": { "type": "string" },
                     "trusted": { "type": "boolean" },
                     "compact": { "type": "boolean" },
-                    "diff": { "type": "boolean" }
+                    "diff": { "type": "boolean" },
+                    "extract": { "type": "string", "enum": ["markdown"] }
                 }
             }
         }),
@@ -580,7 +583,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_fill_form",
-            "description": "Atomically fill 1..40 fields ({ref|selector|label, value?, checked?, optionLabel?, mode?}) and optional uploads.",
+            "description": "Atomically fill 1..40 fields ([{ref|selector|label, value?, valueFromFile?, checked?, optionLabel?, mode?}]) and optional uploads ([{ref?, selector?, paths:[...]}]).",
             "annotations": tool_annotations("Fill Structured Form", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -593,7 +596,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Run 1..12 UI steps (click|type|select|check|press_key|wait_for) or saved playbook in one call.",
+            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?, trusted?}]) or saved playbook in one call.",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -639,10 +642,57 @@ pub fn core_tools_manifest() -> Value {
     ])
 }
 
+#[cfg(test)]
 pub fn tools_manifest_for_mode(mode: ToolsetMode) -> Value {
     match mode {
         ToolsetMode::Full => tools_manifest(),
         ToolsetMode::Core => core_tools_manifest(),
+    }
+}
+
+pub fn tools_manifest_for_browser(browser: &BrowserManager) -> Value {
+    match browser.toolset_mode() {
+        ToolsetMode::Full => tools_manifest(),
+        ToolsetMode::Core => {
+            let mut tools = match core_tools_manifest() {
+                Value::Array(arr) => arr,
+                _ => Vec::new(),
+            };
+            if browser.has_storage_state() {
+                tools.push(json!({
+                    "name": "browser_set_storage_state",
+                    "description": "Hot-reload Cookies/LocalStorage from a storageState JSON file inside --output-dir (zero credential echo).",
+                    "annotations": tool_annotations("Hot-Reload Session Storage State", false, false, true, false),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "filename": { "type": "string" }
+                        },
+                        "required": ["filename"]
+                    }
+                }));
+            }
+            if browser.handoff_enabled() {
+                tools.push(json!({
+                    "name": "browser_handoff",
+                    "description": "Hand off tab to human verification/login window with optional zero-echo prefill fields ([{ref|selector|label, value?|valueFromFile?}]) and uploads ([{ref?, selector?, paths:[...]}]), then pull updated session state back.",
+                    "annotations": tool_annotations("Hand Off Tab to Human Window", false, true, false, true),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start", "fill", "status", "complete", "cancel"] },
+                            "handoffId": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "persist": { "type": "boolean" },
+                            "fields": { "type": "array", "items": { "type": "object" } },
+                            "uploads": { "type": "array", "items": { "type": "object" } }
+                        },
+                        "required": ["action"]
+                    }
+                }));
+            }
+            Value::Array(tools)
+        }
     }
 }
 
@@ -678,7 +728,7 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
         "tools/list" => Some(json!({
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": { "tools": tools_manifest_for_mode(browser.toolset_mode()) }
+            "result": { "tools": tools_manifest_for_browser(browser) }
         })),
         "resources/list" => Some(json!({
             "jsonrpc": "2.0",
@@ -928,7 +978,25 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
-            browser.tool_click(ref_id, selector, trusted, compact, diff, scope_modal)
+            let extract_markdown = match args.get("extract").and_then(|v| v.as_str()) {
+                None | Some("") => false,
+                Some(raw) if raw.eq_ignore_ascii_case("markdown") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "Unsupported browser_click extract='{}' (expected 'markdown')",
+                        other
+                    ));
+                }
+            };
+            browser.tool_click(
+                ref_id,
+                selector,
+                trusted,
+                compact,
+                diff,
+                scope_modal,
+                extract_markdown,
+            )
         }
         "browser_type" => {
             let ref_id = args.get("ref").and_then(|v| v.as_str());
@@ -1094,7 +1162,16 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .and_then(|v| v.as_u64())
                 .map(|v| v.clamp(512, 200_000) as usize)
                 .unwrap_or(DEFAULT_MAX_SNAPSHOT_CHARS);
-            browser.tool_extract_markdown(selector, max_chars, main_only_opt)
+            let cursor = args
+                .get("cursor")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| s.starts_with("md1.") && s.len() <= 48)
+                        .ok_or_else(|| "Invalid Markdown cursor".to_string())
+                })
+                .transpose()?;
+            browser.tool_extract_markdown(selector, max_chars, main_only_opt, cursor)
         }
         "browser_webmcp_list" => {
             let frame_id = args.get("frameId").and_then(|v| v.as_str());
@@ -2732,7 +2809,9 @@ mod tests {
 
     #[test]
     fn core_toolset_mode_reduces_schema_tokens_and_preserves_full_dispatch() {
-        let full_json = serde_json::to_string(&json!({ "tools": tools_manifest_for_mode(ToolsetMode::Full) })).unwrap();
+        let full_json =
+            serde_json::to_string(&json!({ "tools": tools_manifest_for_mode(ToolsetMode::Full) }))
+                .unwrap();
         let core_val = tools_manifest_for_mode(ToolsetMode::Core);
         let core_arr = core_val.as_array().expect("core tools array");
         assert_eq!(core_arr.len(), CORE_TOOLSET_NAMES.len());
@@ -2788,5 +2867,43 @@ mod tests {
         )
         .expect("trace call in core mode");
         assert_eq!(trace_resp["result"]["isError"], false);
+
+        // When handoff and initial storage state are explicitly armed in Core mode,
+        // compact browser_set_storage_state + browser_handoff schemas surface in tools/list.
+        let mut armed_mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_core_armed")),
+            cdp_url: None,
+            initial_storage_state: Some(std::env::temp_dir().join("sessfork_dummy_state.json")),
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_core_armed"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Core,
+        });
+        let armed_list = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":503,"method":"tools/list"}),
+            &mut armed_mgr,
+        )
+        .expect("armed core tools/list");
+        let armed_names: Vec<&str> = armed_list["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(armed_names.len(), CORE_TOOLSET_NAMES.len() + 2);
+        assert!(armed_names.contains(&"browser_set_storage_state"));
+        assert!(armed_names.contains(&"browser_handoff"));
     }
 }

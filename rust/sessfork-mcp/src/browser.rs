@@ -33,7 +33,8 @@ use crate::handoff::{
 };
 use crate::launcher::{launch_profile_session, LaunchedSession};
 use crate::markdown::{
-    build_markdown_extract_expression, format_markdown_response, truncate_chars,
+    build_markdown_extract_expression, format_markdown_response, pending_markdown, truncate_chars,
+    MarkdownPage, ReadStatus,
 };
 use crate::native_host::{
     default_home_dir, host_matches_domain, load_existing_state_strict, origin_host,
@@ -60,8 +61,8 @@ use crate::table::{build_extract_table_expression, format_extract_table_response
 #[cfg(test)]
 use crate::trace::DEFAULT_TRACE_RING_STEPS;
 use crate::trace::{
-    anchor_looks_sensitive, clear_site_memory, delete_site_playbook, format_site_hint_line,
-    load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
+    anchor_looks_sensitive, clear_site_memory, delete_site_playbook,
+    format_site_hint_line_for_url, load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
     record_combobox_alias, record_playbook_outcome, record_site_captcha,
     record_site_interaction_quirks, record_site_markdown_view, record_site_navigation,
     record_site_wait_success, remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path,
@@ -73,6 +74,7 @@ use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool,
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -100,6 +102,104 @@ pub const MAX_UPLOAD_FILES: usize = 20;
 pub const MAX_SCOUT_URLS: usize = 8;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const MAX_IDLE_TIMEOUT_SECS: u64 = 86_400;
+
+// Read-only rechecks on the current document. No navigation, clicks or request replay.
+// Some engines emit no mutation events, so back off to a bounded periodic check.
+fn settle_markdown(
+    cdp: &CdpPipeClient,
+    sid: &str,
+    deadline: Instant,
+    path: &str,
+    mut evaluate: impl FnMut() -> Result<Value, String>,
+) -> Result<Value, String> {
+    let deadline = deadline.min(Instant::now() + SPA_HYDRATION_SETTLE_TIMEOUT);
+    let nav_seq = cdp.current_nav_start_seq(sid);
+    let mut result = evaluate()?;
+    if !result.pointer(path).is_some_and(pending_markdown) {
+        return Ok(result);
+    }
+    let mut delay = Duration::from_millis(35);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let seq = cdp.current_mutation_seq(sid);
+        let started = Instant::now();
+        if cdp.wait_for_mutation_advance(sid, seq, delay.min(remaining)) {
+            // Coalesce rapid mutations instead of repeatedly rendering the entire DOM.
+            thread::sleep(
+                Duration::from_millis(20)
+                    .saturating_sub(started.elapsed())
+                    .min(remaining),
+            );
+        }
+        if cdp.is_closed() || cdp.current_nav_start_seq(sid) != nav_seq {
+            return Err(
+                "Page changed while waiting for Markdown; read the current page again".into(),
+            );
+        }
+        result = evaluate()?;
+        if !result.pointer(path).is_some_and(pending_markdown) {
+            break;
+        }
+        delay = (delay * 2).min(Duration::from_millis(180));
+    }
+    Ok(result)
+}
+
+fn navigation_error(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    let kind = if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("timed_out")
+    {
+        "TIMEOUT"
+    } else if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "tls" | "ssl"))
+        || lower.contains("certificate")
+        || lower.contains("err_cert_")
+    {
+        "TLS_ERROR"
+    } else if lower.contains("dns") || lower.contains("name_not_resolved") {
+        "DNS_ERROR"
+    } else if lower.contains("net::err_")
+        || lower.contains("network error")
+        || lower.contains("connection refused")
+    {
+        "NETWORK_ERROR"
+    } else {
+        "NAVIGATION_ERROR"
+    };
+    format!("[{kind}] Navigation failed: {}", redact_text(message, 400))
+}
+
+// Only attribute an observed HTTP failure to the landed document. Failed assets
+// or an unrelated iframe must not invalidate an otherwise usable article.
+fn markdown_http_error(
+    cdp: &CdpPipeClient,
+    sid: &str,
+    since: u64,
+    landed: &str,
+) -> Option<(ReadStatus, String)> {
+    let url = crate::network::redact_url(landed.split('#').next()?);
+    let code = cdp
+        .network_entries_since(sid, since)
+        .into_iter()
+        .rev()
+        .find(|e| e.resource_type == "Document" && e.url.split('#').next() == Some(url.as_str()))?
+        .status
+        .filter(|code| *code >= 400)?;
+    let status = ReadStatus::HttpError;
+    Some((
+        status,
+        format!(
+            "- Read Status: {}\n- HTTP Status: {code}\n\n### Markdown\n",
+            status.label()
+        ),
+    ))
+}
 
 /// Parse `--idle-timeout-secs` / `SESSFORK_MOLI_IDLE_TIMEOUT_SECS` (`0` disables idle reaping;
 /// `1..=86400` sets the inactivity window). Fails closed on empty, negative, or oversized values.
@@ -1214,6 +1314,7 @@ struct TabState {
     staged_uploads: Vec<StagedUpload>,
     last_hinted_host: Option<String>,
     pending_combobox_mismatch: Option<(String, String, String)>,
+    consecutive_no_op: Option<(String, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1286,6 +1387,8 @@ pub struct BrowserManager {
     last_handoff_started: Option<Instant>,
     guard_token: String,
     trace_recorder: TraceRecorder,
+    // Session-only backoff for a mismatched path preset, scoped to one exact URL.
+    paused_waits: HashMap<u64, Instant>,
 }
 
 struct FormBatchOutcome {
@@ -1340,6 +1443,7 @@ impl BrowserManager {
             last_handoff_started: None,
             guard_token: generate_guard_token(),
             trace_recorder: TraceRecorder::with_capacity(sessfork_root, trace_ring_steps),
+            paused_waits: HashMap::new(),
         }
     }
 
@@ -1353,6 +1457,48 @@ impl BrowserManager {
 
     pub fn toolset_mode(&self) -> ToolsetMode {
         self.cfg.toolset
+    }
+
+    pub fn handoff_enabled(&self) -> bool {
+        self.cfg.handoff_enabled
+    }
+
+    pub fn has_storage_state(&self) -> bool {
+        self.cfg.initial_storage_state.is_some() || self.active_default_storage_state.is_some()
+    }
+
+    fn list_registered_profile_names(&self) -> Vec<String> {
+        let dir = &self.cfg.profiles_dir;
+        let Ok(meta) = fs::symlink_metadata(dir) else {
+            return Vec::new();
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Vec::new();
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(em) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if em.file_type().is_symlink() || !em.is_dir() {
+                continue;
+            }
+            if !p.join("profile.json").is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                if crate::profile::validate_profile_name(name).is_ok() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        names.sort();
+        names.truncate(16);
+        names
     }
 
     pub fn touch_activity(&mut self) {
@@ -2311,6 +2457,7 @@ impl BrowserManager {
             staged_uploads: Vec::new(),
             last_hinted_host: None,
             pending_combobox_mismatch: None,
+            consecutive_no_op: None,
         });
         let idx = self.tabs.len() - 1;
         self.current_tab = idx;
@@ -3081,6 +3228,13 @@ impl BrowserManager {
                 i, marker, title, t.url, env_suffix
             ));
         }
+        let avail_profiles = self.list_registered_profile_names();
+        if !avail_profiles.is_empty() {
+            out.push_str(&format!(
+                "- Available profiles: {}\n",
+                avail_profiles.join(", ")
+            ));
+        }
         out
     }
 
@@ -3683,6 +3837,34 @@ impl BrowserManager {
         Ok((url, title, snap))
     }
 
+    fn append_compact_static_text_note(out: &mut String, opts: SnapshotOptions, omitted: usize) {
+        if opts.interactive_only && omitted >= 3 {
+            out.push_str(&format!(
+                "_Note: compact snapshot omitted {} static text block(s); pass extract=\"markdown\" on navigate/click or call browser_extract_markdown / browser_snapshot(compact=false) to read full card/body text._\n",
+                omitted
+            ));
+        }
+    }
+
+    fn strip_compact_static_text_note(out: &mut String) {
+        if let Some(pos) = out.find("_Note: compact snapshot omitted ") {
+            let end = out[pos..]
+                .find('\n')
+                .map(|off| pos + off + 1)
+                .unwrap_or(out.len());
+            out.replace_range(pos..end, "");
+        }
+    }
+
+    fn looks_like_playwright_pseudo_selector(sel: &str) -> bool {
+        sel.contains(":has-text(")
+            || sel.contains(":text(")
+            || sel.contains(":text-is(")
+            || sel.starts_with("text=")
+            || sel.starts_with("xpath=")
+            || sel.contains(">>")
+    }
+
     fn format_page_header(url: &str, title: &str, snap: Option<&AxSnapshot>) -> String {
         let mut out = format!("### Page\n- Page URL: {}\n- Page Title: {}\n", url, title);
         if let Some(s) = snap {
@@ -3771,6 +3953,7 @@ impl BrowserManager {
             out.push_str("\n### Snapshot\n```yaml\n");
             out.push_str(&snap.yaml);
             out.push_str("```\n");
+            Self::append_compact_static_text_note(&mut out, opts, snap.omitted_static_text_count);
         }
 
         self.record_last_snapshot(
@@ -3835,6 +4018,37 @@ impl BrowserManager {
         (should_settle, loaded)
     }
 
+    fn track_no_op_streak(&mut self, action_label: &str, is_no_op: bool) -> u32 {
+        let Some(tab) = self.tabs.get_mut(self.current_tab) else {
+            return 0;
+        };
+        if !is_no_op {
+            tab.consecutive_no_op = None;
+            return 0;
+        }
+        match tab.consecutive_no_op.as_mut() {
+            Some((prev_label, count)) if prev_label == action_label => {
+                *count = count.saturating_add(1);
+                *count
+            }
+            _ => {
+                tab.consecutive_no_op = Some((action_label.to_string(), 1));
+                1
+            }
+        }
+    }
+
+    fn format_loop_guard_suffix(streak: u32) -> String {
+        if streak >= 2 {
+            format!(
+                "\nLOOP_GUARD: Same action repeated {}x with 0 page changes. Stop repeating this call — retry once with trusted=true, wait with browser_wait_for, inspect a different ref/snapshot, or stop and report current state.",
+                streak
+            )
+        } else {
+            String::new()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn format_action_response(
         &mut self,
@@ -3858,9 +4072,11 @@ impl BrowserManager {
         if let Some(ActionBlock::DomState(reason)) = blocked {
             if diff_mode {
                 if let Some(p) = prev {
+                    let streak = self.track_no_op_streak(action_label, true);
+                    let loop_hint = Self::format_loop_guard_suffix(streak);
                     let out = format!(
-                        "### Page\n- Page URL: {}\n- Page Title: {}\n\n### Receipt\nWARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.\n",
-                        p.url, p.title, action_label, reason
+                        "### Page\n- Page URL: {}\n- Page Title: {}\n\n### Receipt\nWARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.{}\n",
+                        p.url, p.title, action_label, reason, loop_hint
                     );
                     if let Some(tab) = self.tabs.get_mut(self.current_tab) {
                         tab.last_snapshot = Some(p);
@@ -3981,15 +4197,24 @@ impl BrowserManager {
         if url_changed || page_reloaded {
             if let Some(tab) = self.tabs.get_mut(self.current_tab) {
                 tab.staged_uploads.clear();
+                tab.consecutive_no_op = None;
             }
         }
+
+        let no_op_for_streak = match blocked {
+            Some(ActionBlock::Guarded(_)) => false,
+            Some(ActionBlock::DomState(_)) => true,
+            None => is_no_op,
+        };
+        let no_op_streak = self.track_no_op_streak(action_label, no_op_for_streak);
+        let loop_hint = Self::format_loop_guard_suffix(no_op_streak);
 
         // Build structured Action Receipt.
         let receipt = if let Some(block) = blocked {
             match block {
                 ActionBlock::DomState(reason) => format!(
-                    "WARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.",
-                    action_label, reason
+                    "WARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.{}",
+                    action_label, reason, loop_hint
                 ),
                 ActionBlock::Guarded(intercept) => {
                     format_guard_receipt(action_label, intercept, self.cfg.handoff_enabled)
@@ -3998,13 +4223,13 @@ impl BrowserManager {
         } else if is_no_op {
             if opts.interactive_only {
                 format!(
-                    "WARNING: NO_OP | {} produced 0 URL, title, modal, or interactive-control changes. Element may be disabled, obscured, already active, or awaiting prior form validation.",
-                    action_label
+                    "WARNING: NO_OP | {} produced 0 URL, title, modal, or interactive-control changes. Element may be disabled, obscured, already active, or awaiting prior form validation.{}",
+                    action_label, loop_hint
                 )
             } else {
                 format!(
-                    "WARNING: NO_OP | {} produced 0 URL, title, modal, or accessibility-tree changes. Element may be disabled, obscured, already active, or awaiting prior form validation.",
-                    action_label
+                    "WARNING: NO_OP | {} produced 0 URL, title, modal, or accessibility-tree changes. Element may be disabled, obscured, already active, or awaiting prior form validation.{}",
+                    action_label, loop_hint
                 )
             }
         } else {
@@ -4064,6 +4289,7 @@ impl BrowserManager {
             out.push_str("\n### Snapshot\n```yaml\n");
             out.push_str(&snap.yaml);
             out.push_str("```\n");
+            Self::append_compact_static_text_note(&mut out, opts, snap.omitted_static_text_count);
         }
 
         self.record_last_snapshot(
@@ -4141,13 +4367,28 @@ impl BrowserManager {
                 DEFAULT_CDP_TIMEOUT,
             )?;
             if let Some(exc) = ev.get("exceptionDetails") {
+                if Self::looks_like_playwright_pseudo_selector(sel) {
+                    return Err(format!(
+                        "Invalid CSS selector '{}': Playwright pseudo-selectors (:has-text, text=, xpath=, >>) are not valid CSS. Use [ref=eN] from snapshot or locate the control with browser_find.",
+                        sel
+                    ));
+                }
                 return Err(format!("Invalid CSS selector '{}': {}", sel, exc));
             }
             return ev
                 .pointer("/result/objectId")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .ok_or_else(|| format!("No element matched CSS selector '{}'", sel));
+                .ok_or_else(|| {
+                    if Self::looks_like_playwright_pseudo_selector(sel) {
+                        format!(
+                            "No element matched '{}': Playwright pseudo-selectors (:has-text, text=, xpath=, >>) are not valid CSS. Use [ref=eN] from snapshot or locate the control with browser_find.",
+                            sel
+                        )
+                    } else {
+                        format!("No element matched CSS selector '{}'", sel)
+                    }
+                });
         }
 
         Err("Either 'ref' or 'selector' is required".to_string())
@@ -4196,7 +4437,7 @@ impl BrowserManager {
         let mem = load_site_memory(self.trace_recorder.sessfork_root(), &host)
             .ok()
             .flatten()?;
-        let line = format_site_hint_line(&mem)?;
+        let line = format_site_hint_line_for_url(&mem, Some(&url))?;
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             tab.last_hinted_host = Some(host);
         }
@@ -4386,9 +4627,16 @@ impl BrowserManager {
         profile: Option<&str>,
     ) -> Result<String, String> {
         let loaded_profile = match (action, profile.map(str::trim).filter(|s| !s.is_empty())) {
-            ("new", Some(prof_name)) => {
-                Some(load_named_profile(&self.cfg.profiles_dir, prof_name)?)
-            }
+            ("new", Some(prof_name)) => Some(
+                load_named_profile(&self.cfg.profiles_dir, prof_name).map_err(|e| {
+                    let avail = self.list_registered_profile_names();
+                    if !avail.is_empty() && e.contains("not found") {
+                        format!("{} (available local profiles: {})", e, avail.join(", "))
+                    } else {
+                        e
+                    }
+                })?,
+            ),
             (_, Some(_)) => {
                 return Err(
                     "Parameter 'profile' is only supported with browser_tabs action='new'"
@@ -4594,12 +4842,16 @@ impl BrowserManager {
                 }
             }
         }
+        let target_route = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Some(sanitize_habit_path(trimmed))
+        } else {
+            None
+        };
         let effective_wait_until = if !nav_opts.wait_until_explicit
-            && pre_mem.as_ref().is_some_and(|m| {
-                m.quirks.dom_content_loaded_fallbacks > 0
-                    || m.wait.as_ref().and_then(|w| w.wait_until.as_deref())
-                        == Some("domcontentloaded")
-            }) {
+            && pre_mem
+                .as_ref()
+                .is_some_and(|m| m.prefers_dom_content_loaded(target_route.as_deref()))
+        {
             NavigationWaitUntil::DomContentLoaded
         } else {
             nav_opts.wait_until
@@ -4616,22 +4868,33 @@ impl BrowserManager {
                 .wait_for_any_text
                 .iter()
                 .any(|s| !s.trim().is_empty());
-        let target_route = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            Some(sanitize_habit_path(trimmed))
-        } else {
-            None
-        };
         let preset_wait = if !has_caller_wait_cond && nav_opts.use_site_hints {
-            pre_mem.as_ref().and_then(|m| m.wait.as_ref()).filter(|w| {
-                match (&w.path, &target_route) {
-                    (Some(wp), Some(tr)) => wp == tr,
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                }
-            })
+            pre_mem
+                .as_ref()
+                .and_then(|m| m.wait_for_route(target_route.as_deref()))
         } else {
             None
         };
+        let wait_key = preset_wait
+            .filter(|w| nav_opts.extract == NavigateExtractMode::Markdown && w.path.is_some())
+            .filter(|w| !w.wait_for_any_text.is_empty() || !w.wait_for_text_gone.is_empty())
+            .map(|w| {
+                let mut hasher = DefaultHasher::new();
+                (
+                    &ctx_name_pre,
+                    trimmed,
+                    &w.wait_for_any_text,
+                    &w.wait_for_text_gone,
+                )
+                    .hash(&mut hasher);
+                hasher.finish()
+            });
+        let paused = wait_key.is_some_and(|key| {
+            self.paused_waits
+                .get(&key)
+                .is_some_and(|until| *until > Instant::now())
+        });
+        let preset_wait = preset_wait.filter(|_| !paused);
         let eff_wait_for_text = nav_opts.wait_for_text.clone();
         let eff_wait_for_text_gone = nav_opts
             .wait_for_text_gone
@@ -4654,11 +4917,19 @@ impl BrowserManager {
         let prev_load_seq = self.cdp()?.current_load_seq(&sid);
         let prev_dom_seq = self.cdp()?.current_dom_seq(&sid);
         let nav_timeout = Duration::from_millis(nav_opts.timeout_ms.clamp(1_000, 30_000));
+        let nav_deadline = Instant::now() + nav_timeout;
         self.clear_current_tab_fresh_meta();
         self.cdp()?.clear_cached_top_frame(&sid);
         self.prepare_tab_init_script_for_origin(self.current_tab, trimmed)?;
 
+        let is_markdown = nav_opts.extract == NavigateExtractMode::Markdown;
+        let net_before = if is_markdown {
+            self.cdp()?.last_network_seq(&sid)
+        } else {
+            0
+        };
         let mut subresource_timeout_note = false;
+        let page_started = Instant::now();
         match self.cdp()?.call(
             "Page.navigate",
             json!({ "url": trimmed }),
@@ -4668,7 +4939,7 @@ impl BrowserManager {
             Ok(nav_res) => {
                 if let Some(err_text) = nav_res.get("errorText").and_then(|v| v.as_str()) {
                     if !err_text.is_empty() {
-                        return Err(format!("Navigation failed: {}", err_text));
+                        return Err(navigation_error(err_text));
                     }
                 }
             }
@@ -4684,16 +4955,36 @@ impl BrowserManager {
                 if landed_valid_http {
                     subresource_timeout_note = true;
                 } else {
-                    return Err(err);
+                    return Err(navigation_error(&err));
                 }
             }
         }
 
-        let load_wait = nav_timeout.min(DEFAULT_LOAD_TIMEOUT);
+        // Share the navigation budget across Markdown readiness phases. Leave
+        // the independent form / snapshot wait timeouts unchanged.
+        let cap_wait = |duration: Duration| {
+            if is_markdown {
+                duration.min(nav_deadline.saturating_duration_since(Instant::now()))
+            } else {
+                duration
+            }
+        };
+        // Independent reads already have a page deadline. A streamed document
+        // may still be arriving after the interactive load wait has expired.
+        let isolated_read = is_markdown && std::env::var_os("SESSFORK_READ_TIMING").is_some();
+        let load_wait =
+            if isolated_read && effective_wait_until == NavigationWaitUntil::DomContentLoaded {
+                // Leave time to classify a response (including a slow HTTP
+                // error) and send it before the reader closes its pipe.
+                cap_wait(nav_timeout).saturating_sub(Duration::from_millis(250))
+            } else {
+                cap_wait(nav_timeout.min(DEFAULT_LOAD_TIMEOUT))
+            };
+        let mut event_seen = true;
         if !subresource_timeout_note {
             match effective_wait_until {
                 NavigationWaitUntil::DomContentLoaded => {
-                    let _ = self
+                    event_seen = self
                         .cdp()?
                         .wait_for_dom_advance(&sid, prev_dom_seq, load_wait);
                 }
@@ -4704,6 +4995,7 @@ impl BrowserManager {
                     if !loaded && self.cdp()?.current_dom_seq(&sid) > prev_dom_seq {
                         subresource_timeout_note = true;
                     }
+                    event_seen = loaded || subresource_timeout_note;
                 }
             }
         }
@@ -4717,7 +5009,9 @@ impl BrowserManager {
                 .is_some_and(|s| !s.trim().is_empty())
             || eff_wait_for_any_text.iter().any(|s| !s.trim().is_empty());
         let mut wait_succeeded = false;
-        let wait_note = if has_wait_cond {
+        let wait_note = if paused {
+            Some("Site preset paused for this URL after a previous miss. Checking the page directly.".to_string())
+        } else if has_wait_cond {
             let safe_wt = if nav_opts.wait_timeout_secs.is_finite() {
                 let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
                 if has_caller_wait_cond {
@@ -4728,7 +5022,7 @@ impl BrowserManager {
             } else {
                 8.0
             };
-            let w_dur = Duration::from_secs_f64(safe_wt);
+            let w_dur = cap_wait(Duration::from_secs_f64(safe_wt));
             match self.poll_wait_condition(
                 &sid,
                 eff_wait_for_text.as_deref(),
@@ -4740,7 +5034,10 @@ impl BrowserManager {
                     wait_succeeded = true;
                     Some(msg)
                 }
-                Err(warn_msg) => Some(format!("WARN: {}", warn_msg)),
+                Err(msg) if !has_caller_wait_cond => {
+                    Some(format!("WARN: site preset not met ({msg})"))
+                }
+                Err(msg) => Some(format!("WARN: {msg}")),
             }
         } else {
             None
@@ -4759,6 +5056,7 @@ impl BrowserManager {
         }
         // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded.
         let settle = !has_wait_cond
+            && !is_markdown
             && effective_wait_until == NavigationWaitUntil::Load
             && !subresource_timeout_note;
         let has_extract = nav_opts.extract != NavigateExtractMode::None;
@@ -4772,6 +5070,43 @@ impl BrowserManager {
         } else {
             nav_opts.max_chars
         };
+        // Settle the requested content first so a returned snapshot is not the old shell.
+        let condition_met = event_seen && (!has_wait_cond || wait_succeeded);
+        let extract_started = Instant::now();
+        let markdown = is_markdown.then(|| {
+            self.read_markdown(
+                None,
+                extract_budget,
+                None,
+                Some((nav_deadline, net_before)),
+                condition_met,
+                None,
+            )
+        });
+        let extract_elapsed = extract_started.elapsed();
+        if let Some(key) = wait_key {
+            // Never weaken an explicit caller wait, and never treat an HTTP
+            // failure, an empty response or a redirect as evidence of a stale preset.
+            if !paused
+                && event_seen
+                && !wait_succeeded
+                && self
+                    .tabs
+                    .get(self.current_tab)
+                    .is_some_and(|t| t.url == trimmed)
+                && matches!(&markdown, Some(Ok((ReadStatus::Partial, _))))
+            {
+                self.paused_waits.retain(|_, until| *until > Instant::now());
+                if self.paused_waits.len() < 64 {
+                    self.paused_waits
+                        .insert(key, Instant::now() + Duration::from_secs(300));
+                }
+            }
+        }
+        let learn = condition_met
+            && markdown
+                .as_ref()
+                .is_none_or(|r| r.as_ref().is_ok_and(|(status, _)| status.usable()));
         let opts = self.resolve_snapshot_options_with_chrome(
             nav_opts.compact,
             nav_opts.scope_modal,
@@ -4787,6 +5122,13 @@ impl BrowserManager {
         )?;
 
         let mut extra_headers = String::new();
+        if isolated_read {
+            extra_headers.push_str(&format!(
+                "- Read timing ms: {} {}\n",
+                extract_started.duration_since(page_started).as_millis(),
+                extract_elapsed.as_millis()
+            ));
+        }
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             let landed_url = self
                 .tabs
@@ -4822,16 +5164,19 @@ impl BrowserManager {
             }
             extra_headers.push_str(&format!("- Auth Hint: {}\n", hint_parts.join("; ")));
             let (_ctx_name, ctx_ephemeral, ctx_profile) = self.current_context_trace_meta();
-            record_site_navigation(
-                self.trace_recorder.sessfork_root(),
-                &landed_url,
-                ctx_ephemeral,
-                ctx_profile.as_deref(),
-                subresource_timeout_note
-                    || effective_wait_until == NavigationWaitUntil::DomContentLoaded,
-                !req_is_auth && landed_is_auth,
-            );
-            if has_caller_wait_cond && wait_succeeded {
+            if learn || (!req_is_auth && landed_is_auth) {
+                record_site_navigation(
+                    self.trace_recorder.sessfork_root(),
+                    &landed_url,
+                    ctx_ephemeral,
+                    ctx_profile.as_deref(),
+                    learn
+                        && (subresource_timeout_note
+                            || effective_wait_until == NavigationWaitUntil::DomContentLoaded),
+                    !req_is_auth && landed_is_auth,
+                );
+            }
+            if learn && has_caller_wait_cond && wait_succeeded {
                 let wu_str = if effective_wait_until == NavigationWaitUntil::DomContentLoaded {
                     Some("domcontentloaded")
                 } else {
@@ -4854,6 +5199,9 @@ impl BrowserManager {
                 }
             }
         }
+        if !event_seen {
+            extra_headers.push_str("- Wait Hint: WARN: navigation event deadline reached\n");
+        }
         if let Some(wn) = wait_note {
             extra_headers.push_str(&format!("- Wait Hint: {}\n", wn));
         }
@@ -4868,16 +5216,13 @@ impl BrowserManager {
         match nav_opts.extract {
             NavigateExtractMode::None => {}
             NavigateExtractMode::Markdown => {
-                match self.tool_extract_markdown(None, extract_budget, None) {
-                    Ok(md_resp) => {
-                        if let Some(pos) = md_resp.find("\n### Markdown\n") {
-                            out.push_str(&md_resp[pos..]);
-                        } else {
-                            out.push('\n');
-                            out.push_str(&md_resp);
-                        }
-                    }
-                    Err(e) => out.push_str(&format!("\n- Extract Hint: WARN ({})\n", e)),
+                Self::strip_compact_static_text_note(&mut out);
+                out.push('\n');
+                match markdown.expect("Markdown extraction requested") {
+                    Ok((_, section)) => out.push_str(&section),
+                    Err(e) => out.push_str(&format!(
+                        "- Read Status: ERROR\n- Extract Hint: WARN ({e})\n"
+                    )),
                 }
             }
             NavigateExtractMode::Forms => match self.tool_inspect_forms(None) {
@@ -5136,6 +5481,7 @@ impl BrowserManager {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn tool_click(
         &mut self,
         ref_id: Option<&str>,
@@ -5144,6 +5490,7 @@ impl BrowserManager {
         compact: Option<bool>,
         diff: Option<bool>,
         scope_modal: Option<bool>,
+        extract_markdown: bool,
     ) -> Result<String, String> {
         if trusted
             && !self.cfg.enable_layout
@@ -5208,6 +5555,23 @@ impl BrowserManager {
             diff_mode,
         )?;
         Self::append_download_receipt_lines(&mut resp, &saved_downloads);
+        if extract_markdown && blocked.is_none() {
+            Self::strip_compact_static_text_note(&mut resp);
+            match self.read_markdown(None, 16_000, None, None, true, None) {
+                Ok((_, full_md)) => {
+                    let body = full_md
+                        .find("\n### Markdown")
+                        .map(|i| &full_md[i + 1..])
+                        .or_else(|| full_md.find("### Markdown").map(|i| &full_md[i..]))
+                        .unwrap_or(full_md.as_str());
+                    resp.push('\n');
+                    resp.push_str(body);
+                }
+                Err(e) => {
+                    resp.push_str(&format!("\n- Extract Hint: WARN ({e})\n"));
+                }
+            }
+        }
         Ok(resp)
     }
 
@@ -6051,6 +6415,7 @@ impl BrowserManager {
         Ok(SitePlaybook {
             id: spec.id.clone(),
             name: spec.name.clone(),
+            route: None,
             params,
             steps: templates,
             success_count: 1,
@@ -6314,7 +6679,7 @@ impl BrowserManager {
                 && !resp.contains("STOPPED_GUARDED")
                 && !resp.contains("STOPPED_BLOCKED")
                 && !resp.contains("STOPPED_TIMEOUT");
-            if let Some(pb) = pending_pb {
+            if let Some(mut pb) = pending_pb {
                 if clean_batch {
                     let cur_url = self
                         .tabs
@@ -6322,6 +6687,9 @@ impl BrowserManager {
                         .map(|t| t.url.clone())
                         .unwrap_or_default();
                     if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
+                        if start_url.starts_with("http://") || start_url.starts_with("https://") {
+                            pb.route = Some(sanitize_habit_path(&start_url));
+                        }
                         let pb_id = pb.id.clone();
                         let n_steps = pb.steps.len();
                         let pb_params = pb.params.clone();
@@ -7929,6 +8297,43 @@ impl BrowserManager {
     }}
     return true;
   }};
+  const isComputedVisible = (el) => {{
+    if (!isNodeVisible(el)) return false;
+    if (typeof getComputedStyle === "function") {{
+      try {{
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      }} catch (_) {{}}
+    }}
+    return true;
+  }};
+  const collectVisibleDomText = (root) => {{
+    if (!root) return "";
+    const out = [];
+    const stack = [root];
+    let visited = 0;
+    while (stack.length > 0 && visited < 4000) {{
+      const node = stack.pop();
+      visited++;
+      if (!node) continue;
+      if (node.nodeType === 3) {{
+        const v = node.nodeValue;
+        if (v && v.trim()) out.push(v);
+        continue;
+      }}
+      if (node.nodeType !== 1) continue;
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
+      if (!isComputedVisible(node)) continue;
+      const kids = node.childNodes;
+      if (kids && kids.length) {{
+        for (let i = kids.length - 1; i >= 0; i--) {{
+          stack.push(kids[i]);
+        }}
+      }}
+    }}
+    return out.join("\n");
+  }};
   const matchPositive = (hay) => {{
     if (needle && hay.includes(needle)) return "Found text '" + needle + "'.";
     if (branches.length) {{
@@ -7946,6 +8351,14 @@ impl BrowserManager {
     }}
     let bodyText = visibleText;
     if (document.body && (gone || (hasPos && !posReason))) {{
+      const domVisible = collectVisibleDomText(document.body);
+      if (domVisible) {{
+        bodyText = bodyText ? (bodyText + "\n" + domVisible) : domVisible;
+        if (hasPos && !posReason) posReason = matchPositive(bodyText);
+        if (!gone && posReason) {{
+          return {{ done: true, reason: posReason }};
+        }}
+      }}
       const ariaParts = [];
       const ariaNodes = document.body.querySelectorAll('[aria-label]');
       for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
@@ -7955,7 +8368,7 @@ impl BrowserManager {
         if (al) ariaParts.push(al);
       }}
       if (ariaParts.length) {{
-        bodyText = visibleText + "\n" + ariaParts.join("\n");
+        bodyText = bodyText + "\n" + ariaParts.join("\n");
         if (hasPos && !posReason) posReason = matchPositive(bodyText);
       }}
     }}
@@ -8434,6 +8847,9 @@ impl BrowserManager {
             for ((_tid, sid), init_opt) in raw_targets.iter().zip(per_url_init_scripts.iter()) {
                 let s = Some(sid.as_str());
                 cfg_batch.push(("Page.enable", json!({}), s));
+                if opts.extract == ScoutExtractMode::Markdown {
+                    cfg_batch.push(("Network.enable", json!({}), s));
+                }
                 cfg_batch.push(("Page.setDownloadBehavior", json!({ "behavior": "deny" }), s));
                 for (em_method, em_params) in &emu_calls {
                     cfg_batch.push((*em_method, em_params.clone(), s));
@@ -8562,25 +8978,22 @@ impl BrowserManager {
                                     idx + 1,
                                     sanitize_url_for_receipt(url),
                                     item_start.elapsed().as_millis(),
-                                    clean_line(&err_msg)
+                                    clean_line(&navigation_error(&err_msg))
                                 ),
                                 None,
                             );
                         }
                         let rem = timeout.saturating_sub(item_start.elapsed());
-                        if !rem.is_zero() {
-                            match wait_until {
-                                NavigationWaitUntil::DomContentLoaded => {
-                                    let _ = cdp_ref.wait_for_dom_advance(sid, prev_dom, rem);
-                                }
-                                NavigationWaitUntil::Load => {
-                                    let loaded = cdp_ref.wait_for_load_advance(sid, prev_load, rem);
-                                    if !loaded && cdp_ref.current_dom_seq(sid) > prev_dom {
-                                        dom_fallback = true;
-                                    }
-                                }
+                        let event_seen = match wait_until {
+                            NavigationWaitUntil::DomContentLoaded => {
+                                cdp_ref.wait_for_dom_advance(sid, prev_dom, rem)
                             }
-                        }
+                            NavigationWaitUntil::Load => {
+                                let loaded = cdp_ref.wait_for_load_advance(sid, prev_load, rem);
+                                dom_fallback = !loaded && cdp_ref.current_dom_seq(sid) > prev_dom;
+                                loaded || dom_fallback
+                            }
+                        };
 
                         // Authoritative browser URL via Page.frameNavigated event cache or Page.getFrameTree.
                         let (top_frame_id, raw_landed_url) =
@@ -8608,43 +9021,40 @@ impl BrowserManager {
                                 }
                             };
                         let safe_landed = sanitize_url_for_receipt(&raw_landed_url);
-
-                        // Single combined isolated-world evaluation for title + extractor payload
-                        // (with a short event-driven settle retry ONLY if the body is still an empty loading shell).
-                        let mut eval_res = Self::eval_in_isolated_world_on_cdp(
-                            cdp_ref,
-                            sid,
-                            &top_frame_id,
-                            combined_js,
-                            Duration::from_secs(5),
-                        );
-                        if let Ok(ref ev) = eval_res {
-                            let body_len = ev
-                                .pointer("/result/value/bodyLen")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(1);
-                            let rs = ev
-                                .pointer("/result/value/readyState")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("complete");
-                            if body_len == 0 && rs != "complete" {
-                                let mut_seq = cdp_ref.current_mutation_seq(sid);
-                                let settle_cap = timeout
-                                    .saturating_sub(item_start.elapsed())
-                                    .min(Duration::from_millis(120));
-                                if !settle_cap.is_zero() {
-                                    let _ =
-                                        cdp_ref.wait_for_mutation_advance(sid, mut_seq, settle_cap);
-                                    eval_res = Self::eval_in_isolated_world_on_cdp(
-                                        cdp_ref,
-                                        sid,
-                                        &top_frame_id,
-                                        combined_js,
-                                        Duration::from_secs(5),
-                                    );
-                                }
+                        if extract_mode == ScoutExtractMode::Markdown {
+                            // Each scout session is freshly created for a single document.
+                            if let Some((_, section)) = markdown_http_error(cdp_ref, sid, 0, &raw_landed_url) {
+                                return (format!(
+                                    "#### [{}] {} ({}ms) — FAILED\n{}",
+                                    idx + 1, safe_landed, item_start.elapsed().as_millis(), section
+                                ), None);
                             }
                         }
+
+                        // Markdown shares the single-page readiness check. Keep the
+                        // original one-shot shell retry for form and summary mode.
+                        let evaluate = || Self::eval_in_isolated_world_on_cdp(
+                            cdp_ref, sid, &top_frame_id, combined_js, Duration::from_secs(5),
+                        );
+                        let eval_res = if extract_mode == ScoutExtractMode::Markdown {
+                            settle_markdown(cdp_ref, sid, item_start + timeout, "/result/value/extract", evaluate)
+                        } else {
+                            let initial = evaluate();
+                            if initial.as_ref().is_ok_and(|ev| {
+                                ev.pointer("/result/value/bodyLen") == Some(&json!(0))
+                                    && ev.pointer("/result/value/readyState").and_then(Value::as_str) != Some("complete")
+                            }) {
+                                let cap = timeout.saturating_sub(item_start.elapsed()).min(Duration::from_millis(120));
+                                if !cap.is_zero() {
+                                    cdp_ref.wait_for_mutation_advance(sid, cdp_ref.current_mutation_seq(sid), cap);
+                                    evaluate()
+                                } else {
+                                    initial
+                                }
+                            } else {
+                                initial
+                            }
+                        };
 
                         let raw_title = eval_res
                             .as_ref()
@@ -8672,7 +9082,9 @@ impl BrowserManager {
                         }
                         if !scout_ephemeral {
                             if let Ok(Some(mem)) = load_site_memory(root_ref, &raw_landed_url) {
-                                if let Some(hint) = format_site_hint_line(&mem) {
+                                if let Some(hint) =
+                                    format_site_hint_line_for_url(&mem, Some(&raw_landed_url))
+                                {
                                     sec.push_str(&hint);
                                     sec.push('\n');
                                 }
@@ -8680,6 +9092,7 @@ impl BrowserManager {
                         }
 
                         let mut observed_captchas: Vec<String> = Vec::new();
+                        let mut learn = extract_mode != ScoutExtractMode::Markdown;
                         match eval_res {
                             Ok(ev) => {
                                 if let Some(js_err) = ev
@@ -8769,20 +9182,12 @@ impl BrowserManager {
                                             }
                                         }
                                         ScoutExtractMode::Markdown => {
-                                            if let Ok(md_resp) = format_markdown_response(
-                                                &safe_landed,
-                                                val,
-                                                max_chars,
-                                            ) {
-                                                let body = md_resp
-                                                    .lines()
-                                                    .skip(3)
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n");
-                                                sec.push_str(body.trim_start());
-                                                if !sec.ends_with('\n') {
-                                                    sec.push('\n');
+                                            match format_markdown_response(None, val, max_chars, event_seen, None) {
+                                                Ok((status, section)) => {
+                                                    learn = status.usable();
+                                                    sec.push_str(&section);
                                                 }
+                                                Err(err) => sec.push_str(&format!("- Read Status: ERROR\n- Extract Hint: WARN ({})\n", clean_line(&err))),
                                             }
                                         }
                                     }
@@ -8793,9 +9198,9 @@ impl BrowserManager {
                         }
                         (
                             sec,
-                            Some(ScoutSiteObservation {
+                            (learn || auth_wall).then_some(ScoutSiteObservation {
                                 landed_url: raw_landed_url,
-                                dom_fallback,
+                                dom_fallback: dom_fallback && learn,
                                 auth_wall,
                                 captchas: observed_captchas,
                             }),
@@ -9254,10 +9659,39 @@ impl BrowserManager {
         selector: Option<&str>,
         max_chars: usize,
         main_only_opt: Option<bool>,
+        cursor: Option<&str>,
     ) -> Result<String, String> {
         self.ensure_started()?;
+        self.read_markdown(selector, max_chars, main_only_opt, None, true, cursor)
+            .map(|(_, text)| text)
+    }
+
+    fn read_markdown(
+        &mut self,
+        selector: Option<&str>,
+        max_chars: usize,
+        main_only_opt: Option<bool>,
+        navigation: Option<(Instant, u64)>,
+        condition_met: bool,
+        cursor: Option<&str>,
+    ) -> Result<(ReadStatus, String), String> {
         let sid = self.current_session_id()?;
         let (top_frame, _) = self.query_frame_tree(&sid)?;
+        let since = navigation.map_or(0, |(_, seq)| seq);
+        if let Some((status, mut section)) =
+            markdown_http_error(self.cdp()?, &sid, since, &top_frame.url)
+        {
+            if navigation.is_none() {
+                section.insert_str(
+                    0,
+                    &format!(
+                        "### Page\n- Page URL: {}\n",
+                        sanitize_url_for_receipt(&top_frame.url)
+                    ),
+                );
+            }
+            return Ok((status, section));
+        }
         let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
         let learned_main_only = if main_only_opt.is_some() || selector.is_some() {
             main_only_opt.unwrap_or(true)
@@ -9281,7 +9715,15 @@ impl BrowserManager {
             true
         };
         let expr = build_markdown_extract_expression(selector, learned_main_only)?;
-        let ev = self.eval_in_isolated_world(&sid, &top_frame.frame_id, &expr)?;
+        let now = Instant::now();
+        let deadline = if selector.is_none() && condition_met && top_frame.url.starts_with("http") {
+            navigation.map_or(now + SPA_HYDRATION_SETTLE_TIMEOUT, |(deadline, _)| deadline)
+        } else {
+            now
+        };
+        let ev = settle_markdown(self.cdp()?, &sid, deadline, "/result/value", || {
+            self.eval_in_isolated_world(&sid, &top_frame.frame_id, &expr)
+        })?;
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("Markdown extraction JavaScript exception: {}", exc));
         }
@@ -9292,7 +9734,19 @@ impl BrowserManager {
             .get("fellBackToBody")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        if selector.is_none() {
+        let response = format_markdown_response(
+            navigation.is_none().then_some(top_frame.url.as_str()),
+            val,
+            max_chars,
+            condition_met,
+            Some(MarkdownPage {
+                session: &sid,
+                url: &top_frame.url,
+                navigation: self.cdp()?.current_nav_start_seq(&sid),
+                cursor,
+            }),
+        )?;
+        if selector.is_none() && cursor.is_none() && response.0.usable() {
             record_site_markdown_view(
                 self.trace_recorder.sessfork_root(),
                 &top_frame.url,
@@ -9301,7 +9755,7 @@ impl BrowserManager {
                 fell_back,
             );
         }
-        format_markdown_response(&top_frame.url, val, max_chars)
+        Ok(response)
     }
 
     pub fn tool_find(
@@ -10176,6 +10630,47 @@ impl BrowserManager {
                     actually_submitted = true;
                     let _ = self.wait_after_interaction(&sid, &before_url, prev_seqs, 400);
                 }
+            }
+        }
+
+        // Sync diff baseline after form fill/upload so a subsequent inert click
+        // accurately reports WARNING: NO_OP instead of diffing against pre-fill state.
+        let prev_snap_opts = self
+            .tabs
+            .get(self.current_tab)
+            .and_then(|t| t.last_snapshot.as_ref())
+            .map(|s| (s.url.clone(), s.opts));
+        if let Some((prev_snap_url, snap_opts)) = prev_snap_opts {
+            self.clear_current_tab_fresh_meta();
+            let cur_url_now = self
+                .sync_current_page_meta()
+                .map(|(u, _, _)| u)
+                .unwrap_or_default();
+            if actually_submitted && !cur_url_now.is_empty() && cur_url_now != prev_snap_url {
+                if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                    tab.ref_map.clear();
+                    tab.selector_ref_map.clear();
+                    tab.last_snapshot = None;
+                    tab.ax_cache = None;
+                    tab.ax_dirty_without_events = false;
+                    tab.ref_registry.reset();
+                    tab.staged_uploads.clear();
+                }
+            } else if let Ok((u_now, t_now, fresh_snap)) = self.capture_settled_snapshot(
+                DEFAULT_MAX_SNAPSHOT_CHARS,
+                snap_opts,
+                false,
+                false,
+                None,
+            ) {
+                self.record_last_snapshot(
+                    u_now,
+                    t_now,
+                    fresh_snap.entries,
+                    fresh_snap.active_modal,
+                    snap_opts,
+                    fresh_snap.truncated,
+                );
             }
         }
 
@@ -11872,11 +12367,7 @@ impl BrowserManager {
                     ephemeral,
                     |mem| {
                         if let Some(ref wp) = parsed_wait {
-                            mem.wait = if wp.is_empty() {
-                                None
-                            } else {
-                                Some(wp.clone())
-                            };
+                            mem.upsert_wait_preset(wp.clone());
                         }
                         if let Some(cap) = parsed_captcha {
                             mem.known_captcha = cap;
@@ -11895,7 +12386,8 @@ impl BrowserManager {
                 Ok(format!(
                     "Updated site hint for '{}': {}",
                     updated.host,
-                    format_site_hint_line(&updated).unwrap_or_else(|| "(empty)".to_string())
+                    format_site_hint_line_for_url(&updated, cur_url.as_deref())
+                        .unwrap_or_else(|| "(empty)".to_string())
                 ))
             }
             TraceAction::DeletePlaybook => {
@@ -11949,6 +12441,7 @@ impl BrowserManager {
     }
 
     pub fn tool_close(&mut self) -> Result<String, String> {
+        self.paused_waits.clear();
         self.trace_recorder.seal_all_streams();
         self.trace_recorder.purge_ephemeral_rings();
         if let Some(mut ho) = self.active_handoff.take() {
@@ -12357,6 +12850,21 @@ mod tests {
     }
 
     #[test]
+    fn navigation_failure_categories() {
+        for (message, tag) in [
+            ("net::ERR_NAME_NOT_RESOLVED", "[DNS_ERROR]"),
+            ("net::ERR_SSL_PROTOCOL_ERROR", "[TLS_ERROR]"),
+            ("TLS handshake failed", "[TLS_ERROR]"),
+            ("net::ERR_FAILED", "[NETWORK_ERROR]"),
+            ("Page.navigate timed out", "[TIMEOUT]"),
+            ("net::ERR_TIMED_OUT", "[TIMEOUT]"),
+            ("Target closed", "[NAVIGATION_ERROR]"),
+        ] {
+            assert!(navigation_error(message).starts_with(tag), "{message}");
+        }
+    }
+
+    #[test]
     fn parse_batch_steps_accepts_valid_form_sequence_and_rejects_boundaries() {
         let ok = parse_batch_steps(&json!([
             { "action": "type", "ref": "e1", "text": "alice@example.com" },
@@ -12726,6 +13234,7 @@ mod tests {
             staged_uploads: Vec::new(),
             last_hinted_host: None,
             pending_combobox_mismatch: None,
+            consecutive_no_op: None,
         });
 
         // 1. 5 CSS selector fields -> 1 single Runtime.evaluate call (with inline postCheck)
@@ -12953,6 +13462,7 @@ mod tests {
             staged_uploads: Vec::new(),
             last_hinted_host: None,
             pending_combobox_mismatch: None,
+            consecutive_no_op: None,
         });
 
         let mk_ref = |r: &str| BatchTarget {
@@ -13170,5 +13680,34 @@ mod tests {
         assert!(get_hint.starts_with("sessfork api get 'https://api.example.com/v1/items'"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn playwright_pseudo_selector_compact_note_and_loop_guard_helpers() {
+        assert!(BrowserManager::looks_like_playwright_pseudo_selector(
+            "button:has-text('Update Draft')"
+        ));
+        assert!(BrowserManager::looks_like_playwright_pseudo_selector("text=Save"));
+        assert!(BrowserManager::looks_like_playwright_pseudo_selector("xpath=//button"));
+        assert!(!BrowserManager::looks_like_playwright_pseudo_selector("#submit-btn"));
+        assert!(!BrowserManager::looks_like_playwright_pseudo_selector(
+            "button[data-action='save']"
+        ));
+
+        let mut buf = String::from("### Snapshot\n```yaml\n- heading \"A\"\n```\n");
+        let compact_opts = SnapshotOptions {
+            interactive_only: true,
+            scope_modal: true,
+            collapse_chrome: true,
+        };
+        BrowserManager::append_compact_static_text_note(&mut buf, compact_opts, 2);
+        assert!(!buf.contains("_Note: compact snapshot omitted"));
+        BrowserManager::append_compact_static_text_note(&mut buf, compact_opts, 5);
+        assert!(buf.contains("_Note: compact snapshot omitted 5 static text block(s)"));
+        BrowserManager::strip_compact_static_text_note(&mut buf);
+        assert!(!buf.contains("_Note: compact snapshot omitted"));
+
+        assert!(BrowserManager::format_loop_guard_suffix(1).is_empty());
+        assert!(BrowserManager::format_loop_guard_suffix(2).contains("LOOP_GUARD:"));
     }
 }

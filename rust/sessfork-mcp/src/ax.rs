@@ -287,6 +287,8 @@ pub struct AxSnapshot {
     pub modal_scoped: bool,
     /// Number of interactive elements outside the modal suppressed by modal scoping.
     pub obscured_interactive_count: usize,
+    /// Number of non-redundant static body/card text nodes omitted by `--compact` (`interactive_only`).
+    pub omitted_static_text_count: usize,
     pub truncated: bool,
 }
 
@@ -1204,6 +1206,7 @@ pub fn format_ax_tree_with_options(
             active_modal: None,
             modal_scoped: false,
             obscured_interactive_count: 0,
+            omitted_static_text_count: 0,
             truncated: false,
         };
     }
@@ -1241,6 +1244,7 @@ pub fn format_ax_tree_with_options(
     // Count raw visible content nodes BEFORE `interactive_only` filtering so plain-text pages
     // (e.g. `<p>Hello</p>`) don't look like empty SPA loading shells in `--compact` mode.
     let mut raw_content_nodes: usize = 0;
+    let mut omitted_static_text_count: usize = 0;
     let mut saw_loading_placeholder = false;
     let mut truncated = false;
     let mut visited = vec![false; nodes.len()];
@@ -1401,6 +1405,14 @@ pub fn format_ax_tree_with_options(
                 (depth + 1).min(MAX_YAML_INDENT)
             }
         } else {
+            if opts.interactive_only
+                && !p.ignored
+                && p.role == "StaticText"
+                && has_name
+                && !suppress_redundant_text
+            {
+                omitted_static_text_count += 1;
+            }
             if count_raw {
                 if let Some(rn) = p.raw_name {
                     if !saw_loading_placeholder && (rn.contains(['l', 'L']) || rn.contains("加载"))
@@ -1460,6 +1472,7 @@ pub fn format_ax_tree_with_options(
         active_modal,
         modal_scoped,
         obscured_interactive_count,
+        omitted_static_text_count,
         truncated,
     }
 }
@@ -3292,5 +3305,42 @@ mod tests {
             "childIds": ["missing_ghost_child"]
         })];
         assert!(!cached.apply_nodes_updated(&[bad_patch], 999, 1, 999));
+    }
+
+    #[test]
+    fn compact_mode_counts_omitted_static_text_without_counting_button_labels() {
+        let nodes = vec![
+            json!({"nodeId": "0", "ignored": false, "role": {"value": "RootWebArea"}, "childIds": ["1", "2", "3", "4", "5"]}),
+            json!({"nodeId": "1", "ignored": false, "role": {"value": "heading"}, "name": {"value": "Member A"}, "childIds": ["1a"]}),
+            json!({"nodeId": "1a", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Member A"}}),
+            json!({"nodeId": "2", "ignored": false, "role": {"value": "button"}, "name": {"value": "Connect"}, "backendDOMNodeId": 10, "childIds": ["2a"]}),
+            json!({"nodeId": "2a", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Connect"}}),
+            json!({"nodeId": "3", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Shanghai"}}),
+            json!({"nodeId": "4", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Brand Founder"}}),
+            json!({"nodeId": "5", "ignored": false, "role": {"value": "StaticText"}, "name": {"value": "Consumer Goods"}}),
+        ];
+        let mut reg = RefRegistry::new();
+        let compact = format_ax_tree_with_options(
+            &nodes,
+            32_000,
+            SnapshotOptions {
+                interactive_only: true,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg,
+        );
+        assert_eq!(compact.omitted_static_text_count, 3);
+        let full = format_ax_tree_with_options(
+            &nodes,
+            32_000,
+            SnapshotOptions {
+                interactive_only: false,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg,
+        );
+        assert_eq!(full.omitted_static_text_count, 0);
     }
 }
