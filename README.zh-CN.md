@@ -530,9 +530,9 @@ python3 scripts/stress_test.py
 | :--- | :--- | :---: |
 | **Rust MCP 极速瘦身冲刺** | 将重型 Node.js / Python MCP 封装替换为 `<2.5 MiB` 纯 Rust 单二进制（macOS/Linux/Windows CI + 改造前后 Token 与内存可复现对比报告） | **1 周** |
 | **浏览器 / 沙箱 CDP 与鉴权集成** | 将原生 Rust MCP（`moli` 管道、`--cdp-url`、`serve-api`、Win32 Job Object）接入你的 Chromium / CEF / 指纹浏览器或 Agent 沙箱，配隔离 Profile 金库、零凭据回显工具面与对抗安全验证套件 | **1–2 周** |
-| **[48 小时上线前 AI & SaaS 安全审计](https://wasabihu.github.io/blog/audit/)** | 固定范围的鉴权、多租户 IDOR/RLS、Webhook 与 MCP/Agent 边界审计（`$799` 上线快检 / `$1,199` 深度审计含可合入修复补丁 + 1 次免费复测） | **48 小时** |
+| **[异步安全守卫与 AI / SaaS 安全审计](https://wasabihu.github.io/blog/audit/)** | 鉴权、多租户 IDOR/RLS、本地 Daemon / 沙箱与 MCP / Agent 边界审查（`¥1,299` / `$199` 48 小时首单快检可全额抵扣首月 · `$299` / `$599/月` 随时可退护航 · `$599` 单次深度审计含可合入补丁 · 免费开源安全义诊） | **48 小时** |
 
-**异步联系**：[`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/) · [48 小时安全审计详情](https://wasabihu.github.io/blog/audit/)
+**异步联系**：[`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/) · [异步安全审计详情](https://wasabihu.github.io/blog/audit/)
 
 ## 开源协议
 

@@ -669,7 +669,7 @@ function buildIdorHtmlReport(report, lang = "en") {
         </tbody>
       </table>
       <div class="cta-row">
-        <a class="cta" href="https://wasabihu.github.io/blog/audit/" target="_blank" rel="noopener noreferrer">${isZh ? "预约 48h 异步上线前白盒安全审计 ($799 起)" : "Book 48h Async Pre-Launch White-Box Audit ($799)"}</a>
+        <a class="cta" href="https://wasabihu.github.io/blog/audit/" target="_blank" rel="noopener noreferrer">${isZh ? "预约 48h 异步白盒安全快检 ($199 / ¥1,299 起)" : "Start 48h Async White-Box Security Check ($199)"}</a>
         <a class="cta cta-sec" href="https://zeroink.tidyuse.com/sanitize/" target="_blank" rel="noopener noreferrer">${isZh ? "ZeroInk 浏览器本地日志/HAR 脱敏器" : "Scrub HAR / Logs Locally with ZeroInk"}</a>
       </div>
     </section>

@@ -541,9 +541,9 @@ Building an AI browser, local agent sandbox, or high-concurrency MCP runtime and
 | :--- | :--- | :---: |
 | **Rust MCP Slim-Down Sprint** | Replace a heavy Node.js / Python MCP wrapper with a `<2.5 MiB` pure-Rust binary (macOS/Linux/Windows CI + reproducible before/after token & RAM benchmarks) | **1 week** |
 | **Browser / Sandbox CDP & Auth Integration** | Wire native Rust MCP (`moli` pipe, `--cdp-url`, `serve-api`, Win32 Job Objects) into your Chromium / CEF / stealth browser with isolated profile vaults, zero-secret-echo tool surfaces, and an adversarial verification suite | **1–2 weeks** |
-| **[48h Pre-Launch AI & SaaS Security Audit](https://wasabihu.github.io/blog/audit/)** | Fixed-scope auth, multi-tenant IDOR/RLS, webhook & MCP/Agent boundary audit (`$799` Launch Pre-Check / `$1,199` Deep Audit with merge-ready fix diffs + 1 free re-check) | **48 hours** |
+| **[Async AppSec Guard & Security Audits](https://wasabihu.github.io/blog/audit/)** | Auth, multi-tenant IDOR/RLS, local daemon/sandbox & MCP/Agent boundary reviews (`$199` 48h First-Time Check credited to Month 1 · `$299` / `$599/mo` cancel-anytime guard · `$599` One-Off Deep Audit with merge-ready patches · Free OSS Clinic) | **48 hours** |
 
-**Async inquiries:** [`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [Work With Me](https://wasabihu.github.io/blog/work/) · [48h Security Audit Details](https://wasabihu.github.io/blog/audit/)
+**Async inquiries:** [`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [Work With Me](https://wasabihu.github.io/blog/work/) · [Async AppSec Guard Details](https://wasabihu.github.io/blog/audit/)
 
 ## License
 
