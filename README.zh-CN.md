@@ -1,5 +1,7 @@
 # sessfork
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wasabihu-sessfork-6e6bcca3/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wasabihu-sessfork-6e6bcca3)
+
 **Claude Code / Cursor 的下一代纯 Rust 浏览器 MCP —— 比官方 Playwright MCP 省 85% Token、省 90% 内存，还自带零抢焦点 Chrome 登录态分叉。**
 
 [![CI](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml/badge.svg)](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml)
