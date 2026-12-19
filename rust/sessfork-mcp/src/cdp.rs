@@ -40,18 +40,86 @@ const MAX_WEBMCP_TOOLS_PER_SESSION: usize = 128;
 const MAX_WEBMCP_INVOKED_PER_SESSION: usize = 64;
 const MAX_WEBMCP_RESPONSES_PER_SESSION: usize = 64;
 const MAX_CDP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DIALOG_MESSAGE_CHARS: usize = 300;
+const MAX_TRACKED_PAGE_TARGETS: usize = 128;
+const MAX_POPUP_TITLE_CHARS: usize = 80;
+const MAX_POPUP_URL_CHARS: usize = 160;
+const SYNTHETIC_DIALOG_ERROR_CODE: i64 = -32099;
 pub const MAX_AX_DELTA_QUEUE_NODES: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveJsDialog {
+    pub seq: u64,
+    pub dialog_type: String,
+    pub message: String,
+    pub default_prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPageTarget {
+    pub target_id: String,
+    pub opener_id: Option<String>,
+    pub url: String,
+    pub title: String,
+    pub created_seq: u64,
+}
+
+#[derive(Default)]
+struct TargetTracker {
+    next_seq: u64,
+    entries: HashMap<String, DiscoveredPageTarget>,
+    order: VecDeque<String>,
+}
+
+struct PendingCall {
+    tx: mpsc::Sender<Value>,
+    session_id: Option<String>,
+    method: String,
+    dialog_safe: bool,
+}
+
+/// Returns true for browser-process-level or dialog-control CDP methods that
+/// Chromium can answer even while a modal JavaScript dialog suspends the page renderer.
+pub fn is_dialog_safe_cdp_method(method: &str) -> bool {
+    method.starts_with("Target.")
+        || method.starts_with("Browser.")
+        || method.starts_with("Storage.")
+        || method == "Page.handleJavaScriptDialog"
+        || method == "Page.setDownloadBehavior"
+}
+
+pub fn format_dialog_opened_error(method: &str, dialog: &ActiveJsDialog) -> String {
+    let kind = if dialog.dialog_type.is_empty() {
+        "dialog"
+    } else {
+        dialog.dialog_type.as_str()
+    };
+    let msg_part = if dialog.message.is_empty() {
+        String::new()
+    } else {
+        format!(" ({:?})", dialog.message)
+    };
+    let prompt_part = if kind == "prompt" && !dialog.default_prompt.is_empty() {
+        format!(" [default={:?}]", dialog.default_prompt)
+    } else {
+        String::new()
+    };
+    let recovery = if kind == "alert" {
+        "Dismiss with browser_press_key(key=\"Escape\") or browser_press_key(key=\"Enter\")."
+    } else {
+        "Dismiss with browser_press_key(key=\"Escape\") or accept with browser_press_key(key=\"Enter\")."
+    };
+    format!(
+        "PAGE_DIALOG_OPENED: JavaScript {} dialog{}{} is blocking {}. {}",
+        kind, msg_part, prompt_part, method, recovery
+    )
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AxDeltaDrain {
     UpToDate(u64),
-    Deltas {
-        patches: Vec<Vec<Value>>,
-        seq: u64,
-    },
-    NeedsFullReload {
-        seq: u64,
-    },
+    Deltas { patches: Vec<Vec<Value>>, seq: u64 },
+    NeedsFullReload { seq: u64 },
 }
 
 #[derive(Default)]
@@ -183,7 +251,7 @@ struct NetworkResponseUpdate<'a> {
 type IsolatedWorldMap = HashMap<String, HashMap<(String, String), i64>>;
 
 struct SharedState {
-    pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
+    pending: Mutex<HashMap<u64, PendingCall>>,
     load_seq: Mutex<HashMap<String, LoadNavSeq>>,
     load_cv: Condvar,
     dom_seq: Mutex<HashMap<String, DomMutSeq>>,
@@ -197,6 +265,11 @@ struct SharedState {
     webmcp_cv: Condvar,
     downloads: Mutex<DownloadTracker>,
     download_cv: Condvar,
+    active_dialogs: Mutex<HashMap<String, ActiveJsDialog>>,
+    dialog_open_count: AtomicU64,
+    dialog_seq: AtomicU64,
+    discovered_targets: Mutex<TargetTracker>,
+    target_seq: AtomicU64,
     closed: AtomicBool,
 }
 
@@ -217,6 +290,11 @@ impl SharedState {
             webmcp_cv: Condvar::new(),
             downloads: Mutex::new(DownloadTracker::default()),
             download_cv: Condvar::new(),
+            active_dialogs: Mutex::new(HashMap::new()),
+            dialog_open_count: AtomicU64::new(0),
+            dialog_seq: AtomicU64::new(0),
+            discovered_targets: Mutex::new(TargetTracker::default()),
+            target_seq: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -229,6 +307,10 @@ impl SharedState {
         self.closed.store(true, Ordering::Release);
         if let Ok(mut pending) = self.pending.lock() {
             pending.clear();
+        }
+        if let Ok(mut dialogs) = self.active_dialogs.lock() {
+            dialogs.clear();
+            self.dialog_open_count.store(0, Ordering::Release);
         }
         // Acquire each condvar's mutex briefly before notifying so a waiter
         // cannot observe closed==false and then miss the wakeup before wait_timeout.
@@ -331,7 +413,6 @@ impl SharedState {
             .and_then(|m| m.get(session_id).map(|s| s.supported))
             .unwrap_or(false)
     }
-
 
     fn mark_ax_dirty_full(&self, session_id: &str) {
         if session_id.is_empty() {
@@ -632,7 +713,7 @@ impl SharedState {
             if map.get(session_id).map(|s| s.load).unwrap_or(0) > after_seq {
                 return true;
             }
-            if self.is_closed() {
+            if self.is_closed() || self.has_active_dialog(session_id) {
                 return false;
             }
             let now = Instant::now();
@@ -669,7 +750,7 @@ impl SharedState {
             if cur_nav > after_nav_start_seq {
                 return NavProbeOutcome::NavStarted;
             }
-            if self.is_closed() {
+            if self.is_closed() || self.has_active_dialog(session_id) {
                 return NavProbeOutcome::Idle;
             }
             let now = Instant::now();
@@ -693,7 +774,7 @@ impl SharedState {
             if map.get(session_id).map(|s| s.dom).unwrap_or(0) > after_seq {
                 return true;
             }
-            if self.is_closed() {
+            if self.is_closed() || self.has_active_dialog(session_id) {
                 return false;
             }
             let now = Instant::now();
@@ -722,7 +803,7 @@ impl SharedState {
             if map.get(session_id).map(|s| s.mutation).unwrap_or(0) > after_seq {
                 return true;
             }
-            if self.is_closed() {
+            if self.is_closed() || self.has_active_dialog(session_id) {
                 return false;
             }
             let now = Instant::now();
@@ -1395,6 +1476,218 @@ impl SharedState {
         }
     }
 
+    #[inline]
+    fn has_active_dialog(&self, session_id: &str) -> bool {
+        if self.dialog_open_count.load(Ordering::Acquire) == 0 || session_id.is_empty() {
+            return false;
+        }
+        self.active_dialogs
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(session_id))
+    }
+
+    fn active_dialog(&self, session_id: &str) -> Option<ActiveJsDialog> {
+        if self.dialog_open_count.load(Ordering::Acquire) == 0 || session_id.is_empty() {
+            return None;
+        }
+        self.active_dialogs
+            .lock()
+            .ok()
+            .and_then(|m| m.get(session_id).cloned())
+    }
+
+    fn record_dialog_opening(&self, session_id: &str, mut dialog: ActiveJsDialog) {
+        if session_id.is_empty() {
+            return;
+        }
+        dialog.seq = self.dialog_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        // INVARIANT: Never hold two mutexes simultaneously; drop `active_dialogs`
+        // before draining `pending` or notifying condvars to prevent lock-order cycles.
+        if let Ok(mut dialogs) = self.active_dialogs.lock() {
+            let prev = dialogs.insert(session_id.to_string(), dialog.clone());
+            if prev.is_none() {
+                self.dialog_open_count.fetch_add(1, Ordering::Release);
+            }
+        }
+        let blocked_calls: Vec<PendingCall> = if let Ok(mut pending) = self.pending.lock() {
+            let doomed_ids: Vec<u64> = pending
+                .iter()
+                .filter_map(|(&id, call)| {
+                    if !call.dialog_safe && call.session_id.as_deref() == Some(session_id) {
+                        Some(id)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            doomed_ids
+                .into_iter()
+                .filter_map(|id| pending.remove(&id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for call in blocked_calls {
+            let err_msg = format_dialog_opened_error(&call.method, &dialog);
+            let _ = call.tx.send(json!({
+                "error": {
+                    "code": SYNTHETIC_DIALOG_ERROR_CODE,
+                    "message": err_msg,
+                }
+            }));
+        }
+        if let Ok(_guard) = self.load_seq.lock() {
+            self.load_cv.notify_all();
+        }
+        if let Ok(_guard) = self.dom_seq.lock() {
+            self.dom_cv.notify_all();
+        }
+    }
+
+    fn clear_dialog(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut dialogs) = self.active_dialogs.lock() {
+            if dialogs.remove(session_id).is_some() {
+                let len = dialogs.len() as u64;
+                self.dialog_open_count.store(len, Ordering::Release);
+            }
+        }
+    }
+
+    fn clear_dialog_if_seq(&self, session_id: &str, expected_seq: u64) {
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut dialogs) = self.active_dialogs.lock() {
+            if dialogs
+                .get(session_id)
+                .is_some_and(|d| d.seq == expected_seq)
+            {
+                dialogs.remove(session_id);
+                let len = dialogs.len() as u64;
+                self.dialog_open_count.store(len, Ordering::Release);
+            }
+        }
+    }
+
+    fn record_target_created_or_updated(
+        &self,
+        target_id: &str,
+        opener_id: Option<&str>,
+        raw_url: &str,
+        raw_title: &str,
+        is_created: bool,
+    ) {
+        let tid = target_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        let safe_url = if raw_url.trim().is_empty() {
+            String::new()
+        } else {
+            let redacted = redact_url(raw_url);
+            sanitize_inline(&redacted, MAX_POPUP_URL_CHARS)
+        };
+        let safe_title = sanitize_inline(
+            &redact_text(raw_title, MAX_POPUP_TITLE_CHARS * 2),
+            MAX_POPUP_TITLE_CHARS,
+        );
+        let opener = opener_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let Ok(mut tracker) = self.discovered_targets.lock() else {
+            return;
+        };
+        if let Some(existing) = tracker.entries.get_mut(tid) {
+            if !safe_url.is_empty() {
+                existing.url = safe_url;
+            }
+            if !safe_title.is_empty() {
+                existing.title = safe_title;
+            }
+            if existing.opener_id.is_none() && opener.is_some() {
+                existing.opener_id = opener;
+            }
+            return;
+        }
+        if !is_created {
+            // Only insert fresh entries on targetCreated or when opener metadata is present;
+            // infoChanged for an unseen target with an opener is still tracked safely.
+            if opener.is_none() {
+                return;
+            }
+        }
+        while tracker.entries.len() >= MAX_TRACKED_PAGE_TARGETS {
+            if let Some(oldest) = tracker.order.pop_front() {
+                tracker.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        tracker.next_seq = tracker.next_seq.saturating_add(1);
+        let seq = tracker.next_seq;
+        self.target_seq.store(seq, Ordering::Release);
+        tracker.order.push_back(tid.to_string());
+        tracker.entries.insert(
+            tid.to_string(),
+            DiscoveredPageTarget {
+                target_id: tid.to_string(),
+                opener_id: opener,
+                url: safe_url,
+                title: safe_title,
+                created_seq: seq,
+            },
+        );
+    }
+
+    fn record_target_destroyed(&self, target_id: &str) {
+        let tid = target_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        if let Ok(mut tracker) = self.discovered_targets.lock() {
+            if tracker.entries.remove(tid).is_some() {
+                tracker.order.retain(|id| id != tid);
+            }
+        }
+    }
+
+    #[inline]
+    fn current_target_seq(&self) -> u64 {
+        self.target_seq.load(Ordering::Acquire)
+    }
+
+    fn popups_for_opener_since(
+        &self,
+        after_seq: u64,
+        opener_target_id: &str,
+        exclude_target_ids: &[&str],
+    ) -> Vec<DiscoveredPageTarget> {
+        if opener_target_id.is_empty() || self.target_seq.load(Ordering::Acquire) <= after_seq {
+            return Vec::new();
+        }
+        let Ok(tracker) = self.discovered_targets.lock() else {
+            return Vec::new();
+        };
+        let mut out: Vec<DiscoveredPageTarget> = tracker
+            .entries
+            .values()
+            .filter(|t| {
+                t.created_seq > after_seq
+                    && t.opener_id.as_deref() == Some(opener_target_id)
+                    && !exclude_target_ids.contains(&t.target_id.as_str())
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|t| t.created_seq);
+        out
+    }
+
     fn clear_session(&self, session_id: &str) {
         if let Ok(mut map) = self.load_seq.lock() {
             map.remove(session_id);
@@ -1420,6 +1713,7 @@ impl SharedState {
         if let Ok(mut map) = self.webmcp.lock() {
             map.remove(session_id);
         }
+        self.clear_dialog(session_id);
     }
 }
 
@@ -1876,6 +2170,14 @@ impl CdpPipeClient {
         session_id: Option<&str>,
         timeout: Duration,
     ) -> Result<Value, String> {
+        let dialog_safe = session_id.is_none() || is_dialog_safe_cdp_method(method);
+        if !dialog_safe {
+            if let Some(sid) = session_id {
+                if let Some(dlg) = self.shared.active_dialog(sid) {
+                    return Err(format_dialog_opened_error(method, &dlg));
+                }
+            }
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let encoded = encode_cdp_command(id, method, params, session_id)?;
         let (tx, rx) = mpsc::channel();
@@ -1888,7 +2190,36 @@ impl CdpPipeClient {
             if self.shared.is_closed() {
                 return Err("CDP pipe is closed".to_string());
             }
-            pending.insert(id, tx);
+            pending.insert(
+                id,
+                PendingCall {
+                    tx,
+                    session_id: if dialog_safe {
+                        None
+                    } else {
+                        session_id.map(ToString::to_string)
+                    },
+                    method: if dialog_safe {
+                        String::new()
+                    } else {
+                        method.to_string()
+                    },
+                    dialog_safe,
+                },
+            );
+        }
+        // Store-before-load barrier paired with `record_dialog_opening`: if a modal
+        // dialog opened concurrently before `pending.insert`, catch it here so the
+        // command is never written to a suspended renderer.
+        if !dialog_safe {
+            if let Some(sid) = session_id {
+                if let Some(dlg) = self.shared.active_dialog(sid) {
+                    if let Ok(mut pending) = self.shared.pending.lock() {
+                        pending.remove(&id);
+                    }
+                    return Err(format_dialog_opened_error(method, &dlg));
+                }
+            }
         }
 
         {
@@ -1917,6 +2248,9 @@ impl CdpPipeClient {
                         .get("message")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown CDP error");
+                    if err_msg.starts_with("PAGE_DIALOG_OPENED:") {
+                        return Err(err_msg.to_string());
+                    }
                     return Err(format!("CDP {} error: {}", method, err_msg));
                 }
                 Ok(msg.get("result").cloned().unwrap_or(Value::Null))
@@ -1950,7 +2284,20 @@ impl CdpPipeClient {
         }
         if calls.len() == 1 {
             let (method, ref params, sid) = calls[0];
-            return Ok(vec![self.call_ref(method, params, sid, timeout)]);
+            return match self.call_ref(method, params, sid, timeout) {
+                Err(e) if e.starts_with("PAGE_DIALOG_OPENED:") => Err(e),
+                other => Ok(vec![other]),
+            };
+        }
+
+        for &(method, _, session_id) in calls {
+            if let Some(sid) = session_id {
+                if !is_dialog_safe_cdp_method(method) {
+                    if let Some(dlg) = self.shared.active_dialog(sid) {
+                        return Err(format_dialog_opened_error(method, &dlg));
+                    }
+                }
+            }
         }
 
         let mut ids = Vec::with_capacity(calls.len());
@@ -1962,8 +2309,25 @@ impl CdpPipeClient {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel();
             let enc = encode_cdp_command(id, method, params, session_id)?;
+            let dialog_safe = session_id.is_none() || is_dialog_safe_cdp_method(method);
             ids.push(id);
-            txs.push((id, tx));
+            txs.push((
+                id,
+                PendingCall {
+                    tx,
+                    session_id: if dialog_safe {
+                        None
+                    } else {
+                        session_id.map(ToString::to_string)
+                    },
+                    method: if dialog_safe {
+                        String::new()
+                    } else {
+                        method.to_string()
+                    },
+                    dialog_safe,
+                },
+            ));
             rxs.push((id, method, rx));
             encoded_frames.push(enc);
         }
@@ -1977,8 +2341,22 @@ impl CdpPipeClient {
             if self.shared.is_closed() {
                 return Err("CDP pipe is closed".to_string());
             }
-            for (id, tx) in txs {
-                pending.insert(id, tx);
+            for (id, call) in txs {
+                pending.insert(id, call);
+            }
+        }
+        for &(method, _, session_id) in calls {
+            if let Some(sid) = session_id {
+                if !is_dialog_safe_cdp_method(method) {
+                    if let Some(dlg) = self.shared.active_dialog(sid) {
+                        if let Ok(mut pending) = self.shared.pending.lock() {
+                            for id in &ids {
+                                pending.remove(id);
+                            }
+                        }
+                        return Err(format_dialog_opened_error(method, &dlg));
+                    }
+                }
             }
         }
 
@@ -2016,6 +2394,14 @@ impl CdpPipeClient {
                             .get("message")
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown CDP error");
+                        if err_msg.starts_with("PAGE_DIALOG_OPENED:") {
+                            if let Ok(mut pending) = self.shared.pending.lock() {
+                                for &(rem_id, _, _) in &rxs[idx..] {
+                                    pending.remove(&rem_id);
+                                }
+                            }
+                            return Err(err_msg.to_string());
+                        }
                         out.push(Err(format!("CDP {} error: {}", method, err_msg)));
                     } else {
                         out.push(Ok(msg.get("result").cloned().unwrap_or(Value::Null)));
@@ -2123,7 +2509,8 @@ impl CdpPipeClient {
     }
 
     pub fn can_sync_ax_incrementally(&self, session_id: &str, cached_seq: u64) -> bool {
-        self.shared.can_sync_ax_incrementally(session_id, cached_seq)
+        self.shared
+            .can_sync_ax_incrementally(session_id, cached_seq)
     }
 
     pub fn is_ax_cache_up_to_date(&self, session_id: &str, cached_seq: u64) -> bool {
@@ -2269,6 +2656,28 @@ impl CdpPipeClient {
     pub fn wait_for_download_since(&self, after_seq: u64, timeout: Duration) -> Vec<DownloadEvent> {
         self.shared.wait_for_download_since(after_seq, timeout)
     }
+
+    pub fn active_dialog(&self, session_id: &str) -> Option<ActiveJsDialog> {
+        self.shared.active_dialog(session_id)
+    }
+
+    pub fn clear_active_dialog_if_seq(&self, session_id: &str, expected_seq: u64) {
+        self.shared.clear_dialog_if_seq(session_id, expected_seq);
+    }
+
+    pub fn current_target_seq(&self) -> u64 {
+        self.shared.current_target_seq()
+    }
+
+    pub fn popups_for_opener_since(
+        &self,
+        after_seq: u64,
+        opener_target_id: &str,
+        exclude_target_ids: &[&str],
+    ) -> Vec<DiscoveredPageTarget> {
+        self.shared
+            .popups_for_opener_since(after_seq, opener_target_id, exclude_target_ids)
+    }
 }
 
 const FRAME_BUF_INIT_CAP: usize = 64 * 1024;
@@ -2378,8 +2787,8 @@ fn ws_reader_loop(
 fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
     if let Some(id) = msg.get("id").and_then(|v| v.as_u64()) {
         if let Ok(mut pending) = shared.pending.lock() {
-            if let Some(tx) = pending.remove(&id) {
-                let _ = tx.send(msg);
+            if let Some(call) = pending.remove(&id) {
+                let _ = call.tx.send(msg);
             }
         }
         return;
@@ -2723,6 +3132,78 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .unwrap_or("request failed");
             shared.record_network_failed(session_id, request_id, err_text);
             shared.bump_mutation(session_id);
+        }
+        "Page.javascriptDialogOpening" if !session_id.is_empty() => {
+            let raw_type = msg
+                .pointer("/params/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("alert");
+            let dialog_type = {
+                let cleaned = sanitize_inline(raw_type, 32).trim().to_ascii_lowercase();
+                if cleaned.is_empty() {
+                    "alert".to_string()
+                } else {
+                    cleaned
+                }
+            };
+            let raw_message = msg
+                .pointer("/params/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let raw_default = msg
+                .pointer("/params/defaultPrompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let safe_message = sanitize_inline(
+                &redact_text(raw_message, MAX_DIALOG_MESSAGE_CHARS * 2),
+                MAX_DIALOG_MESSAGE_CHARS,
+            );
+            let safe_default = sanitize_inline(
+                &redact_text(raw_default, MAX_DIALOG_MESSAGE_CHARS * 2),
+                MAX_DIALOG_MESSAGE_CHARS,
+            );
+            shared.record_dialog_opening(
+                session_id,
+                ActiveJsDialog {
+                    seq: 0,
+                    dialog_type,
+                    message: safe_message,
+                    default_prompt: safe_default,
+                },
+            );
+        }
+        "Page.javascriptDialogClosed" if !session_id.is_empty() => {
+            shared.clear_dialog(session_id);
+        }
+        "Target.detachedFromTarget" => {
+            if let Some(detached_sid) = msg.pointer("/params/sessionId").and_then(|v| v.as_str()) {
+                shared.clear_dialog(detached_sid);
+            }
+        }
+        "Inspector.targetCrashed" if !session_id.is_empty() => {
+            shared.clear_dialog(session_id);
+        }
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            if let Some(info) = msg.pointer("/params/targetInfo") {
+                if info.get("type").and_then(|v| v.as_str()) == Some("page") {
+                    let target_id = info.get("targetId").and_then(|v| v.as_str()).unwrap_or("");
+                    let opener_id = info.get("openerId").and_then(|v| v.as_str());
+                    let raw_url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw_title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                    shared.record_target_created_or_updated(
+                        target_id,
+                        opener_id,
+                        raw_url,
+                        raw_title,
+                        method == "Target.targetCreated",
+                    );
+                }
+            }
+        }
+        "Target.targetDestroyed" => {
+            if let Some(tid) = msg.pointer("/params/targetId").and_then(|v| v.as_str()) {
+                shared.record_target_destroyed(tid);
+            }
         }
         _ => {}
     }
@@ -3844,7 +4325,10 @@ mod tests {
         ));
 
         let base_seq = shared.begin_ax_full_tree_sync(sid);
-        assert_eq!(shared.drain_ax_deltas(sid, base_seq), AxDeltaDrain::UpToDate(base_seq));
+        assert_eq!(
+            shared.drain_ax_deltas(sid, base_seq),
+            AxDeltaDrain::UpToDate(base_seq)
+        );
 
         let mut0 = shared.current_mutation_seq(sid);
         dispatch_cdp_message(
@@ -3869,7 +4353,10 @@ mod tests {
             }
             other => panic!("expected Deltas, got {:?}", other),
         };
-        assert_eq!(shared.drain_ax_deltas(sid, next_seq), AxDeltaDrain::UpToDate(next_seq));
+        assert_eq!(
+            shared.drain_ax_deltas(sid, next_seq),
+            AxDeltaDrain::UpToDate(next_seq)
+        );
 
         // Overflowing MAX_AX_DELTA_QUEUE_NODES degrades cleanly to NeedsFullReload.
         let huge: Vec<Value> = (0..=MAX_AX_DELTA_QUEUE_NODES)
@@ -3901,5 +4388,361 @@ mod tests {
             shared.drain_ax_deltas(sid, synced),
             AxDeltaDrain::NeedsFullReload { .. }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dialog_opening_fails_inflight_and_subsequent_calls_while_allowing_safe_methods() {
+        let mut c2s = [0 as libc::c_int; 2];
+        let mut s2c = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(c2s.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(s2c.as_mut_ptr()) }, 0);
+
+        // SAFETY: Both `pipe()` calls succeeded and returned distinct owned descriptors.
+        let mut srv_read = unsafe { File::from_raw_fd(c2s[0]) };
+        let cli_write = unsafe { File::from_raw_fd(c2s[1]) };
+        let cli_read = unsafe { File::from_raw_fd(s2c[0]) };
+        let mut srv_write = unsafe { File::from_raw_fd(s2c[1]) };
+
+        let srv = thread::spawn(move || {
+            let mut acc = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut read_one = |r: &mut File, acc: &mut Vec<u8>| -> Value {
+                loop {
+                    if let Some(pos) = acc.iter().position(|&b| b == 0) {
+                        let frame: Vec<u8> = acc.drain(..=pos).collect();
+                        return serde_json::from_slice(&frame[..frame.len() - 1]).expect("json");
+                    }
+                    let n = r.read(&mut buf).expect("read");
+                    assert!(n > 0, "unexpected EOF on mock server");
+                    acc.extend_from_slice(&buf[..n]);
+                }
+            };
+            let send = |w: &mut File, val: &Value| {
+                let bytes = serde_json::to_vec(val).expect("enc");
+                w.write_all(&bytes).expect("write");
+                w.write_all(&[0]).expect("nul");
+                w.flush().expect("flush");
+            };
+
+            // 1) Receive renderer-bound call on S1 and reply ONLY with Page.javascriptDialogOpening
+            // (simulating Chromium suspending Runtime.callFunctionOn while confirm() is open).
+            let req1 = read_one(&mut srv_read, &mut acc);
+            assert_eq!(req1["method"], "Runtime.callFunctionOn");
+            assert_eq!(req1["sessionId"], "S1");
+            send(
+                &mut srv_write,
+                &json!({
+                    "sessionId": "S1",
+                    "method": "Page.javascriptDialogOpening",
+                    "params": {
+                        "type": "confirm",
+                        "message": "Delete item? Authorization: Bearer tok-fixture-98765432109876543210\nnext",
+                        "defaultPrompt": ""
+                    }
+                }),
+            );
+
+            // 2) Isolation negative control: renderer call on S2 MUST still reach server and succeed.
+            let req_s2 = read_one(&mut srv_read, &mut acc);
+            assert_eq!(req_s2["method"], "Accessibility.getFullAXTree");
+            assert_eq!(req_s2["sessionId"], "S2");
+            send(
+                &mut srv_write,
+                &json!({ "id": req_s2["id"], "result": { "nodes": [] } }),
+            );
+
+            // 3) Dialog-safe method Page.handleJavaScriptDialog MUST reach server on S1.
+            let req_handle = read_one(&mut srv_read, &mut acc);
+            assert_eq!(req_handle["method"], "Page.handleJavaScriptDialog");
+            assert_eq!(req_handle["sessionId"], "S1");
+            assert_eq!(req_handle["params"]["accept"], false);
+            send(
+                &mut srv_write,
+                &json!({
+                    "sessionId": "S1",
+                    "method": "Page.javascriptDialogClosed",
+                    "params": { "result": false, "userInput": "" }
+                }),
+            );
+            send(
+                &mut srv_write,
+                &json!({ "id": req_handle["id"], "result": {} }),
+            );
+            // Also send late reply to original req1 to confirm ignored cleanly without desync.
+            send(&mut srv_write, &json!({ "id": req1["id"], "result": {} }));
+
+            // 4) Subsequent renderer call on S1 succeeds normally after dialog closes.
+            let req_after = read_one(&mut srv_read, &mut acc);
+            assert_eq!(req_after["method"], "Accessibility.getFullAXTree");
+            assert_eq!(req_after["sessionId"], "S1");
+            send(
+                &mut srv_write,
+                &json!({ "id": req_after["id"], "result": { "nodes": [{ "nodeId": "1" }] } }),
+            );
+        });
+
+        let client = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let t0 = Instant::now();
+        let err1 = client
+            .call(
+                "Runtime.callFunctionOn",
+                json!({}),
+                Some("S1"),
+                Duration::from_secs(5),
+            )
+            .expect_err("in-flight renderer call must fail fast on dialog opening");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "expected fast fail, took {:?}",
+            t0.elapsed()
+        );
+        assert!(err1.starts_with("PAGE_DIALOG_OPENED:"), "got: {}", err1);
+        assert!(err1.contains("confirm"), "got: {}", err1);
+        assert!(err1.contains("Runtime.callFunctionOn"), "got: {}", err1);
+        assert!(
+            !err1.contains("tok-fixture-9876543210"),
+            "secret leaked: {}",
+            err1
+        );
+        assert!(err1.contains("Bearer [REDACTED]"), "got: {}", err1);
+        assert!(!err1.contains('\n'), "newline not sanitized: {}", err1);
+
+        // Subsequent renderer-bound call & pipelined batch on S1 fail fast without hitting wire.
+        let t1 = Instant::now();
+        let err2 = client
+            .call(
+                "Accessibility.getFullAXTree",
+                json!({}),
+                Some("S1"),
+                Duration::from_secs(5),
+            )
+            .expect_err("subsequent renderer call must fail fast");
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(err2.starts_with("PAGE_DIALOG_OPENED:"), "got: {}", err2);
+        assert!(
+            err2.contains("Accessibility.getFullAXTree"),
+            "got: {}",
+            err2
+        );
+
+        let pipe1_err = client
+            .call_pipelined(
+                &[("DOM.getDocument", json!({}), Some("S1"))],
+                Duration::from_secs(5),
+            )
+            .expect_err("1-item pipelined renderer call must match multi-item top-level Err");
+        assert!(
+            pipe1_err.starts_with("PAGE_DIALOG_OPENED:"),
+            "got: {}",
+            pipe1_err
+        );
+
+        let pipe_err = client
+            .call_pipelined(
+                &[
+                    ("DOM.getDocument", json!({}), Some("S1")),
+                    ("Accessibility.getFullAXTree", json!({}), Some("S1")),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect_err("pipelined renderer calls must fail fast");
+        assert!(
+            pipe_err.starts_with("PAGE_DIALOG_OPENED:"),
+            "got: {}",
+            pipe_err
+        );
+
+        // Wait loops return early instead of burning timeout while a modal dialog blocks S1.
+        let tw = Instant::now();
+        assert!(!client.wait_for_mutation_advance("S1", 0, Duration::from_secs(3)));
+        assert!(!client.wait_for_load_advance("S1", 0, Duration::from_secs(3)));
+        assert!(!client.wait_for_dom_advance("S1", 0, Duration::from_secs(3)));
+        assert_eq!(
+            client.wait_for_nav_or_load("S1", 0, 0, Duration::from_secs(3)),
+            NavProbeOutcome::Idle
+        );
+        assert!(tw.elapsed() < Duration::from_millis(200));
+
+        // Isolation control: S2 is unaffected by S1's dialog.
+        let s2_res = client
+            .call(
+                "Accessibility.getFullAXTree",
+                json!({}),
+                Some("S2"),
+                Duration::from_secs(2),
+            )
+            .expect("S2 must not be blocked by S1 dialog");
+        assert!(s2_res.get("nodes").is_some());
+
+        // Dialog-safe method dismisses dialog and restores S1.
+        let dlg1_seq = client.active_dialog("S1").expect("active dialog").seq;
+        client
+            .call(
+                "Page.handleJavaScriptDialog",
+                json!({ "accept": false }),
+                Some("S1"),
+                Duration::from_secs(2),
+            )
+            .expect("handleJavaScriptDialog must pass through");
+        client.clear_active_dialog_if_seq("S1", dlg1_seq);
+        assert!(client.active_dialog("S1").is_none());
+
+        // Chained dialog protection: clearing with a stale seq must NOT wipe a newer dialog.
+        dispatch_cdp_message(
+            json!({
+                "sessionId": "S1",
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "alert", "message": "Second chained alert" }
+            }),
+            &client.shared,
+        );
+        let dlg2_seq = client.active_dialog("S1").expect("chained dialog").seq;
+        assert!(dlg2_seq > dlg1_seq);
+        client.clear_active_dialog_if_seq("S1", dlg1_seq);
+        assert_eq!(
+            client.active_dialog("S1").map(|d| d.message),
+            Some("Second chained alert".to_string())
+        );
+        client.clear_active_dialog_if_seq("S1", dlg2_seq);
+        assert!(client.active_dialog("S1").is_none());
+
+        // Detached target clears stale dialog state even without Page.javascriptDialogClosed.
+        dispatch_cdp_message(
+            json!({
+                "sessionId": "S_DETACH",
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "beforeunload\n", "message": "Leave?" }
+            }),
+            &client.shared,
+        );
+        assert_eq!(
+            client.active_dialog("S_DETACH").map(|d| d.dialog_type),
+            Some("beforeunload".to_string())
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.detachedFromTarget",
+                "params": { "sessionId": "S_DETACH" }
+            }),
+            &client.shared,
+        );
+        assert!(client.active_dialog("S_DETACH").is_none());
+
+        let after_res = client
+            .call(
+                "Accessibility.getFullAXTree",
+                json!({}),
+                Some("S1"),
+                Duration::from_secs(2),
+            )
+            .expect("S1 must recover after dialog closes");
+        assert_eq!(after_res["nodes"][0]["nodeId"], "1");
+
+        drop(client);
+        srv.join().expect("mock server thread");
+    }
+
+    #[test]
+    fn discovered_page_targets_track_opener_redaction_updates_and_destruction() {
+        let shared = Arc::new(SharedState::new());
+        let seq0 = shared.current_target_seq();
+
+        // Non-page targets (e.g. service_worker) must be ignored.
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.targetCreated",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "W1",
+                        "type": "service_worker",
+                        "openerId": "T0",
+                        "url": "https://example.com/sw.js",
+                        "title": "SW"
+                    }
+                }
+            }),
+            &shared,
+        );
+        assert!(shared.popups_for_opener_since(seq0, "T0", &[]).is_empty());
+
+        // Agent-created tab without openerId must NOT be reported as a popup of T0.
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.targetCreated",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "T_AGENT",
+                        "type": "page",
+                        "url": "about:blank",
+                        "title": ""
+                    }
+                }
+            }),
+            &shared,
+        );
+        assert!(shared.popups_for_opener_since(seq0, "T0", &[]).is_empty());
+
+        // Real popup from T0 starts blank, then navigates with secret query params & newline title.
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.targetCreated",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "P1",
+                        "type": "page",
+                        "openerId": "T0",
+                        "url": "about:blank",
+                        "title": ""
+                    }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.targetInfoChanged",
+                "params": {
+                    "targetInfo": {
+                        "targetId": "P1",
+                        "type": "page",
+                        "openerId": "T0",
+                        "url": "https://example.com/receipt?token=supersecret123&id=42",
+                        "title": "Receipt\nInjected"
+                    }
+                }
+            }),
+            &shared,
+        );
+
+        let popups = shared.popups_for_opener_since(seq0, "T0", &[]);
+        assert_eq!(popups.len(), 1);
+        assert_eq!(popups[0].target_id, "P1");
+        assert_eq!(popups[0].title, "Receipt Injected");
+        assert!(
+            !popups[0].url.contains("supersecret123"),
+            "url leaked secret: {}",
+            popups[0].url
+        );
+        assert!(popups[0].url.starts_with("https://example.com/receipt"));
+
+        // Excluding already-tracked target IDs suppresses it cleanly.
+        assert!(shared
+            .popups_for_opener_since(seq0, "T0", &["P1"])
+            .is_empty());
+
+        // Advancing watermark suppresses repeat reporting.
+        let seq1 = shared.current_target_seq();
+        assert!(shared.popups_for_opener_since(seq1, "T0", &[]).is_empty());
+
+        // Destroying the popup removes it from tracker.
+        dispatch_cdp_message(
+            json!({
+                "method": "Target.targetDestroyed",
+                "params": { "targetId": "P1" }
+            }),
+            &shared,
+        );
+        assert!(shared.popups_for_opener_since(seq0, "T0", &[]).is_empty());
     }
 }

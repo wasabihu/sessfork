@@ -4,7 +4,8 @@ use crate::ax::{
     SnapshotEntry, SnapshotOptions,
 };
 use crate::cdp::{
-    AxDeltaDrain, CdpPipeClient, NavProbeOutcome, WebMcpInvokeWait, WebMcpResponseWait,
+    format_dialog_opened_error, ActiveJsDialog, AxDeltaDrain, CdpPipeClient, DiscoveredPageTarget,
+    NavProbeOutcome, WebMcpInvokeWait, WebMcpResponseWait,
 };
 use crate::downloads::{ensure_downloads_incoming_dir, finalize_incoming_download};
 use crate::forms::{
@@ -61,8 +62,8 @@ use crate::table::{build_extract_table_expression, format_extract_table_response
 #[cfg(test)]
 use crate::trace::DEFAULT_TRACE_RING_STEPS;
 use crate::trace::{
-    anchor_looks_sensitive, clear_site_memory, delete_site_playbook,
-    format_site_hint_line_for_url, load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
+    anchor_looks_sensitive, clear_site_memory, delete_site_playbook, format_site_hint_line_for_url,
+    load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
     record_combobox_alias, record_playbook_outcome, record_site_captcha,
     record_site_interaction_quirks, record_site_markdown_view, record_site_navigation,
     record_site_wait_success, remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path,
@@ -1315,6 +1316,7 @@ struct TabState {
     last_hinted_host: Option<String>,
     pending_combobox_mismatch: Option<(String, String, String)>,
     consecutive_no_op: Option<(String, u32)>,
+    last_observed_popup_seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1655,6 +1657,19 @@ impl BrowserManager {
             )?
         };
         self.cdp = Some(client);
+
+        // Best-effort target discovery so page-initiated popups (target="_blank" / window.open)
+        // surface in compact Tab Status hints; unsupported CDP backends continue cleanly.
+        if let Ok(c) = self.cdp() {
+            if let Err(_unsupported) = c.call(
+                "Target.setDiscoverTargets",
+                json!({ "discover": true }),
+                None,
+                Duration::from_secs(2),
+            ) {
+                // Intentionally ignored: some minimal CDP targets omit Target.setDiscoverTargets.
+            }
+        }
 
         let init_res: Result<(), String> = (|| {
             let explicit_state = self.active_default_storage_state.clone();
@@ -2458,6 +2473,7 @@ impl BrowserManager {
             last_hinted_host: None,
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
+            last_observed_popup_seq: 0,
         });
         let idx = self.tabs.len() - 1;
         self.current_tab = idx;
@@ -3235,7 +3251,89 @@ impl BrowserManager {
                 avail_profiles.join(", ")
             ));
         }
+        if let Some(status_line) =
+            Self::format_tab_status_line(self.tabs.len(), self.current_tab, &[])
+        {
+            out.push_str(&status_line);
+        }
         out
+    }
+
+    fn collect_new_popups_for_current_tab(&mut self) -> Vec<DiscoveredPageTarget> {
+        let Some(cur_tab) = self.tabs.get(self.current_tab) else {
+            return Vec::new();
+        };
+        if cur_tab.target_id.is_empty() {
+            return Vec::new();
+        }
+        let Ok(cdp) = self.cdp() else {
+            return Vec::new();
+        };
+        // Fast-path atomic watermark check: zero heap allocation and zero mutex lock
+        // when no new page targets have been discovered since this tab last checked.
+        let cur_seq = cdp.current_target_seq();
+        let after_seq = cur_tab.last_observed_popup_seq;
+        if cur_seq <= after_seq {
+            return Vec::new();
+        }
+        let cur_target_id = cur_tab.target_id.clone();
+        let known_ids: Vec<&str> = self.tabs.iter().map(|t| t.target_id.as_str()).collect();
+        let popups = cdp.popups_for_opener_since(after_seq, &cur_target_id, &known_ids);
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.last_observed_popup_seq = cur_seq;
+        }
+        popups
+    }
+
+    /// Compact single-line status footer surfaced only when a page-initiated popup
+    /// appeared or open tabs reached the memory-reuse threshold (0 bytes in normal 1..4 tab flows).
+    fn format_tab_status_line(
+        open_tabs: usize,
+        current_tab: usize,
+        new_popups: &[DiscoveredPageTarget],
+    ) -> Option<String> {
+        const TAB_REUSE_HINT_THRESHOLD: usize = 5;
+        const MAX_POPUP_HINTS_PER_LINE: usize = 3;
+
+        if new_popups.is_empty() && open_tabs < TAB_REUSE_HINT_THRESHOLD {
+            return None;
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        parts.push(format!(
+            "tabs: {} open (current: {})",
+            open_tabs, current_tab
+        ));
+        if !new_popups.is_empty() {
+            let shown: Vec<String> = new_popups
+                .iter()
+                .take(MAX_POPUP_HINTS_PER_LINE)
+                .map(|p| match (p.title.is_empty(), p.url.is_empty()) {
+                    (false, false) => format!("{:?} ({})", p.title, p.url),
+                    (false, true) => format!("{:?}", p.title),
+                    (true, false) => p.url.clone(),
+                    (true, true) => "about:blank".to_string(),
+                })
+                .collect();
+            let extra = new_popups.len().saturating_sub(MAX_POPUP_HINTS_PER_LINE);
+            let suffix = if extra > 0 {
+                format!(" (+{} more)", extra)
+            } else {
+                String::new()
+            };
+            parts.push(format!(
+                "new popup from tab {}: {}{}",
+                current_tab,
+                shown.join(", "),
+                suffix
+            ));
+        }
+        if open_tabs >= TAB_REUSE_HINT_THRESHOLD {
+            parts.push(
+                "consider reusing a tab via browser_navigate or closing unused tabs via browser_tabs(action=\"close\") to save RAM"
+                    .to_string(),
+            );
+        }
+        Some(format!("- Tab Status: [{}]\n", parts.join(" | ")))
     }
 
     fn clear_current_tab_fresh_meta(&mut self) {
@@ -4125,8 +4223,15 @@ impl BrowserManager {
             None
         };
 
+        let mut new_popups = if blocked.is_none() {
+            self.collect_new_popups_for_current_tab()
+        } else {
+            Vec::new()
+        };
+
         let mut is_no_op = blocked.is_some()
-            || (comparable
+            || (new_popups.is_empty()
+                && comparable
                 && !title_changed
                 && diff.as_ref().is_some_and(crate::ax::SnapshotDiff::is_empty));
 
@@ -4156,6 +4261,12 @@ impl BrowserManager {
                 }
             } else {
                 thread::sleep(NO_OP_IDLE_RECHECK_DELAY);
+            }
+            let late_popups = self.collect_new_popups_for_current_tab();
+            if !late_popups.is_empty() {
+                new_popups.extend(late_popups);
+                is_no_op = false;
+                should_recheck_snapshot = false;
             }
             if should_recheck_snapshot {
                 self.clear_current_tab_fresh_meta();
@@ -4252,6 +4363,13 @@ impl BrowserManager {
             if title_changed && !url_changed {
                 parts.push(format!("Title changed: \"{}\"", title));
             }
+            if !new_popups.is_empty() {
+                parts.push(format!(
+                    "Opened {} popup tab(s) from tab {}",
+                    new_popups.len(),
+                    self.current_tab
+                ));
+            }
             if let Some(ref d) = diff {
                 if !d.is_empty() {
                     parts.push(format!("+{} -{} elements", d.added.len(), d.removed.len()));
@@ -4290,6 +4408,12 @@ impl BrowserManager {
             out.push_str(&snap.yaml);
             out.push_str("```\n");
             Self::append_compact_static_text_note(&mut out, opts, snap.omitted_static_text_count);
+        }
+
+        if let Some(status_line) =
+            Self::format_tab_status_line(self.tabs.len(), self.current_tab, &new_popups)
+        {
+            out.push_str(&status_line);
         }
 
         self.record_last_snapshot(
@@ -5872,6 +5996,175 @@ impl BrowserManager {
         Ok(resp)
     }
 
+    fn resolve_dialog_key_decision(
+        key: &str,
+        dialog: &ActiveJsDialog,
+        guard_destructive: bool,
+    ) -> Result<bool, &'static str> {
+        if key == " " {
+            return if guard_destructive && dialog.dialog_type != "alert" {
+                Err("guard_blocked")
+            } else {
+                Ok(true)
+            };
+        }
+        match key.trim() {
+            "Escape" | "Esc" | "Cancel" => Ok(false),
+            k if is_activation_key(k) => {
+                if guard_destructive && dialog.dialog_type != "alert" {
+                    Err("guard_blocked")
+                } else {
+                    Ok(true)
+                }
+            }
+            _ => Err("unsupported_key"),
+        }
+    }
+
+    fn format_dialog_guard_blocked_response(
+        &self,
+        label: &str,
+        dialog: &ActiveJsDialog,
+        before_url: &str,
+    ) -> String {
+        let summary = if dialog.message.is_empty() {
+            format!("JavaScript {} dialog", dialog.dialog_type)
+        } else {
+            format!(
+                "JavaScript {} dialog: {}",
+                dialog.dialog_type, dialog.message
+            )
+        };
+        let intercept = GuardIntercept {
+            layer: "dialog_gate",
+            kind: dialog.dialog_type.clone(),
+            target_summary: summary,
+            signal: "native_js_dialog_confirm".to_string(),
+            dirty_controls: 0,
+        };
+        let receipt = format_guard_receipt(label, &intercept, self.cfg.handoff_enabled);
+        let cur_title = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.title.as_str())
+            .unwrap_or("");
+        let mut out = Self::format_page_header(before_url, cur_title, None);
+        out.push_str("\n### Receipt\n");
+        out.push_str(&receipt);
+        out.push_str("\n- Dialog Hint: Dismiss safely with browser_press_key(key=\"Escape\").\n");
+        out
+    }
+
+    fn handle_active_js_dialog(
+        &mut self,
+        sid: &str,
+        key: &str,
+        dialog: &ActiveJsDialog,
+        before_url: &str,
+        prev_seqs: (u64, u64),
+        view: (Option<bool>, Option<bool>, Option<bool>),
+    ) -> Result<String, String> {
+        let (compact, diff, scope_modal) = view;
+        let label = format!("browser_press_key({})", key);
+        let accept =
+            match Self::resolve_dialog_key_decision(key, dialog, self.cfg.guard_destructive) {
+                Ok(accept) => accept,
+                Err("guard_blocked") => {
+                    return Ok(
+                        self.format_dialog_guard_blocked_response(&label, dialog, before_url)
+                    );
+                }
+                Err(_) => return Err(format_dialog_opened_error("browser_press_key", dialog)),
+            };
+
+        self.cdp()?.call(
+            "Page.handleJavaScriptDialog",
+            json!({ "accept": accept }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )?;
+        self.cdp()?.clear_active_dialog_if_seq(sid, dialog.seq);
+
+        let (should_settle, page_reloaded) =
+            self.wait_after_interaction(sid, before_url, prev_seqs, 300);
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        let diff_mode = self.resolve_diff_mode(diff);
+        let prev = self
+            .tabs
+            .get_mut(self.current_tab)
+            .and_then(|t| t.last_snapshot.take());
+        self.mark_current_tab_action_dispatched();
+        let (url, title, snap) = self.capture_settled_snapshot(
+            DEFAULT_MAX_SNAPSHOT_CHARS,
+            opts,
+            should_settle,
+            page_reloaded,
+            Some(before_url),
+        )?;
+        let prev_url = prev.as_ref().map(|p| p.url.as_str()).unwrap_or(before_url);
+        let url_changed = url != prev_url;
+        if url_changed && normalize_origin(&url) != normalize_origin(prev_url) {
+            self.reconcile_tab_landed_origin(self.current_tab);
+        }
+        if url_changed || page_reloaded {
+            if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                tab.staged_uploads.clear();
+                tab.consecutive_no_op = None;
+            }
+        }
+        let modal_changed = prev
+            .as_ref()
+            .is_some_and(|p| p.active_modal != snap.active_modal);
+        let new_popups = self.collect_new_popups_for_current_tab();
+        let verb = if accept { "Accepted" } else { "Dismissed" };
+        let msg_suffix = if dialog.message.is_empty() {
+            String::new()
+        } else {
+            format!(" ({:?})", dialog.message)
+        };
+        let mut out = Self::format_page_header(&url, &title, Some(&snap));
+        out.push_str(&format!(
+            "\n### Receipt\nOK | {} JavaScript {} dialog{}\n",
+            verb, dialog.dialog_type, msg_suffix
+        ));
+        let comparable = !page_reloaded
+            && !url_changed
+            && !modal_changed
+            && !snap.truncated
+            && prev
+                .as_ref()
+                .is_some_and(|p| p.opts == opts && !p.truncated);
+        if diff_mode && comparable {
+            if let Some(ref p) = prev {
+                let d = compute_snapshot_diff(&p.entries, &snap.entries);
+                if !d.is_empty() {
+                    out.push_str("\n### Diff\n```diff\n");
+                    out.push_str(&format_snapshot_diff(&d, DEFAULT_MAX_SNAPSHOT_CHARS));
+                    out.push_str("```\n");
+                }
+            }
+        } else {
+            out.push_str("\n### Snapshot\n```yaml\n");
+            out.push_str(&snap.yaml);
+            out.push_str("```\n");
+            Self::append_compact_static_text_note(&mut out, opts, snap.omitted_static_text_count);
+        }
+        if let Some(status_line) =
+            Self::format_tab_status_line(self.tabs.len(), self.current_tab, &new_popups)
+        {
+            out.push_str(&status_line);
+        }
+        self.record_last_snapshot(
+            url,
+            title,
+            snap.entries,
+            snap.active_modal,
+            opts,
+            snap.truncated,
+        );
+        Ok(out)
+    }
+
     pub fn tool_press_key(
         &mut self,
         key: &str,
@@ -5891,6 +6184,17 @@ impl BrowserManager {
             self.cdp()?.current_nav_start_seq(&sid),
         );
         self.clear_current_tab_fresh_meta();
+
+        if let Some(dialog) = self.cdp()?.active_dialog(&sid) {
+            return self.handle_active_js_dialog(
+                &sid,
+                key,
+                &dialog,
+                &before_url,
+                prev_seqs,
+                (compact, diff, scope_modal),
+            );
+        }
 
         let mut blocked: Option<ActionBlock> = None;
         let mut guard_armed = false;
@@ -5957,14 +6261,21 @@ impl BrowserManager {
             || blocked.is_some();
         if !ergonomic_active {
             let opts = SnapshotOptions::default();
-            return self.format_page_response(
+            let mut out = self.format_page_response(
                 false,
                 DEFAULT_MAX_SNAPSHOT_CHARS,
                 false,
                 opts,
                 false,
                 false,
-            );
+            )?;
+            let new_popups = self.collect_new_popups_for_current_tab();
+            if let Some(status_line) =
+                Self::format_tab_status_line(self.tabs.len(), self.current_tab, &new_popups)
+            {
+                out.push_str(&status_line);
+            }
+            return Ok(out);
         }
 
         let opts = self.resolve_snapshot_options(compact, scope_modal);
@@ -7868,6 +8179,64 @@ impl BrowserManager {
                             &format!("press_key({}) failed: {}", key, err),
                         )
                     })?;
+                    if let Some(dialog) = cdp.active_dialog(&sid) {
+                        match Self::resolve_dialog_key_decision(
+                            key,
+                            &dialog,
+                            self.cfg.guard_destructive,
+                        ) {
+                            Ok(accept) => {
+                                if let Err(err) = cdp.call(
+                                    "Page.handleJavaScriptDialog",
+                                    json!({ "accept": accept }),
+                                    Some(&sid),
+                                    DEFAULT_CDP_TIMEOUT,
+                                ) {
+                                    return Err(format_batch_failure(
+                                        &logs,
+                                        mutated_dispatched + 1,
+                                        step_no,
+                                        &format!(
+                                            "press_key({}) dialog handling failed: {}",
+                                            key, err
+                                        ),
+                                    ));
+                                }
+                                cdp.clear_active_dialog_if_seq(&sid, dialog.seq);
+                                let verb = if accept { "accepted" } else { "dismissed" };
+                                let (step_settle, step_reloaded) = self.wait_after_interaction(
+                                    &sid,
+                                    &last_step_url,
+                                    (prev_seq, prev_nav_seq),
+                                    250,
+                                );
+                                should_settle |= step_settle;
+                                page_reloaded |= step_reloaded;
+                                mutated_dispatched += 1;
+                                logs.push(format!(
+                                    "step {}: press_key({}) -> OK ({} JavaScript {} dialog)",
+                                    step_no, key, verb, dialog.dialog_type
+                                ));
+                                continue;
+                            }
+                            Err("guard_blocked") => {
+                                let label = format!("browser_batch.press_key({})", key);
+                                return Ok(self.format_dialog_guard_blocked_response(
+                                    &label,
+                                    &dialog,
+                                    &last_step_url,
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(format_batch_failure(
+                                    &logs,
+                                    mutated_dispatched,
+                                    step_no,
+                                    &format_dialog_opened_error("browser_batch.press_key", &dialog),
+                                ));
+                            }
+                        }
+                    }
                     let mut guard_armed = false;
                     if self.cfg.guard_destructive && is_activation_key(key) {
                         let pre_js = build_press_key_precheck_js(
@@ -13235,6 +13604,7 @@ mod tests {
             last_hinted_host: None,
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
+            last_observed_popup_seq: 0,
         });
 
         // 1. 5 CSS selector fields -> 1 single Runtime.evaluate call (with inline postCheck)
@@ -13463,6 +13833,7 @@ mod tests {
             last_hinted_host: None,
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
+            last_observed_popup_seq: 0,
         });
 
         let mk_ref = |r: &str| BatchTarget {
@@ -13668,10 +14039,16 @@ mod tests {
         );
 
         let read_entry = mk("POST", "https://api.example.com/api/notifications/read");
-        assert_eq!(mgr.format_cli_replay_hint(&read_entry, &[], &[], None), None);
+        assert_eq!(
+            mgr.format_cli_replay_hint(&read_entry, &[], &[], None),
+            None
+        );
 
         let like_entry = mk("POST", "https://api.example.com/api/feed/123/like");
-        assert_eq!(mgr.format_cli_replay_hint(&like_entry, &[], &[], None), None);
+        assert_eq!(
+            mgr.format_cli_replay_hint(&like_entry, &[], &[], None),
+            None
+        );
 
         let get_entry = mk("GET", "https://api.example.com/v1/items");
         let get_hint = mgr
@@ -13687,9 +14064,15 @@ mod tests {
         assert!(BrowserManager::looks_like_playwright_pseudo_selector(
             "button:has-text('Update Draft')"
         ));
-        assert!(BrowserManager::looks_like_playwright_pseudo_selector("text=Save"));
-        assert!(BrowserManager::looks_like_playwright_pseudo_selector("xpath=//button"));
-        assert!(!BrowserManager::looks_like_playwright_pseudo_selector("#submit-btn"));
+        assert!(BrowserManager::looks_like_playwright_pseudo_selector(
+            "text=Save"
+        ));
+        assert!(BrowserManager::looks_like_playwright_pseudo_selector(
+            "xpath=//button"
+        ));
+        assert!(!BrowserManager::looks_like_playwright_pseudo_selector(
+            "#submit-btn"
+        ));
         assert!(!BrowserManager::looks_like_playwright_pseudo_selector(
             "button[data-action='save']"
         ));
@@ -13709,5 +14092,226 @@ mod tests {
 
         assert!(BrowserManager::format_loop_guard_suffix(1).is_empty());
         assert!(BrowserManager::format_loop_guard_suffix(2).contains("LOOP_GUARD:"));
+    }
+
+    #[test]
+    fn dialog_key_decision_enforces_guard_destructive_and_allows_safe_escape() {
+        let confirm = ActiveJsDialog {
+            seq: 1,
+            dialog_type: "confirm".to_string(),
+            message: "Delete workspace permanently?".to_string(),
+            default_prompt: String::new(),
+        };
+        let alert = ActiveJsDialog {
+            seq: 2,
+            dialog_type: "alert".to_string(),
+            message: "Saved successfully".to_string(),
+            default_prompt: String::new(),
+        };
+
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Escape", &confirm, false),
+            Ok(false)
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Escape", &confirm, true),
+            Ok(false)
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Enter", &confirm, false),
+            Ok(true)
+        );
+        // Negative control: --guard-destructive blocks accepting non-alert dialogs via Enter/Space/" ".
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Enter", &confirm, true),
+            Err("guard_blocked")
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Space", &confirm, true),
+            Err("guard_blocked")
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision(" ", &confirm, true),
+            Err("guard_blocked")
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision(" ", &confirm, false),
+            Ok(true)
+        );
+        let prompt = ActiveJsDialog {
+            seq: 3,
+            dialog_type: "prompt".to_string(),
+            message: "Enter token".to_string(),
+            default_prompt: "abc".to_string(),
+        };
+        let beforeunload = ActiveJsDialog {
+            seq: 4,
+            dialog_type: "beforeunload".to_string(),
+            message: "Leave page?".to_string(),
+            default_prompt: String::new(),
+        };
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Enter", &prompt, true),
+            Err("guard_blocked")
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Escape", &prompt, true),
+            Ok(false)
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Enter", &beforeunload, true),
+            Err("guard_blocked")
+        );
+        // Alert acknowledgement is safe even under --guard-destructive.
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Enter", &alert, true),
+            Ok(true)
+        );
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision(" ", &alert, true),
+            Ok(true)
+        );
+        // Unrelated keys fail fast rather than silently falling through to a hung renderer.
+        assert_eq!(
+            BrowserManager::resolve_dialog_key_decision("Tab", &confirm, false),
+            Err("unsupported_key")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn per_tab_popup_watermark_preserves_popups_across_tab_switches() {
+        use std::io::Write;
+        use std::os::unix::io::FromRawFd;
+
+        let mut c2s = [0 as libc::c_int; 2];
+        let mut s2c = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(c2s.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(s2c.as_mut_ptr()) }, 0);
+        // SAFETY: Both `pipe()` calls succeeded and returned distinct owned descriptors.
+        let _srv_read = unsafe { std::fs::File::from_raw_fd(c2s[0]) };
+        let cli_write = unsafe { std::fs::File::from_raw_fd(c2s[1]) };
+        let cli_read = unsafe { std::fs::File::from_raw_fd(s2c[0]) };
+        let mut srv_write = unsafe { std::fs::File::from_raw_fd(s2c[1]) };
+
+        let client = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let ev = json!({
+            "method": "Target.targetCreated",
+            "params": {
+                "targetInfo": {
+                    "targetId": "POPUP_FROM_T0",
+                    "type": "page",
+                    "openerId": "T0",
+                    "url": "https://example.com/seat-map",
+                    "title": "Seat Map"
+                }
+            }
+        });
+        srv_write
+            .write_all(&serde_json::to_vec(&ev).expect("enc"))
+            .expect("write");
+        srv_write.write_all(&[0]).expect("nul");
+        srv_write.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while client.current_target_seq() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.current_target_seq() >= 1);
+
+        let base = std::env::temp_dir().join(format!("sf_popup_wm_{}", std::process::id()));
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+        let mk_tab = |tid: &str, sid: &str| TabState {
+            target_id: tid.to_string(),
+            session_id: sid.to_string(),
+            context_name: "default".to_string(),
+            url: "https://example.com".to_string(),
+            title: "Main".to_string(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ref_map: HashMap::new(),
+            selector_ref_map: HashMap::new(),
+            ref_registry: RefRegistry::default(),
+            last_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+            consecutive_no_op: None,
+            last_observed_popup_seq: 0,
+        };
+        mgr.cdp = Some(client);
+        mgr.tabs.push(mk_tab("T0", "S0"));
+        mgr.tabs.push(mk_tab("T1", "S1"));
+
+        // Action on Tab 1 first must NOT swallow Tab 0's popup watermark.
+        mgr.current_tab = 1;
+        assert!(mgr.collect_new_popups_for_current_tab().is_empty());
+
+        // Switching back to Tab 0 must still surface POPUP_FROM_T0 once, then suppress repeats.
+        mgr.current_tab = 0;
+        let p = mgr.collect_new_popups_for_current_tab();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].target_id, "POPUP_FROM_T0");
+        assert!(mgr.collect_new_popups_for_current_tab().is_empty());
+    }
+
+    #[test]
+    fn tab_status_line_is_silent_under_threshold_and_formats_popups_and_ram_hint() {
+        // Silent 0-byte default for 1..4 open tabs with no popups.
+        assert_eq!(BrowserManager::format_tab_status_line(1, 0, &[]), None);
+        assert_eq!(BrowserManager::format_tab_status_line(4, 3, &[]), None);
+
+        // At threshold (5+ tabs), surface a single compact RAM-reuse hint.
+        let ram_line =
+            BrowserManager::format_tab_status_line(5, 2, &[]).expect("RAM hint at 5 open tabs");
+        assert!(ram_line.starts_with("- Tab Status: [tabs: 5 open (current: 2) | "));
+        assert!(ram_line.contains("browser_tabs(action=\"close\")"));
+        assert!(ram_line.ends_with("]\n"));
+
+        // Popup hint surfaces even on a single tab and caps display at 3 popups.
+        let mk_popup = |seq: u64, title: &str, url: &str| DiscoveredPageTarget {
+            target_id: format!("T{}", seq),
+            opener_id: Some("T0".to_string()),
+            url: url.to_string(),
+            title: title.to_string(),
+            created_seq: seq,
+        };
+        let popups = vec![
+            mk_popup(1, "Seat map", "https://example.com/seats"),
+            mk_popup(2, "Invoice", "https://example.com/inv"),
+            mk_popup(3, "", "https://example.com/raw"),
+            mk_popup(4, "Overflow", "https://example.com/extra"),
+        ];
+        let popup_line =
+            BrowserManager::format_tab_status_line(1, 0, &popups).expect("popup status line");
+        assert!(popup_line.contains("new popup from tab 0:"));
+        assert!(popup_line.contains("\"Seat map\" (https://example.com/seats)"));
+        assert!(popup_line.contains("(+1 more)"));
+        assert!(!popup_line.contains("Overflow"));
+        assert!(!popup_line.contains("save RAM"));
     }
 }
