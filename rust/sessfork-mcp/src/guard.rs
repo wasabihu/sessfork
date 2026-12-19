@@ -544,7 +544,17 @@ __HELPERS__
     if (ctl && typeof ctl.arm === "function") ctl.arm(__AUTH__, __WINDOW_MS__);
   } catch (_) {}
   if (typeof this.scrollIntoView === 'function'){ try{this.scrollIntoView({block:'center'});}catch(_){} }
+  try {
+    const evInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
+    if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerdown', evInit));
+    this.dispatchEvent(new MouseEvent('mousedown', evInit));
+  } catch (_) {}
   this.focus && this.focus();
+  try {
+    const upInit = { bubbles: true, cancelable: true, button: 0, buttons: 0 };
+    if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerup', upInit));
+    this.dispatchEvent(new MouseEvent('mouseup', upInit));
+  } catch (_) {}
   this.click();
   return { blocked: null };
 }"##;

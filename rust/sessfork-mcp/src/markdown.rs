@@ -27,7 +27,19 @@ pub fn build_markdown_extract_expression(
   const cand = sel ? null : document.querySelector('main, [role="main"]') || document.querySelector('article');
   const root = sel ? document.querySelector(sel) : (mainOnly && cand) || body;
   if (!root) {{
-    return {{ ok: false, error: sel ? ("No element matched CSS selector: " + sel) : "Document has no body" }};
+    if (sel) {{
+      const cands = [];
+      const probes = ['main', '[role="main"]', 'article', '[role="article"]', '#content', '#main', '.content', '.article'];
+      for (const p of probes) {{
+        if (cands.length >= 4) break;
+        try {{ if (document.querySelector(p)) cands.push(p); }} catch (_) {{}}
+      }}
+      const hint = cands.length
+        ? (" (available containers: " + cands.join(", ") + "; omit selector to auto-detect)")
+        : " (omit selector to auto-detect)";
+      return {{ ok: false, error: "No element matched CSS selector: " + sel + hint }};
+    }}
+    return {{ ok: false, error: "Document has no body" }};
   }}
 
   const MAX_DEPTH = 64;
@@ -315,7 +327,34 @@ pub fn build_markdown_extract_expression(
       checkingBody = true;
       contentRoot = body;
       normalized = readScope(body);
+      checkingBody = false;
       fellBackToBody = hasText;
+    }}
+  }}
+  const plainTextLen = (md) => md
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/[#>*`_|~-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim().length;
+  // Only replace a short main region when it is a link-dominated nav shell; a short
+  // but genuine main (confirmation / error page) must keep its own content.
+  const mdLinkCount = (md) => (md.match(/\[[^\]]*\]\([^)]*\)/g) || []).length;
+  if (!sel && mainOnly && !fellBackToBody && contentRoot !== body && body && normalized.length < 500) {{
+    const curPlain = plainTextLen(normalized);
+    if (curPlain < 80 && mdLinkCount(normalized) >= 3) {{
+      const saved = [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence];
+      checkingBody = true;
+      const bodyMd = readScope(body);
+      checkingBody = false;
+      const bodyPlain = plainTextLen(bodyMd);
+      if (bodyPlain >= 240 && bodyPlain >= Math.max(curPlain, 1) * 4) {{
+        contentRoot = body;
+        normalized = bodyMd;
+        fellBackToBody = true;
+      }} else {{
+        [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence] = saved;
+      }}
     }}
   }}
 
@@ -898,6 +937,9 @@ mod tests {
         let expr_full = build_markdown_extract_expression(None, false).expect("full body");
         assert!(expr_full.contains("const mainOnly = false;"));
         assert!(expr_full.contains("fellBackToBody"));
+        assert!(expr_full.contains("available containers:"));
+        assert!(expr_full.contains("plainTextLen"));
+        assert!(expr_full.contains("mdLinkCount(normalized) >= 3"));
 
         let fb = render(
             "https://creem.test/dashboard",
@@ -915,7 +957,8 @@ mod tests {
     }
 
     #[test]
-    fn markdown_extract_expression_syncs_content_root_on_body_fallback_and_scans_all_busy_children() {
+    fn markdown_extract_expression_syncs_content_root_on_body_fallback_and_scans_all_busy_children()
+    {
         let expr = build_markdown_extract_expression(None, true).expect("main-only expression");
         assert!(
             expr.contains("checkingBody = true;\n      contentRoot = body;\n      normalized = readScope(body);"),

@@ -93,6 +93,8 @@ const NAV_START_PROBE_WINDOW: Duration = Duration::from_millis(20);
 const NO_OP_RECHECK_DELAY: Duration = Duration::from_millis(150);
 const NO_OP_IDLE_RECHECK_DELAY: Duration = Duration::from_millis(35);
 const NO_OP_NETWORK_RECHECK_DELAY: Duration = Duration::from_millis(1_200);
+const WAIT_TIMEOUT_PREVIEW_TIMEOUT: Duration = Duration::from_millis(1_500);
+const WAIT_TIMEOUT_PREVIEW_MAX_CHARS: usize = 280;
 const DEFAULT_MAX_SNAPSHOT_CHARS: usize = 32_000;
 const ISOLATED_WORLD_NAME: &str = "__sessfork_ls_isolated";
 const EVAL_ISOLATED_WORLD_NAME: &str = "__sessfork_eval_isolated";
@@ -6133,7 +6135,17 @@ impl BrowserManager {
                     );
                     if (isDisabled) { return { blocked: 'disabled' }; }
                     if (typeof this.scrollIntoView === 'function'){ try{this.scrollIntoView({block:'center'});}catch(_){} }
+                    try {
+                        const evInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
+                        if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerdown', evInit));
+                        this.dispatchEvent(new MouseEvent('mousedown', evInit));
+                    } catch (_) {}
                     this.focus && this.focus();
+                    try {
+                        const upInit = { bubbles: true, cancelable: true, button: 0, buttons: 0 };
+                        if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerup', upInit));
+                        this.dispatchEvent(new MouseEvent('mouseup', upInit));
+                    } catch (_) {}
                     this.click();
                     return { blocked: null };
                 }"#
@@ -9602,10 +9614,54 @@ impl BrowserManager {
             }
         }
 
-        Err(format!(
+        let mut msg = format!(
             "Timed out waiting for condition (text={:?}, textGone={:?}, anyText={:?})",
             needle, gone, branches
-        ))
+        );
+        if let Some(diag) = self.capture_wait_timeout_summary(sid) {
+            msg.push_str(&diag);
+        }
+        Err(msg)
+    }
+
+    fn capture_wait_timeout_summary(&self, sid: &str) -> Option<String> {
+        let cdp = self.cdp().ok()?;
+        let expr = format!(
+            r#"(() => {{
+  const title = String(document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  const text = String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, {});
+  return {{ url: String(location.href || ''), title, text }};
+}})()"#,
+            WAIT_TIMEOUT_PREVIEW_MAX_CHARS
+        );
+        let ev = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+                Some(sid),
+                WAIT_TIMEOUT_PREVIEW_TIMEOUT,
+            )
+            .ok()?;
+        let url_raw = ev
+            .pointer("/result/value/url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let url = sanitize_url_for_receipt(url_raw);
+        let title = sanitize_reason(ev.pointer("/result/value/title").and_then(Value::as_str))
+            .unwrap_or_default();
+        let preview = sanitize_reason(ev.pointer("/result/value/text").and_then(Value::as_str))
+            .unwrap_or_default();
+        if url.is_empty() && title.is_empty() && preview.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if !title.is_empty() || !url.is_empty() {
+            out.push_str(&format!(" | Current Page: \"{}\" ({})", title, url));
+        }
+        if !preview.is_empty() {
+            out.push_str(&format!(" | Preview: {}", preview));
+        }
+        Some(out)
     }
 
     fn append_download_receipt_lines(out: &mut String, downloads: &[(PathBuf, u64)]) {

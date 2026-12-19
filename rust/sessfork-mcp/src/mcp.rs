@@ -161,17 +161,16 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_tabs",
-            "description": "List, create (optionally in a named isolatedContext sandbox or pre-registered local profile), select, or close tabs.",
+            "description": "List (default), create (optionally in a named isolatedContext sandbox or pre-registered local profile), select, or close tabs.",
             "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "new", "select", "close"] },
+                    "action": { "type": "string", "enum": ["list", "new", "select", "close"], "default": "list" },
                     "index": { "type": "integer", "description": "0-based tab index for select/close" },
                     "isolatedContext": { "type": "string", "description": "Named isolated cookie/storage context for action='new'" },
                     "profile": { "type": "string", "description": "Pre-registered local sessfork profile name for action='new' (applies its configured proxy, timezone/locale, and isolated state; arbitrary proxyServer URLs are disallowed)" }
-                },
-                "required": ["action"]
+                }
             }
         }),
         json!({
@@ -628,17 +627,16 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_tabs",
-            "description": "Manage tabs (list|new|select|close) with optional isolatedContext or local profile.",
+            "description": "Manage tabs (list [default]|new|select|close) with optional isolatedContext or local profile.",
             "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "new", "select", "close"] },
+                    "action": { "type": "string", "enum": ["list", "new", "select", "close"], "default": "list" },
                     "index": { "type": "integer" },
                     "isolatedContext": { "type": "string" },
                     "profile": { "type": "string" }
-                },
-                "required": ["action"]
+                }
             }
         }),
     ])
@@ -980,7 +978,9 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let action = args
                 .get("action")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "Missing required parameter 'action'".to_string())?;
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("list");
             let index = args
                 .get("index")
                 .and_then(|v| v.as_u64())
@@ -1371,6 +1371,32 @@ mod tests {
         assert!(net_tool
             .pointer("/inputSchema/properties/rawBody")
             .is_none());
+
+        for manifest_tools in [
+            tools.as_slice(),
+            core_tools_manifest()
+                .as_array()
+                .expect("core tools array")
+                .as_slice(),
+        ] {
+            let tabs_tool = manifest_tools
+                .iter()
+                .find(|t| t.get("name").and_then(|n| n.as_str()) == Some("browser_tabs"))
+                .expect("browser_tabs schema");
+            assert_eq!(
+                tabs_tool
+                    .pointer("/inputSchema/properties/action/default")
+                    .and_then(|v| v.as_str()),
+                Some("list")
+            );
+            let req = tabs_tool
+                .pointer("/inputSchema/required")
+                .and_then(|v| v.as_array());
+            assert!(
+                req.is_none_or(|arr| !arr.iter().any(|x| x.as_str() == Some("action"))),
+                "browser_tabs action must be optional and default to list"
+            );
+        }
 
         let fill_tool = tools
             .iter()
