@@ -380,13 +380,17 @@ sessfork api run items.list --param page=1
 <details>
 <summary><strong>sessfork 和 AI 专属桌面浏览器（如 ego-lite）有什么区别？</strong></summary>
 
-`ego-lite` 这类 AI 专属浏览器本质上是一套独立的 Chromium 桌面应用，通过导入 Chrome 数据和分工作区让 Agent 可视化并行操作。`sessfork` 走的是更轻量、最小权限的另一条路线：
+`citrolabs/ego-lite` 这类 AI 专属浏览器（将 MIT 开源的 Node.js/TypeScript 驱动层与独立的闭源 Chromium 桌面应用打包在一起）在第二个浏览器里内置了可视化工作区（Spaces），并提供整份 Chrome Profile 迁移，方便你与 Agent 同屏协作。`sessfork` 走的是更轻量、100% 开源、最小权限的另一条路线：
 
-- **无需更换日常浏览器**：不用额外安装、维护或迁移到第二个桌面浏览器，继续使用你原本的 Chrome / Arc / Brave / Edge。
-- **按域名白名单最小权限隔离**：不必把主浏览器里的网银、主邮箱、公司内网、扩展程序和全部打开的标签页整套交出去；`sessfork` 只对显式指定的域名做单向快照（如 `sessfork github.com linear.app`），其余站点对 Agent 完全不可见。
-- **兼容标准 Playwright 生态**：产出标准的 Playwright `storageState` 文件，除了无缝对接官方 `@playwright/mcp`，也能直接复用在你自己的 Playwright 调试或自动化脚本里。
+- **保留你原本的日常浏览器（100% MIT 开源，零遥测）**：不用额外安装、升级或迁移到第二个桌面浏览器，继续按习惯使用 Chrome / Arc / Brave / Edge。Python CLI 与约 `2.49 MiB` 的纯 Rust `sessfork-mcp` 服务端均采用 MIT 开源协议、零云端依赖、零遥测，并已全量支持 **macOS、Linux 和 Windows**。
+- **按域名白名单最小权限隔离（无整份 Profile 共享爆炸半径）**：不必把整份 Chrome 数据迁入共享 Cookie 池（`ego-lite` 自身 `clearing-state.md` 提到，默认 Profile 下的单个 TaskSpace 即可共享上千个域名、数千条 Cookie，且开放了原始 `page.cdp()` 通道）；`sessfork` **只分叉你显式列出的域名**（如 `sessfork github.com linear.app`）到 `0600` 权限单向快照或命名 Profile Vault，MCP 层不暴露原始凭据导出工具，并用 `40/40` 可复现对抗安全测试守住边界。
+- **标准 CDP / Playwright 生态 + 三层执行路由**：输出标准 Playwright `storageState` JSON，底层经标准 CDP（`moli` 或 Chromium）无头运行，配合零 LLM 消耗的同源站点记忆（`~/.sessfork/sites/{host}.json`），高频只读接口查询更可直接走 **L1 `sessfork api`** 彻底跳过浏览器进程。
+- **不膨胀工具数、不牺牲安全边界的工程体验**：洁净室纯 Rust 借鉴了 `ego-lite` MIT 驱动层中的多项工程思路，在不增加任何 MCP 工具的前提下（严格保持 **27 全量 / 9 `--toolset core`**），`sessfork-mcp` 已内置：
+  - **原生 JS 弹窗毫秒级快速失败**：经 CDP 追踪 `alert` / `confirm` / `prompt` / `beforeunload`，阻断被挂起的渲染命令并毫秒级返回脱敏的 `PAGE_DIALOG_OPENED` 错误，直接复用 `browser_press_key`（`Escape` / `Enter`，受 `--guard-destructive` 护栏约束）解除弹窗。
+  - **紧凑标签与弹窗状态提示**：准确上报真实页面拉起的新窗口（`target="_blank"` / `window.open`）避免误报 `NO_OP`，并在打开 `>= 5` 个标签页时提醒复用或关闭以省内存；常规 1–4 标签页无弹窗路径严格增加 `0` 字节。
+  - **子树定向快照与同源 iframe 交互 Ref**：`browser_snapshot` 支持可选 `ref` 参数（兼容交互元素 `[ref=eN]` 及结构容器 / 同源 iframe `[ref=cN]` 句柄）按单节点子树裁剪快照——遇空白、未知、过期、已卸载或隔离节点一律 fail-closed 报错；并为已验同源 `<iframe>` 内控件分配稳定交互 Ref（无 iframe 页面零额外 CDP 调用），同时严格保留 `allowCrossOrigin` 对跨域与沙箱 iframe 的失败关闭隔离。
 
-如果你不介意多装一个桌面浏览器、喜欢可视化看 Agent 操作，或者经常需要有头浏览器过强风控校验，AI 专属浏览器很省心；如果你只想保留原生 Chrome、严格控制只给后台无头 Agent 放行一两个域名，`sessfork` 会更轻、隔离边界更清晰。
+如果你需要零配置可视化人机同屏协作、高频有头接管强反爬页面，或针对深层跨域嵌套 iframe 的定制引擎渲染，可以选择 `ego-lite` 这类 AI 专属浏览器；如果你想要一套 100% 开源、零遥测、低内存占用的无头技术栈，在不打扰日常浏览器的前提下严格执行域名级最小权限隔离，则推荐选择 `sessfork`。
 
 </details>
 
