@@ -57,11 +57,12 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_snapshot",
-            "description": "Capture the accessibility tree of the current page with clickable [ref=eN] handles.",
+            "description": "Capture the accessibility tree of the current page (including same-origin iframes; cross-origin iframes stay isolated) with clickable [ref=eN] and container [ref=cN] handles. Pass optional 'ref' to scope the snapshot to a specific subtree.",
             "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "ref": { "type": "string", "description": "Optional snapshot ref (e.g. 'e3' or 'c2') from a prior snapshot to capture only that element's subtree; fails closed if unknown, stale, or detached" },
                     "maxChars": { "type": "integer", "description": "Max snapshot characters (default: 32000)" },
                     "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
                     "diff": { "type": "boolean", "description": "Return only +/- changes since previous snapshot on the same URL" },
@@ -520,11 +521,12 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_snapshot",
-            "description": "Capture accessibility snapshot with [ref=eN] handles.",
+            "description": "Capture accessibility snapshot (including same-origin iframes) with [ref=eN]/[ref=cN] handles; pass optional 'ref' to scope to a subtree.",
             "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "ref": { "type": "string" },
                     "maxChars": { "type": "integer" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
@@ -862,6 +864,25 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             browser.tool_navigate_with_options(url, &nav_opts)
         }
         "browser_snapshot" => {
+            let root_ref = match args.get("ref") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err(
+                            "Parameter 'ref' must be a non-empty snapshot element ref (e.g. 'e1' or 'c1')"
+                                .to_string(),
+                        );
+                    }
+                    Some(trimmed)
+                }
+                Some(_) => {
+                    return Err(
+                        "Parameter 'ref' must be a string snapshot element ref (e.g. 'e1' or 'c1')"
+                            .to_string(),
+                    );
+                }
+            };
             let max_chars = args
                 .get("maxChars")
                 .and_then(|v| v.as_u64())
@@ -871,7 +892,14 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
             let include_chrome = args.get("includeChrome").and_then(|v| v.as_bool());
-            browser.tool_snapshot(max_chars, compact, diff, scope_modal, include_chrome)
+            browser.tool_snapshot_with_ref(
+                max_chars,
+                compact,
+                diff,
+                scope_modal,
+                include_chrome,
+                root_ref,
+            )
         }
         "browser_find" => {
             let text = args.get("text").and_then(|v| v.as_str());
@@ -2905,5 +2933,80 @@ mod tests {
         assert_eq!(armed_names.len(), CORE_TOOLSET_NAMES.len() + 2);
         assert!(armed_names.contains(&"browser_set_storage_state"));
         assert!(armed_names.contains(&"browser_handoff"));
+    }
+
+    #[test]
+    fn browser_snapshot_exposes_ref_param_and_preserves_27_full_and_9_core_tool_counts() {
+        let full = tools_manifest();
+        let full_arr = full.as_array().expect("full manifest array");
+        assert_eq!(full_arr.len(), 27);
+        let full_snap = full_arr
+            .iter()
+            .find(|t| t["name"] == "browser_snapshot")
+            .expect("full browser_snapshot");
+        assert_eq!(
+            full_snap["inputSchema"]["properties"]["ref"]["type"],
+            json!("string")
+        );
+
+        let core = core_tools_manifest();
+        let core_arr = core.as_array().expect("core manifest array");
+        assert_eq!(core_arr.len(), 9);
+        assert_eq!(core_arr.len(), CORE_TOOLSET_NAMES.len());
+        let core_snap = core_arr
+            .iter()
+            .find(|t| t["name"] == "browser_snapshot")
+            .expect("core browser_snapshot");
+        assert_eq!(
+            core_snap["inputSchema"]["properties"]["ref"]["type"],
+            json!("string")
+        );
+
+        // Negative controls: blank or non-string `ref` fails closed before launching any browser.
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_snapshot_ref_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_snap_ref"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+
+        for (id, bad_args) in [
+            (701, json!({ "ref": "" })),
+            (702, json!({ "ref": "   " })),
+            (703, json!({ "ref": 42 })),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "browser_snapshot", "arguments": bad_args }
+                }),
+                &mut mgr,
+            )
+            .expect("jsonrpc error response");
+            assert_eq!(resp["result"]["isError"], true);
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                txt.contains("Parameter 'ref'"),
+                "expected clear ref validation error, got: {}",
+                txt
+            );
+        }
     }
 }

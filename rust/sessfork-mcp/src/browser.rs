@@ -1,7 +1,9 @@
 use crate::ax::{
-    compute_snapshot_diff, find_in_ax_tree, format_ax_tree_with_options, format_snapshot_diff,
-    resolve_ax_target_backend_id, AxFindQuery, AxSnapshot, CachedAxTree, RefRegistry,
-    SnapshotEntry, SnapshotOptions,
+    ax_nodes_contain_iframe, compute_snapshot_diff, find_in_ax_tree,
+    format_ax_subtree_with_options, format_ax_tree_with_options, format_snapshot_diff,
+    merge_iframe_ax_nodes, resolve_ax_target_backend_id, AxFindQuery, AxSnapshot, CachedAxTree,
+    ChildFrameAxAttachment, ChildFrameAxKind, RefRegistry, SnapshotEntry, SnapshotOptions,
+    SubtreeSnapshotError,
 };
 use crate::cdp::{
     format_dialog_opened_error, ActiveJsDialog, AxDeltaDrain, CdpPipeClient, DiscoveredPageTarget,
@@ -1068,12 +1070,16 @@ fn origin_from_url(url: &str) -> String {
     }
 }
 
-fn collect_frame_tree_node(
-    node: &Value,
-    is_top: bool,
-    out: &mut HashMap<String, FrameOriginInfo>,
-) -> Option<FrameOriginInfo> {
-    let frame = node.get("frame")?;
+const MAX_SAME_ORIGIN_IFRAMES: usize = 16;
+const MAX_IFRAME_DEPTH: usize = 4;
+
+#[derive(Debug, Clone)]
+struct FrameTreeEntry {
+    info: FrameOriginInfo,
+    children: Vec<FrameTreeEntry>,
+}
+
+fn parse_frame_origin_info(frame: &Value, is_top: bool) -> Option<FrameOriginInfo> {
     let fid = frame.get("id")?.as_str()?.trim().to_string();
     if fid.is_empty() {
         return None;
@@ -1097,19 +1103,79 @@ fn collect_frame_tree_node(
     } else {
         origin_from_url(&url)
     };
-    let info = FrameOriginInfo {
-        frame_id: fid.clone(),
+    Some(FrameOriginInfo {
+        frame_id: fid,
         url,
         origin,
         is_top,
-    };
-    out.insert(fid, info.clone());
+    })
+}
+
+fn collect_frame_tree_node(
+    node: &Value,
+    is_top: bool,
+    out: &mut HashMap<String, FrameOriginInfo>,
+) -> Option<FrameOriginInfo> {
+    let frame = node.get("frame")?;
+    let info = parse_frame_origin_info(frame, is_top)?;
+    out.insert(info.frame_id.clone(), info.clone());
     if let Some(children) = node.get("childFrames").and_then(|v| v.as_array()) {
         for child in children {
             let _ = collect_frame_tree_node(child, false, out);
         }
     }
     Some(info)
+}
+
+fn collect_frame_tree_hierarchy(node: &Value, is_top: bool) -> Option<FrameTreeEntry> {
+    let frame = node.get("frame")?;
+    let info = parse_frame_origin_info(frame, is_top)?;
+    let mut children = Vec::new();
+    if let Some(raw_children) = node.get("childFrames").and_then(|v| v.as_array()) {
+        for child in raw_children {
+            if let Some(entry) = collect_frame_tree_hierarchy(child, false) {
+                children.push(entry);
+            }
+        }
+    }
+    Some(FrameTreeEntry { info, children })
+}
+
+/// Fail-closed check deciding whether a child iframe is eligible for automatic same-origin
+/// accessibility traversal (preserving `allowCrossOrigin` strict isolation for cross-origin
+/// and opaque/non-http(s) frames).
+fn is_same_origin_http_iframe(top: &FrameOriginInfo, child: &FrameOriginInfo) -> bool {
+    let top_http = top.url.starts_with("http://") || top.url.starts_with("https://");
+    let child_http = child.url.starts_with("http://") || child.url.starts_with("https://");
+    if !top_http || !child_http {
+        return false;
+    }
+    if top.origin.is_empty() || top.origin == "null" {
+        return false;
+    }
+    if child.origin.is_empty() || child.origin == "null" {
+        return false;
+    }
+    crate::webmcp::is_same_origin_frame(Some(child), &top.origin)
+}
+
+/// Defense-in-depth HTML `sandbox` attribute check on an `<iframe>` owner from `DOM.describeNode`.
+/// Per HTML Standard, any `sandbox` attribute without `allow-same-origin` forces an opaque origin.
+fn iframe_describe_is_sandboxed_opaque(desc: &Value) -> bool {
+    let Some(attrs) = desc.pointer("/node/attributes").and_then(Value::as_array) else {
+        return false;
+    };
+    for pair in attrs.as_chunks::<2>().0 {
+        let name = pair[0].as_str().unwrap_or("");
+        if name.eq_ignore_ascii_case("sandbox") {
+            let val = pair[1].as_str().unwrap_or("");
+            let allows_same_origin = val
+                .split_ascii_whitespace()
+                .any(|tok| tok.eq_ignore_ascii_case("allow-same-origin"));
+            return !allows_same_origin;
+        }
+    }
+    false
 }
 
 fn validate_screenshot_filename(filename: Option<&str>) -> Result<String, String> {
@@ -1305,9 +1371,14 @@ struct TabState {
     init_script_id: Option<String>,
     installed_init_origin: Option<(String, u64)>,
     ref_map: HashMap<String, i64>,
+    scope_ref_map: HashMap<String, i64>,
+    ref_frame_map: HashMap<String, String>,
+    ref_top_nav_seq: u64,
+    has_child_frames: bool,
     selector_ref_map: HashMap<String, String>,
     ref_registry: RefRegistry,
     last_snapshot: Option<LastSnapshotState>,
+    last_subtree_snapshot: Option<(i64, LastSnapshotState)>,
     ax_cache: Option<CachedAxTree>,
     ax_dirty_without_events: bool,
     fresh_meta: Option<((u64, u64), String, String, String)>,
@@ -1317,6 +1388,21 @@ struct TabState {
     pending_combobox_mismatch: Option<(String, String, String)>,
     consecutive_no_op: Option<(String, u32)>,
     last_observed_popup_seq: u64,
+}
+
+impl TabState {
+    fn clear_snapshot_state(&mut self) {
+        self.ref_map.clear();
+        self.scope_ref_map.clear();
+        self.ref_frame_map.clear();
+        self.selector_ref_map.clear();
+        self.last_snapshot = None;
+        self.last_subtree_snapshot = None;
+        self.ax_cache = None;
+        self.ax_dirty_without_events = false;
+        self.has_child_frames = false;
+        self.ref_registry.reset();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2462,9 +2548,14 @@ impl BrowserManager {
             init_script_id: None,
             installed_init_origin: None,
             ref_map: HashMap::new(),
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
             selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
+            last_subtree_snapshot: None,
             ax_cache: None,
             ax_dirty_without_events: false,
             fresh_meta: None,
@@ -3530,6 +3621,201 @@ impl BrowserManager {
         diff.unwrap_or(self.cfg.default_diff)
     }
 
+    fn enrich_ax_nodes_with_same_origin_iframes(
+        &self,
+        sid: &str,
+        top_nodes: Vec<Value>,
+    ) -> (Vec<Value>, bool) {
+        if !ax_nodes_contain_iframe(&top_nodes) {
+            return (top_nodes, false);
+        }
+        let Ok(cdp) = self.cdp() else {
+            return (top_nodes, false);
+        };
+        let Ok(resp) = cdp.call(
+            "Page.getFrameTree",
+            json!({}),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        ) else {
+            return (top_nodes, false);
+        };
+        let Some(root) = resp
+            .get("frameTree")
+            .and_then(|ft| collect_frame_tree_hierarchy(ft, true))
+        else {
+            return (top_nodes, false);
+        };
+        if root.children.is_empty() {
+            return (top_nodes, false);
+        }
+
+        let top_frame = root.info.clone();
+        let mut attachments: Vec<ChildFrameAxAttachment> = Vec::new();
+        let mut same_origin_fetched: usize = 0;
+        let mut current_level: Vec<&FrameTreeEntry> = root.children.iter().collect();
+
+        for depth in 0..=MAX_IFRAME_DEPTH {
+            if current_level.is_empty() {
+                break;
+            }
+            let owner_calls: Vec<(&str, Value, Option<&str>)> = current_level
+                .iter()
+                .map(|entry| {
+                    (
+                        "DOM.getFrameOwner",
+                        json!({ "frameId": entry.info.frame_id }),
+                        Some(sid),
+                    )
+                })
+                .collect();
+            let Ok(owner_results) = cdp.call_pipelined(&owner_calls, DEFAULT_CDP_TIMEOUT) else {
+                break;
+            };
+
+            let mut sandbox_candidates: Vec<(&FrameTreeEntry, i64)> = Vec::new();
+            for (entry, owner_res) in current_level.iter().zip(owner_results) {
+                let Some(owner_bid) = owner_res
+                    .ok()
+                    .and_then(|v| v.get("backendNodeId").and_then(Value::as_i64))
+                else {
+                    continue;
+                };
+
+                if !is_same_origin_http_iframe(&top_frame, &entry.info) {
+                    // Fail-closed: NEVER call Accessibility.getFullAXTree or descend into
+                    // cross-origin, opaque, or non-http(s) child frames.
+                    let (boundary_label, sanitized_origin) = if entry.info.origin.is_empty()
+                        || entry.info.origin == "null"
+                        || !(entry.info.url.starts_with("http://")
+                            || entry.info.url.starts_with("https://"))
+                    {
+                        ("opaque/sandboxed".to_string(), None)
+                    } else {
+                        ("cross-origin".to_string(), Some(entry.info.origin.clone()))
+                    };
+                    attachments.push(ChildFrameAxAttachment {
+                        frame_id: entry.info.frame_id.clone(),
+                        owner_backend_node_id: owner_bid,
+                        kind: ChildFrameAxKind::IsolatedBoundary {
+                            boundary_label,
+                            sanitized_origin,
+                        },
+                    });
+                    continue;
+                }
+
+                if depth >= MAX_IFRAME_DEPTH || same_origin_fetched >= MAX_SAME_ORIGIN_IFRAMES {
+                    attachments.push(ChildFrameAxAttachment {
+                        frame_id: entry.info.frame_id.clone(),
+                        owner_backend_node_id: owner_bid,
+                        kind: ChildFrameAxKind::IsolatedBoundary {
+                            boundary_label: "iframe limit reached".to_string(),
+                            sanitized_origin: None,
+                        },
+                    });
+                    continue;
+                }
+
+                sandbox_candidates.push((entry, owner_bid));
+            }
+
+            if sandbox_candidates.is_empty() {
+                break;
+            }
+
+            // Defense-in-depth: inspect owner <iframe> attributes via DOM.describeNode to block
+            // sandboxed iframes without `allow-same-origin` even if engine frameTree omitted null origin.
+            let desc_calls: Vec<(&str, Value, Option<&str>)> = sandbox_candidates
+                .iter()
+                .map(|&(_, bid)| {
+                    (
+                        "DOM.describeNode",
+                        json!({ "backendNodeId": bid, "depth": 0 }),
+                        Some(sid),
+                    )
+                })
+                .collect();
+            let Ok(desc_results) = cdp.call_pipelined(&desc_calls, DEFAULT_CDP_TIMEOUT) else {
+                break;
+            };
+
+            let mut verified_same_origin: Vec<(&FrameTreeEntry, i64)> = Vec::new();
+            for ((entry, owner_bid), desc_res) in sandbox_candidates.into_iter().zip(desc_results) {
+                match desc_res {
+                    Ok(desc_val) if iframe_describe_is_sandboxed_opaque(&desc_val) => {
+                        attachments.push(ChildFrameAxAttachment {
+                            frame_id: entry.info.frame_id.clone(),
+                            owner_backend_node_id: owner_bid,
+                            kind: ChildFrameAxKind::IsolatedBoundary {
+                                boundary_label: "opaque/sandboxed".to_string(),
+                                sanitized_origin: None,
+                            },
+                        });
+                    }
+                    Ok(_) => {
+                        if same_origin_fetched < MAX_SAME_ORIGIN_IFRAMES {
+                            same_origin_fetched += 1;
+                            verified_same_origin.push((entry, owner_bid));
+                        } else {
+                            attachments.push(ChildFrameAxAttachment {
+                                frame_id: entry.info.frame_id.clone(),
+                                owner_backend_node_id: owner_bid,
+                                kind: ChildFrameAxKind::IsolatedBoundary {
+                                    boundary_label: "iframe limit reached".to_string(),
+                                    sanitized_origin: None,
+                                },
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        // Fail-closed if owner element cannot be inspected (e.g. detached mid-flight).
+                    }
+                }
+            }
+
+            if verified_same_origin.is_empty() {
+                break;
+            }
+
+            let ax_calls: Vec<(&str, Value, Option<&str>)> = verified_same_origin
+                .iter()
+                .map(|&(entry, _)| {
+                    (
+                        "Accessibility.getFullAXTree",
+                        json!({ "frameId": entry.info.frame_id }),
+                        Some(sid),
+                    )
+                })
+                .collect();
+            let Ok(ax_results) = cdp.call_pipelined(&ax_calls, DEFAULT_CDP_TIMEOUT) else {
+                break;
+            };
+
+            let mut next_level: Vec<&FrameTreeEntry> = Vec::new();
+            for ((entry, owner_bid), ax_res) in verified_same_origin.into_iter().zip(ax_results) {
+                if let Ok(ax_val) = ax_res {
+                    if let Some(nodes) = ax_val.get("nodes").and_then(Value::as_array) {
+                        if !nodes.is_empty() {
+                            attachments.push(ChildFrameAxAttachment {
+                                frame_id: entry.info.frame_id.clone(),
+                                owner_backend_node_id: owner_bid,
+                                kind: ChildFrameAxKind::SameOrigin {
+                                    nodes: nodes.clone(),
+                                },
+                            });
+                            next_level.extend(entry.children.iter());
+                        }
+                    }
+                }
+            }
+            current_level = next_level;
+        }
+
+        let merged = merge_iframe_ax_nodes(top_nodes, &attachments);
+        (merged, true)
+    }
+
     fn format_ax_nodes(
         &mut self,
         ax: &Value,
@@ -3542,6 +3828,11 @@ impl BrowserManager {
             .and_then(|v| v.as_array())
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let cur_nav_seq = self
+            .current_session_id()
+            .ok()
+            .and_then(|sid| self.cdp().ok().map(|c| c.current_nav_start_seq(&sid)))
+            .unwrap_or(0);
         let mut fallback_reg = RefRegistry::new();
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             if reset_refs {
@@ -3549,37 +3840,41 @@ impl BrowserManager {
             }
             let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ref_registry);
             tab.ref_map = std::mem::take(&mut s.ref_map);
+            tab.scope_ref_map = std::mem::take(&mut s.scope_ref_map);
+            tab.ref_frame_map = std::mem::take(&mut s.ref_frame_map);
+            tab.ref_top_nav_seq = cur_nav_seq;
             s
         } else {
             format_ax_tree_with_options(nodes, max_chars, opts, &mut fallback_reg)
         }
     }
 
-    fn store_ax_full_value_in_cache(
+    fn store_ax_nodes_in_cache(
         &mut self,
-        ax: &Value,
+        nodes: Vec<Value>,
         ax_seq: u64,
         load_seq: u64,
         mut_seq: u64,
-    ) -> bool {
+        has_child_frames: bool,
+    ) -> Option<Value> {
         let Some(tab) = self.tabs.get_mut(self.current_tab) else {
-            return false;
+            return Some(json!({ "nodes": nodes }));
         };
         tab.ax_dirty_without_events = false;
-        let Some(nodes) = ax.get("nodes").and_then(Value::as_array) else {
+        tab.has_child_frames = has_child_frames;
+        if nodes.is_empty() {
             tab.ax_cache = None;
-            return false;
-        };
-        match CachedAxTree::from_full_nodes(nodes.clone(), ax_seq, load_seq, mut_seq) {
-            Some(c) => {
+            return Some(json!({ "nodes": [] }));
+        }
+        if !has_child_frames {
+            if let Some(c) = CachedAxTree::from_full_nodes(nodes.clone(), ax_seq, load_seq, mut_seq)
+            {
                 tab.ax_cache = Some(c);
-                true
-            }
-            None => {
-                tab.ax_cache = None;
-                false
+                return None;
             }
         }
+        tab.ax_cache = None;
+        Some(json!({ "nodes": nodes }))
     }
 
     fn can_reuse_or_patch_ax_cache(&self, sid: &str) -> bool {
@@ -3589,6 +3884,9 @@ impl BrowserManager {
         let Some(tab) = self.tabs.get(self.current_tab) else {
             return false;
         };
+        if tab.has_child_frames {
+            return false;
+        }
         let Some(ref cache) = tab.ax_cache else {
             return false;
         };
@@ -3603,10 +3901,14 @@ impl BrowserManager {
 
     /// Synchronize `tab.ax_cache` via incremental `Accessibility.nodesUpdated` deltas (or 0-RTT
     /// sequence check when clean), falling back to `Accessibility.getFullAXTree` only on cold start,
-    /// top-level navigation, delta queue overflow, or oversized (>16,384-node) trees.
+    /// top-level navigation, child-frame presence, delta queue overflow, or oversized (>16,384-node) trees.
     /// Returns `Ok(None)` when `tab.ax_cache` holds the authoritative tree, or `Ok(Some(ax))` when
-    /// an oversized page exceeded `MAX_CACHED_AX_NODES`.
+    /// an oversized or iframe-merged tree is returned directly.
     fn ensure_synced_ax_cache(&mut self, sid: &str) -> Result<Option<Value>, String> {
+        let has_child_frames = self
+            .tabs
+            .get(self.current_tab)
+            .is_some_and(|t| t.has_child_frames);
         let (load_seq, mut_seq, ax_supported) = {
             let c = self.cdp()?;
             (
@@ -3616,46 +3918,55 @@ impl BrowserManager {
             )
         };
 
-        if ax_supported {
-            if let Some(cached_seq) = self
-                .tabs
-                .get(self.current_tab)
-                .and_then(|t| t.ax_cache.as_ref().map(|c| c.ax_seq))
-            {
-                let drain = self.cdp()?.drain_ax_deltas(sid, cached_seq);
-                match drain {
-                    AxDeltaDrain::UpToDate(_) => {
-                        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
-                            tab.ax_dirty_without_events = false;
-                            if let Some(ref mut c) = tab.ax_cache {
-                                c.mark_observed(load_seq, mut_seq);
+        if !has_child_frames {
+            if ax_supported {
+                if let Some(cached_seq) = self
+                    .tabs
+                    .get(self.current_tab)
+                    .and_then(|t| t.ax_cache.as_ref().map(|c| c.ax_seq))
+                {
+                    let drain = self.cdp()?.drain_ax_deltas(sid, cached_seq);
+                    match drain {
+                        AxDeltaDrain::UpToDate(_) => {
+                            if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                                tab.ax_dirty_without_events = false;
+                                if let Some(ref mut c) = tab.ax_cache {
+                                    c.mark_observed(load_seq, mut_seq);
+                                }
                             }
-                        }
-                        return Ok(None);
-                    }
-                    AxDeltaDrain::Deltas { patches, seq } => {
-                        let patched_ok = self
-                            .tabs
-                            .get_mut(self.current_tab)
-                            .and_then(|t| {
-                                t.ax_dirty_without_events = false;
-                                t.ax_cache.as_mut().map(|c| {
-                                    c.apply_nodes_updated(&patches, seq, load_seq, mut_seq)
-                                })
-                            })
-                            .unwrap_or(false);
-                        if patched_ok {
                             return Ok(None);
                         }
+                        AxDeltaDrain::Deltas { patches, seq } => {
+                            let patched_ok = self
+                                .tabs
+                                .get_mut(self.current_tab)
+                                .and_then(|t| {
+                                    t.ax_dirty_without_events = false;
+                                    t.ax_cache.as_mut().map(|c| {
+                                        c.apply_nodes_updated(&patches, seq, load_seq, mut_seq)
+                                    })
+                                })
+                                .unwrap_or(false);
+                            if patched_ok {
+                                let now_has_iframe = self
+                                    .tabs
+                                    .get(self.current_tab)
+                                    .and_then(|t| t.ax_cache.as_ref())
+                                    .is_some_and(|c| ax_nodes_contain_iframe(c.nodes()));
+                                if !now_has_iframe {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        AxDeltaDrain::NeedsFullReload { .. } => {}
                     }
-                    AxDeltaDrain::NeedsFullReload { .. } => {}
                 }
-            }
-        } else if let Some(tab) = self.tabs.get(self.current_tab) {
-            if !tab.ax_dirty_without_events {
-                if let Some(ref cache) = tab.ax_cache {
-                    if cache.load_seq == load_seq && cache.mutation_seq == mut_seq {
-                        return Ok(None);
+            } else if let Some(tab) = self.tabs.get(self.current_tab) {
+                if !tab.ax_dirty_without_events {
+                    if let Some(ref cache) = tab.ax_cache {
+                        if cache.load_seq == load_seq && cache.mutation_seq == mut_seq {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -3677,11 +3988,14 @@ impl BrowserManager {
                 c.current_mutation_seq(sid),
             )
         };
-        if self.store_ax_full_value_in_cache(&ax, sync_seq, f_load, f_mut) {
-            Ok(None)
-        } else {
-            Ok(Some(ax))
-        }
+        let top_nodes = ax
+            .get("nodes")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let (merged_nodes, found_child_frames) =
+            self.enrich_ax_nodes_with_same_origin_iframes(sid, top_nodes);
+        Ok(self.store_ax_nodes_in_cache(merged_nodes, sync_seq, f_load, f_mut, found_child_frames))
     }
 
     fn format_cached_or_overflow_ax(
@@ -3694,6 +4008,11 @@ impl BrowserManager {
         if let Some(ax) = overflow_ax {
             return self.format_ax_nodes(ax, max_chars, opts, reset_refs);
         }
+        let cur_nav_seq = self
+            .current_session_id()
+            .ok()
+            .and_then(|sid| self.cdp().ok().map(|c| c.current_nav_start_seq(&sid)))
+            .unwrap_or(0);
         let mut fallback_reg = RefRegistry::new();
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             if reset_refs {
@@ -3702,6 +4021,9 @@ impl BrowserManager {
             let nodes: &[Value] = tab.ax_cache.as_ref().map_or(&[], CachedAxTree::nodes);
             let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ref_registry);
             tab.ref_map = std::mem::take(&mut s.ref_map);
+            tab.scope_ref_map = std::mem::take(&mut s.scope_ref_map);
+            tab.ref_frame_map = std::mem::take(&mut s.ref_frame_map);
+            tab.ref_top_nav_seq = cur_nav_seq;
             s
         } else {
             format_ax_tree_with_options(&[], max_chars, opts, &mut fallback_reg)
@@ -3845,8 +4167,26 @@ impl BrowserManager {
                             .cdp()
                             .map(|c| (c.current_load_seq(&sid), c.current_mutation_seq(&sid)))
                             .unwrap_or(cur_seqs);
-                        let _ = self.store_ax_full_value_in_cache(&ax_val, sync_seq, f_load, f_mut);
-                        self.format_ax_nodes(&ax_val, max_chars, opts, reset_refs)
+                        let top_nodes = ax_val
+                            .get("nodes")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        let (merged_nodes, found_child_frames) =
+                            self.enrich_ax_nodes_with_same_origin_iframes(&sid, top_nodes);
+                        let overflow = self.store_ax_nodes_in_cache(
+                            merged_nodes,
+                            sync_seq,
+                            f_load,
+                            f_mut,
+                            found_child_frames,
+                        );
+                        self.format_cached_or_overflow_ax(
+                            overflow.as_ref(),
+                            max_chars,
+                            opts,
+                            reset_refs,
+                        )
                     }
                     _ => self.capture_snapshot(max_chars, opts, reset_refs)?,
                 };
@@ -3966,13 +4306,21 @@ impl BrowserManager {
     fn format_page_header(url: &str, title: &str, snap: Option<&AxSnapshot>) -> String {
         let mut out = format!("### Page\n- Page URL: {}\n- Page Title: {}\n", url, title);
         if let Some(s) = snap {
-            if s.modal_scoped {
+            if let Some(ref root_lbl) = s.scoped_root_label {
+                out.push_str(&format!("- Scoped Subtree: {}\n", root_lbl));
+            } else if s.modal_scoped {
                 if let Some(ref m) = s.active_modal {
                     out.push_str(&format!(
                         "- Active Modal: \"{}\" (scoped; {} background control(s) suppressed)\n",
                         m, s.obscured_interactive_count
                     ));
                 }
+            }
+            if s.same_origin_iframe_count > 0 || s.isolated_iframe_count > 0 {
+                out.push_str(&format!(
+                    "- Iframes: {} same-origin traversed, {} isolated\n",
+                    s.same_origin_iframe_count, s.isolated_iframe_count
+                ));
             }
         }
         out
@@ -4253,6 +4601,7 @@ impl BrowserManager {
                         && self
                             .tabs
                             .get(self.current_tab)
+                            .filter(|t| !t.has_child_frames)
                             .and_then(|t| t.ax_cache.as_ref())
                             .is_some_and(|cache| c.is_ax_cache_up_to_date(sid, cache.ax_seq))
                     {
@@ -4431,6 +4780,7 @@ impl BrowserManager {
         cdp: &CdpPipeClient,
         sid: &str,
         ref_map: Option<&HashMap<String, i64>>,
+        scope_ref_map: Option<&HashMap<String, i64>>,
         selector_ref_map: Option<&HashMap<String, String>>,
         ref_id: Option<&str>,
         selector: Option<&str>,
@@ -4448,6 +4798,13 @@ impl BrowserManager {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string())
                     .ok_or_else(|| format!("Failed to resolve DOM node for ref '{}'", r));
+            }
+
+            if scope_ref_map.is_some_and(|m| m.contains_key(r)) {
+                return Err(format!(
+                    "Element ref '{}' is a structural container ref for browser_snapshot(ref=...), not an interactive control; snapshot it to obtain clickable [ref=eN] handles",
+                    r
+                ));
             }
 
             if let Some(mapped_sel) = selector_ref_map.and_then(|m| m.get(r).cloned()) {
@@ -4529,6 +4886,7 @@ impl BrowserManager {
             self.cdp()?,
             sid,
             tab.map(|t| &t.ref_map),
+            tab.map(|t| &t.scope_ref_map),
             tab.map(|t| &t.selector_ref_map),
             ref_id,
             selector,
@@ -4709,6 +5067,9 @@ impl BrowserManager {
 
     fn export_portable_selector_from_current_tab(&self, sid: &str, ref_id: &str) -> Option<String> {
         let tab = self.tabs.get(self.current_tab)?;
+        if tab.ref_frame_map.contains_key(ref_id) {
+            return None;
+        }
         if let Some(mapped) = tab.selector_ref_map.get(ref_id) {
             return Some(mapped.clone());
         }
@@ -5168,12 +5529,7 @@ impl BrowserManager {
         };
 
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
-            tab.ref_map.clear();
-            tab.selector_ref_map.clear();
-            tab.last_snapshot = None;
-            tab.ax_cache = None;
-            tab.ax_dirty_without_events = false;
-            tab.ref_registry.reset();
+            tab.clear_snapshot_state();
             tab.staged_uploads.clear();
             tab.last_hinted_host = None;
             tab.pending_combobox_mismatch = None;
@@ -5380,12 +5736,262 @@ impl BrowserManager {
         scope_modal: Option<bool>,
         include_chrome: Option<bool>,
     ) -> Result<String, String> {
+        self.tool_snapshot_with_ref(max_chars, compact, diff, scope_modal, include_chrome, None)
+    }
+
+    pub fn tool_snapshot_with_ref(
+        &mut self,
+        max_chars: usize,
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+        include_chrome: Option<bool>,
+        root_ref: Option<&str>,
+    ) -> Result<String, String> {
         self.ensure_started()?;
         self.clear_current_tab_fresh_meta();
         let opts = self.resolve_snapshot_options_with_chrome(compact, scope_modal, include_chrome);
         // Explicit `browser_snapshot` defaults to full view unless `diff=true` is explicitly passed.
         let diff_mode = diff.unwrap_or(false);
-        self.format_page_response(true, max_chars, false, opts, diff_mode, false)
+        let Some(raw_ref) = root_ref else {
+            return self.format_page_response(true, max_chars, false, opts, diff_mode, false);
+        };
+
+        let r = raw_ref.trim();
+        if r.is_empty() {
+            return Err(
+                "Parameter 'ref' must be a non-empty snapshot element ref (e.g. 'e1' or 'c1')"
+                    .to_string(),
+            );
+        }
+
+        let sid = self.current_session_id()?;
+        let (url, title, _) = self.sync_current_page_meta()?;
+        let cur_nav_seq = self.cdp()?.current_nav_start_seq(&sid);
+
+        enum SubtreeRefSource {
+            BackendId(i64),
+            Selector(String),
+        }
+
+        let source = {
+            let Some(tab) = self.tabs.get(self.current_tab) else {
+                return Err(format!(
+                    "Unknown or stale snapshot ref '{}': no active tab (run browser_snapshot without 'ref' first)",
+                    r
+                ));
+            };
+            let known_bid = tab
+                .ref_map
+                .get(r)
+                .copied()
+                .or_else(|| tab.scope_ref_map.get(r).copied());
+            let known_sel = tab.selector_ref_map.get(r).cloned();
+            if known_bid.is_none() && known_sel.is_none() {
+                return Err(format!(
+                    "Unknown or stale snapshot ref '{}': not found in current tab (run browser_snapshot without 'ref' first)",
+                    r
+                ));
+            }
+            if cur_nav_seq != tab.ref_top_nav_seq {
+                return Err(format!(
+                    "Stale snapshot ref '{}': page navigated since ref was captured (run browser_snapshot without 'ref' to refresh)",
+                    r
+                ));
+            }
+            if let Some(bid) = known_bid {
+                SubtreeRefSource::BackendId(bid)
+            } else if let Some(sel) = known_sel {
+                SubtreeRefSource::Selector(sel)
+            } else {
+                return Err(format!(
+                    "Unknown or stale snapshot ref '{}': not found in current tab (run browser_snapshot without 'ref' first)",
+                    r
+                ));
+            }
+        };
+
+        let target_backend_id = match source {
+            SubtreeRefSource::BackendId(bid) => {
+                // Verify live DOM attachment (fail closed if node was removed/detached).
+                let resolved = self.cdp()?.call(
+                    "DOM.resolveNode",
+                    json!({ "backendNodeId": bid }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                );
+                let live_oid = resolved.ok().and_then(|v| {
+                    v.pointer("/object/objectId")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+                let Some(oid) = live_oid else {
+                    return Err(format!(
+                        "Stale or detached snapshot ref '{}': DOM node no longer exists (run browser_snapshot without 'ref' to refresh)",
+                        r
+                    ));
+                };
+                if let Ok(conn_res) = self.cdp()?.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": oid,
+                        "functionDeclaration": "function(){ return Boolean(this && this.isConnected !== false); }",
+                        "returnByValue": true,
+                    }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                ) {
+                    if conn_res.pointer("/result/value").and_then(Value::as_bool) == Some(false) {
+                        return Err(format!(
+                            "Stale or detached snapshot ref '{}': element is detached from the live DOM (run browser_snapshot without 'ref' to refresh)",
+                            r
+                        ));
+                    }
+                }
+                bid
+            }
+            SubtreeRefSource::Selector(sel) => {
+                let expr = format!(
+                    "document.querySelector({})",
+                    serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".to_string())
+                );
+                let ev = self.cdp()?.call(
+                    "Runtime.evaluate",
+                    json!({ "expression": expr, "returnByValue": false }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let Some(oid) = ev.pointer("/result/objectId").and_then(Value::as_str) else {
+                    return Err(format!(
+                        "Stale or detached snapshot ref '{}': selector target no longer exists in DOM (run browser_snapshot without 'ref' to refresh)",
+                        r
+                    ));
+                };
+                let desc = self.cdp()?.call(
+                    "DOM.describeNode",
+                    json!({ "objectId": oid, "depth": 0 }),
+                    Some(&sid),
+                    DEFAULT_CDP_TIMEOUT,
+                )?;
+                let Some(bid) = desc.pointer("/node/backendNodeId").and_then(Value::as_i64) else {
+                    return Err(format!(
+                        "Stale or detached snapshot ref '{}': failed to inspect DOM node (run browser_snapshot without 'ref' to refresh)",
+                        r
+                    ));
+                };
+                bid
+            }
+        };
+
+        // Force a fresh live AX read for subtree scoping so detached/hidden/mutated subtrees
+        // never silently return stale cached nodes.
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.ax_dirty_without_events = true;
+            tab.ax_cache = None;
+        }
+        let overflow_ax = self.ensure_synced_ax_cache(&sid)?;
+
+        let prev_subtree = self
+            .tabs
+            .get_mut(self.current_tab)
+            .and_then(|t| t.last_subtree_snapshot.take());
+
+        let snap_res = {
+            let Some(tab) = self.tabs.get_mut(self.current_tab) else {
+                return Err(format!(
+                    "Unknown or stale snapshot ref '{}': no active tab",
+                    r
+                ));
+            };
+            let nodes: &[Value] = if let Some(ref ax_val) = overflow_ax {
+                ax_val
+                    .get("nodes")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            } else {
+                tab.ax_cache.as_ref().map_or(&[], CachedAxTree::nodes)
+            };
+            let res = format_ax_subtree_with_options(
+                nodes,
+                target_backend_id,
+                max_chars,
+                opts,
+                &mut tab.ref_registry,
+            );
+            if let Ok(ref s) = res {
+                // Merge subtree refs without wiping unrelated live refs on the same page.
+                for (k, &v) in &s.ref_map {
+                    tab.ref_map.insert(k.clone(), v);
+                }
+                for (k, &v) in &s.scope_ref_map {
+                    tab.scope_ref_map.insert(k.clone(), v);
+                }
+                for (k, v) in &s.ref_frame_map {
+                    tab.ref_frame_map.insert(k.clone(), v.clone());
+                }
+            }
+            res
+        };
+
+        let snap = snap_res.map_err(|err| match err {
+            SubtreeSnapshotError::NotFound => format!(
+                "Stale or detached snapshot ref '{}': element is no longer present in the current accessibility tree (run browser_snapshot without 'ref' to refresh)",
+                r
+            ),
+            SubtreeSnapshotError::Hidden => format!(
+                "Stale or hidden snapshot ref '{}': element is hidden in the current accessibility tree (run browser_snapshot without 'ref' to refresh)",
+                r
+            ),
+            SubtreeSnapshotError::Isolated => format!(
+                "Blocked snapshot ref '{}': target belongs to an isolated cross-origin or opaque iframe (not traversed without explicit allowCrossOrigin authorization)",
+                r
+            ),
+        })?;
+
+        let mut out = Self::format_page_header(&url, &title, Some(&snap));
+        let can_diff = diff_mode
+            && prev_subtree.as_ref().is_some_and(|(prev_bid, p)| {
+                *prev_bid == target_backend_id
+                    && p.url == url
+                    && p.opts == opts
+                    && !p.truncated
+                    && !snap.truncated
+            });
+        if can_diff {
+            if let Some((_, ref p)) = prev_subtree {
+                let diff = compute_snapshot_diff(&p.entries, &snap.entries);
+                if diff.is_empty() && p.title == title {
+                    out.push_str("\n### Diff\n(no changes since previous subtree snapshot)\n");
+                } else if diff.is_empty() {
+                    out.push_str(&format!("\n### Diff\nTitle changed: \"{}\"\n", title));
+                } else {
+                    out.push_str("\n### Diff\n```diff\n");
+                    out.push_str(&format_snapshot_diff(&diff, max_chars));
+                    out.push_str("```\n");
+                }
+            }
+        } else {
+            out.push_str("\n### Snapshot\n```yaml\n");
+            out.push_str(&snap.yaml);
+            out.push_str("```\n");
+            Self::append_compact_static_text_note(&mut out, opts, snap.omitted_static_text_count);
+        }
+
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.last_subtree_snapshot = Some((
+                target_backend_id,
+                LastSnapshotState {
+                    url,
+                    title,
+                    entries: snap.entries,
+                    active_modal: snap.active_modal,
+                    opts,
+                    truncated: snap.truncated,
+                },
+            ));
+        }
+        Ok(out)
     }
 
     fn execute_click_once(
@@ -6084,6 +6690,10 @@ impl BrowserManager {
             DEFAULT_CDP_TIMEOUT,
         )?;
         self.cdp()?.clear_active_dialog_if_seq(sid, dialog.seq);
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.ax_dirty_without_events = true;
+            tab.ax_cache = None;
+        }
 
         let (should_settle, page_reloaded) =
             self.wait_after_interaction(sid, before_url, prev_seqs, 300);
@@ -7052,8 +7662,16 @@ impl BrowserManager {
         target.selector.is_some() || target.role.is_some() || target.text.is_some()
     }
 
+    fn batch_target_frame_key<'a>(&'a self, target: &BatchTarget) -> Option<&'a str> {
+        let r = target.ref_id.as_deref()?;
+        self.tabs
+            .get(self.current_tab)
+            .and_then(|t| t.ref_frame_map.get(r).map(String::as_str))
+    }
+
     fn compute_fusable_batch_end(&self, steps: &[BatchStep], start: usize) -> usize {
         let mut end = start;
+        let mut segment_frame: Option<Option<&str>> = None;
         while end < steps.len() {
             match &steps[end] {
                 BatchStep::Type {
@@ -7066,11 +7684,27 @@ impl BrowserManager {
                     if !self.batch_target_can_fuse(target) {
                         break;
                     }
+                    let fk = self.batch_target_frame_key(target);
+                    // Avoid mixing different JS execution worlds (e.g. top frame + same-origin iframe)
+                    // or child-frame ref + non-ref selector/role target inside one Runtime.callFunctionOn.
+                    if let Some(first_fk) = segment_frame {
+                        if first_fk != fk || (first_fk.is_some() && target.ref_id.is_none()) {
+                            break;
+                        }
+                    } else {
+                        segment_frame = Some(fk);
+                    }
                     end += 1;
                 }
                 BatchStep::Click { target, .. } => {
                     if !self.batch_target_can_fuse(target) {
                         break;
+                    }
+                    let fk = self.batch_target_frame_key(target);
+                    if let Some(first_fk) = segment_frame {
+                        if first_fk != fk || (first_fk.is_some() && target.ref_id.is_none()) {
+                            break;
+                        }
                     }
                     end += 1;
                     break;
@@ -8522,12 +9156,7 @@ impl BrowserManager {
         }
         if navigated {
             if let Some(tab) = self.tabs.get_mut(self.current_tab) {
-                tab.ref_map.clear();
-                tab.selector_ref_map.clear();
-                tab.last_snapshot = None;
-                tab.ax_cache = None;
-                tab.ax_dirty_without_events = false;
-                tab.ref_registry.reset();
+                tab.clear_snapshot_state();
                 tab.staged_uploads.clear();
             }
         }
@@ -8564,12 +9193,7 @@ impl BrowserManager {
     ) {
         if let Some(tab) = self.tabs.get_mut(self.current_tab) {
             tab.url = new_url.to_string();
-            tab.ref_map.clear();
-            tab.selector_ref_map.clear();
-            tab.last_snapshot = None;
-            tab.ax_cache = None;
-            tab.ax_dirty_without_events = false;
-            tab.ref_registry.reset();
+            tab.clear_snapshot_state();
             tab.staged_uploads.clear();
         }
         // Only wait for a full document load if readyState != 'complete' (avoids hanging 8s on SPA pushState!).
@@ -10155,6 +10779,10 @@ impl BrowserManager {
             max_results: max_results.clamp(1, 30),
             context_siblings: context_siblings.min(6),
         };
+        let cur_nav_seq = self
+            .cdp()
+            .map(|c| c.current_nav_start_seq(&sid))
+            .unwrap_or(0);
         let mut fallback_reg = RefRegistry::new();
         let res = if let Some(ref ax_val) = overflow_ax {
             let nodes = ax_val
@@ -10167,6 +10795,13 @@ impl BrowserManager {
                 for (k, v) in &r.ref_map {
                     tab.ref_map.insert(k.clone(), *v);
                 }
+                for (k, v) in &r.scope_ref_map {
+                    tab.scope_ref_map.insert(k.clone(), *v);
+                }
+                for (k, v) in &r.ref_frame_map {
+                    tab.ref_frame_map.insert(k.clone(), v.clone());
+                }
+                tab.ref_top_nav_seq = cur_nav_seq;
                 r
             } else {
                 find_in_ax_tree(nodes, &query, &mut fallback_reg)
@@ -10177,6 +10812,13 @@ impl BrowserManager {
             for (k, v) in &r.ref_map {
                 tab.ref_map.insert(k.clone(), *v);
             }
+            for (k, v) in &r.scope_ref_map {
+                tab.scope_ref_map.insert(k.clone(), *v);
+            }
+            for (k, v) in &r.ref_frame_map {
+                tab.ref_frame_map.insert(k.clone(), v.clone());
+            }
+            tab.ref_top_nav_seq = cur_nav_seq;
             r
         } else {
             find_in_ax_tree(&[], &query, &mut fallback_reg)
@@ -10241,8 +10883,17 @@ impl BrowserManager {
         let cdp = self.cdp()?;
         let tab = self.tabs.get(self.current_tab);
         let ref_map = tab.map(|t| &t.ref_map);
+        let scope_ref_map = tab.map(|t| &t.scope_ref_map);
         let selector_ref_map = tab.map(|t| &t.selector_ref_map);
-        match Self::resolve_target_on_cdp(cdp, sid, ref_map, selector_ref_map, ref_id, selector) {
+        match Self::resolve_target_on_cdp(
+            cdp,
+            sid,
+            ref_map,
+            scope_ref_map,
+            selector_ref_map,
+            ref_id,
+            selector,
+        ) {
             Ok(id) => Ok(id),
             Err(first_err) if allow_mount_wait && selector.is_some() && ref_id.is_none() => {
                 let deadline = Instant::now() + Duration::from_millis(750);
@@ -10253,6 +10904,7 @@ impl BrowserManager {
                         cdp,
                         sid,
                         ref_map,
+                        scope_ref_map,
                         selector_ref_map,
                         None,
                         selector,
@@ -10276,11 +10928,19 @@ impl BrowserManager {
         allow_mount_wait: bool,
     ) -> Result<Value, String> {
         let ref_map = tab.map(|t| &t.ref_map);
+        let scope_ref_map = tab.map(|t| &t.scope_ref_map);
         let selector_ref_map = tab.map(|t| &t.selector_ref_map);
         let (ref_id, selector, label) = target;
         let obj_id = if ref_id.is_some() || selector.is_some() {
-            match Self::resolve_target_on_cdp(cdp, sid, ref_map, selector_ref_map, ref_id, selector)
-            {
+            match Self::resolve_target_on_cdp(
+                cdp,
+                sid,
+                ref_map,
+                scope_ref_map,
+                selector_ref_map,
+                ref_id,
+                selector,
+            ) {
                 Ok(id) => id,
                 Err(first_err) if allow_mount_wait && selector.is_some() && ref_id.is_none() => {
                     let deadline = Instant::now() + Duration::from_millis(750);
@@ -10292,6 +10952,7 @@ impl BrowserManager {
                             cdp,
                             sid,
                             ref_map,
+                            scope_ref_map,
                             selector_ref_map,
                             None,
                             selector,
@@ -10454,6 +11115,7 @@ impl BrowserManager {
     ) -> Result<FormBatchOutcome, String> {
         let tab = self.tabs.get(self.current_tab);
         let ref_map = tab.map(|t| &t.ref_map);
+        let scope_ref_map = tab.map(|t| &t.scope_ref_map);
         let selector_ref_map = tab.map(|t| &t.selector_ref_map);
 
         let mut items: Vec<Value> = Vec::with_capacity(batch.len());
@@ -10498,6 +11160,14 @@ impl BrowserManager {
                 if let Some(bid) = ref_map.and_then(|m| m.get(r).copied()) {
                     pending_resolve.push((local_idx, r.to_string(), bid));
                     items.push(Value::Null);
+                } else if scope_ref_map.is_some_and(|m| m.contains_key(r)) {
+                    items.push(json!({
+                        "kind": "error",
+                        "error": format!(
+                            "Element ref '{}' is a structural container ref for browser_snapshot(ref=...), not a form control; snapshot it first to obtain [ref=eN] handles",
+                            r
+                        ),
+                    }));
                 } else if let Some(mapped_sel) = selector_ref_map.and_then(|m| m.get(r)) {
                     items.push(json!({
                         "kind": "selector",
@@ -10742,8 +11412,19 @@ impl BrowserManager {
         if !resolved_fields.is_empty() {
             let mut batch_ranges: Vec<(usize, usize)> = Vec::new();
             let mut start = 0usize;
+            let tab_ref = self.tabs.get(self.current_tab);
             for (idx, rf) in resolved_fields.iter().enumerate() {
-                if rf.wait_after_ms > 0 || idx + 1 == resolved_fields.len() {
+                let cur_frame = rf
+                    .ref_id
+                    .as_deref()
+                    .and_then(|r| tab_ref.and_then(|t| t.ref_frame_map.get(r).map(String::as_str)));
+                let next_diff_frame = resolved_fields.get(idx + 1).is_some_and(|next_rf| {
+                    let next_frame = next_rf.ref_id.as_deref().and_then(|r| {
+                        tab_ref.and_then(|t| t.ref_frame_map.get(r).map(String::as_str))
+                    });
+                    cur_frame != next_frame
+                });
+                if rf.wait_after_ms > 0 || next_diff_frame || idx + 1 == resolved_fields.len() {
                     batch_ranges.push((start, idx + 1));
                     start = idx + 1;
                 }
@@ -11017,12 +11698,7 @@ impl BrowserManager {
                 .unwrap_or_default();
             if actually_submitted && !cur_url_now.is_empty() && cur_url_now != prev_snap_url {
                 if let Some(tab) = self.tabs.get_mut(self.current_tab) {
-                    tab.ref_map.clear();
-                    tab.selector_ref_map.clear();
-                    tab.last_snapshot = None;
-                    tab.ax_cache = None;
-                    tab.ax_dirty_without_events = false;
-                    tab.ref_registry.reset();
+                    tab.clear_snapshot_state();
                     tab.staged_uploads.clear();
                 }
             } else if let Ok((u_now, t_now, fresh_snap)) = self.capture_settled_snapshot(
@@ -11567,7 +12243,15 @@ impl BrowserManager {
         if !validated_uploads.is_empty() {
             let mut upload_lines = Vec::with_capacity(validated_uploads.len());
             for (sel, canon_strings, basenames) in validated_uploads {
-                match Self::resolve_target_on_cdp(cdp, sid, None, None, None, Some(sel.as_str())) {
+                match Self::resolve_target_on_cdp(
+                    cdp,
+                    sid,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(sel.as_str()),
+                ) {
                     Ok(obj_id) => {
                         match Self::set_file_input_on_cdp(cdp, sid, &obj_id, canon_strings) {
                             Ok(summary) => {
@@ -13593,9 +14277,14 @@ mod tests {
             init_script_id: None,
             installed_init_origin: None,
             ref_map,
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
             selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
+            last_subtree_snapshot: None,
             ax_cache: None,
             ax_dirty_without_events: false,
             fresh_meta: None,
@@ -13822,9 +14511,14 @@ mod tests {
             init_script_id: None,
             installed_init_origin: None,
             ref_map,
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
             selector_ref_map,
             ref_registry: RefRegistry::new(),
             last_snapshot: None,
+            last_subtree_snapshot: None,
             ax_cache: None,
             ax_dirty_without_events: false,
             fresh_meta: None,
@@ -14250,9 +14944,14 @@ mod tests {
             init_script_id: None,
             installed_init_origin: None,
             ref_map: HashMap::new(),
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
             selector_ref_map: HashMap::new(),
             ref_registry: RefRegistry::default(),
             last_snapshot: None,
+            last_subtree_snapshot: None,
             ax_cache: None,
             ax_dirty_without_events: false,
             fresh_meta: None,
@@ -14313,5 +15012,655 @@ mod tests {
         assert!(popup_line.contains("(+1 more)"));
         assert!(!popup_line.contains("Overflow"));
         assert!(!popup_line.contains("save RAM"));
+    }
+
+    #[test]
+    fn same_origin_iframe_authorization_and_sandbox_attribute_fail_closed() {
+        let top = FrameOriginInfo {
+            frame_id: "TOP".to_string(),
+            url: "http://127.0.0.1:4100/app".to_string(),
+            origin: "http://127.0.0.1:4100".to_string(),
+            is_top: true,
+        };
+        let same = FrameOriginInfo {
+            frame_id: "SAME".to_string(),
+            url: "http://127.0.0.1:4100/inner".to_string(),
+            origin: "http://127.0.0.1:4100".to_string(),
+            is_top: false,
+        };
+        let cross_port = FrameOriginInfo {
+            frame_id: "CROSS".to_string(),
+            url: "http://127.0.0.1:4101/xorigin".to_string(),
+            origin: "http://127.0.0.1:4101".to_string(),
+            is_top: false,
+        };
+        let opaque = FrameOriginInfo {
+            frame_id: "OPAQUE".to_string(),
+            url: "http://127.0.0.1:4100/sandbox".to_string(),
+            origin: "null".to_string(),
+            is_top: false,
+        };
+        let data_frame = FrameOriginInfo {
+            frame_id: "DATA".to_string(),
+            url: "data:text/html,<button>Hi</button>".to_string(),
+            origin: "null".to_string(),
+            is_top: false,
+        };
+
+        assert!(is_same_origin_http_iframe(&top, &same));
+        assert!(!is_same_origin_http_iframe(&top, &cross_port));
+        assert!(!is_same_origin_http_iframe(&top, &opaque));
+        assert!(!is_same_origin_http_iframe(&top, &data_frame));
+
+        // Defense-in-depth HTML sandbox attribute check via DOM.describeNode.
+        assert!(!iframe_describe_is_sandboxed_opaque(&json!({
+            "node": { "attributes": ["id", "f1", "src", "/inner"] }
+        })));
+        assert!(iframe_describe_is_sandboxed_opaque(&json!({
+            "node": { "attributes": ["id", "sf1", "sandbox", "", "src", "/s"] }
+        })));
+        assert!(iframe_describe_is_sandboxed_opaque(&json!({
+            "node": { "attributes": ["id", "sf2", "sandbox", "allow-scripts allow-forms"] }
+        })));
+        assert!(!iframe_describe_is_sandboxed_opaque(&json!({
+            "node": { "attributes": ["id", "sf3", "sandbox", "allow-scripts ALLOW-SAME-ORIGIN"] }
+        })));
+    }
+
+    #[cfg(unix)]
+    fn make_unix_pipe_files() -> (std::fs::File, std::fs::File) {
+        use std::os::unix::io::FromRawFd;
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array passed to POSIX `pipe`.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `pipe()` succeeded and returned two distinct owned descriptors.
+        let r = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        // SAFETY: `fds[1]` is the distinct write end owned by this caller.
+        let w = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        (r, w)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_isolation() {
+        let (cli_read, srv_write) = make_unix_pipe_files();
+        let (srv_read, cli_write) = make_unix_pipe_files();
+        let detached_panel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let detached_srv = std::sync::Arc::clone(&detached_panel);
+
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut r = srv_read;
+            let mut w = srv_write;
+            let mut acc: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut ax_requested_frames: Vec<Option<String>> = Vec::new();
+            let mut resolved_bids: Vec<i64> = Vec::new();
+
+            loop {
+                while let Some(pos) = acc.iter().position(|&b| b == 0) {
+                    let frame = acc.drain(..pos).collect::<Vec<u8>>();
+                    acc.remove(0);
+                    let req: Value = serde_json::from_slice(&frame).expect("valid cdp json");
+                    let id = req["id"].as_u64().expect("id");
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+
+                    let reply = match method {
+                        "Page.getFrameTree" => json!({
+                            "id": id,
+                            "result": {
+                                "frameTree": {
+                                    "frame": {
+                                        "id": "F_TOP",
+                                        "url": "http://127.0.0.1:4100/",
+                                        "securityOrigin": "http://127.0.0.1:4100"
+                                    },
+                                    "childFrames": [
+                                        {
+                                            "frame": {
+                                                "id": "F_SAME",
+                                                "url": "http://127.0.0.1:4100/inner",
+                                                "securityOrigin": "http://127.0.0.1:4100"
+                                            }
+                                        },
+                                        {
+                                            "frame": {
+                                                "id": "F_SANDBOX",
+                                                "url": "http://127.0.0.1:4100/sandbox",
+                                                "securityOrigin": "http://127.0.0.1:4100"
+                                            }
+                                        },
+                                        {
+                                            "frame": {
+                                                "id": "F_CROSS",
+                                                "url": "http://127.0.0.1:4101/xorigin",
+                                                "securityOrigin": "http://127.0.0.1:4101"
+                                            },
+                                            "childFrames": [
+                                                {
+                                                    "frame": {
+                                                        "id": "F_CROSS_NESTED",
+                                                        "url": "http://127.0.0.1:4100/sneaky",
+                                                        "securityOrigin": "http://127.0.0.1:4100"
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                }
+                            }
+                        }),
+                        "Page.createIsolatedWorld" => json!({
+                            "id": id,
+                            "result": { "executionContextId": 10 }
+                        }),
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": {
+                                        "href": "http://127.0.0.1:4100/",
+                                        "title": "Iframe Host",
+                                        "readyState": "complete"
+                                    }
+                                }
+                            }
+                        }),
+                        "DOM.getFrameOwner" => {
+                            let bid = match params["frameId"].as_str().unwrap_or("") {
+                                "F_SAME" => 200,
+                                "F_SANDBOX" => 300,
+                                "F_CROSS" => 400,
+                                _ => 0,
+                            };
+                            json!({ "id": id, "result": { "backendNodeId": bid } })
+                        }
+                        "DOM.describeNode" => {
+                            let bid = params["backendNodeId"].as_i64().unwrap_or(0);
+                            if bid == 300 {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "node": { "attributes": ["id", "sf", "sandbox", "allow-scripts"] }
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "node": { "attributes": ["id", "same-f", "src", "/inner"] }
+                                    }
+                                })
+                            }
+                        }
+                        "Accessibility.getFullAXTree" => {
+                            let fid = params["frameId"].as_str().map(ToString::to_string);
+                            ax_requested_frames.push(fid.clone());
+                            if fid.as_deref() == Some("F_SAME") {
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "nodes": [
+                                            {
+                                                "nodeId": "1",
+                                                "ignored": false,
+                                                "role": {"value": "RootWebArea"},
+                                                "name": {"value": "Inner"},
+                                                "childIds": ["2", "3"]
+                                            },
+                                            {
+                                                "nodeId": "2",
+                                                "backendDOMNodeId": 201,
+                                                "ignored": false,
+                                                "role": {"value": "textbox"},
+                                                "name": {"value": "Inner Token"},
+                                                "childIds": []
+                                            },
+                                            {
+                                                "nodeId": "3",
+                                                "backendDOMNodeId": 202,
+                                                "ignored": false,
+                                                "role": {"value": "button"},
+                                                "name": {"value": "Inner Submit"},
+                                                "childIds": []
+                                            }
+                                        ]
+                                    }
+                                })
+                            } else {
+                                let mut root_kids = vec!["same_f", "sandbox_f", "cross_f"];
+                                if !detached_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                    root_kids.insert(0, "panel");
+                                }
+                                let mut top_nodes = vec![
+                                    json!({
+                                        "nodeId": "0",
+                                        "ignored": false,
+                                        "role": {"value": "RootWebArea"},
+                                        "name": {"value": "Iframe Host"},
+                                        "childIds": root_kids
+                                    }),
+                                    json!({
+                                        "nodeId": "same_f",
+                                        "backendDOMNodeId": 200,
+                                        "ignored": false,
+                                        "role": {"value": "Iframe"},
+                                        "name": {"value": "Same Frame"},
+                                        "properties": [{"name": "focusable", "value": {"value": true}}],
+                                        "childIds": []
+                                    }),
+                                    json!({
+                                        "nodeId": "sandbox_f",
+                                        "backendDOMNodeId": 300,
+                                        "ignored": false,
+                                        "role": {"value": "Iframe"},
+                                        "name": {"value": "Sandbox Frame"},
+                                        "properties": [{"name": "focusable", "value": {"value": true}}],
+                                        "childIds": []
+                                    }),
+                                    json!({
+                                        "nodeId": "cross_f",
+                                        "backendDOMNodeId": 400,
+                                        "ignored": false,
+                                        "role": {"value": "Iframe"},
+                                        "name": {"value": "Cross Frame"},
+                                        "properties": [{"name": "focusable", "value": {"value": true}}],
+                                        "childIds": []
+                                    }),
+                                ];
+                                if !detached_srv.load(std::sync::atomic::Ordering::SeqCst) {
+                                    top_nodes.push(json!({
+                                        "nodeId": "panel",
+                                        "backendDOMNodeId": 100,
+                                        "ignored": false,
+                                        "role": {"value": "region"},
+                                        "name": {"value": "Host Panel"},
+                                        "childIds": ["host_btn"]
+                                    }));
+                                    top_nodes.push(json!({
+                                        "nodeId": "host_btn",
+                                        "backendDOMNodeId": 101,
+                                        "ignored": false,
+                                        "role": {"value": "button"},
+                                        "name": {"value": "Host Save"},
+                                        "childIds": []
+                                    }));
+                                }
+                                json!({ "id": id, "result": { "nodes": top_nodes } })
+                            }
+                        }
+                        "DOM.resolveNode" => {
+                            let bid = params["backendNodeId"].as_i64().unwrap_or(0);
+                            resolved_bids.push(bid);
+                            if bid == 100 && detached_srv.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                json!({
+                                    "id": id,
+                                    "error": { "code": -32000, "message": "No node with given id found" }
+                                })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "result": { "object": { "objectId": format!("obj-{}", bid) } }
+                                })
+                            }
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                            if decl.contains("isConnected") {
+                                json!({ "id": id, "result": { "result": { "value": true } } })
+                            } else {
+                                json!({
+                                    "id": id,
+                                    "result": { "result": { "value": { "blocked": null } } }
+                                })
+                            }
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let mut bytes = serde_json::to_vec(&reply).expect("encode");
+                    bytes.push(0);
+                    let _ = w.write_all(&bytes);
+                    let _ = w.flush();
+                }
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => acc.extend_from_slice(&buf[..n]),
+                }
+            }
+            (ax_requested_frames, resolved_bids)
+        });
+
+        let cdp = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let base = std::env::temp_dir().join(format!("sessfork_p2_mock_{}", std::process::id()));
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+        mgr.cdp = Some(cdp);
+        mgr.tabs.push(TabState {
+            target_id: "T1".to_string(),
+            session_id: "S1".to_string(),
+            context_name: "default".to_string(),
+            url: "http://127.0.0.1:4100/".to_string(),
+            title: "Iframe Host".to_string(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ref_map: HashMap::new(),
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
+            selector_ref_map: HashMap::new(),
+            ref_registry: RefRegistry::new(),
+            last_snapshot: None,
+            last_subtree_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+            consecutive_no_op: None,
+            last_observed_popup_seq: 0,
+        });
+
+        // 1. Full snapshot traverses same-origin iframe, isolates cross-origin + sandboxed iframes.
+        let full = mgr
+            .tool_snapshot(32_000, Some(false), Some(false), Some(false), Some(true))
+            .expect("full snapshot");
+        assert!(full.contains("region \"Host Panel\" [ref=c1]"));
+        assert!(full.contains("button \"Host Save\" [ref=e1]"));
+        assert!(full.contains("Iframe \"Same Frame\" [ref=c2]"));
+        assert!(full.contains("textbox \"Inner Token\" [ref=e2]"));
+        assert!(full.contains("button \"Inner Submit\" [ref=e3]"));
+        assert!(
+            full.contains("Iframe \"Sandbox Frame\" [isolated: opaque/sandboxed; not traversed]")
+        );
+        assert!(full.contains(
+            "Iframe \"Cross Frame\" [isolated: cross-origin http://127.0.0.1:4101; not traversed]"
+        ));
+        assert!(full.contains("- Iframes: 1 same-origin traversed, 2 isolated"));
+
+        // 2. Subtree snapshot on container ref c1 returns ONLY Host Panel while preserving e2/e3 in tab.ref_map.
+        let panel_sub = mgr
+            .tool_snapshot_with_ref(
+                32_000,
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some("c1"),
+            )
+            .expect("panel subtree");
+        assert!(panel_sub.contains("- Scoped Subtree: region \"Host Panel\""));
+        assert!(panel_sub.contains("button \"Host Save\" [ref=e1]"));
+        assert!(!panel_sub.contains("Inner Submit"));
+        assert_eq!(mgr.tabs[0].ref_map.get("e3"), Some(&202));
+
+        // 3. Subtree snapshot on same-origin iframe ref c2 scopes strictly to same-origin iframe contents.
+        let iframe_sub = mgr
+            .tool_snapshot_with_ref(
+                32_000,
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some("c2"),
+            )
+            .expect("iframe subtree");
+        assert!(iframe_sub.contains("textbox \"Inner Token\" [ref=e2]"));
+        assert!(iframe_sub.contains("button \"Inner Submit\" [ref=e3]"));
+        assert!(!iframe_sub.contains("Host Save"));
+
+        // 4. Interaction tools work directly on same-origin iframe refs (e2, e3).
+        let type_out = mgr
+            .tool_type(
+                Some("e2"),
+                None,
+                "tok-fixture-iframe-001",
+                true,
+                false,
+                Some(false),
+                Some(false),
+                Some(false),
+            )
+            .expect("type into same-origin iframe input");
+        assert!(type_out.contains("### Receipt"));
+        let click_out = mgr
+            .tool_click(
+                Some("e3"),
+                None,
+                false,
+                Some(false),
+                Some(false),
+                Some(false),
+                false,
+            )
+            .expect("click same-origin iframe button");
+        assert!(click_out.contains("### Receipt"));
+
+        // 5. Clicking a structural container ref fails closed with actionable guidance.
+        let click_container_err = mgr
+            .tool_click(Some("c1"), None, false, None, None, None, false)
+            .expect_err("container ref cannot be clicked");
+        assert!(click_container_err.contains("structural container ref"));
+
+        // 6. Unknown ref fails closed.
+        let unknown_err = mgr
+            .tool_snapshot_with_ref(32_000, None, None, None, None, Some("e999"))
+            .expect_err("unknown ref must fail closed");
+        assert!(unknown_err.contains("Unknown or stale snapshot ref 'e999'"));
+
+        // 7. Detached ref fails closed cleanly.
+        detached_panel.store(true, std::sync::atomic::Ordering::SeqCst);
+        let detached_err = mgr
+            .tool_snapshot_with_ref(32_000, None, None, None, None, Some("c1"))
+            .expect_err("detached ref must fail closed");
+        assert!(detached_err.contains("Stale or detached snapshot ref 'c1'"));
+
+        drop(mgr);
+        let (ax_frames, resolved_bids) = srv.join().expect("join mock server");
+        assert!(ax_frames.iter().any(|f| f.as_deref() == Some("F_SAME")));
+        assert!(
+            !ax_frames.iter().any(|f| f.as_deref() == Some("F_CROSS")),
+            "NEVER fetch AX tree of cross-origin iframe: {:?}",
+            ax_frames
+        );
+        assert!(
+            !ax_frames
+                .iter()
+                .any(|f| f.as_deref() == Some("F_CROSS_NESTED")),
+            "NEVER descend through cross-origin iframe into nested frame: {:?}",
+            ax_frames
+        );
+        assert!(
+            !ax_frames.iter().any(|f| f.as_deref() == Some("F_SANDBOX")),
+            "NEVER fetch AX tree of opaque sandboxed iframe: {:?}",
+            ax_frames
+        );
+        assert!(resolved_bids.contains(&201));
+        assert!(resolved_bids.contains(&202));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn frame_aware_batch_and_fill_form_isolate_distinct_js_worlds() {
+        let (cli_read, srv_write) = make_unix_pipe_files();
+        let (srv_read, cli_write) = make_unix_pipe_files();
+        let srv = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut r = srv_read;
+            let mut w = srv_write;
+            let mut acc: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut call_arg_oid_groups: Vec<Vec<String>> = Vec::new();
+            loop {
+                while let Some(pos) = acc.iter().position(|&b| b == 0) {
+                    let frame = acc.drain(..pos).collect::<Vec<u8>>();
+                    acc.remove(0);
+                    let req: Value = serde_json::from_slice(&frame).expect("cdp req");
+                    let id = req["id"].as_u64().expect("id");
+                    let method = req["method"].as_str().unwrap_or("");
+                    let reply = match method {
+                        "DOM.resolveNode" => {
+                            let bid = req["params"]["backendNodeId"].as_i64().unwrap_or(0);
+                            json!({ "id": id, "result": { "object": { "objectId": format!("oid-{}", bid) } } })
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let oids: Vec<String> = req["params"]["arguments"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|a| a.get("objectId").and_then(Value::as_str))
+                                .map(ToString::to_string)
+                                .collect();
+                            call_arg_oid_groups.push(oids);
+                            let n = req["params"]["arguments"][0]["value"]["items"]
+                                .as_array()
+                                .map_or(0, Vec::len);
+                            let res: Vec<Value> = (0..n)
+                                .map(|_| json!({ "ok": true, "verified": true, "retried": false, "actualLen": 4, "mode": "text" }))
+                                .collect();
+                            json!({
+                                "id": id,
+                                "result": { "result": { "value": { "results": res, "postCheck": { "invalidFields": [], "visibleErrors": [] } } } }
+                            })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let mut bytes = serde_json::to_vec(&reply).expect("encode");
+                    bytes.push(0);
+                    let _ = w.write_all(&bytes);
+                    let _ = w.flush();
+                }
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => acc.extend_from_slice(&buf[..n]),
+                }
+            }
+            call_arg_oid_groups
+        });
+
+        let cdp = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let base = std::env::temp_dir().join(format!("sessfork_p2_world_{}", std::process::id()));
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: None,
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: base.join("out"),
+            profiles_dir: base.join("profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: vec![],
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: Duration::from_secs(60),
+            trace_ring_steps: DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+        mgr.cdp = Some(cdp);
+
+        let mut ref_map = HashMap::new();
+        ref_map.insert("e1".to_string(), 101); // top frame
+        ref_map.insert("e2".to_string(), 201); // F_SAME
+        ref_map.insert("e3".to_string(), 202); // F_SAME
+        let mut ref_frame_map = HashMap::new();
+        ref_frame_map.insert("e2".to_string(), "F_SAME".to_string());
+        ref_frame_map.insert("e3".to_string(), "F_SAME".to_string());
+
+        mgr.tabs.push(TabState {
+            target_id: "T1".to_string(),
+            session_id: "S1".to_string(),
+            context_name: "default".to_string(),
+            url: "http://127.0.0.1:4100/".to_string(),
+            title: "Form".to_string(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ref_map,
+            scope_ref_map: HashMap::new(),
+            ref_frame_map,
+            ref_top_nav_seq: 0,
+            has_child_frames: true,
+            selector_ref_map: HashMap::new(),
+            ref_registry: RefRegistry::new(),
+            last_snapshot: None,
+            last_subtree_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+            consecutive_no_op: None,
+            last_observed_popup_seq: 0,
+        });
+
+        // 1. Batch fusion breaks cleanly between top-frame e1 and child-frame e2, while fusing e2+e3 inside F_SAME.
+        let mk_type = |r: &str| BatchStep::Type {
+            target: BatchTarget {
+                ref_id: Some(r.to_string()),
+                selector: None,
+                role: None,
+                text: None,
+                nth: 0,
+            },
+            text: "val".to_string(),
+            clear: true,
+            submit: false,
+            allow_navigation: false,
+        };
+        let steps = vec![mk_type("e1"), mk_type("e2"), mk_type("e3")];
+        assert_eq!(mgr.compute_fusable_batch_end(&steps, 0), 1);
+        assert_eq!(mgr.compute_fusable_batch_end(&steps, 1), 3);
+
+        // 2. tool_fill_form splits e1 (top) and [e2, e3] (F_SAME) into 2 separate Runtime.callFunctionOn batches.
+        let fields = parse_form_fill_fields(&json!([
+            { "ref": "e1", "value": "host-val" },
+            { "ref": "e2", "value": "inner-a" },
+            { "ref": "e3", "value": "inner-b" }
+        ]))
+        .expect("parse fields");
+        let receipt = mgr
+            .tool_fill_form(&fields, &[], false, false)
+            .expect("fill form across host + same-origin iframe");
+        assert!(receipt.contains("3/3"));
+
+        drop(mgr);
+        let oid_groups = srv.join().expect("join mock server");
+        assert_eq!(
+            oid_groups,
+            vec![
+                vec!["oid-101".to_string()],
+                vec!["oid-201".to_string(), "oid-202".to_string()],
+            ]
+        );
     }
 }

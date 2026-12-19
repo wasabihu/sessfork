@@ -558,18 +558,41 @@ pub const TRUSTED_CLICK_FAST_RECT_SNIPPET_JS: &str = r##"
   let rect = null;
   let hasTransform = false;
   let needsHover = false;
+  const ownerWin = (this.ownerDocument && this.ownerDocument.defaultView) || window;
+  let topWin = ownerWin;
+  let inChildFrame = false;
   try {
-    if (typeof this.getBoundingClientRect === 'function') {
+    if (ownerWin && ownerWin.top && ownerWin !== ownerWin.top) {
+      inChildFrame = true;
+      topWin = ownerWin.top;
+      let curWin = ownerWin;
+      let fDepth = 0;
+      while (curWin && curWin !== curWin.top && fDepth < 6) {
+        const fe = curWin.frameElement;
+        if (fe && typeof fe.scrollIntoView === 'function') {
+          try { fe.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+        }
+        curWin = curWin.parent;
+        fDepth++;
+      }
+    }
+  } catch (_) {}
+  try {
+    if (inChildFrame) {
+      // Fall back to CDP DOM.getBoxModel for exact top-viewport quad inside same-origin iframes.
+      hasTransform = true;
+    } else if (typeof this.getBoundingClientRect === 'function') {
       const r = this.getBoundingClientRect();
       if (r && Number.isFinite(r.left) && Number.isFinite(r.top) && r.width > 0 && r.height > 0) {
         rect = { x: Number(r.left), y: Number(r.top), w: Number(r.width), h: Number(r.height) };
       }
     }
-    if (typeof getComputedStyle === 'function') {
+    const getCS = (ownerWin && ownerWin.getComputedStyle) || (typeof getComputedStyle === 'function' ? getComputedStyle : null);
+    if (!hasTransform && getCS) {
       let cur = this;
       let depth = 0;
       while (cur && cur.nodeType === 1 && depth < 6) {
-        const cs = getComputedStyle(cur);
+        const cs = getCS(cur);
         if (cs && ((cs.transform && cs.transform !== 'none') || (cs.perspective && cs.perspective !== 'none'))) {
           hasTransform = true;
           break;
@@ -603,8 +626,8 @@ pub fn build_untrusted_free_trusted_click_prep_decl() -> String {
 __FAST_RECT__
   return {
     blocked: null,
-    vw: Number(window.innerWidth || 0),
-    vh: Number(window.innerHeight || 0),
+    vw: Number((topWin && topWin.innerWidth) || window.innerWidth || 0),
+    vh: Number((topWin && topWin.innerHeight) || window.innerHeight || 0),
     rect,
     hasTransform,
     needsHover
@@ -639,8 +662,8 @@ __HELPERS__
 __FAST_RECT__
   return {
     blocked: null,
-    vw: Number(window.innerWidth || 0),
-    vh: Number(window.innerHeight || 0),
+    vw: Number((topWin && topWin.innerWidth) || window.innerWidth || 0),
+    vh: Number((topWin && topWin.innerHeight) || window.innerHeight || 0),
     rect,
     hasTransform,
     needsHover
@@ -670,6 +693,9 @@ pub fn build_type_function_decl(guard_destructive: bool, guard_token: &str) -> S
                 return { blocked: 'readonly' };
             }
             this.focus && this.focus();
+            const ownerWin = (this.ownerDocument && this.ownerDocument.defaultView) || window;
+            const EvCtor = (ownerWin && ownerWin.Event) || Event;
+            const KeyEvCtor = (ownerWin && ownerWin.KeyboardEvent) || KeyboardEvent;
             const isInput = this.tagName === 'INPUT';
             const isTextarea = this.tagName === 'TEXTAREA';
             const currentVal = (isInput || isTextarea || 'value' in this)
@@ -678,8 +704,8 @@ pub fn build_type_function_decl(guard_destructive: bool, guard_token: &str) -> S
             const nextVal = doClear ? val : (currentVal + val);
             if (isInput || isTextarea) {
                 const proto = isTextarea
-                    ? HTMLTextAreaElement.prototype
-                    : HTMLInputElement.prototype;
+                    ? ((ownerWin && ownerWin.HTMLTextAreaElement) || HTMLTextAreaElement).prototype
+                    : ((ownerWin && ownerWin.HTMLInputElement) || HTMLInputElement).prototype;
                 const desc = Object.getOwnPropertyDescriptor(proto, 'value');
                 if (desc && typeof desc.set === 'function') {
                     desc.set.call(this, nextVal);
@@ -691,10 +717,10 @@ pub fn build_type_function_decl(guard_destructive: bool, guard_token: &str) -> S
             } else {
                 this.textContent = nextVal;
             }
-            this.dispatchEvent(new Event('input', { bubbles: true }));
-            this.dispatchEvent(new Event('change', { bubbles: true }));
+            this.dispatchEvent(new EvCtor('input', { bubbles: true }));
+            this.dispatchEvent(new EvCtor('change', { bubbles: true }));
             if (doSubmit) {
-                const kd = new KeyboardEvent('keydown', {
+                const kd = new KeyEvCtor('keydown', {
                     key: 'Enter',
                     code: 'Enter',
                     keyCode: 13,
@@ -702,7 +728,7 @@ pub fn build_type_function_decl(guard_destructive: bool, guard_token: &str) -> S
                     cancelable: true
                 });
                 const allowDefault = this.dispatchEvent(kd);
-                this.dispatchEvent(new KeyboardEvent('keyup', {
+                this.dispatchEvent(new KeyEvCtor('keyup', {
                     key: 'Enter',
                     code: 'Enter',
                     keyCode: 13,
@@ -744,6 +770,9 @@ __HELPERS__
     if (ctl && typeof ctl.disarm === "function") ctl.disarm(__AUTH__);
   } catch (_) {}
   this.focus && this.focus();
+  const ownerWin = (this.ownerDocument && this.ownerDocument.defaultView) || window;
+  const EvCtor = (ownerWin && ownerWin.Event) || Event;
+  const KeyEvCtor = (ownerWin && ownerWin.KeyboardEvent) || KeyboardEvent;
   const isInput = this.tagName === 'INPUT';
   const isTextarea = this.tagName === 'TEXTAREA';
   const currentVal = (isInput || isTextarea || 'value' in this)
@@ -752,8 +781,8 @@ __HELPERS__
   const nextVal = doClear ? val : (currentVal + val);
   if (isInput || isTextarea) {
     const proto = isTextarea
-      ? HTMLTextAreaElement.prototype
-      : HTMLInputElement.prototype;
+      ? ((ownerWin && ownerWin.HTMLTextAreaElement) || HTMLTextAreaElement).prototype
+      : ((ownerWin && ownerWin.HTMLInputElement) || HTMLInputElement).prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
     if (desc && typeof desc.set === 'function') {
       desc.set.call(this, nextVal);
@@ -765,11 +794,11 @@ __HELPERS__
   } else {
     this.textContent = nextVal;
   }
-  this.dispatchEvent(new Event('input', { bubbles: true }));
-  this.dispatchEvent(new Event('change', { bubbles: true }));
+  this.dispatchEvent(new EvCtor('input', { bubbles: true }));
+  this.dispatchEvent(new EvCtor('change', { bubbles: true }));
   if (doSubmit) {
     if (isReadOnlySearchForm(this)) {
-      const kd = new KeyboardEvent('keydown', {
+      const kd = new KeyEvCtor('keydown', {
         key: 'Enter',
         code: 'Enter',
         keyCode: 13,
@@ -777,7 +806,7 @@ __HELPERS__
         cancelable: true
       });
       const allowDefault = this.dispatchEvent(kd);
-      this.dispatchEvent(new KeyboardEvent('keyup', {
+      this.dispatchEvent(new KeyEvCtor('keyup', {
         key: 'Enter',
         code: 'Enter',
         keyCode: 13,

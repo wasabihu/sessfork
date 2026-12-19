@@ -2935,6 +2935,10 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 }
             }
         }
+        "Page.frameAttached" if !session_id.is_empty() => {
+            shared.mark_ax_dirty_full(session_id);
+            shared.bump_mutation(session_id);
+        }
         "Page.frameNavigated" if !session_id.is_empty() => {
             if let Some(frame) = msg.pointer("/params/frame") {
                 if let Some(fid) = frame.get("id").and_then(|v| v.as_str()) {
@@ -2951,6 +2955,9 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                         shared.mark_ax_dirty_full(session_id);
                         shared.bump_nav_start(session_id);
                         shared.bump_mutation(session_id);
+                    } else {
+                        shared.mark_ax_dirty_full(session_id);
+                        shared.bump_mutation(session_id);
                     }
                 }
             }
@@ -2959,6 +2966,8 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
             if let Some(fid) = msg.pointer("/params/frameId").and_then(|v| v.as_str()) {
                 shared.webmcp_clear_frame(session_id, fid, false);
                 shared.clear_isolated_worlds_for_frame(session_id, fid, false);
+                shared.mark_ax_dirty_full(session_id);
+                shared.bump_mutation(session_id);
             }
         }
         "Page.downloadWillBegin" | "Browser.downloadWillBegin" => {
@@ -3174,6 +3183,8 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
         }
         "Page.javascriptDialogClosed" if !session_id.is_empty() => {
             shared.clear_dialog(session_id);
+            shared.mark_ax_dirty_full(session_id);
+            shared.bump_mutation(session_id);
         }
         "Target.detachedFromTarget" => {
             if let Some(detached_sid) = msg.pointer("/params/sessionId").and_then(|v| v.as_str()) {
@@ -4744,5 +4755,50 @@ mod tests {
             &shared,
         );
         assert!(shared.popups_for_opener_since(seq0, "T0", &[]).is_empty());
+    }
+
+    #[test]
+    fn child_frame_navigation_and_detachment_invalidate_ax_cache_without_bumping_top_nav_seq() {
+        let shared = Arc::new(SharedState::new());
+        let sid = "S_FRAME_AX";
+        shared.mark_ax_events_supported(sid, true);
+        let sync_seq = shared.begin_ax_full_tree_sync(sid);
+        let nav0 = shared.current_nav_start_seq(sid);
+        let mut0 = shared.current_mutation_seq(sid);
+
+        // Child-frame navigation marks AX dirty and bumps mutation_seq, but preserves top nav_start_seq.
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Page.frameNavigated",
+                "params": {
+                    "frame": { "id": "F_CHILD", "parentId": "F_TOP", "url": "http://127.0.0.1/inner2" }
+                }
+            }),
+            &shared,
+        );
+        assert_eq!(shared.current_nav_start_seq(sid), nav0);
+        assert!(shared.current_mutation_seq(sid) > mut0);
+        assert!(matches!(
+            shared.drain_ax_deltas(sid, sync_seq),
+            AxDeltaDrain::NeedsFullReload { .. }
+        ));
+
+        let sync_seq2 = shared.begin_ax_full_tree_sync(sid);
+        let mut1 = shared.current_mutation_seq(sid);
+        dispatch_cdp_message(
+            json!({
+                "sessionId": sid,
+                "method": "Page.frameDetached",
+                "params": { "frameId": "F_CHILD" }
+            }),
+            &shared,
+        );
+        assert_eq!(shared.current_nav_start_seq(sid), nav0);
+        assert!(shared.current_mutation_seq(sid) > mut1);
+        assert!(matches!(
+            shared.drain_ax_deltas(sid, sync_seq2),
+            AxDeltaDrain::NeedsFullReload { .. }
+        ));
     }
 }

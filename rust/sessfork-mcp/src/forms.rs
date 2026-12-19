@@ -1128,17 +1128,18 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
   };
   const buildUniqueOwnerSelector = (el) => {
     if (!el || el.nodeType !== 1) return null;
+    const doc = el.ownerDocument || document;
     const cssEscape = (v) => (typeof CSS !== "undefined" && typeof CSS.escape === "function")
       ? CSS.escape(v)
       : String(v).replace(/[^a-zA-Z0-9_-]/g, (c) => "\\" + c);
-    const isUniq = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (_) { return false; } };
+    const isUniq = (s) => { try { return doc.querySelectorAll(s).length === 1; } catch (_) { return false; } };
     if (el.id) {
       const s = "#" + cssEscape(el.id);
       if (isUniq(s)) return s;
     }
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+    while (cur && cur.nodeType === 1 && cur !== doc.documentElement) {
       let seg = String(cur.tagName || "").toLowerCase();
       if (cur.id) {
         const anchored = "#" + cssEscape(cur.id) + (parts.length ? (" > " + parts.join(" > ")) : "");
@@ -1161,24 +1162,29 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
     return parts.length ? parts.join(" > ") : null;
   };
   const setNativeVal = (el, nextVal) => {
+    const ownerWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const EvCtor = (ownerWin && ownerWin.Event) || Event;
     const t = String(el.tagName || "").toUpperCase();
     const proto = t === "TEXTAREA"
-      ? window.HTMLTextAreaElement.prototype
-      : (t === "SELECT" ? window.HTMLSelectElement.prototype : window.HTMLInputElement.prototype);
+      ? ((ownerWin && ownerWin.HTMLTextAreaElement) || window.HTMLTextAreaElement).prototype
+      : (t === "SELECT"
+        ? ((ownerWin && ownerWin.HTMLSelectElement) || window.HTMLSelectElement).prototype
+        : ((ownerWin && ownerWin.HTMLInputElement) || window.HTMLInputElement).prototype);
     const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
     if (desc && typeof desc.set === "function") {
       desc.set.call(el, nextVal);
     } else {
       el.value = nextVal;
     }
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new EvCtor("input", { bubbles: true }));
+    el.dispatchEvent(new EvCtor("change", { bubbles: true }));
   };
   const findAssociatedLabel = (el) => {
+    const doc = (el && el.ownerDocument) || document;
     if (el.id) {
       try {
         const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(el.id) : el.id;
-        const lbl = document.querySelector('label[for="' + escaped + '"]');
+        const lbl = doc.querySelector('label[for="' + escaped + '"]');
         if (lbl) return lbl;
       } catch (_) {}
     }
@@ -1186,16 +1192,20 @@ const FILL_COMMON_HELPERS_JS: &str = r##"
   };
   const dispatchBlur = (el) => {
     if (!el) return;
+    const doc = el.ownerDocument || document;
+    const ownerWin = (doc && doc.defaultView) || window;
+    const EvCtor = (ownerWin && ownerWin.Event) || Event;
+    const FocusEvCtor = (ownerWin && ownerWin.FocusEvent) || (typeof FocusEvent !== "undefined" ? FocusEvent : EvCtor);
     try {
-      if (typeof el.blur === "function" && document.activeElement === el) {
+      if (typeof el.blur === "function" && doc.activeElement === el) {
         el.blur();
       }
     } catch (_) {}
-    el.dispatchEvent(new Event("blur", { bubbles: true }));
+    el.dispatchEvent(new EvCtor("blur", { bubbles: true }));
     try {
-      el.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+      el.dispatchEvent(new FocusEvCtor("focusout", { bubbles: true }));
     } catch (_) {
-      el.dispatchEvent(new Event("focusout", { bubbles: true }));
+      el.dispatchEvent(new EvCtor("focusout", { bubbles: true }));
     }
   };
   const countOccurrences = (haystackLow, needleLow) => {
@@ -1860,8 +1870,9 @@ pub fn batch_fill_form_function_decl() -> &'static str {
         break;
       }}
     }}
-    const explicitScope = formSel ? document.querySelector(formSel) : null;
-    const scopeEl = explicitScope || document;
+    const scopeDoc = (pending[0] && pending[0].el && pending[0].el.ownerDocument) || document;
+    const explicitScope = formSel ? scopeDoc.querySelector(formSel) : null;
+    const scopeEl = explicitScope || scopeDoc;
     const invalidFields = [];
     scopeEl.querySelectorAll("input, textarea, select").forEach((el) => {{
       if (el.disabled || el.type === "hidden") return;
@@ -1873,7 +1884,7 @@ pub fn batch_fill_form_function_decl() -> &'static str {
     }});
     const errNodes = Array.from(scopeEl.querySelectorAll('.el-form-item__error, .ant-form-explain, .ant-form-item-explain-error, .arco-form-message, [aria-invalid="true"], [role="alert"], .error-msg, .invalid-feedback'));
     if (explicitScope) {{
-      document.querySelectorAll('[role="alert"], .ant-message-error, .el-message--error').forEach((n) => {{
+      scopeDoc.querySelectorAll('[role="alert"], .ant-message-error, .el-message--error').forEach((n) => {{
         if (!errNodes.includes(n)) errNodes.push(n);
       }});
     }}
@@ -1922,8 +1933,8 @@ pub fn build_find_control_by_label_expression(
 ) -> Result<String, String> {
     let label_json =
         serde_json::to_string(label).map_err(|e| format!("Invalid label encoding: {}", e))?;
-    let mode_json = serde_json::to_string(&prefer_mode)
-        .map_err(|e| format!("Invalid mode encoding: {}", e))?;
+    let mode_json =
+        serde_json::to_string(&prefer_mode).map_err(|e| format!("Invalid mode encoding: {}", e))?;
     Ok(format!(
         r#"(() => {{
 {common_helpers}
@@ -2496,14 +2507,16 @@ mod tests {
     }
 
     #[test]
-    fn label_matching_prioritizes_exact_over_includes_and_supports_hidden_select_with_visible_label() {
+    fn label_matching_prioritizes_exact_over_includes_and_supports_hidden_select_with_visible_label(
+    ) {
         let batch_js = batch_fill_form_function_decl();
         assert!(batch_js.contains(
             "findExact(comboPool) || findExact(pool) || findIncludes(comboPool) || findIncludes(pool)"
         ));
         assert!(batch_js.contains("hasVisibleLabel"));
         assert!(batch_js.contains(r#"t === "SELECT""#));
-        assert!(batch_js.contains(r#"mode === "combobox" && tag === "SELECT" && roleAttr !== "combobox""#));
+        assert!(batch_js
+            .contains(r#"mode === "combobox" && tag === "SELECT" && roleAttr !== "combobox""#));
 
         let single_expr =
             build_find_control_by_label_expression("City", Some("combobox")).expect("single expr");

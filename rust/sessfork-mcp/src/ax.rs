@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 const MAX_PERSISTENT_REFS: usize = 4096;
 const MAX_YAML_INDENT: usize = 48;
 pub const MAX_CACHED_AX_NODES: usize = 16_384;
+pub const MAX_MERGED_AX_NODES: usize = MAX_CACHED_AX_NODES * 2;
+const SESSFORK_FRAME_ID_KEY: &str = "_sessforkFrameId";
+const SESSFORK_CHILD_FRAME_ROOT_KEY: &str = "_sessforkChildFrameRoot";
+const SESSFORK_ISOLATED_BOUNDARY_KEY: &str = "_sessforkIsolatedBoundary";
 
 #[inline]
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
@@ -274,9 +278,40 @@ impl CachedAxTree {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtreeSnapshotError {
+    NotFound,
+    Hidden,
+    Isolated,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChildFrameAxAttachment {
+    pub frame_id: String,
+    pub owner_backend_node_id: i64,
+    pub kind: ChildFrameAxKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChildFrameAxKind {
+    /// Verified same-origin http(s) non-opaque child frame AX nodes.
+    SameOrigin { nodes: Vec<Value> },
+    /// Cross-origin or opaque/sandboxed frame: never fetched or traversed.
+    IsolatedBoundary {
+        boundary_label: String,
+        sanitized_origin: Option<String>,
+    },
+}
+
 pub struct AxSnapshot {
     pub yaml: String,
     pub ref_map: HashMap<String, i64>,
+    /// Structural container / landmark / same-origin iframe refs (`cN` -> `backendDOMNodeId`)
+    /// for `browser_snapshot(ref=...)` subtree scoping without inflating `interactive_count`.
+    pub scope_ref_map: HashMap<String, i64>,
+    /// Frame ownership (`ref` -> `frameId`) strictly for nodes inside same-origin child iframes.
+    /// Top-frame nodes are omitted for zero overhead on non-iframe pages.
+    pub ref_frame_map: HashMap<String, String>,
     pub interactive_count: usize,
     pub content_lines: usize,
     pub looks_like_loading_shell: bool,
@@ -289,6 +324,12 @@ pub struct AxSnapshot {
     pub obscured_interactive_count: usize,
     /// Number of non-redundant static body/card text nodes omitted by `--compact` (`interactive_only`).
     pub omitted_static_text_count: usize,
+    /// Descriptive label of the root node when `format_ax_subtree_with_options` scoped the output.
+    pub scoped_root_label: Option<String>,
+    /// Number of same-origin child iframes traversed into this snapshot.
+    pub same_origin_iframe_count: usize,
+    /// Number of cross-origin or opaque/sandboxed iframes isolated without traversal.
+    pub isolated_iframe_count: usize,
     pub truncated: bool,
 }
 
@@ -304,12 +345,15 @@ impl SnapshotDiff {
     }
 }
 
-/// Stable per-document mapping from CDP `backendDOMNodeId` to short `[ref=eN]` handles.
+/// Stable per-document mapping from CDP `backendDOMNodeId` to short `[ref=eN]` (interactive)
+/// and `[ref=cN]` (structural container scope) handles.
 /// Preserves existing ref IDs across same-page DOM updates so diff responses remain actionable.
 #[derive(Debug, Clone)]
 pub struct RefRegistry {
     backend_to_ref: HashMap<i64, String>,
     next_ref: usize,
+    scope_backend_to_ref: HashMap<i64, String>,
+    next_scope_ref: usize,
 }
 
 impl Default for RefRegistry {
@@ -318,17 +362,42 @@ impl Default for RefRegistry {
     }
 }
 
+fn format_prefixed_ref(prefix: char, mut n: usize) -> String {
+    let mut digits = [0u8; 24];
+    let mut pos = digits.len();
+    if n == 0 {
+        pos -= 1;
+        digits[pos] = b'0';
+    } else {
+        while n > 0 {
+            pos -= 1;
+            digits[pos] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    let mut out = String::with_capacity(1 + (digits.len() - pos));
+    out.push(prefix);
+    for &b in &digits[pos..] {
+        out.push(b as char);
+    }
+    out
+}
+
 impl RefRegistry {
     pub fn new() -> Self {
         Self {
             backend_to_ref: HashMap::new(),
             next_ref: 1,
+            scope_backend_to_ref: HashMap::new(),
+            next_scope_ref: 1,
         }
     }
 
     pub fn reset(&mut self) {
         self.backend_to_ref.clear();
         self.next_ref = 1;
+        self.scope_backend_to_ref.clear();
+        self.next_scope_ref = 1;
     }
 
     #[cfg(test)]
@@ -341,25 +410,21 @@ impl RefRegistry {
         match self.backend_to_ref.entry(backend_id) {
             Entry::Occupied(e) => e.into_mut().as_str(),
             Entry::Vacant(e) => {
-                let mut n = self.next_ref;
+                let n = self.next_ref;
                 self.next_ref += 1;
-                let mut buf = [0u8; 24];
-                let mut pos = buf.len();
-                if n == 0 {
-                    pos -= 1;
-                    buf[pos] = b'0';
-                } else {
-                    while n > 0 {
-                        pos -= 1;
-                        buf[pos] = b'0' + (n % 10) as u8;
-                        n /= 10;
-                    }
-                }
-                pos -= 1;
-                buf[pos] = b'e';
-                // SAFETY: `buf[pos..]` contains only ASCII `'e'` and `'0'..='9'`.
-                let s = unsafe { std::str::from_utf8_unchecked(&buf[pos..]) };
-                e.insert(s.to_owned()).as_str()
+                e.insert(format_prefixed_ref('e', n)).as_str()
+            }
+        }
+    }
+
+    pub(crate) fn get_or_assign_scope_str(&mut self, backend_id: i64) -> &str {
+        use std::collections::hash_map::Entry;
+        match self.scope_backend_to_ref.entry(backend_id) {
+            Entry::Occupied(e) => e.into_mut().as_str(),
+            Entry::Vacant(e) => {
+                let n = self.next_scope_ref;
+                self.next_scope_ref += 1;
+                e.insert(format_prefixed_ref('c', n)).as_str()
             }
         }
     }
@@ -370,6 +435,14 @@ impl RefRegistry {
         if self.backend_to_ref.len() > MAX_PERSISTENT_REFS {
             let live_bids: HashSet<i64> = live_ref_map.values().copied().collect();
             self.backend_to_ref.retain(|bid, _| live_bids.contains(bid));
+        }
+    }
+
+    pub fn prune_scope_if_oversized(&mut self, live_scope_map: &HashMap<String, i64>) {
+        if self.scope_backend_to_ref.len() > MAX_PERSISTENT_REFS {
+            let live_bids: HashSet<i64> = live_scope_map.values().copied().collect();
+            self.scope_backend_to_ref
+                .retain(|bid, _| live_bids.contains(bid));
         }
     }
 }
@@ -596,6 +669,8 @@ fn is_non_actionable_focus_container(role: &str) -> bool {
             | "form"
             | "article"
             | "section"
+            | "Iframe"
+            | "iframe"
     )
 }
 
@@ -626,6 +701,189 @@ fn is_chrome_landmark_role(role: &str) -> bool {
         role,
         "banner" | "navigation" | "contentinfo" | "complementary"
     )
+}
+
+#[inline]
+fn is_iframe_role(role: &str) -> bool {
+    role.eq_ignore_ascii_case("iframe")
+}
+
+/// Structural container / landmark roles that can receive a non-clickable `[ref=cN]` scope handle
+/// for `browser_snapshot(ref=...)` subtree targeting without consuming interactive `eN` refs.
+#[inline]
+fn is_subtree_container_role(role: &str, has_name: bool) -> bool {
+    if is_iframe_role(role) {
+        return true;
+    }
+    match role {
+        "main" | "region" | "form" | "navigation" | "complementary" | "banner" | "contentinfo"
+        | "article" | "table" | "grid" | "list" | "tabpanel" | "dialog" | "alertdialog"
+        | "tree" | "menu" | "menubar" | "tablist" | "toolbar" => true,
+        "group" | "section" => has_name,
+        _ => false,
+    }
+}
+
+/// Returns true if any node in the AX tree represents an `<iframe>` element.
+/// Allows non-iframe pages to skip `Page.getFrameTree` with zero extra CDP calls.
+pub fn ax_nodes_contain_iframe(nodes: &[Value]) -> bool {
+    nodes.iter().any(|n| {
+        n.pointer("/role/value")
+            .and_then(Value::as_str)
+            .is_some_and(is_iframe_role)
+    })
+}
+
+/// Splice verified same-origin child iframe AX trees into their owner `Iframe` nodes with
+/// collision-free namespaced `nodeId`s, and stamp isolated cross-origin/opaque iframes with
+/// fail-closed empty `childIds` and a compact non-leaking boundary hint.
+pub fn merge_iframe_ax_nodes(
+    top_nodes: Vec<Value>,
+    attachments: &[ChildFrameAxAttachment],
+) -> Vec<Value> {
+    if top_nodes.is_empty() || attachments.is_empty() {
+        return top_nodes;
+    }
+
+    let mut merged = top_nodes;
+    let mut owner_idx_by_bid: HashMap<i64, usize> = HashMap::with_capacity(merged.len() / 2 + 8);
+    for (idx, node) in merged.iter().enumerate() {
+        if let Some(bid) = node.get("backendDOMNodeId").and_then(Value::as_i64) {
+            let is_iframe = node
+                .pointer("/role/value")
+                .and_then(Value::as_str)
+                .is_some_and(is_iframe_role);
+            owner_idx_by_bid
+                .entry(bid)
+                .and_modify(|existing| {
+                    if is_iframe {
+                        *existing = idx;
+                    }
+                })
+                .or_insert(idx);
+        }
+    }
+
+    for (att_idx, att) in attachments.iter().enumerate() {
+        let Some(&owner_idx) = owner_idx_by_bid.get(&att.owner_backend_node_id) else {
+            continue;
+        };
+        let current_merged_len = merged.len();
+        let Some(owner_obj) = merged.get_mut(owner_idx).and_then(Value::as_object_mut) else {
+            continue;
+        };
+
+        match &att.kind {
+            ChildFrameAxKind::IsolatedBoundary {
+                boundary_label,
+                sanitized_origin,
+            } => {
+                // Hard fail-closed: isolated frames NEVER carry children in the merged AX tree.
+                owner_obj.insert("childIds".to_string(), Value::Array(Vec::new()));
+                let hint = match sanitized_origin.as_deref().filter(|s| !s.is_empty()) {
+                    Some(orig) => format!("{} {}", boundary_label, orig),
+                    None => boundary_label.clone(),
+                };
+                owner_obj.insert(
+                    SESSFORK_ISOLATED_BOUNDARY_KEY.to_string(),
+                    Value::String(hint),
+                );
+            }
+            ChildFrameAxKind::SameOrigin { nodes: child_nodes } => {
+                if child_nodes.is_empty() {
+                    continue;
+                }
+                if current_merged_len.saturating_add(child_nodes.len()) > MAX_MERGED_AX_NODES {
+                    owner_obj.insert("childIds".to_string(), Value::Array(Vec::new()));
+                    owner_obj.insert(
+                        SESSFORK_ISOLATED_BOUNDARY_KEY.to_string(),
+                        Value::String("iframe node budget exceeded".to_string()),
+                    );
+                    continue;
+                }
+
+                let Some(raw_root_id) = child_nodes[0]
+                    .get("nodeId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+
+                let prefix = format!("f{}:", att_idx + 1);
+                let namespaced_root_id = format!("{}{}", prefix, raw_root_id);
+
+                owner_obj.remove(SESSFORK_ISOLATED_BOUNDARY_KEY);
+                let kids_entry = owner_obj
+                    .entry("childIds".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = kids_entry.as_array_mut() {
+                    if !arr
+                        .iter()
+                        .any(|v| v.as_str() == Some(namespaced_root_id.as_str()))
+                    {
+                        arr.push(Value::String(namespaced_root_id));
+                    }
+                } else {
+                    *kids_entry = Value::Array(vec![Value::String(namespaced_root_id)]);
+                }
+
+                for (c_pos, raw_child) in child_nodes.iter().enumerate() {
+                    let mut cloned = raw_child.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        if let Some(nid) = obj.get("nodeId").and_then(Value::as_str) {
+                            let new_nid = format!("{}{}", prefix, nid);
+                            obj.insert("nodeId".to_string(), Value::String(new_nid));
+                        }
+                        if let Some(pid) = obj
+                            .get("parentId")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let new_pid = format!("{}{}", prefix, pid);
+                            obj.insert("parentId".to_string(), Value::String(new_pid));
+                        }
+                        if let Some(cids) = obj.get_mut("childIds").and_then(Value::as_array_mut) {
+                            for cid in cids.iter_mut() {
+                                if let Some(s) = cid.as_str() {
+                                    *cid = Value::String(format!("{}{}", prefix, s));
+                                }
+                            }
+                        }
+                        obj.insert(
+                            SESSFORK_FRAME_ID_KEY.to_string(),
+                            Value::String(att.frame_id.clone()),
+                        );
+                        if c_pos == 0 {
+                            obj.insert(
+                                SESSFORK_CHILD_FRAME_ROOT_KEY.to_string(),
+                                Value::Bool(true),
+                            );
+                        }
+                    }
+
+                    let new_idx = merged.len();
+                    if let Some(bid) = cloned.get("backendDOMNodeId").and_then(Value::as_i64) {
+                        let is_iframe = cloned
+                            .pointer("/role/value")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_iframe_role);
+                        owner_idx_by_bid
+                            .entry(bid)
+                            .and_modify(|existing| {
+                                if is_iframe {
+                                    *existing = new_idx;
+                                }
+                            })
+                            .or_insert(new_idx);
+                    }
+                    merged.push(cloned);
+                }
+            }
+        }
+    }
+
+    merged
 }
 
 #[inline]
@@ -816,6 +1074,9 @@ struct ParsedNode<'a> {
     raw_name: Option<&'a str>,
     raw_value: Option<&'a str>,
     backend_id: Option<i64>,
+    frame_id: Option<&'a str>,
+    isolated_boundary: Option<&'a str>,
+    is_child_frame_root: bool,
     is_actionable: bool,
     child_start: u32,
     child_len: u32,
@@ -870,6 +1131,9 @@ impl<'a> ParsedAxTree<'a> {
         let mut desc_cand: Option<&'a str> = None;
         let mut raw_value: Option<&'a str> = None;
         let mut backend_id: Option<i64> = None;
+        let mut frame_id: Option<&'a str> = None;
+        let mut isolated_boundary: Option<&'a str> = None;
+        let mut is_child_frame_root = false;
         let mut child_ids_val: Option<&'a [Value]> = None;
 
         if let Some(obj) = node.as_object() {
@@ -878,21 +1142,6 @@ impl<'a> ParsedAxTree<'a> {
                     "properties" => {
                         if let Some(arr) = v.as_array() {
                             props = parse_props_array(arr);
-                            if props.hidden() {
-                                let p = ParsedNode {
-                                    props,
-                                    ignored: true,
-                                    role: "none",
-                                    raw_name: None,
-                                    raw_value: None,
-                                    backend_id: None,
-                                    is_actionable: false,
-                                    child_start: 0,
-                                    child_len: 0,
-                                };
-                                self.parsed[idx] = Some(p);
-                                return Some(p);
-                            }
                         }
                     }
                     "ignored" => {
@@ -918,17 +1167,48 @@ impl<'a> ParsedAxTree<'a> {
                     "backendDOMNodeId" => {
                         backend_id = v.as_i64();
                     }
+                    SESSFORK_FRAME_ID_KEY => {
+                        frame_id = v.as_str().filter(|s| !s.is_empty());
+                    }
+                    SESSFORK_ISOLATED_BOUNDARY_KEY => {
+                        isolated_boundary = v.as_str().filter(|s| !s.is_empty());
+                    }
+                    SESSFORK_CHILD_FRAME_ROOT_KEY => {
+                        is_child_frame_root = v.as_bool().unwrap_or(false);
+                    }
                     _ => {}
                 }
             }
         }
 
+        if props.hidden() {
+            let p = ParsedNode {
+                props,
+                ignored: true,
+                role: "none",
+                raw_name: None,
+                raw_value: None,
+                backend_id,
+                frame_id,
+                isolated_boundary,
+                is_child_frame_root,
+                is_actionable: false,
+                child_start: 0,
+                child_len: 0,
+            };
+            self.parsed[idx] = Some(p);
+            return Some(p);
+        }
+
         let child_start = self.child_indices_rev.len() as u32;
-        if let Some(children) = child_ids_val {
-            for cid in children.iter().rev() {
-                if let Some(cid_str) = cid.as_str() {
-                    if let Some(c_idx) = self.id_index.get(cid_str) {
-                        self.child_indices_rev.push(c_idx as u32);
+        // Hard fail-closed: isolated cross-origin/opaque iframe nodes never expose childIds.
+        if isolated_boundary.is_none() {
+            if let Some(children) = child_ids_val {
+                for cid in children.iter().rev() {
+                    if let Some(cid_str) = cid.as_str() {
+                        if let Some(c_idx) = self.id_index.get(cid_str) {
+                            self.child_indices_rev.push(c_idx as u32);
+                        }
                     }
                 }
             }
@@ -942,7 +1222,10 @@ impl<'a> ParsedAxTree<'a> {
                 role: "none",
                 raw_name: None,
                 raw_value: None,
-                backend_id: None,
+                backend_id,
+                frame_id,
+                isolated_boundary,
+                is_child_frame_root,
                 is_actionable: false,
                 child_start,
                 child_len,
@@ -951,8 +1234,8 @@ impl<'a> ParsedAxTree<'a> {
             let raw_name = name_cand
                 .filter(|s| has_non_empty_inline_text(s))
                 .or_else(|| desc_cand.filter(|s| has_non_empty_inline_text(s)));
-            let is_actionable =
-                compute_node_is_actionable(backend_id, role, props, raw_name.is_some());
+            let is_actionable = isolated_boundary.is_none()
+                && compute_node_is_actionable(backend_id, role, props, raw_name.is_some());
             ParsedNode {
                 props,
                 ignored: false,
@@ -960,6 +1243,9 @@ impl<'a> ParsedAxTree<'a> {
                 raw_name,
                 raw_value,
                 backend_id,
+                frame_id,
+                isolated_boundary,
+                is_child_frame_root,
                 is_actionable,
                 child_start,
                 child_len,
@@ -1185,8 +1471,100 @@ fn write_formatted_ax_key(
     }
 }
 
+/// Locate a reachable, non-hidden, non-isolated node matching `target_backend_id` starting from
+/// document root `0`. Distinguishes hidden/detached/isolated targets so subtree snapshots fail closed.
+fn find_reachable_subtree_root(
+    tree: &mut ParsedAxTree<'_>,
+    target_backend_id: i64,
+) -> Result<usize, SubtreeSnapshotError> {
+    if tree.nodes.is_empty() {
+        return Err(SubtreeSnapshotError::NotFound);
+    }
+    let epoch = tree.next_epoch();
+    let mut stack: Vec<(usize, bool)> = Vec::with_capacity(64);
+    stack.push((0, false));
+    let mut fallback_ignored: Option<usize> = None;
+    let mut saw_hidden = false;
+    let mut saw_isolated = false;
+
+    while let Some((idx, ancestor_hidden)) = stack.pop() {
+        if idx >= tree.nodes.len() || tree.visited_epoch[idx] == epoch {
+            continue;
+        }
+        tree.visited_epoch[idx] = epoch;
+        let Some(p) = tree.get_or_parse(idx) else {
+            continue;
+        };
+        let is_hidden = ancestor_hidden || p.props.hidden();
+        if p.backend_id == Some(target_backend_id) {
+            if p.isolated_boundary.is_some() {
+                saw_isolated = true;
+                continue;
+            }
+            if is_hidden {
+                saw_hidden = true;
+                continue;
+            }
+            if !p.ignored {
+                return Ok(idx);
+            }
+            if fallback_ignored.is_none() {
+                fallback_ignored = Some(idx);
+            }
+        }
+        if is_hidden {
+            // Check raw childIds only to detect if target lives inside a hidden subtree.
+            if let Some(kids) = tree.nodes[idx].get("childIds").and_then(Value::as_array) {
+                for cid in kids.iter().rev() {
+                    if let Some(cid_str) = cid.as_str() {
+                        if let Some(c_idx) = tree.id_index.get(cid_str) {
+                            stack.push((c_idx, true));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        for &c_idx in tree.children_rev(&p) {
+            stack.push((c_idx as usize, false));
+        }
+    }
+
+    if let Some(idx) = fallback_ignored {
+        return Ok(idx);
+    }
+    if saw_isolated {
+        return Err(SubtreeSnapshotError::Isolated);
+    }
+    if saw_hidden {
+        return Err(SubtreeSnapshotError::Hidden);
+    }
+    Err(SubtreeSnapshotError::NotFound)
+}
+
+fn empty_ax_snapshot() -> AxSnapshot {
+    AxSnapshot {
+        yaml: String::new(),
+        ref_map: HashMap::new(),
+        scope_ref_map: HashMap::new(),
+        ref_frame_map: HashMap::new(),
+        interactive_count: 0,
+        content_lines: 0,
+        looks_like_loading_shell: true,
+        entries: Vec::new(),
+        active_modal: None,
+        modal_scoped: false,
+        obscured_interactive_count: 0,
+        omitted_static_text_count: 0,
+        scoped_root_label: None,
+        same_origin_iframe_count: 0,
+        isolated_iframe_count: 0,
+        truncated: false,
+    }
+}
+
 /// Convert CDP `Accessibility.getFullAXTree` `nodes` with zero-layout distillation, optional
-/// active-modal scoping, and stable per-document `[ref=eN]` assignment.
+/// active-modal scoping, and stable per-document `[ref=eN]` / `[ref=cN]` assignment.
 /// Uses strictly iterative DFS (zero recursion) so deeply nested adversarial DOMs cannot
 /// overflow the Rust thread stack.
 pub fn format_ax_tree_with_options(
@@ -1196,41 +1574,92 @@ pub fn format_ax_tree_with_options(
     registry: &mut RefRegistry,
 ) -> AxSnapshot {
     if nodes.is_empty() {
-        return AxSnapshot {
-            yaml: String::new(),
-            ref_map: HashMap::new(),
-            interactive_count: 0,
-            content_lines: 0,
-            looks_like_loading_shell: true,
-            entries: Vec::new(),
-            active_modal: None,
-            modal_scoped: false,
-            obscured_interactive_count: 0,
-            omitted_static_text_count: 0,
-            truncated: false,
-        };
+        return empty_ax_snapshot();
     }
+    format_ax_tree_core(nodes, None, max_chars, opts, registry)
+        .unwrap_or_else(|_| empty_ax_snapshot())
+}
 
+/// Scope an accessibility snapshot strictly to the subtree rooted at `root_backend_id`.
+/// Fails closed if the node is unknown, detached, hidden, or an isolated cross-origin iframe.
+/// Does NOT prune unrelated persistent refs in `registry`.
+pub fn format_ax_subtree_with_options(
+    nodes: &[Value],
+    root_backend_id: i64,
+    max_chars: usize,
+    opts: SnapshotOptions,
+    registry: &mut RefRegistry,
+) -> Result<AxSnapshot, SubtreeSnapshotError> {
+    if nodes.is_empty() {
+        return Err(SubtreeSnapshotError::NotFound);
+    }
+    format_ax_tree_core(nodes, Some(root_backend_id), max_chars, opts, registry)
+}
+
+fn format_ax_tree_core(
+    nodes: &[Value],
+    root_backend_id: Option<i64>,
+    max_chars: usize,
+    opts: SnapshotOptions,
+    registry: &mut RefRegistry,
+) -> Result<AxSnapshot, SubtreeSnapshotError> {
     let mut tree = ParsedAxTree::new(nodes);
-    let detection = detect_topmost_modal(&mut tree);
-    let (walk_root, active_modal, modal_scoped, obscured_interactive_count) = match detection.modal
-    {
-        Some(m) if opts.scope_modal => (
-            m.root_idx,
-            Some(m.title),
-            true,
-            detection
-                .total_interactive
-                .saturating_sub(m.interactive_count),
-        ),
-        Some(m) => (0, Some(m.title), false, 0),
-        None => (0, None, false, 0),
+    let is_subtree_scoped = root_backend_id.is_some();
+
+    let (
+        walk_root,
+        active_modal,
+        modal_scoped,
+        obscured_interactive_count,
+        should_collapse_chrome,
+        scoped_root_label,
+    ) = if let Some(target_bid) = root_backend_id {
+        let root_idx = find_reachable_subtree_root(&mut tree, target_bid)?;
+        let label = tree.get_or_parse(root_idx).map(|p| {
+            let mut n = String::new();
+            if let Some(rn) = p.raw_name {
+                clean_inline_text_into(&mut n, rn);
+            }
+            if n.is_empty() {
+                p.role.to_string()
+            } else {
+                let mut esc = String::with_capacity(n.len());
+                push_escaped_yaml_quote(&mut esc, &n);
+                format!("{} \"{}\"", p.role, esc)
+            }
+        });
+        (root_idx, None, false, 0, false, label)
+    } else {
+        let detection = detect_topmost_modal(&mut tree);
+        let (walk_root, active_modal, modal_scoped, obscured_interactive_count) =
+            match detection.modal {
+                Some(m) if opts.scope_modal => (
+                    m.root_idx,
+                    Some(m.title),
+                    true,
+                    detection
+                        .total_interactive
+                        .saturating_sub(m.interactive_count),
+                ),
+                Some(m) => (0, Some(m.title), false, 0),
+                None => (0, None, false, 0),
+            };
+        let should_collapse_chrome =
+            opts.collapse_chrome && !modal_scoped && detection.has_non_chrome_content;
+        (
+            walk_root,
+            active_modal,
+            modal_scoped,
+            obscured_interactive_count,
+            should_collapse_chrome,
+            None,
+        )
     };
-    let should_collapse_chrome =
-        opts.collapse_chrome && !modal_scoped && detection.has_non_chrome_content;
 
     let mut yaml = String::with_capacity(max_chars.min(nodes.len().saturating_mul(24)).max(4096));
     let mut ref_map: HashMap<String, i64> = HashMap::with_capacity((nodes.len() / 5).min(1024));
+    let mut scope_ref_map: HashMap<String, i64> = HashMap::new();
+    let mut ref_frame_map: HashMap<String, String> = HashMap::new();
     let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(
         if opts.interactive_only {
             nodes.len() / 4
@@ -1245,6 +1674,8 @@ pub fn format_ax_tree_with_options(
     // (e.g. `<p>Hello</p>`) don't look like empty SPA loading shells in `--compact` mode.
     let mut raw_content_nodes: usize = 0;
     let mut omitted_static_text_count: usize = 0;
+    let mut same_origin_iframe_count: usize = 0;
+    let mut isolated_iframe_count: usize = 0;
     let mut saw_loading_placeholder = false;
     let mut truncated = false;
     let mut visited = vec![false; nodes.len()];
@@ -1281,17 +1712,29 @@ pub fn format_ax_tree_with_options(
                         name_buf = h;
                     }
                 }
+                let scope_ref_suffix = if let Some(bid) = p.backend_id {
+                    let cref = registry.get_or_assign_scope_str(bid).to_string();
+                    scope_ref_map.entry(cref.clone()).or_insert(bid);
+                    if let Some(fid) = p.frame_id {
+                        ref_frame_map
+                            .entry(cref.clone())
+                            .or_insert_with(|| fid.to_string());
+                    }
+                    format!(" [ref={}]", cref)
+                } else {
+                    String::new()
+                };
                 let line = if name_buf.is_empty() {
                     format!(
-                        "{} ({} controls collapsed; pass includeChrome=true or use browser_find)",
-                        p.role, summary.interactive_count
+                        "{}{} ({} controls collapsed; pass includeChrome=true or use browser_find)",
+                        p.role, scope_ref_suffix, summary.interactive_count
                     )
                 } else {
                     let mut escaped = String::with_capacity(name_buf.len());
                     push_escaped_yaml_quote(&mut escaped, &name_buf);
                     format!(
-                        "{} \"{}\" ({} controls collapsed; pass includeChrome=true or use browser_find)",
-                        p.role, escaped, summary.interactive_count
+                        "{} \"{}\"{} ({} controls collapsed; pass includeChrome=true or use browser_find)",
+                        p.role, escaped, scope_ref_suffix, summary.interactive_count
                     )
                 };
                 collapsed_chrome.push(line);
@@ -1300,18 +1743,47 @@ pub fn format_ax_tree_with_options(
             continue;
         }
 
+        // Transparently pass through the inner `RootWebArea` spliced beneath a same-origin `Iframe`
+        // so child controls nest cleanly directly under `- Iframe "..." [ref=cN]`.
+        if p.is_child_frame_root {
+            for &c_idx in tree.children_rev(&p) {
+                stack.push((c_idx as usize, depth, in_callout, false));
+            }
+            continue;
+        }
+
         let has_name = p.raw_name.is_some();
+        let is_isolated_iframe = p.isolated_boundary.is_some();
+        let is_same_origin_iframe =
+            !p.ignored && is_iframe_role(p.role) && !is_isolated_iframe && p.child_len > 0;
+        let is_explicit_subtree_root = is_subtree_scoped && idx == walk_root && !p.ignored;
+
+        if is_isolated_iframe {
+            isolated_iframe_count += 1;
+        } else if is_same_origin_iframe {
+            same_origin_iframe_count += 1;
+        }
+
         let next_in_callout = in_callout || (!p.ignored && is_semantic_callout_role(p.role));
         // Inside compact mode, interactive controls and headings already carry their accessible
-        // label, so repeating their immediate child StaticText wastes tokens.
+        // label, so repeating their immediate child StaticText wastes tokens. Do not suppress
+        // descendant callout text when the node is an explicit non-control container subtree root.
         let next_suppress_text = suppress_redundant_text
             || (opts.interactive_only
                 && !p.ignored
                 && has_name
-                && (p.is_actionable || p.role == "heading"));
+                && ((p.is_actionable
+                    && (!is_explicit_subtree_root || is_interactive_role(p.role)))
+                    || p.role == "heading"));
 
+        let is_root_doc = matches!(p.role, "RootWebArea" | "document" | "WebArea");
         let emit = if p.ignored || p.role == "InlineTextBox" {
             false
+        } else if is_isolated_iframe
+            || is_same_origin_iframe
+            || (is_explicit_subtree_root && !is_root_doc)
+        {
+            true
         } else if opts.interactive_only {
             p.is_actionable
                 || (is_semantic_anchor_role(p.role) && has_name)
@@ -1322,11 +1794,14 @@ pub fn format_ax_tree_with_options(
                 || (p.props.focusable_or_clickable() && !is_non_actionable_focus_container(p.role))
         };
 
-        let is_root_doc = matches!(p.role, "RootWebArea" | "document" | "WebArea");
         let count_raw = !p.ignored
             && p.role != "InlineTextBox"
             && !is_root_doc
-            && (p.is_actionable || has_name || !is_structural_noise(p.role));
+            && (p.is_actionable
+                || has_name
+                || !is_structural_noise(p.role)
+                || is_isolated_iframe
+                || is_same_origin_iframe);
         if count_raw {
             raw_content_nodes += 1;
         }
@@ -1349,18 +1824,50 @@ pub fn format_ax_tree_with_options(
             }
 
             write_formatted_ax_key(&mut key_buf, p.role, &name_buf, &val_buf, p.props);
+            if let Some(boundary) = p.isolated_boundary {
+                key_buf.push_str(" [isolated: ");
+                key_buf.push_str(boundary);
+                key_buf.push_str("; not traversed]");
+            }
 
-            let ref_str_opt = if p.is_actionable {
-                p.backend_id.map(|bid| {
+            let (ref_str_opt, is_scope_ref) = if p.is_actionable {
+                let r = p.backend_id.map(|bid| {
                     let ref_id = registry.get_or_assign_str(bid);
                     if !ref_map.contains_key(ref_id) {
                         ref_map.insert(ref_id.to_string(), bid);
                     }
+                    if let Some(fid) = p.frame_id {
+                        if !ref_frame_map.contains_key(ref_id) {
+                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
+                        }
+                    }
                     ref_id
-                })
+                });
+                (r, false)
+            } else if !is_isolated_iframe
+                && !is_root_doc
+                && (!is_iframe_role(p.role) || p.child_len > 0)
+                && ((!opts.interactive_only && is_subtree_container_role(p.role, has_name))
+                    || is_same_origin_iframe
+                    || (is_explicit_subtree_root && is_subtree_container_role(p.role, has_name)))
+            {
+                let r = p.backend_id.map(|bid| {
+                    let ref_id = registry.get_or_assign_scope_str(bid);
+                    if !scope_ref_map.contains_key(ref_id) {
+                        scope_ref_map.insert(ref_id.to_string(), bid);
+                    }
+                    if let Some(fid) = p.frame_id {
+                        if !ref_frame_map.contains_key(ref_id) {
+                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
+                        }
+                    }
+                    ref_id
+                });
+                (r, true)
             } else {
-                None
+                (None, false)
             };
+            let _ = is_scope_ref;
 
             let ref_extra_len = ref_str_opt.map(|r| 7 + r.len()).unwrap_or(0);
             let indent = if opts.interactive_only {
@@ -1456,15 +1963,20 @@ pub fn format_ax_tree_with_options(
     if truncated {
         yaml.push_str("... (snapshot truncated)\n");
     }
-    registry.prune_if_oversized(&ref_map);
+    if !is_subtree_scoped {
+        registry.prune_if_oversized(&ref_map);
+        registry.prune_scope_if_oversized(&scope_ref_map);
+    }
 
     let looks_like_loading_shell =
         raw_content_nodes == 0 || (raw_content_nodes <= 2 && saw_loading_placeholder);
     let interactive_count = ref_map.len();
 
-    AxSnapshot {
+    Ok(AxSnapshot {
         yaml,
         ref_map,
+        scope_ref_map,
+        ref_frame_map,
         interactive_count,
         content_lines,
         looks_like_loading_shell,
@@ -1473,8 +1985,11 @@ pub fn format_ax_tree_with_options(
         modal_scoped,
         obscured_interactive_count,
         omitted_static_text_count,
+        scoped_root_label,
+        same_origin_iframe_count,
+        isolated_iframe_count,
         truncated,
-    }
+    })
 }
 
 #[derive(Clone, Copy, Eq)]
@@ -1604,6 +2119,8 @@ pub struct AxFindQuery<'a> {
 pub struct AxFindResult {
     pub formatted: String,
     pub ref_map: HashMap<String, i64>,
+    pub scope_ref_map: HashMap<String, i64>,
+    pub ref_frame_map: HashMap<String, String>,
     pub match_count: usize,
     pub total_matches: usize,
 }
@@ -1613,7 +2130,10 @@ struct FlatAxItem<'a> {
     ancestor_path_id: usize,
     role: &'a str,
     backend_id: Option<i64>,
+    frame_id: Option<&'a str>,
     is_actionable: bool,
+    is_scope_container: bool,
+    isolated_boundary: Option<&'a str>,
 }
 
 fn is_landmark_context_role(role: &str) -> bool {
@@ -1632,6 +2152,8 @@ fn is_landmark_context_role(role: &str) -> bool {
             | "grid"
             | "list"
             | "heading"
+            | "Iframe"
+            | "iframe"
     )
 }
 
@@ -1670,6 +2192,8 @@ pub fn find_in_ax_tree(
         return AxFindResult {
             formatted: "(empty accessibility tree)".to_string(),
             ref_map: HashMap::new(),
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
             match_count: 0,
             total_matches: 0,
         };
@@ -1726,12 +2250,20 @@ pub fn find_in_ax_tree(
             && (p.is_actionable || has_name || !is_structural_noise(p.role));
 
         if emit {
+            let is_scope_container = !p.is_actionable
+                && p.isolated_boundary.is_none()
+                && p.backend_id.is_some()
+                && (!is_iframe_role(p.role) || p.child_len > 0)
+                && is_subtree_container_role(p.role, has_name);
             items.push(FlatAxItem {
                 node_idx: idx,
                 ancestor_path_id: cur_path_id,
                 role: p.role,
                 backend_id: p.backend_id,
+                frame_id: p.frame_id,
                 is_actionable: p.is_actionable,
+                is_scope_container,
+                isolated_boundary: p.isolated_boundary,
             });
         }
 
@@ -1815,11 +2347,15 @@ pub fn find_in_ax_tree(
     let max_results = query.max_results.max(1);
     let shown_matches: Vec<usize> = matched_indices.into_iter().take(max_results).collect();
     let mut ref_map: HashMap<String, i64> = HashMap::new();
+    let mut scope_ref_map: HashMap<String, i64> = HashMap::new();
+    let mut ref_frame_map: HashMap<String, String> = HashMap::new();
 
     if shown_matches.is_empty() {
         return AxFindResult {
             formatted: "(no matching elements found)".to_string(),
             ref_map,
+            scope_ref_map,
+            ref_frame_map,
             match_count: 0,
             total_matches: 0,
         };
@@ -1859,11 +2395,20 @@ pub fn find_in_ax_tree(
                 clean_inline_text_into(&mut val_buf, rv);
             }
             write_formatted_ax_key(&mut key_buf, p.role, &name_buf, &val_buf, p.props);
+            if let Some(boundary) = item.isolated_boundary {
+                key_buf.push_str(" [isolated: ");
+                key_buf.push_str(boundary);
+                key_buf.push_str("; not traversed]");
+            }
 
             let prefix = if ctx_idx == m_idx { "> " } else { "  " };
             let ref_extra = if item.is_actionable {
                 item.backend_id
                     .map(|bid| 7 + registry.get_or_assign_str(bid).len())
+                    .unwrap_or(0)
+            } else if item.is_scope_container {
+                item.backend_id
+                    .map(|bid| 7 + registry.get_or_assign_scope_str(bid).len())
                     .unwrap_or(0)
             } else {
                 0
@@ -1881,6 +2426,26 @@ pub fn find_in_ax_tree(
                     if !ref_map.contains_key(ref_id) {
                         ref_map.insert(ref_id.to_string(), bid);
                     }
+                    if let Some(fid) = item.frame_id {
+                        if !ref_frame_map.contains_key(ref_id) {
+                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
+                        }
+                    }
+                    out.push_str(" [ref=");
+                    out.push_str(ref_id);
+                    out.push(']');
+                }
+            } else if item.is_scope_container {
+                if let Some(bid) = item.backend_id {
+                    let ref_id = registry.get_or_assign_scope_str(bid);
+                    if !scope_ref_map.contains_key(ref_id) {
+                        scope_ref_map.insert(ref_id.to_string(), bid);
+                    }
+                    if let Some(fid) = item.frame_id {
+                        if !ref_frame_map.contains_key(ref_id) {
+                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
+                        }
+                    }
                     out.push_str(" [ref=");
                     out.push_str(ref_id);
                     out.push(']');
@@ -1894,6 +2459,8 @@ pub fn find_in_ax_tree(
     AxFindResult {
         formatted: out,
         ref_map,
+        scope_ref_map,
+        ref_frame_map,
         match_count: shown_matches.len(),
         total_matches,
     }
@@ -3166,8 +3733,8 @@ mod tests {
                 id_map.insert(nid.to_string(), idx);
             }
         }
-        let mut cached = CachedAxTree::from_full_nodes(base_nodes, 1, 1, 1)
-            .expect("valid initial CachedAxTree");
+        let mut cached =
+            CachedAxTree::from_full_nodes(base_nodes, 1, 1, 1).expect("valid initial CachedAxTree");
 
         let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_rand = || -> u64 {
@@ -3342,5 +3909,440 @@ mod tests {
             &mut reg,
         );
         assert_eq!(full.omitted_static_text_count, 0);
+    }
+
+    #[test]
+    fn subtree_snapshot_scopes_container_and_interactive_refs_and_fails_closed_on_missing_hidden_isolated(
+    ) {
+        let nodes = vec![
+            json!({
+                "nodeId": "0",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "name": {"value": "Dashboard"},
+                "childIds": ["nav", "panel", "hidden_sec", "iso_frame"]
+            }),
+            json!({
+                "nodeId": "nav",
+                "backendDOMNodeId": 100,
+                "ignored": false,
+                "role": {"value": "navigation"},
+                "name": {"value": "Sidebar"},
+                "childIds": ["nav_link"]
+            }),
+            json!({
+                "nodeId": "nav_link",
+                "backendDOMNodeId": 101,
+                "ignored": false,
+                "role": {"value": "link"},
+                "name": {"value": "Overview"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "panel",
+                "backendDOMNodeId": 200,
+                "ignored": false,
+                "role": {"value": "region"},
+                "name": {"value": "Approval Panel"},
+                "childIds": ["panel_hdr", "panel_list", "panel_btn"]
+            }),
+            json!({
+                "nodeId": "panel_hdr",
+                "ignored": false,
+                "role": {"value": "heading"},
+                "name": {"value": "Approval Panel"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "panel_list",
+                "backendDOMNodeId": 201,
+                "ignored": false,
+                "role": {"value": "listbox"},
+                "name": {"value": "Priority"},
+                "childIds": ["opt_hi"]
+            }),
+            json!({
+                "nodeId": "opt_hi",
+                "backendDOMNodeId": 202,
+                "ignored": false,
+                "role": {"value": "option"},
+                "name": {"value": "High"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "panel_btn",
+                "backendDOMNodeId": 203,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Approve"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "hidden_sec",
+                "backendDOMNodeId": 300,
+                "ignored": false,
+                "role": {"value": "region"},
+                "name": {"value": "Hidden Drawer"},
+                "properties": [{"name": "hidden", "value": {"value": true}}],
+                "childIds": ["hidden_btn"]
+            }),
+            json!({
+                "nodeId": "hidden_btn",
+                "backendDOMNodeId": 301,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Hidden Save"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "iso_frame",
+                "backendDOMNodeId": 400,
+                "ignored": false,
+                "role": {"value": "Iframe"},
+                "name": {"value": "Third Party"},
+                "_sessforkIsolatedBoundary": "cross-origin https://thirdparty.example",
+                "childIds": []
+            }),
+            // Unreachable detached node still sitting in raw nodes vec (e.g. pre-GC CachedAxTree).
+            json!({
+                "nodeId": "detached_orphan",
+                "backendDOMNodeId": 999,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Ghost"},
+                "childIds": []
+            }),
+        ];
+
+        let mut reg = RefRegistry::new();
+        let full = format_ax_tree_with_options(
+            &nodes,
+            32_000,
+            SnapshotOptions {
+                interactive_only: false,
+                scope_modal: false,
+                collapse_chrome: false,
+            },
+            &mut reg,
+        );
+        // Containers get cN in scope_ref_map without inflating interactive ref_map.
+        assert_eq!(full.interactive_count, 4);
+        assert!(full.scope_ref_map.values().any(|&bid| bid == 100));
+        assert!(full.scope_ref_map.values().any(|&bid| bid == 200));
+        // Isolated iframe NEVER gets an interactive or scope ref.
+        assert!(!full.ref_map.values().any(|&bid| bid == 400));
+        assert!(!full.scope_ref_map.values().any(|&bid| bid == 400));
+        assert_eq!(full.isolated_iframe_count, 1);
+
+        // Subtree snapshot on Approval Panel (bid=200) includes only its descendants and preserves eN IDs.
+        let panel_snap = format_ax_subtree_with_options(
+            &nodes,
+            200,
+            32_000,
+            SnapshotOptions {
+                interactive_only: false,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg,
+        )
+        .expect("panel subtree snapshot");
+        assert_eq!(
+            panel_snap.scoped_root_label.as_deref(),
+            Some("region \"Approval Panel\"")
+        );
+        assert!(panel_snap.yaml.contains("button \"Approve\""));
+        assert!(panel_snap.yaml.contains("option \"High\""));
+        assert!(!panel_snap.yaml.contains("Sidebar"));
+        assert!(!panel_snap.yaml.contains("Overview"));
+
+        // Subtree snapshot on collapsed navigation (bid=100) overrides collapse_chrome and expands it.
+        let nav_snap = format_ax_subtree_with_options(
+            &nodes,
+            100,
+            32_000,
+            SnapshotOptions {
+                interactive_only: true,
+                scope_modal: true,
+                collapse_chrome: true,
+            },
+            &mut reg,
+        )
+        .expect("nav subtree snapshot");
+        assert!(nav_snap.yaml.contains("link \"Overview\" [ref=e1]"));
+        assert!(!nav_snap.yaml.contains("Approve"));
+
+        // Subtree snapshot on interactive ref (listbox bid=201) scopes cleanly to its options.
+        let list_snap = format_ax_subtree_with_options(
+            &nodes,
+            201,
+            32_000,
+            SnapshotOptions::default(),
+            &mut reg,
+        )
+        .expect("listbox subtree snapshot");
+        assert!(list_snap.yaml.contains("listbox \"Priority\""));
+        assert!(list_snap.yaml.contains("option \"High\""));
+        assert!(!list_snap.yaml.contains("Approve"));
+
+        // Negative controls: fail closed on missing, detached/unreachable, hidden, hidden-descendant, and isolated iframe.
+        assert_eq!(
+            format_ax_subtree_with_options(
+                &nodes,
+                7777,
+                32_000,
+                SnapshotOptions::default(),
+                &mut reg
+            )
+            .err(),
+            Some(SubtreeSnapshotError::NotFound)
+        );
+        assert_eq!(
+            format_ax_subtree_with_options(
+                &nodes,
+                999,
+                32_000,
+                SnapshotOptions::default(),
+                &mut reg
+            )
+            .err(),
+            Some(SubtreeSnapshotError::NotFound)
+        );
+        assert_eq!(
+            format_ax_subtree_with_options(
+                &nodes,
+                300,
+                32_000,
+                SnapshotOptions::default(),
+                &mut reg
+            )
+            .err(),
+            Some(SubtreeSnapshotError::Hidden)
+        );
+        assert_eq!(
+            format_ax_subtree_with_options(
+                &nodes,
+                301,
+                32_000,
+                SnapshotOptions::default(),
+                &mut reg
+            )
+            .err(),
+            Some(SubtreeSnapshotError::Hidden)
+        );
+        assert_eq!(
+            format_ax_subtree_with_options(
+                &nodes,
+                400,
+                32_000,
+                SnapshotOptions::default(),
+                &mut reg
+            )
+            .err(),
+            Some(SubtreeSnapshotError::Isolated)
+        );
+    }
+
+    #[test]
+    fn merge_iframe_ax_nodes_splices_same_origin_nested_frames_and_hard_isolates_cross_origin() {
+        let top_nodes = vec![
+            json!({
+                "nodeId": "1",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "name": {"value": "Host"},
+                "childIds": ["2", "3", "4"]
+            }),
+            json!({
+                "nodeId": "2",
+                "backendDOMNodeId": 10,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Host Action"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "3",
+                "backendDOMNodeId": 20,
+                "ignored": false,
+                "role": {"value": "Iframe"},
+                "name": {"value": "Same Frame"},
+                "properties": [{"name": "focusable", "value": {"value": true}}],
+                "childIds": []
+            }),
+            // Even if a buggy engine attached childIds onto a cross-origin iframe, merge MUST wipe them.
+            json!({
+                "nodeId": "4",
+                "backendDOMNodeId": 30,
+                "ignored": false,
+                "role": {"value": "Iframe"},
+                "name": {"value": "Cross Frame"},
+                "properties": [{"name": "focusable", "value": {"value": true}}],
+                "childIds": ["smuggled"]
+            }),
+            json!({
+                "nodeId": "smuggled",
+                "backendDOMNodeId": 31,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Cross Secret"},
+                "childIds": []
+            }),
+        ];
+
+        // Deliberately collide nodeIds ("1", "2", "3") across top, child, and grandchild frames!
+        let same_child_nodes = vec![
+            json!({
+                "nodeId": "1",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "name": {"value": "Inner"},
+                "childIds": ["2", "3"]
+            }),
+            json!({
+                "nodeId": "2",
+                "backendDOMNodeId": 201,
+                "ignored": false,
+                "role": {"value": "textbox"},
+                "name": {"value": "Inner Input"},
+                "childIds": []
+            }),
+            json!({
+                "nodeId": "3",
+                "backendDOMNodeId": 202,
+                "ignored": false,
+                "role": {"value": "Iframe"},
+                "name": {"value": "Nested Same"},
+                "properties": [{"name": "focusable", "value": {"value": true}}],
+                "childIds": []
+            }),
+        ];
+        let nested_child_nodes = vec![
+            json!({
+                "nodeId": "1",
+                "ignored": false,
+                "role": {"value": "RootWebArea"},
+                "name": {"value": "Nested"},
+                "childIds": ["2"]
+            }),
+            json!({
+                "nodeId": "2",
+                "backendDOMNodeId": 301,
+                "ignored": false,
+                "role": {"value": "button"},
+                "name": {"value": "Nested Submit"},
+                "childIds": []
+            }),
+        ];
+
+        let merged = merge_iframe_ax_nodes(
+            top_nodes,
+            &[
+                ChildFrameAxAttachment {
+                    frame_id: "F_SAME".to_string(),
+                    owner_backend_node_id: 20,
+                    kind: ChildFrameAxKind::SameOrigin {
+                        nodes: same_child_nodes,
+                    },
+                },
+                ChildFrameAxAttachment {
+                    frame_id: "F_NESTED".to_string(),
+                    owner_backend_node_id: 202,
+                    kind: ChildFrameAxKind::SameOrigin {
+                        nodes: nested_child_nodes,
+                    },
+                },
+                ChildFrameAxAttachment {
+                    frame_id: "F_CROSS".to_string(),
+                    owner_backend_node_id: 30,
+                    kind: ChildFrameAxKind::IsolatedBoundary {
+                        boundary_label: "cross-origin".to_string(),
+                        sanitized_origin: Some("https://thirdparty.example".to_string()),
+                    },
+                },
+            ],
+        );
+
+        let mut reg = RefRegistry::new();
+        let snap =
+            format_ax_tree_with_options(&merged, 32_000, SnapshotOptions::default(), &mut reg);
+        assert_eq!(snap.same_origin_iframe_count, 2);
+        assert_eq!(snap.isolated_iframe_count, 1);
+        assert!(snap.yaml.contains("button \"Host Action\" [ref=e1]"));
+        assert!(snap.yaml.contains("Iframe \"Same Frame\" [ref=c1]"));
+        assert!(snap.yaml.contains("textbox \"Inner Input\" [ref=e2]"));
+        assert!(snap.yaml.contains("Iframe \"Nested Same\" [ref=c2]"));
+        assert!(snap.yaml.contains("button \"Nested Submit\" [ref=e3]"));
+        assert!(snap
+            .yaml
+            .contains("Iframe \"Cross Frame\" [isolated: cross-origin https://thirdparty.example; not traversed]"));
+        assert!(!snap.yaml.contains("Cross Secret"));
+        assert!(!snap.ref_map.values().any(|&bid| bid == 31));
+        assert!(!snap.scope_ref_map.values().any(|&bid| bid == 30));
+
+        // Frame ownership attribution is exact for child frames and absent for top frame.
+        assert_eq!(snap.ref_frame_map.get("e1"), None);
+        assert_eq!(
+            snap.ref_frame_map.get("e2").map(String::as_str),
+            Some("F_SAME")
+        );
+        assert_eq!(
+            snap.ref_frame_map.get("e3").map(String::as_str),
+            Some("F_NESTED")
+        );
+        assert_eq!(snap.ref_frame_map.get("c1"), None);
+        assert_eq!(
+            snap.ref_frame_map.get("c2").map(String::as_str),
+            Some("F_SAME")
+        );
+
+        // Subtree snapshot on same-origin Iframe ref scopes to inner + nested same-origin controls only.
+        let iframe_sub = format_ax_subtree_with_options(
+            &merged,
+            20,
+            32_000,
+            SnapshotOptions::default(),
+            &mut reg,
+        )
+        .expect("same-origin iframe subtree");
+        assert!(iframe_sub.yaml.contains("textbox \"Inner Input\" [ref=e2]"));
+        assert!(iframe_sub
+            .yaml
+            .contains("button \"Nested Submit\" [ref=e3]"));
+        assert!(!iframe_sub.yaml.contains("Host Action"));
+        assert!(!iframe_sub.yaml.contains("Cross Frame"));
+
+        // `find_in_ax_tree` discovers same-origin iframe button with ancestor path and never sees Cross Secret.
+        let found_nested = find_in_ax_tree(
+            &merged,
+            &AxFindQuery {
+                text: Some("Nested Submit"),
+                any_of: &[],
+                role: Some("button"),
+                max_results: 5,
+                context_siblings: 1,
+            },
+            &mut reg,
+        );
+        assert_eq!(found_nested.match_count, 1);
+        assert!(found_nested.formatted.contains("Iframe \"Same Frame\""));
+        assert_eq!(found_nested.ref_map.get("e3"), Some(&301));
+        assert_eq!(
+            found_nested.ref_frame_map.get("e3").map(String::as_str),
+            Some("F_NESTED")
+        );
+
+        let found_cross = find_in_ax_tree(
+            &merged,
+            &AxFindQuery {
+                text: Some("Cross Secret"),
+                any_of: &[],
+                role: None,
+                max_results: 5,
+                context_siblings: 1,
+            },
+            &mut reg,
+        );
+        assert_eq!(found_cross.match_count, 0);
     }
 }
