@@ -5511,29 +5511,7 @@ impl BrowserManager {
         let prev_load_seq = self.cdp()?.current_load_seq(&sid);
         let prev_dom_seq = self.cdp()?.current_dom_seq(&sid);
         let nav_timeout = Duration::from_millis(nav_opts.timeout_ms.clamp(1_000, 30_000));
-        let has_wait_cond_pre = eff_wait_for_text
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || eff_wait_for_text_gone
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-            || eff_wait_for_any_text.iter().any(|s| !s.trim().is_empty());
-        let safe_wait_secs = if nav_opts.wait_timeout_secs.is_finite() {
-            let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
-            if has_caller_wait_cond {
-                base
-            } else {
-                base.min(8.0)
-            }
-        } else {
-            8.0
-        };
-        let total_nav_budget = if !paused && has_caller_wait_cond && has_wait_cond_pre {
-            nav_timeout.max(Duration::from_secs_f64(safe_wait_secs))
-        } else {
-            nav_timeout
-        };
-        let nav_deadline = Instant::now() + total_nav_budget;
+        let nav_deadline = Instant::now() + nav_timeout;
         self.clear_current_tab_fresh_meta();
         self.cdp()?.clear_cached_top_frame(&sid);
         self.prepare_tab_init_script_for_origin(self.current_tab, trimmed)?;
@@ -5576,10 +5554,14 @@ impl BrowserManager {
             }
         }
 
-        // Share the navigation budget across ALL navigation/readiness phases so
-        // `Page.navigate` + `load_wait` + `waitFor*` + `settle` cannot stack past `timeoutMs`.
+        // Share the navigation budget across Markdown readiness phases. Leave
+        // the independent form / snapshot wait timeouts unchanged.
         let cap_wait = |duration: Duration| {
-            duration.min(nav_deadline.saturating_duration_since(Instant::now()))
+            if is_markdown {
+                duration.min(nav_deadline.saturating_duration_since(Instant::now()))
+            } else {
+                duration
+            }
         };
         // Independent reads already have a page deadline. A streamed document
         // may still be arriving after the interactive load wait has expired.
@@ -5624,7 +5606,17 @@ impl BrowserManager {
         let wait_note = if paused {
             Some("Site preset paused for this URL after a previous miss. Checking the page directly.".to_string())
         } else if has_wait_cond {
-            let w_dur = cap_wait(Duration::from_secs_f64(safe_wait_secs));
+            let safe_wt = if nav_opts.wait_timeout_secs.is_finite() {
+                let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
+                if has_caller_wait_cond {
+                    base
+                } else {
+                    base.min(8.0)
+                }
+            } else {
+                8.0
+            };
+            let w_dur = cap_wait(Duration::from_secs_f64(safe_wt));
             match self.poll_wait_condition(
                 &sid,
                 eff_wait_for_text.as_deref(),
@@ -5651,13 +5643,11 @@ impl BrowserManager {
             tab.last_hinted_host = None;
             tab.pending_combobox_mismatch = None;
         }
-        // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded,
-        // or when the navigation deadline is already spent.
+        // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded.
         let settle = !has_wait_cond
             && !is_markdown
             && effective_wait_until == NavigationWaitUntil::Load
-            && !subresource_timeout_note
-            && Instant::now() < nav_deadline;
+            && !subresource_timeout_note;
         let has_extract = nav_opts.extract != NavigateExtractMode::None;
         let snap_budget = if has_extract && nav_opts.include_snapshot {
             (nav_opts.max_chars / 2).max(512)
@@ -6135,17 +6125,7 @@ impl BrowserManager {
                     );
                     if (isDisabled) { return { blocked: 'disabled' }; }
                     if (typeof this.scrollIntoView === 'function'){ try{this.scrollIntoView({block:'center'});}catch(_){} }
-                    try {
-                        const evInit = { bubbles: true, cancelable: true, button: 0, buttons: 1 };
-                        if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerdown', evInit));
-                        this.dispatchEvent(new MouseEvent('mousedown', evInit));
-                    } catch (_) {}
                     this.focus && this.focus();
-                    try {
-                        const upInit = { bubbles: true, cancelable: true, button: 0, buttons: 0 };
-                        if (typeof PointerEvent === 'function') this.dispatchEvent(new PointerEvent('pointerup', upInit));
-                        this.dispatchEvent(new MouseEvent('mouseup', upInit));
-                    } catch (_) {}
                     this.click();
                     return { blocked: null };
                 }"#
