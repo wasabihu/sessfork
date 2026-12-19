@@ -12,6 +12,7 @@ import stat
 import tempfile
 import threading
 import unittest
+import zlib
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -507,6 +508,70 @@ class DirectApiTests(unittest.TestCase):
                     )
                     self.assertTrue(result["ok"])
                     self.assertEqual([r["method"] for r in _MockApiHandler.received], [method, method])
+
+    def test_confirmation_get_requires_a_complete_response(self) -> None:
+        def request(body: bytes, *, size=None, encoding="", status=200, method="PUT"):
+            class ReceiptHandler(_MockApiHandler):
+                def do_GET(self) -> None:
+                    self._record_req()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    if encoding:
+                        self.send_header("Content-Encoding", encoding)
+                    if status != 204:
+                        self.send_header("Content-Length", str(len(body) if size is None else size))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                do_HEAD = do_GET
+
+            self.srv.RequestHandlerClass = ReceiptHandler
+            requests = _MockApiHandler.received
+            requests.clear()
+            path = "/redirect/303" if method == "PUT" else "/items"
+            try:
+                return execute_direct_request(
+                    url=f"http://127.0.0.1:{self.port}{path}", method=method,
+                    allow_write=True, allow_private=True, state_file=self.state_file,
+                )
+            finally:
+                expected = [("PUT", path), ("GET", "/items")] if method == "PUT" else [(method, path)]
+                self.assertEqual([(r["method"], r["path"]) for r in requests], expected)
+
+        # A truncated number can be valid JSON with a different value.
+        number = b"123456"
+        self.assertEqual(request(number)["data"], 123456)
+        for partial in (b"", b"123"):
+            with self.subTest(partial=partial):
+                with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN.*Do not resubmit"):
+                    request(partial, size=len(number))
+        for encoding, encoded in (("gzip", gzip.compress(number)), ("deflate", zlib.compress(number))):
+            with self.subTest(encoding=encoding):
+                self.assertEqual(request(encoded, encoding=encoding)["data"], 123456)
+                # The wire length matches, but the integrity trailer is missing.
+                for partial in (b"", encoded[:-1]):
+                    with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN.*Do not resubmit"):
+                        request(partial, encoding=encoding)
+
+        multi_gz = gzip.compress(b"123") + gzip.compress(b"456")
+        self.assertEqual(request(multi_gz, encoding="gzip")["data"], 123456)
+        with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN.*Do not resubmit"):
+            request(gzip.compress(b"123") + gzip.compress(b"456")[:-1], encoding="gzip")
+        with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN.*Do not resubmit"):
+            request(zlib.compress(number) + b"trailing", encoding="deflate")
+
+        self.assertTrue(request(b"")["ok"])
+        self.assertTrue(request(b"", status=204, encoding="gzip")["ok"])
+        self.assertEqual(request(number, method="GET")["data"], 123456)
+        with self.assertRaisesRegex(DirectApiError, "received 3 of 6 bytes") as truncated:
+            request(b"123", method="GET", size=6)
+        self.assertNotIn("WRITE_STATE_UNKNOWN", str(truncated.exception))
+        self.assertTrue(request(b"", method="HEAD", size=6, encoding="gzip")["ok"])
+        self.assertTrue(request(b"", method="GET", status=304, size=6, encoding="gzip")["ok"])
+        stale = request(b"", status=304, size=6, encoding="gzip")
+        self.assertFalse(stale["ok"])
+        self.assertIn("WRITE_STATE_UNKNOWN", stale["next_action"])
 
     def test_invalid_output_options_stop_before_dispatch(self) -> None:
         url = f"http://127.0.0.1:{self.port}/items"

@@ -155,6 +155,8 @@ pub struct DownloadEvent {
     pub received_bytes: u64,
     pub total_bytes: u64,
     pub file_path: Option<std::path::PathBuf>,
+    // First notification for this GUID, not the later file completion.
+    pub first_seen: Instant,
     pub completed_seq: u64,
     consumed: bool,
 }
@@ -195,6 +197,8 @@ impl DownloadTracker {
                         }
                         match (&e.file_path, &other.file_path) {
                             (Some(a), Some(b)) => a == b,
+                            // A GUID-backed result cannot collide with an export still in flight.
+                            (Some(a), None) if a.file_name() == Some(e.guid.as_ref()) => false,
                             _ => {
                                 !e.suggested_filename.is_empty()
                                     && e.suggested_filename == other.suggested_filename
@@ -655,6 +659,7 @@ impl SharedState {
                     received_bytes: 0,
                     total_bytes: 0,
                     file_path: None,
+                    first_seen: Instant::now(),
                     completed_seq: 0,
                     consumed: false,
                 });
@@ -714,6 +719,7 @@ impl SharedState {
                     received_bytes,
                     total_bytes,
                     file_path: None,
+                    first_seen: Instant::now(),
                     completed_seq: new_completed_seq,
                     consumed: false,
                 });
@@ -3681,6 +3687,21 @@ mod tests {
         assert!(shared
             .take_downloads("A", 0, Duration::ZERO, true)
             .is_empty());
+    }
+
+    #[test]
+    fn completed_guid_does_not_wait_for_another_tabs_same_named_download() {
+        let shared = SharedState::new();
+        for sid in ["a", "b"] {
+            shared.record_download_begin(sid, "", sid.into(), String::new(), "export.csv".into());
+        }
+        shared.record_download_progress("", "b".into(), "completed".into(), 3, 3, Some("b".into()));
+        let fast = shared.take_downloads("b", 0, Duration::ZERO, true);
+        assert_eq!(fast.len(), 1);
+        assert_eq!(fast[0].guid, "b");
+        shared.record_download_progress("", "a".into(), "completed".into(), 3, 3, Some("a".into()));
+        assert_eq!(shared.take_downloads("a", 0, Duration::ZERO, true).len(), 1);
+        assert!(shared.take_downloads("b", 0, Duration::ZERO, true).is_empty());
     }
 
     #[test]

@@ -33,6 +33,9 @@ class _E2ETestHandler(http.server.BaseHTTPRequestHandler):
         return
 
     writes: list[str] = []
+    uploads: list[bytes] = []
+    slow_started = threading.Event()
+    release_slow = threading.Event()
 
     def do_POST(self) -> None:
         self.writes.append(self.path)
@@ -40,9 +43,15 @@ class _E2ETestHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
-        if self.path == "/redirect-save":
+        if self.path == "/receive-file":
+            self.uploads.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(201)
+        elif self.path == "/redirect-save":
             self.send_response(303)
             self.send_header("Location", "/receipt-error")
+        elif self.path == "/slow-save-error":
+            time.sleep(0.06)
+            self.send_response(500)
         else:
             self.send_response(500)
         self.send_header("Content-Length", "0")
@@ -72,10 +81,40 @@ document.title = 'WHOAMI:' + JSON.stringify(data);
 <button id="drop" onclick="fetch('/lost-reply',{method:'POST'})">Submit</button>
 <button id="post" onclick="fetch('/save-error',{method:'POST'}).then(()=>this.textContent='Result')">Save</button>
 <button id="locked" disabled>Disabled</button>
+<button id="direct" onclick="fetch('/save-error',{method:'POST'})">Request</button>
+<button id="local" onclick="localStorage.setItem('draft','saved');this.textContent='Stored';fetch('/stats',{method:'POST'})">Local</button>
+<button id="earlier" onclick="this.textContent='Queued';scheduleSave()">Draft</button>
+<button id="view" onclick="this.textContent='Details'">View</button>
+<script>
+function scheduleSave() {
+  // An earlier action starts a timer. Release it deterministically during the next click.
+  const timer = setInterval(() => {
+    if (document.getElementById('view').textContent !== 'Details') return;
+    clearInterval(timer);
+    fetch('/previous-write', {method:'POST'});
+  }, 1);
+}
+</script>
+<input id="file" type="file" data-inputs="0" oninput="this.dataset.inputs++"
+       onchange="if(this.files.length) fetch('/receive-file',{method:'POST',body:this.files[0]})">
+<input id="pick" type="file">
 <button id="show" onclick="this.textContent='Expanded'">Show</button>
 <a href="/document" download="fromA.txt" id="doc">Document</a>"""
         elif parsed.path == "/receipt-error":
             status, html = 500, "Receipt unavailable"
+        elif parsed.path in ("/slow-export", "/fast-export", "/unique-export"):
+            slow = parsed.path == "/slow-export"
+            name = "unique.txt" if parsed.path == "/unique-export" else "shared.txt"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+            self.send_header("Content-Length", "4")
+            self.end_headers()
+            if slow:
+                self.slow_started.set()
+                self.release_slow.wait(5)
+            self.wfile.write(b"slow" if slow else b"fast")
+            return
         elif parsed.path == "/document":
             self.send_response(200)
             self.send_header("Content-Disposition", 'attachment; filename="fromA.txt"')
@@ -83,6 +122,46 @@ document.title = 'WHOAMI:' + JSON.stringify(data);
             self.end_headers()
             self.wfile.write(b"synthetic")
             return
+        elif parsed.path == "/flat-link-main":
+            html = ('<!doctype html><title>Links</title><main>'
+                    '<a href="/a">First</a> | <a href="/b">Second</a> | <a href="/c">Third</a>'
+                    '</main>' + "Other page text. " * 30)
+        elif parsed.path == "/ul-link-main":
+            html = ('<!doctype html><title>Directory</title><body><main><ul>'
+                    '<li><a href="/a">First</a></li><li><a href="/b">Second</a></li><li><a href="/c">Third</a></li>'
+                    '</ul></main><div class="notice">' + "Site notice text. " * 30 + '</div></body>')
+        elif parsed.path == "/div-link-main":
+            html = ('<!doctype html><title>DivLinks</title><body><main><div>'
+                    '<a href="/a">First</a> | <a href="/b">Second</a> | <a href="/c">Third</a>'
+                    '</div></main>' + "Other page text. " * 30 + '</body>')
+        elif parsed.path == "/spa-app":
+            html = """<!doctype html><title>SPA</title><body>
+<nav><a href="/home">NavHome</a></nav>
+<div id="app"></div>
+<footer>FooterCopy</footer>
+<script>
+setTimeout(() => {
+  document.getElementById("app").innerHTML = "<h1>SPA Ready</h1><p>Hydrated body.</p>";
+}, 220);
+</script></body>"""
+        elif parsed.path == "/action-receipts-ext":
+            html = """<!doctype html><title>ReceiptsExt</title>
+<p>AlreadyHere</p>
+<input id="field" type="text" placeholder="Name">
+<button id="direct" onclick="fetch('/save-error',{method:'POST'})">Request</button>
+<button id="slow_direct" onclick="fetch('/slow-save-error',{method:'POST'})">SlowRequest</button>
+<button id="timer_direct" onclick="setTimeout(()=>fetch('/save-error',{method:'POST'}), 5)">TimerRequest</button>
+<button id="delayed_post" onclick="setTimeout(()=>fetch('/save-error',{method:'POST'}).then(()=>this.textContent='Result'), 35)">DelayedSave</button>
+<button id="local" onclick="localStorage.setItem('draft','saved');this.textContent='Stored';fetch('/stats',{method:'POST'})">Local</button>"""
+        elif parsed.path == "/main-loading":
+            html = """<!doctype html><title>Loading</title><div>Outside promo</div>
+<main id="result">Loading...</main>
+<script>setTimeout(() => document.getElementById("result").textContent="Fresh result", 250)</script>"""
+        elif parsed.path == "/export-check":
+            html = """<!doctype html><title>Export</title>
+<a id="doc" href="/document" download="fromA.txt">Export</a>
+<button id="idle">Idle</button><button id="locked" disabled>Disabled</button>
+<button id="fail" onclick="fetch('/save-error',{method:'POST'})">Fail</button>"""
         elif parsed.path == "/checkout":
             n = parse_qs(parsed.query)["links"][0]
             links = "".join(f'<a href="/r{i}">ref{i}</a>' for i in range(2 if n == "2" else 3))
@@ -2341,16 +2420,67 @@ class RustMcpE2ETestSuite(unittest.TestCase):
             finally:
                 client.close()
 
-    def _receipt_client(self, idle: int = 60) -> _MCPClient:
+    def _receipt_client(self, idle: int = 60, *extra: str) -> _MCPClient:
         assert RUST_MCP_BIN is not None and MOLI_BIN is not None
         tmp = tempfile.TemporaryDirectory(prefix="sf_e2e_receipts_")
         self.addCleanup(tmp.cleanup)
         client = _MCPClient(RUST_MCP_BIN, [
-            f"--moli={MOLI_BIN}", f"--output-dir={tmp.name}/out", f"--idle-timeout-secs={idle}",
+            f"--profiles-dir={tmp.name}/profiles",
+            f"--moli={MOLI_BIN}", f"--output-dir={tmp.name}/out", f"--idle-timeout-secs={idle}", *extra,
         ])
         self.addCleanup(client.close)
         client.initialize()
         return client
+
+    def test_14_file_selection_sends_one_change(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            file = Path(root) / "sample.txt"
+            file.write_bytes(b"upload-once")
+            for layout in (False, True):
+                with self.subTest(layout=layout):
+                    client = self._receipt_client(60, f"--upload-root={root}", *(["--layout"] if layout else []))
+                    _E2ETestHandler.uploads.clear()
+                    error, text = client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})
+                    self.assertFalse(error, text)
+                    error, text = client.call_tool("browser_file_upload", {"selector": "#file", "paths": [str(file)]})
+                    self.assertFalse(error, text)
+                    self.assertIn("Upload Verified", text)
+                    error, count = client.call_tool("browser_evaluate", {
+                        "function": "()=>Number(document.getElementById('file').dataset.inputs)",
+                    })
+                    self.assertFalse(error, count)
+                    self.assertEqual(_E2ETestHandler.uploads, [b"upload-once"])
+                    self.assertEqual(json.loads(count), 1)
+                    error, text = client.call_tool("browser_file_upload", {"selector": "#pick", "paths": [str(file)]})
+                    self.assertFalse(error, text)
+                    self.assertIn("Upload Verified", text)
+                    self.assertNotIn("WARNING: NO_OP", text)
+                    self.assertEqual(_E2ETestHandler.uploads, [b"upload-once"])
+
+    def test_14_background_failure_is_not_an_action_failure(self) -> None:
+        client = self._receipt_client()
+        for target, endpoint in [("#local", "/stats"), ("#view", "/previous-write"), ("#direct", "/save-error")]:
+            with self.subTest(target=target):
+                _E2ETestHandler.writes.clear()
+                error, text = client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})
+                self.assertFalse(error, text)
+                if target == "#view":
+                    error, text = client.call_tool("browser_click", {"selector": "#earlier"})
+                    self.assertFalse(error, text)
+                    self.assertNotIn("/previous-write", text)
+                error, text = client.call_tool("browser_click", {"selector": target})
+                self.assertEqual(_E2ETestHandler.writes, [endpoint])
+                self.assertIn(endpoint + " -> 500", text)
+                if target == "#direct":
+                    self.assertTrue(error, text)
+                    self.assertIn("WRITE_FAILED", text)
+                else:
+                    self.assertFalse(error, text)
+                    self.assertIn("WRITE_UNCONFIRMED", text)
+                    self.assertIn("Do not repeat", text)
+                if target == "#local":
+                    _, value = client.call_tool("browser_evaluate", {"function": "()=>localStorage.getItem('draft')"})
+                    self.assertEqual(json.loads(value), "saved")
 
     def test_13_uncertain_writes_and_blocked_batch(self) -> None:
         client = self._receipt_client()
@@ -2412,6 +2542,54 @@ class RustMcpE2ETestSuite(unittest.TestCase):
         self.assertFalse(error, text)
         self.assertIn("fromA.txt (9 bytes)", text)
 
+    def test_13_simultaneous_downloads_keep_their_own_bytes(self) -> None:
+        client = self._receipt_client()
+
+        def invoke(name, **kwargs):
+            error, text = client.call_tool("browser_" + name, kwargs)
+            self.assertFalse(error, text)
+            return text
+
+        def tab(ctx):
+            invoke("tabs", action="new", isolatedContext=ctx)
+            page = invoke("navigate", url=self.origin + "/action-receipts")
+            return re.findall(r"- Tab ID: (\S+)", page)[0]
+
+        def start(tid, source):
+            filename = "unique.txt" if source == "unique" else "shared.txt"
+            invoke("evaluate", tabId=tid, function=(
+                "()=>{const a=document.getElementById('doc');"
+                f"a.download='{filename}';a.href='/{source}-export';a.click()}}"
+            ))
+
+        def collect(tid, expected):
+            receipt = invoke("wait_for", tabId=tid, download=True, time=2)
+            paths = re.findall(r"Download Saved: (.+) \(4 bytes\)", receipt)
+            self.assertEqual(len(paths), 1, receipt)
+            path = Path(paths[0])
+            self.assertEqual(path.read_bytes(), expected)
+            return path
+
+        a, b = tab("slow"), tab("fast")
+        for source, close in (("fast", False), ("unique", False), ("fast", True)):
+            with self.subTest(source=source, close=close):
+                _E2ETestHandler.slow_started.clear()
+                _E2ETestHandler.release_slow.clear()
+                try:
+                    start(a, "slow")
+                    self.assertTrue(_E2ETestHandler.slow_started.wait(2))
+                    if close:
+                        invoke("tabs", action="close", tabId=a)
+                    start(b, source)
+                    fast = collect(b, b"fast")
+                finally:
+                    _E2ETestHandler.release_slow.set()
+                if not close:
+                    self.assertNotEqual(fast, collect(a, b"slow"))
+                    self.assertEqual(fast.read_bytes(), b"fast")
+        start(b, "fast")
+        self.assertNotEqual(fast, collect(b, b"fast"))
+
     def test_13_new_tab_after_isolated_idle(self) -> None:
         client = self._receipt_client(idle=1)
         url = self.origin + "/action-receipts"
@@ -2422,9 +2600,11 @@ class RustMcpE2ETestSuite(unittest.TestCase):
         for list_tabs in (False, True):
             if list_tabs:
                 self.assertFalse(client.call_tool("browser_tabs", {"action": "list"})[0])
-            error, text = client.call_tool("browser_navigate", {"url": url, "newTab": True})
-            self.assertTrue(error, text)
-            self.assertIn("browser_tabs", text)
+            for opts in ({}, {"newTab": True}):
+                with self.subTest(list_tabs=list_tabs, opts=opts):
+                    error, text = client.call_tool("browser_navigate", {"url": url, **opts})
+                    self.assertTrue(error, text)
+                    self.assertIn("browser_tabs", text)
         self.assertFalse(client.call_tool("browser_tabs", new)[0])
         error, text = client.call_tool("browser_navigate", {"url": url, "newTab": True})
         self.assertFalse(error, text)
@@ -2449,6 +2629,275 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                     self.assertIn("Saved!", text)
                     self.assertIn("Order accepted", text)
                     self.assertNotIn("Terms apply", text)
+
+    def test_markdown_link_fallback_does_not_hide_later_results(self) -> None:
+        client = self._receipt_client()
+
+        def read(path: str) -> str:
+            error, text = client.call_tool("browser_navigate", {
+                "url": self.origin + path, "snapshot": False, "extract": "markdown",
+                "maxChars": 512, "useSiteHints": False, "waitUntil": "domcontentloaded",
+            })
+            self.assertFalse(error, text)
+            return text
+
+        self.assertIn("only links", read("/checkout?links=nav"))
+        short = read("/checkout?links=3")
+        self.assertIn("Saved!", short)
+        self.assertNotIn("Terms apply", short)
+        # Explicit full-page reads still work and can create a legacy body preference.
+        error, full = client.call_tool("browser_extract_markdown", {"mainOnly": False})
+        self.assertFalse(error, full)
+        self.assertIn("Terms apply", full)
+        loaded = read("/main-loading")
+        self.assertIn("Fresh result", loaded)
+        self.assertNotIn("Outside promo", loaded)
+
+    def test_markdown_uncorroborated_body_preserves_links(self) -> None:
+        client = self._receipt_client()
+        error, text = client.call_tool("browser_navigate", {
+            "url": self.origin + "/flat-link-main", "extract": "markdown", "snapshot": False,
+        })
+        self.assertFalse(error, text)
+        self.assertIn("Read Status: SUCCESS", text)
+        self.assertIn("[First]", text)
+        self.assertIn("[Third]", text)
+
+    def test_export_playbook_uses_current_download_when_page_does_not_change(self) -> None:
+        client = self._receipt_client()
+        click = {"action": "click", "selector": "#doc"}
+        wait = {"action": "wait_for", "download": True, "time": 2}
+        for name, steps in (("direct", [click]), ("waited", [click, wait])):
+            with self.subTest(name=name):
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/export-check"})[0])
+                error, text = client.call_tool("browser_batch", {
+                    "steps": steps, "savePlaybook": {"id": name}, "diff": True,
+                })
+                self.assertFalse(error, text)
+                self.assertIn("Playbook Saved", text)
+                self.assertIn("DOWNLOAD_SAVED |", text)
+                self.assertIn("(9 bytes)", text)
+                self.assertNotIn("WARNING: NO_OP", text)
+                for _ in range(2):
+                    error, replay = client.call_tool("browser_batch", {"playbook": name, "diff": True})
+                    self.assertFalse(error, replay)
+                    self.assertIn("0fail, degraded=false", replay)
+                    self.assertIn("(9 bytes)", replay)
+
+    def test_export_does_not_override_failure_block_or_preexisting_file(self) -> None:
+        client = self._receipt_client()
+        click = {"action": "click", "selector": "#doc"}
+        wait = {"action": "wait_for", "download": True, "time": 2}
+        idle = {"action": "click", "selector": "#idle"}
+        for name, steps in (
+            ("older", [idle, wait]),
+            ("blocked", [click, wait, {"action": "click", "selector": "#locked"}]),
+            ("failed", [{"action": "click", "selector": "#fail"}, click, wait]),
+        ):
+            with self.subTest(name=name):
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/export-check"})[0])
+                if name == "older":
+                    error, text = client.call_tool("browser_evaluate", {
+                        "function": "()=>document.getElementById('doc').click()",
+                    })
+                    self.assertFalse(error, text)
+                    time.sleep(0.2)
+                error, text = client.call_tool("browser_batch", {
+                    "steps": steps, "savePlaybook": {"id": name}, "diff": True,
+                })
+                self.assertEqual(error, name == "failed", text)
+                self.assertIn("(9 bytes)", text)
+                self.assertNotIn("Playbook Saved", text)
+                self.assertNotIn("DOWNLOAD_SAVED |", text)
+                if name == "failed":
+                    self.assertIn("WRITE_FAILED", text)
+
+    def test_13_isolated_idle_blocks_non_tab_tools_without_polluting_default(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_iso_exp_") as tmp:
+            root = Path(tmp)
+            out_dir = root / "out"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            iso_state = out_dir / "iso_state.json"
+            iso_state.write_text(json.dumps({
+                "cookies": [{"name": "iso_leak", "value": "SECRET_ISO", "domain": "127.0.0.1", "path": "/"}],
+                "origins": [{"origin": self.origin, "localStorage": [{"name": "iso_ls", "value": "LEAK"}]}],
+            }), encoding="utf-8")
+            client = _MCPClient(RUST_MCP_BIN, [
+                f"--profiles-dir={root / 'profiles'}",
+                f"--moli={MOLI_BIN}", f"--output-dir={out_dir}", "--idle-timeout-secs=1",
+            ])
+            self.addCleanup(client.close)
+            client.initialize()
+            self.assertFalse(client.call_tool("browser_tabs", {"action": "new", "isolatedContext": "separateB"})[0])
+            self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/whoami"})[0])
+            time.sleep(1.5)
+
+            for after_list in (False, True):
+                if after_list:
+                    err, listed = client.call_tool("browser_tabs", {"action": "list"})
+                    self.assertFalse(err, listed)
+                    self.assertIn("expired isolated session", listed)
+                    self.assertNotIn("(current)", listed)
+                for tool, args in (
+                    ("browser_set_storage_state", {"filename": str(iso_state)}),
+                    ("browser_scout", {"urls": [self.origin + "/whoami"]}),
+                    ("browser_evaluate", {"function": "()=>1+1"}),
+                ):
+                    with self.subTest(after_list=after_list, tool=tool):
+                        err, msg = client.call_tool(tool, args)
+                        self.assertTrue(err, msg)
+                        self.assertIn("Isolated tab expired", msg)
+                        self.assertIn("browser_tabs", msg)
+
+            self.assertFalse(client.call_tool("browser_tabs", {"action": "select", "index": 0})[0])
+            err, page = client.call_tool("browser_navigate", {"url": self.origin + "/whoami"})
+            self.assertFalse(err, page)
+            self.assertNotIn("SECRET_ISO", page)
+            self.assertNotIn("iso_ls", page)
+
+            self.assertFalse(client.call_tool("browser_tabs", {"action": "new", "isolatedContext": "separateC"})[0])
+            err, val = client.call_tool("browser_evaluate", {"function": "()=>40+2"})
+            self.assertFalse(err, val)
+            self.assertEqual(json.loads(val), 42)
+
+    def test_14_write_attribution_regressions(self) -> None:
+        client = self._receipt_client()
+        url = self.origin + "/action-receipts-ext"
+
+        # 3a: Delayed timer direct 500 with 0 DOM changes stays WRITE_FAILED.
+        _E2ETestHandler.writes.clear()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+        err, text = client.call_tool("browser_click", {"selector": "#timer_direct"})
+        self.assertTrue(err, text)
+        self.assertIn("WRITE_FAILED", text)
+        self.assertEqual(_E2ETestHandler.writes, ["/save-error"])
+
+        # 3b: navigate(snapshot=False) still establishes baseline for UI_CHANGED/WRITE_UNCONFIRMED vs WRITE_FAILED.
+        for sel, endpoint, expect_err, expect_status in (
+            ("#local", "/stats", False, "WRITE_UNCONFIRMED"),
+            ("#direct", "/save-error", True, "WRITE_FAILED"),
+            ("#slow_direct", "/slow-save-error", True, "WRITE_FAILED"),
+        ):
+            with self.subTest(no_snap_target=sel):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": url, "snapshot": False})[0])
+                err, text = client.call_tool("browser_click", {"selector": sel})
+                self.assertEqual(err, expect_err, text)
+                self.assertIn(expect_status, text)
+                self.assertEqual(_E2ETestHandler.writes, [endpoint])
+
+        # 3c: Form-fill + submit batch does not let earlier input mutation mask a 0-UI-change submit 500.
+        for click_sel, endpoint, expect_err, expect_status in (
+            ("#direct", "/save-error", True, "WRITE_FAILED"),
+            ("#slow_direct", "/slow-save-error", True, "WRITE_FAILED"),
+            ("#local", "/stats", False, "WRITE_UNCONFIRMED"),
+        ):
+            with self.subTest(batch_submit=click_sel):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+                err, text = client.call_tool("browser_batch", {
+                    "steps": [
+                        {"action": "type", "selector": "#field", "text": "Alice"},
+                        {"action": "click", "selector": click_sel},
+                    ],
+                })
+                self.assertEqual(err, expect_err, text)
+                self.assertIn(expect_status, text)
+                self.assertEqual(_E2ETestHandler.writes, [endpoint])
+
+        # 3d: Pre-existing text wait does not turn #local into WRITE_FAILED, while delayed 500 -> "Result" is WRITE_FAILED.
+        _E2ETestHandler.writes.clear()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+        err, text = client.call_tool("browser_batch", {
+            "steps": [
+                {"action": "click", "selector": "#local"},
+                {"action": "wait_for", "text": "AlreadyHere", "time": 1},
+            ],
+        })
+        self.assertFalse(err, text)
+        self.assertIn("WRITE_UNCONFIRMED", text)
+        self.assertEqual(_E2ETestHandler.writes, ["/stats"])
+
+        _E2ETestHandler.writes.clear()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+        err, text = client.call_tool("browser_batch", {
+            "steps": [
+                {"action": "click", "selector": "#delayed_post"},
+                {"action": "wait_for", "text": "Result", "time": 2},
+            ],
+        })
+        self.assertTrue(err, text)
+        self.assertIn("WRITE_FAILED", text)
+        self.assertEqual(_E2ETestHandler.writes, ["/save-error"])
+
+    def test_markdown_spa_after_full_page_and_structured_link_directory(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_md_spa_") as tmp:
+            root = Path(tmp)
+            args = [
+                f"--profiles-dir={root / 'profiles'}",
+                f"--moli={MOLI_BIN}", f"--output-dir={root / 'out'}", "--no-handoff",
+            ]
+            client = _MCPClient(RUST_MCP_BIN, args)
+            try:
+                client.initialize()
+                self.assertFalse(client.call_tool("browser_navigate", {
+                    "url": self.origin + "/checkout?links=3", "snapshot": False,
+                })[0])
+                err, full = client.call_tool("browser_extract_markdown", {"mainOnly": False})
+                self.assertFalse(err, full)
+                self.assertIn("Terms apply", full)
+
+                err, spa1 = client.call_tool("browser_navigate", {
+                    "url": self.origin + "/spa-app", "extract": "markdown",
+                    "snapshot": False, "waitUntil": "domcontentloaded",
+                })
+                self.assertFalse(err, spa1)
+                self.assertIn("Read Status: SUCCESS", spa1)
+                self.assertIn("SPA Ready", spa1)
+                self.assertIn("Hydrated body.", spa1)
+                self.assertNotIn("NavHome", spa1)
+                self.assertNotIn("FooterCopy", spa1)
+
+                # Trigger a genuine empty-<main> body fallback so persisted SiteMemory has prefer_main_only=false.
+                err, fb = client.call_tool("browser_navigate", {
+                    "url": self.origin + "/read?case=outside-document", "extract": "markdown",
+                    "snapshot": False, "waitUntil": "domcontentloaded",
+                })
+                self.assertFalse(err, fb)
+                self.assertIn("First paragraph.", fb)
+
+                for path in ("/ul-link-main", "/div-link-main"):
+                    with self.subTest(path=path):
+                        err, dir_md = client.call_tool("browser_navigate", {
+                            "url": self.origin + path, "extract": "markdown", "snapshot": False,
+                        })
+                        self.assertFalse(err, dir_md)
+                        self.assertIn("Read Status: SUCCESS", dir_md)
+                        self.assertIn("[First]", dir_md)
+                        self.assertIn("[Third]", dir_md)
+                        self.assertNotIn("Site notice text.", dir_md)
+                        self.assertNotIn("Other page text.", dir_md)
+            finally:
+                client.close()
+
+            # Fresh MCP process sharing persisted SiteMemory must still wait for SPA hydration and strip chrome.
+            client2 = _MCPClient(RUST_MCP_BIN, args)
+            try:
+                client2.initialize()
+                err, spa2 = client2.call_tool("browser_navigate", {
+                    "url": self.origin + "/spa-app", "extract": "markdown",
+                    "snapshot": False, "waitUntil": "domcontentloaded",
+                })
+                self.assertFalse(err, spa2)
+                self.assertIn("Read Status: SUCCESS", spa2)
+                self.assertIn("SPA Ready", spa2)
+                self.assertIn("Hydrated body.", spa2)
+                self.assertNotIn("NavHome", spa2)
+                self.assertNotIn("FooterCopy", spa2)
+            finally:
+                client2.close()
 
 
 if __name__ == "__main__":

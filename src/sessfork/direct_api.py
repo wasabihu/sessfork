@@ -551,17 +551,41 @@ def _is_transient_disconnect(exc: Exception) -> bool:
 
 
 def _decompress_bounded(raw: bytes, wbits: int, max_bytes: int) -> bytes:
-    dec = zlib.decompressobj(wbits)
-    out = dec.decompress(raw, max_bytes + 1)
-    if len(out) > max_bytes or dec.unconsumed_tail:
-        raise DirectApiError(f"Decompressed response body exceeded {max_bytes} byte limit")
-    tail = dec.flush()
-    if len(out) + len(tail) > max_bytes:
-        raise DirectApiError(f"Decompressed response body exceeded {max_bytes} byte limit")
-    return out + tail
+    if not raw:
+        raise DirectApiError("Incomplete compressed response body")
+    is_gzip = wbits == 16 + zlib.MAX_WBITS
+    parts: List[bytes] = []
+    total = 0
+    pending = raw
+    while True:
+        dec = zlib.decompressobj(wbits)
+        remaining = max_bytes - total
+        out = dec.decompress(pending, remaining + 1)
+        if len(out) > remaining or dec.unconsumed_tail:
+            raise DirectApiError(f"Decompressed response body exceeded {max_bytes} byte limit")
+        tail = dec.flush()
+        if len(out) + len(tail) > remaining:
+            raise DirectApiError(f"Decompressed response body exceeded {max_bytes} byte limit")
+        if not dec.eof:
+            raise DirectApiError("Incomplete compressed response body")
+        if out:
+            parts.append(out)
+        if tail:
+            parts.append(tail)
+        total += len(out) + len(tail)
+        if not dec.unused_data:
+            break
+        # RFC 1952 permits concatenated gzip members; deflate has no multi-member framing.
+        if not is_gzip or len(dec.unused_data) >= len(pending):
+            raise DirectApiError("Incomplete compressed response body")
+        pending = dec.unused_data
+    return b"".join(parts)
 
 
 def _read_bounded_body(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
+    # HTTPResponse normalizes no-body statuses and chunked framing before reading.
+    # Its bounded read(size) may return EOF without raising IncompleteRead.
+    expected = getattr(resp, "length", None)
     chunks: List[bytes] = []
     total = 0
     while True:
@@ -572,6 +596,10 @@ def _read_bounded_body(resp: http.client.HTTPResponse, max_bytes: int) -> bytes:
         if total > max_bytes:
             raise DirectApiError(f"Response body exceeded {max_bytes} byte limit")
         chunks.append(chunk)
+    if isinstance(expected, int) and total < expected:
+        raise DirectApiError(f"Incomplete response body: received {total} of {expected} bytes")
+    if not total and (100 <= resp.status < 200 or resp.status in (204, 205, 304)):
+        return b""
     raw = b"".join(chunks)
     enc = (resp.getheader("Content-Encoding") or "").strip().lower()
     if enc == "gzip":

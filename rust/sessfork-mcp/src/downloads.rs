@@ -170,7 +170,7 @@ pub fn write_unique_download_file(
 pub fn finalize_incoming_download(
     downloads_dir: &Path,
     incoming_dir: &Path,
-    raw_file_path: Option<&Path>,
+    guid: &str,
     suggested_name: &str,
 ) -> Result<(PathBuf, u64), String> {
     let canon_dl = fs::canonicalize(downloads_dir).map_err(|e| {
@@ -188,31 +188,15 @@ pub fn finalize_incoming_download(
         )
     })?;
 
-    let raw_tail = suggested_name.rsplit(['/', '\\']).next().unwrap_or("");
-    let fallback_raw = canon_incoming.join(raw_tail);
-    let fallback_clean = canon_incoming.join(sanitize_download_filename(suggested_name));
-
-    let src_candidate = if let Some(p) = raw_file_path {
-        p.to_path_buf()
-    } else if !raw_tail.is_empty() && fallback_raw.exists() {
-        fallback_raw
-    } else {
-        fallback_clean
-    };
-
-    let canon_src = fs::canonicalize(&src_candidate).map_err(|e| {
-        format!(
-            "Native download file missing '{}': {}",
-            src_candidate.display(),
-            e
-        )
-    })?;
-    if !canon_src.starts_with(&canon_incoming) && !canon_src.starts_with(&canon_dl) {
-        return Err(format!(
-            "Refusing download path outside downloads directory: '{}'",
-            canon_src.display()
-        ));
+    // With allowAndName, neither a suggested filename nor a late filePath event
+    // identifies the bytes. Only consume the owner's GUID in the staging directory.
+    if guid.is_empty() || !guid.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
+        return Err("Invalid download GUID".into());
     }
+    if canon_incoming.parent() != Some(canon_dl.as_path()) {
+        return Err("Invalid download staging directory".into());
+    }
+    let canon_src = canon_incoming.join(guid);
     let meta = fs::symlink_metadata(&canon_src).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(format!(
@@ -221,12 +205,7 @@ pub fn finalize_incoming_download(
         ));
     }
 
-    let raw_leaf = canon_src
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(suggested_name);
-    let safe_name = sanitize_download_filename(raw_leaf);
+    let safe_name = sanitize_download_filename(suggested_name);
     let (stem, ext) = split_stem_ext(&safe_name);
 
     for idx in 0..100usize {
@@ -326,23 +305,46 @@ mod tests {
     }
 
     #[test]
+    fn download_names_are_labels_not_sources() {
+        let root = tmp_dl_dir("guid");
+        let (dl, incoming) = ensure_downloads_incoming_dir(&root).unwrap();
+        let dl = fs::canonicalize(dl).unwrap();
+        let a = incoming.join("a1");
+        let b = incoming.join("b2");
+        fs::write(&b, b"fast").unwrap();
+        fs::write(&a, b"slow").unwrap();
+        fs::write(incoming.join("shared.txt"), b"unrelated").unwrap();
+        let (first, _) = finalize_incoming_download(&dl, &incoming, "b2", "shared.txt").unwrap();
+        let (last, _) = finalize_incoming_download(&dl, &incoming, "a1", "shared.txt").unwrap();
+        assert_eq!(first, dl.join("shared.txt"));
+        assert_eq!(last, dl.join("shared (1).txt"));
+        assert_eq!(fs::read(first).unwrap(), b"fast");
+        assert_eq!(fs::read(last).unwrap(), b"slow");
+        for absent in ["b2", "missing", "../shared.txt", ""] {
+            assert!(finalize_incoming_download(&dl, &incoming, absent, "shared.txt").is_err());
+        }
+        assert_eq!(fs::read(incoming.join("shared.txt")).unwrap(), b"unrelated");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn finalize_incoming_download_moves_without_clobbering_and_sanitizes_dotfiles() {
         let root = tmp_dl_dir("finalize");
         let (dl_dir, incoming_dir) = ensure_downloads_incoming_dir(&root).expect("dirs");
 
-        let raw1 = incoming_dir.join("dup.csv");
+        let raw1 = incoming_dir.join("id1");
         fs::write(&raw1, b"run,1\n").expect("write raw1");
         let (final1, len1) =
-            finalize_incoming_download(&dl_dir, &incoming_dir, Some(&raw1), "dup.csv")
+            finalize_incoming_download(&dl_dir, &incoming_dir, "id1", "dup.csv")
                 .expect("finalize 1");
         assert_eq!(len1, 6);
         assert_eq!(final1.file_name().and_then(|s| s.to_str()), Some("dup.csv"));
         assert!(!raw1.exists());
 
-        let raw2 = incoming_dir.join("dup.csv");
+        let raw2 = incoming_dir.join("id2");
         fs::write(&raw2, b"run,2\n").expect("write raw2");
         let (final2, len2) =
-            finalize_incoming_download(&dl_dir, &incoming_dir, Some(&raw2), "dup.csv")
+            finalize_incoming_download(&dl_dir, &incoming_dir, "id2", "dup.csv")
                 .expect("finalize 2");
         assert_eq!(len2, 6);
         assert_eq!(
@@ -353,10 +355,10 @@ mod tests {
         assert_eq!(fs::read(&final1).expect("read 1"), b"run,1\n");
         assert_eq!(fs::read(&final2).expect("read 2"), b"run,2\n");
 
-        let dotfile = incoming_dir.join(".env");
+        let dotfile = incoming_dir.join("id3");
         fs::write(&dotfile, b"SECRET=1").expect("write .env");
         let (final_dot, _) =
-            finalize_incoming_download(&dl_dir, &incoming_dir, Some(&dotfile), ".env")
+            finalize_incoming_download(&dl_dir, &incoming_dir, "id3", ".env")
                 .expect("finalize dot");
         assert_eq!(final_dot.file_name().and_then(|s| s.to_str()), Some("env"));
         assert!(!dotfile.exists());

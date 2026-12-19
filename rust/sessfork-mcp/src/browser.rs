@@ -36,7 +36,8 @@ use crate::handoff::{
 };
 use crate::launcher::{launch_profile_session, LaunchedSession};
 use crate::markdown::{
-    build_markdown_extract_expression, format_markdown_response, pending_markdown, truncate_chars,
+    build_markdown_extract_expression, build_site_markdown_expression, format_markdown_response,
+    pending_markdown, truncate_chars,
     MarkdownPage, ReadStatus,
 };
 use crate::native_host::{
@@ -1370,6 +1371,12 @@ struct StagedUpload {
     paths: Vec<PathBuf>,
 }
 
+struct SavedDownload {
+    path: PathBuf,
+    bytes: u64,
+    first_seen: Instant,
+}
+
 struct TabState {
     trace_tab: TraceTab,
     target_id: String,
@@ -1495,6 +1502,18 @@ enum BatchOutcome {
     Complete,
     Incomplete,
     Guarded,
+}
+
+#[derive(Default)]
+struct ActionEvidence {
+    // Last request observed when the input command returned, before settling.
+    dispatch_seq: Option<u64>,
+    file_selected: bool,
+    download_saved: bool,
+    // A later request cannot be corroborated by an earlier text wait.
+    waited_through: Option<u64>,
+    // Post-fill, pre-submit DOM signature so earlier batch input edits do not mask a submit error.
+    pre_write_dom_sig: Option<String>,
 }
 
 struct FormBatchOutcome {
@@ -1704,12 +1723,24 @@ impl BrowserManager {
     }
 
     fn ensure_started(&mut self) -> Result<(), String> {
-        self.ensure_started_with_state_hydration(true)
+        self.ensure_started_inner(true, false)
     }
 
     fn ensure_started_with_state_hydration(
         &mut self,
         hydrate_default_state: bool,
+    ) -> Result<(), String> {
+        self.ensure_started_inner(hydrate_default_state, false)
+    }
+
+    fn ensure_started_allowing_expired(&mut self) -> Result<(), String> {
+        self.ensure_started_inner(true, true)
+    }
+
+    fn ensure_started_inner(
+        &mut self,
+        hydrate_default_state: bool,
+        allow_expired_isolated: bool,
     ) -> Result<(), String> {
         // Never respawn into a blank default tab after resolving an explicit target.
         if self.scoped_tab_active {
@@ -1717,6 +1748,12 @@ impl BrowserManager {
         }
         if let Some(ref cdp) = self.cdp {
             if !cdp.is_closed() {
+                if !allow_expired_isolated && self.isolated_tab_expired {
+                    return Err(
+                        "Isolated tab expired. Use browser_tabs to create or select a tab before continuing."
+                            .to_string(),
+                    );
+                }
                 self.last_activity = Some(Instant::now());
                 return Ok(());
             }
@@ -1727,6 +1764,12 @@ impl BrowserManager {
                 launched.cleanup();
             }
             self.clear_disconnected_tabs();
+        }
+        if !allow_expired_isolated && self.isolated_tab_expired {
+            return Err(
+                "Isolated tab expired. Use browser_tabs to create or select a tab before continuing."
+                    .to_string(),
+            );
         }
         let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
             let loaded = match self.preloaded_default_profile.take() {
@@ -2297,15 +2340,16 @@ impl BrowserManager {
         }
 
         if let Ok((_dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) {
+            // Keep the native file keyed by GUID until its owning tab claims it.
             let dl_params = if ctx_id.is_empty() {
                 json!({
-                    "behavior": "allow",
+                    "behavior": "allowAndName",
                     "downloadPath": incoming_dir.display().to_string(),
                     "eventsEnabled": true,
                 })
             } else {
                 json!({
-                    "behavior": "allow",
+                    "behavior": "allowAndName",
                     "browserContextId": &ctx_id,
                     "downloadPath": incoming_dir.display().to_string(),
                     "eventsEnabled": true,
@@ -2478,7 +2522,7 @@ impl BrowserManager {
             init_calls.push((
                 "Page.setDownloadBehavior",
                 json!({
-                    "behavior": "allow",
+                    "behavior": "allowAndName",
                     "downloadPath": incoming_dir.display().to_string(),
                 }),
                 sid_opt,
@@ -3437,6 +3481,12 @@ impl BrowserManager {
             }
             (None, None) => {
                 if default_to_current {
+                    if self.isolated_tab_expired {
+                        return Err(
+                            "Isolated tab expired. Use browser_tabs to create or select a tab before continuing."
+                                .to_string(),
+                        );
+                    }
                     if self.current_tab >= self.tabs.len() {
                         return Err(format!(
                             "Tab index {} out of range (open tabs: {})",
@@ -3458,7 +3508,7 @@ impl BrowserManager {
     fn format_open_tabs(&self) -> String {
         let mut out = String::from("### Open tabs\n");
         for (i, t) in self.tabs.iter().enumerate() {
-            let marker = if i == self.current_tab {
+            let marker = if i == self.current_tab && !self.isolated_tab_expired {
                 "(current) "
             } else {
                 ""
@@ -3485,6 +3535,9 @@ impl BrowserManager {
                 i, marker, title, t.url, env_suffix, id_suffix
             ));
         }
+        if self.isolated_tab_expired {
+            out.push_str("- Status: (expired isolated session; select or create a tab)\n");
+        }
         let avail_profiles = self.list_registered_profile_names();
         if !avail_profiles.is_empty() {
             out.push_str(&format!(
@@ -3492,10 +3545,12 @@ impl BrowserManager {
                 avail_profiles.join(", ")
             ));
         }
-        if let Some(status_line) =
-            Self::format_tab_status_line(self.tabs.len(), self.current_tab, &[])
-        {
-            out.push_str(&status_line);
+        if !self.isolated_tab_expired {
+            if let Some(status_line) =
+                Self::format_tab_status_line(self.tabs.len(), self.current_tab, &[])
+            {
+                out.push_str(&status_line);
+            }
         }
         out
     }
@@ -4497,6 +4552,257 @@ impl BrowserManager {
         }
     }
 
+    // Populate a diff baseline after navigate(snapshot=false) so the first action
+    // still detects UI changes and in-flight no-op writes consistently.
+    fn ensure_baseline_snapshot(&mut self, opts: SnapshotOptions) {
+        if !self
+            .tabs
+            .get(self.current_tab)
+            .is_some_and(|t| t.last_snapshot.is_none())
+        {
+            return;
+        }
+        let (saved_refs, saved_scope_refs, saved_frame_refs) = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| {
+                (
+                    t.ref_map.clone(),
+                    t.scope_ref_map.clone(),
+                    t.ref_frame_map.clone(),
+                )
+            })
+            .unwrap_or_default();
+        if let Ok((url, title, snap)) = self.capture_settled_snapshot(
+            DEFAULT_MAX_SNAPSHOT_CHARS,
+            opts,
+            false,
+            false,
+            None,
+        ) {
+            if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                for (k, v) in saved_refs {
+                    tab.ref_map.entry(k).or_insert(v);
+                }
+                for (k, v) in saved_scope_refs {
+                    tab.scope_ref_map.entry(k).or_insert(v);
+                }
+                for (k, v) in saved_frame_refs {
+                    tab.ref_frame_map.entry(k).or_insert(v);
+                }
+            }
+            self.record_last_snapshot(
+                url,
+                title,
+                snap.entries,
+                snap.active_modal,
+                opts,
+                snap.truncated,
+            );
+        }
+    }
+
+    fn dom_write_signature_js() -> &'static str {
+        r#"(() => {
+  let win = globalThis;
+  try { if (win.top && win.top.document) win = win.top; } catch (_) {}
+  const doc = win.document || ((typeof document !== 'undefined') ? document : null);
+  if (!doc) return '';
+  const docs = [doc];
+  try {
+    const frames = doc.querySelectorAll ? doc.querySelectorAll('iframe, frame') : [];
+    for (let f = 0; f < frames.length && docs.length < 6; f++) {
+      try { if (frames[f].contentDocument) docs.push(frames[f].contentDocument); } catch (_) {}
+    }
+  } catch (_) {}
+  const parts = [
+    (win.location) ? String(win.location.href || '') : '',
+    String(doc.title || ''),
+  ];
+  let budget = 2500;
+  for (let d = 0; d < docs.length && budget > 0; d++) {
+    const root = docs[d].body || docs[d].documentElement;
+    if (!root || !root.querySelectorAll) continue;
+    const walk = root.querySelectorAll('*');
+    parts.push(String(walk.length));
+    for (let i = 0; i < walk.length && budget > 0; i++, budget--) {
+      const el = walk[i];
+      const tag = String(el.tagName || '');
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') continue;
+      const st = el.style;
+      const disp = st ? (st.display + '/' + st.visibility) : '';
+      const val = ('value' in el && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) ? String(el.value || '') : '';
+      const chk = ('checked' in el && tag === 'INPUT') ? (el.checked ? '1' : '0') : '';
+      const opn = ('open' in el) ? (el.open ? '1' : '0') : '';
+      const attrs = (el.hidden ? 'H' : '') + (el.disabled ? 'D' : '')
+        + (el.getAttribute ? [
+            el.getAttribute('role') || '',
+            el.getAttribute('aria-hidden') || '',
+            el.getAttribute('aria-expanded') || '',
+            el.getAttribute('aria-checked') || '',
+            el.getAttribute('aria-selected') || '',
+            el.getAttribute('aria-invalid') || '',
+            el.getAttribute('aria-busy') || '',
+            el.getAttribute('aria-disabled') || '',
+          ].join(',') : '');
+      let directTxt = '';
+      for (let c = el.firstChild; c; c = c.nextSibling) {
+        if (c.nodeType === 3 && c.nodeValue) directTxt += c.nodeValue;
+      }
+      parts.push(tag + ':' + disp + ':' + opn + ':' + attrs + ':' + chk + ':' + val + ':' + directTxt.trim());
+    }
+  }
+  return parts.join('\n');
+})()"#
+    }
+
+    fn capture_dom_write_sig(&self, sid: &str) -> Option<String> {
+        let c = self.cdp().ok()?;
+        let res = c
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": Self::dom_write_signature_js(),
+                    "returnByValue": true,
+                }),
+                Some(sid),
+                DEFAULT_CDP_TIMEOUT,
+            )
+            .ok()?;
+        res.pointer("/result/value")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }
+
+    fn wait_condition_already_satisfied(
+        &self,
+        sid: &str,
+        text: Option<&str>,
+        text_gone: Option<&str>,
+        any_text: &[String],
+    ) -> bool {
+        let needle = text.map(str::trim).filter(|s| !s.is_empty());
+        let gone = text_gone.map(str::trim).filter(|s| !s.is_empty());
+        let branches: Vec<String> = any_text
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if needle.is_none() && gone.is_none() && branches.is_empty() {
+            return false;
+        }
+        let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
+        let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
+        let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
+        let expr = format!(
+            r#"(() => {{
+  const needle = {needle_js};
+  const gone = {gone_js};
+  const branches = {branches_js};
+  const hasPos = Boolean(needle || branches.length);
+  const isNodeVisible = (node) => {{
+    let cur = node;
+    while (cur && cur.nodeType === 1) {{
+      if (cur.hidden) return false;
+      if (cur.getAttribute && cur.getAttribute("aria-hidden") === "true") return false;
+      const st = cur.style;
+      if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      const cl = cur.classList;
+      if (cl && (cl.contains("ant-select-dropdown-hidden") || cl.contains("hidden"))) return false;
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }}
+    return true;
+  }};
+  const isComputedVisible = (el) => {{
+    if (!isNodeVisible(el)) return false;
+    if (typeof getComputedStyle === "function") {{
+      try {{
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      }} catch (_) {{}}
+    }}
+    return true;
+  }};
+  const collectVisibleDomText = (root) => {{
+    if (!root) return "";
+    const out = [];
+    const stack = [root];
+    let visited = 0;
+    while (stack.length > 0 && visited < 4000) {{
+      const node = stack.pop();
+      visited++;
+      if (!node) continue;
+      if (node.nodeType === 3) {{
+        const v = node.nodeValue;
+        if (v && v.trim()) out.push(v);
+        continue;
+      }}
+      if (node.nodeType !== 1) continue;
+      const tag = String(node.tagName || "").toUpperCase();
+      if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "TEMPLATE") continue;
+      if (!isComputedVisible(node)) continue;
+      const kids = node.childNodes;
+      if (kids && kids.length) {{
+        for (let i = kids.length - 1; i >= 0; i--) {{
+          stack.push(kids[i]);
+        }}
+      }}
+    }}
+    return out.join("\n");
+  }};
+  const matchPositive = (hay) => {{
+    if (needle && hay.includes(needle)) return true;
+    for (let i = 0; i < branches.length; i++) {{
+      if (hay.includes(branches[i])) return true;
+    }}
+    return false;
+  }};
+  const visibleText = (document.body && document.body.innerText) ? document.body.innerText : "";
+  let posOk = hasPos ? matchPositive(visibleText) : false;
+  if (!gone && posOk) return true;
+  let bodyText = visibleText;
+  if (document.body && (gone || (hasPos && !posOk))) {{
+    const domVisible = collectVisibleDomText(document.body);
+    if (domVisible) {{
+      bodyText = bodyText ? (bodyText + "\n" + domVisible) : domVisible;
+      if (hasPos && !posOk) posOk = matchPositive(bodyText);
+      if (!gone && posOk) return true;
+    }}
+    const ariaParts = [];
+    const ariaNodes = document.body.querySelectorAll('[aria-label]');
+    for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
+      const el = ariaNodes[i];
+      if (!isNodeVisible(el)) continue;
+      const al = el.getAttribute("aria-label");
+      if (al) ariaParts.push(al);
+    }}
+    if (ariaParts.length) {{
+      bodyText = bodyText + "\n" + ariaParts.join("\n");
+      if (hasPos && !posOk) posOk = matchPositive(bodyText);
+    }}
+  }}
+  const goneOk = gone ? (!bodyText.includes(gone)) : true;
+  if (gone && hasPos) return goneOk && posOk;
+  if (posOk) return true;
+  if (gone && goneOk) return true;
+  return false;
+}})()"#
+        );
+        let Ok(c) = self.cdp() else {
+            return false;
+        };
+        c.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+        .unwrap_or(false)
+    }
+
     fn format_page_response(
         &mut self,
         include_snapshot: bool,
@@ -4888,6 +5194,7 @@ impl BrowserManager {
         opts: SnapshotOptions,
         diff_mode: bool,
         prev_net_seq: Option<u64>,
+        evidence: ActionEvidence,
     ) -> Result<String, String> {
         let prev = self
             .tabs
@@ -5059,6 +5366,80 @@ impl BrowserManager {
             }
         }
 
+        // Earlier form-fill steps in a batch make `is_no_op` false even when the
+        // trailing submit step itself produced 0 DOM changes and left a write in flight.
+        let mut post_write_dom_unchanged: Option<bool> = None;
+        if !is_no_op
+            && blocked.is_none()
+            && !should_settle
+            && !page_reloaded
+            && !url_changed
+            && !modal_changed
+            && !title_changed
+            && new_popups.is_empty()
+        {
+            if let (Some(pre_sig), Some(seq), Some(sid)) = (
+                evidence.pre_write_dom_sig.as_deref(),
+                prev_net_seq,
+                sid_opt.as_deref(),
+            ) {
+                let has_inflight_write = self.cdp().ok().is_some_and(|c| {
+                    Self::collect_triggered_writes(c, sid, seq)
+                        .iter()
+                        .any(Self::entry_still_inflight)
+                });
+                if has_inflight_write
+                    && self
+                        .capture_dom_write_sig(sid)
+                        .as_deref()
+                        .is_some_and(|cur| cur == pre_sig)
+                {
+                    if let Ok(c) = self.cdp() {
+                        c.wait_for_writes_since(sid, seq, NO_OP_NETWORK_RECHECK_DELAY);
+                        let _ = c.wait_for_mutation_advance(
+                            sid,
+                            prev_mut_seq,
+                            NO_OP_IDLE_RECHECK_DELAY,
+                        );
+                    }
+                    let late_popups = self.collect_new_popups_for_current_tab();
+                    if !late_popups.is_empty() {
+                        new_popups.extend(late_popups);
+                    }
+                    self.clear_current_tab_fresh_meta();
+                    let (u2, t2, s2) = self.capture_settled_snapshot(
+                        max_chars,
+                        opts,
+                        false,
+                        false,
+                        Some(before_url),
+                    )?;
+                    url = u2;
+                    title = t2;
+                    snap = s2;
+                    prev_url = prev.as_ref().map(|p| p.url.as_str()).unwrap_or(before_url);
+                    url_changed = url != prev_url;
+                    title_changed = prev.as_ref().is_some_and(|p| p.title != title);
+                    modal_changed = prev
+                        .as_ref()
+                        .is_some_and(|p| p.active_modal != snap.active_modal);
+                    comparable = !page_reloaded
+                        && !url_changed
+                        && !modal_changed
+                        && !snap.truncated
+                        && prev
+                            .as_ref()
+                            .is_some_and(|p| p.opts == opts && !p.truncated);
+                    diff = if comparable {
+                        prev.as_ref()
+                            .map(|p| compute_snapshot_diff(&p.entries, &snap.entries))
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+
         let triggered_write_entries: Vec<crate::network::NetworkEntry> =
             match (prev_net_seq, sid_opt.as_deref()) {
                 (Some(seq), Some(sid)) => self
@@ -5071,7 +5452,7 @@ impl BrowserManager {
         let triggered_writes: Vec<&crate::network::NetworkEntry> =
             triggered_write_entries.iter().collect();
         let network_only_progress = blocked.is_none() && is_no_op && !triggered_writes.is_empty();
-        if !triggered_writes.is_empty() {
+        if !triggered_writes.is_empty() || evidence.file_selected {
             is_no_op = false;
         }
 
@@ -5082,7 +5463,9 @@ impl BrowserManager {
             }
         }
 
-        let no_op_for_streak = is_no_op && !matches!(blocked, Some(ActionBlock::Guarded(_)));
+        let download_only = evidence.download_saved && is_no_op && blocked.is_none();
+        let no_op_for_streak =
+            is_no_op && !download_only && !matches!(blocked, Some(ActionBlock::Guarded(_)));
         let no_op_streak = self.track_no_op_streak(action_label, no_op_for_streak);
         let loop_hint = Self::format_loop_guard_suffix_for_mode(no_op_streak, trusted_supported);
 
@@ -5100,6 +5483,8 @@ impl BrowserManager {
                     format_guard_receipt(action_label, intercept, self.cfg.handoff_enabled)
                 }
             }
+        } else if download_only {
+            format!("DOWNLOAD_SAVED | {action_label} | File saved without a page change.")
         } else if is_no_op {
             if opts.interactive_only {
                 format!(
@@ -5151,8 +5536,46 @@ impl BrowserManager {
                 ));
             }
             if !triggered_writes.is_empty() {
-                let status =
-                    Self::write_status(&triggered_writes, blocked.is_none() && !parts.is_empty());
+                let ui_changed = !parts.is_empty();
+                if ui_changed
+                    && !page_reloaded
+                    && !url_changed
+                    && !modal_changed
+                    && !title_changed
+                    && new_popups.is_empty()
+                {
+                    if let (Some(pre_sig), Some(sid)) =
+                        (evidence.pre_write_dom_sig.as_deref(), sid_opt.as_deref())
+                    {
+                        if triggered_writes
+                            .iter()
+                            .any(|e| e.failed || e.status.is_some_and(|s| s >= 400))
+                        {
+                            post_write_dom_unchanged =
+                                self.capture_dom_write_sig(sid).map(|cur| cur == pre_sig);
+                        }
+                    }
+                }
+                let effective_ui_changed = ui_changed && post_write_dom_unchanged != Some(true);
+                let mut status = Self::write_status(
+                    &triggered_writes,
+                    blocked.is_none() && effective_ui_changed,
+                );
+                // A failed background fetch alongside UI progress need not belong to
+                // this action. When the action produced 0 UI progress (or was explicitly
+                // waited through), keep direct HTTP errors as WRITE_FAILED.
+                if status == "WRITE_FAILED"
+                    && effective_ui_changed
+                    && triggered_writes.iter().any(|e| {
+                        e.resource_type != "Document"
+                            && (e.failed || e.status.is_some_and(|s| s >= 400))
+                            && (evidence.dispatch_seq.is_some_and(|seq| e.seq > seq)
+                                || evidence.waited_through.is_none_or(|seq| e.seq > seq))
+                    })
+                {
+                    status = "WRITE_UNCONFIRMED";
+                    parts.push("HTTP error observed; link to this action uncertain".to_string());
+                }
                 if network_only_progress {
                     parts.push("0 immediate DOM changes".to_string());
                 }
@@ -5171,6 +5594,8 @@ impl BrowserManager {
                     "{status} | {action_label} | {}. Do not repeat. Verify the result via browser_network or browser_wait_for.",
                     parts.join(" | ")
                 )
+            } else if evidence.file_selected {
+                format!("UI_CHANGED | {action_label} | File selected locally; server receipt not verified.")
             } else if parts.is_empty() {
                 format!("OK | {}", action_label)
             } else {
@@ -5581,8 +6006,13 @@ impl BrowserManager {
         };
         if matches!(action, "select" | "close") {
             self.require_tab_connection()?;
+        } else if matches!(action, "list" | "new") {
+            self.ensure_started_allowing_expired()?;
         } else {
-            self.ensure_started()?;
+            return Err(format!(
+                "Unsupported browser_tabs action '{}'; expected list, new, select, or close",
+                action
+            ));
         }
         match action {
             "list" => Ok(self.format_open_tabs()),
@@ -5747,15 +6177,13 @@ impl BrowserManager {
             return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
         }
         // Do not respawn into default when the originating isolated tab went stale.
-        if nav_opts.new_tab && self.isolated_tab_expired {
+        if !nav_opts.explicit_tab_id && self.isolated_tab_expired {
             return Err(
-                "Isolated tab expired. Use browser_tabs to create or select a tab before using newTab."
+                "Isolated tab expired. Use browser_tabs to create or select a tab before navigating."
                     .to_string(),
             );
         }
-        if nav_opts.new_tab
-            && self.tabs.get(self.current_tab).is_some_and(|t| t.context_name != "default")
-        {
+        if self.tabs.get(self.current_tab).is_some_and(|t| t.context_name != "default") {
             self.require_tab_connection()?;
             self.last_activity = Some(Instant::now());
         } else {
@@ -6727,6 +7155,8 @@ impl BrowserManager {
             );
         }
         self.ensure_started()?;
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        self.ensure_baseline_snapshot(opts);
         let sid = self.current_session_id()?;
         let before_url = self
             .tabs
@@ -6737,6 +7167,7 @@ impl BrowserManager {
             self.cdp()?.current_load_seq(&sid),
             self.cdp()?.current_nav_start_seq(&sid),
         );
+        let click_start = Instant::now();
         let prev_dl_seq = self.cdp()?.current_download_seq();
         let prev_net_seq = self.cdp()?.last_network_seq(&sid);
         self.clear_current_tab_fresh_meta();
@@ -6746,6 +7177,7 @@ impl BrowserManager {
             self.execute_click_once(&sid, ref_id, selector)?
         };
 
+        let dispatch_seq = self.cdp()?.last_network_seq(&sid);
         let (should_settle, page_reloaded) = if blocked.is_some() {
             (false, false)
         } else {
@@ -6779,6 +7211,11 @@ impl BrowserManager {
             opts,
             diff_mode,
             blocked.is_none().then_some(prev_net_seq),
+            ActionEvidence {
+                dispatch_seq: Some(dispatch_seq),
+                download_saved: saved_downloads.iter().any(|file| file.first_seen >= click_start),
+                ..Default::default()
+            },
         )?;
         Self::append_download_receipt_lines(&mut resp, &saved_downloads);
         if extract_markdown && blocked.is_none() {
@@ -6866,6 +7303,8 @@ impl BrowserManager {
         scope_modal: Option<bool>,
     ) -> Result<String, String> {
         self.ensure_started()?;
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        self.ensure_baseline_snapshot(opts);
         let sid = self.current_session_id()?;
         let before_url = self
             .tabs
@@ -6880,6 +7319,7 @@ impl BrowserManager {
         self.clear_current_tab_fresh_meta();
         let blocked = self.execute_type_once(&sid, ref_id, selector, text, clear, submit)?;
 
+        let dispatch_seq = self.cdp()?.last_network_seq(&sid);
         let (should_settle, page_reloaded) = if submit && blocked.is_none() {
             self.wait_after_interaction(&sid, &before_url, prev_seqs, 300)
         } else {
@@ -6902,6 +7342,7 @@ impl BrowserManager {
             opts,
             diff_mode,
             blocked.is_none().then_some(prev_net_seq),
+            ActionEvidence { dispatch_seq: Some(dispatch_seq), ..Default::default() },
         )
     }
 
@@ -7009,14 +7450,14 @@ impl BrowserManager {
             ));
         }
 
+        // DOM.setFileInputFiles already dispatches input/change. Reading the
+        // selection must not trigger a second upload from a page listener.
         let mut verified_summary = String::new();
         if let Ok(sync_res) = cdp.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": obj_id,
                 "functionDeclaration": r#"function(){
-                    this.dispatchEvent(new Event('input', { bubbles: true }));
-                    this.dispatchEvent(new Event('change', { bubbles: true }));
                     const files = this.files ? Array.from(this.files).map(f => ({ name: f.name, size: Number(f.size || 0) })) : [];
                     return { count: files.length, files };
                 }"#,
@@ -7063,6 +7504,8 @@ impl BrowserManager {
         let (canonical_strings, basenames) = self.validate_upload_paths_against_roots(paths)?;
 
         self.ensure_started()?;
+        let opts = self.resolve_snapshot_options(compact, scope_modal);
+        self.ensure_baseline_snapshot(opts);
         let sid = self.current_session_id()?;
         let before_url = self
             .tabs
@@ -7078,6 +7521,7 @@ impl BrowserManager {
         let obj_id = self.resolve_target_object_id(&sid, trimmed_ref, trimmed_sel)?;
         let verified_raw =
             Self::set_file_input_on_cdp(self.cdp()?, &sid, &obj_id, &canonical_strings)?;
+        let dispatch_seq = self.cdp()?.last_network_seq(&sid);
         self.record_staged_upload(&sid, &obj_id, trimmed_sel, trimmed_ref, paths);
         let verified_summary = if verified_raw.is_empty() {
             String::new()
@@ -7111,6 +7555,11 @@ impl BrowserManager {
             opts,
             diff_mode,
             Some(prev_net_seq),
+            ActionEvidence {
+                dispatch_seq: Some(dispatch_seq),
+                file_selected: !verified_raw.is_empty(),
+                ..Default::default()
+            },
         )?;
         if !verified_summary.is_empty() {
             let line = format!(
@@ -7313,6 +7762,16 @@ impl BrowserManager {
     ) -> Result<String, String> {
         self.ensure_started()?;
         let sid = self.current_session_id()?;
+        if self.cdp()?.active_dialog(&sid).is_none()
+            && (self.cfg.default_diff
+                || self.cfg.default_compact
+                || diff.is_some()
+                || compact.is_some()
+                || scope_modal.is_some())
+        {
+            let pre_opts = self.resolve_snapshot_options(compact, scope_modal);
+            self.ensure_baseline_snapshot(pre_opts);
+        }
         let before_url = self
             .tabs
             .get(self.current_tab)
@@ -7371,6 +7830,7 @@ impl BrowserManager {
             }
         }
 
+        let dispatch_seq = self.cdp()?.last_network_seq(&sid);
         let wait_ms = if blocked.is_some() {
             0
         } else if matches!(key, "Enter" | "Return" | "NumpadEnter")
@@ -7431,6 +7891,7 @@ impl BrowserManager {
             opts,
             diff_mode,
             blocked.is_none().then_some(prev_net_seq),
+            ActionEvidence { dispatch_seq: Some(dispatch_seq), ..Default::default() },
         )
     }
 
@@ -8089,6 +8550,12 @@ impl BrowserManager {
                 }
             }
         } else if let Some(steps) = steps_opt {
+            if !self.scoped_tab_active && self.isolated_tab_expired {
+                return Err(
+                    "Isolated tab expired. Use browser_tabs to create or select a tab before continuing."
+                        .to_string(),
+                );
+            }
             let start_url = self
                 .tabs
                 .get(self.current_tab)
@@ -8254,9 +8721,9 @@ impl BrowserManager {
         should_settle: &mut bool,
         page_reloaded: &mut bool,
         stopped_early: &mut Option<String>,
-    ) -> Result<usize, String> {
+    ) -> Result<(usize, Option<String>), String> {
         if end.saturating_sub(start) < 2 {
-            return Ok(0);
+            return Ok((0, None));
         }
         let (prev_seq, prev_nav_seq) = {
             let c = self.cdp().map_err(|err| {
@@ -8307,7 +8774,7 @@ impl BrowserManager {
                 .cdp()
                 .and_then(|c| c.call_pipelined(&calls, DEFAULT_CDP_TIMEOUT))
             else {
-                return Ok(0);
+                return Ok((0, None));
             };
             for ((off, _), item_res) in ref_lookups.into_iter().zip(pipe_res) {
                 let oid_opt = item_res.ok().and_then(|v| {
@@ -8323,7 +8790,7 @@ impl BrowserManager {
                 }
             }
             if end.saturating_sub(start) < 2 {
-                return Ok(0);
+                return Ok((0, None));
             }
         }
 
@@ -8428,11 +8895,37 @@ impl BrowserManager {
 
         self.clear_current_tab_fresh_meta();
         self.mark_current_tab_action_dispatched();
-        let decl = build_fused_batch_runner_decl(
+        let base_decl = build_fused_batch_runner_decl(
             self.cfg.guard_destructive,
             &self.guard_token,
             GUARD_DEFAULT_WINDOW_MS,
         );
+        let split_tail_click =
+            seg_len >= 2 && matches!(steps.get(end - 1), Some(BatchStep::Click { .. }));
+        let decl = if split_tail_click {
+            format!(
+                r#"async function(plan) {{
+  const __run = {base_decl};
+  const __sig = () => ({sig_js});
+  const __rest = Array.prototype.slice.call(arguments, 1);
+  const __pre = plan.slice(0, -1);
+  const __tail = plan.slice(-1);
+  const r1 = await __run.apply(this, [__pre, ...__rest]);
+  const res1 = (r1 && Array.isArray(r1.results)) ? r1.results : [];
+  if (res1.length !== __pre.length || res1.some(x => !x || x.status !== 'ok' || x.navigated)) {{
+    return {{ results: res1 }};
+  }}
+  const preClickSig = __sig();
+  const r2 = await __run.apply(this, [__tail, ...__rest]);
+  const res2 = (r2 && Array.isArray(r2.results)) ? r2.results : [];
+  return {{ results: res1.concat(res2), preClickSig }};
+}}"#,
+                base_decl = base_decl,
+                sig_js = Self::dom_write_signature_js(),
+            )
+        } else {
+            base_decl
+        };
 
         let raw_call = if let Some(ref oid) = anchor_oid {
             self.cdp().and_then(|c| {
@@ -8547,7 +9040,7 @@ impl BrowserManager {
                         ));
                     }
                 }
-                return Ok(seg_len);
+                return Ok((seg_len, None));
             }
             Ok(v) => {
                 let exc = v
@@ -8572,11 +9065,15 @@ impl BrowserManager {
             }
         };
 
+        let pre_click_sig = ev
+            .pointer("/result/value/preClickSig")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
         let Some(res_arr) = ev
             .pointer("/result/value/results")
             .and_then(Value::as_array)
         else {
-            return Ok(0);
+            return Ok((0, None));
         };
 
         let mut consumed = 0usize;
@@ -8898,7 +9395,9 @@ impl BrowserManager {
                 _ => break,
             }
         }
-        Ok(consumed)
+        let effective_sig =
+            (consumed == seg_len && blocked_reason.is_none()).then_some(pre_click_sig).flatten();
+        Ok((consumed, effective_sig))
     }
 
     fn batch_outcome(
@@ -8918,6 +9417,9 @@ impl BrowserManager {
         }
         // A wait-only batch can complete without any visible page changes.
         let line = crate::trace::receipt_line(response).unwrap_or_default();
+        if line.starts_with("DOWNLOAD_SAVED |") {
+            return BatchOutcome::Complete;
+        }
         let wait_only_noop = mutations == 0 && line.starts_with("WARNING: NO_OP |");
         // An explicit UI sequence can finish before an async job does.
         // The job itself remains unconfirmed and cannot drive auto-promotion.
@@ -8943,6 +9445,13 @@ impl BrowserManager {
             ));
         }
         self.ensure_started()?;
+        let pre_opts = self.resolve_snapshot_options(compact, scope_modal);
+        let has_mutation_step = steps
+            .iter()
+            .any(|s| !matches!(s, BatchStep::WaitFor { .. }));
+        if has_mutation_step {
+            self.ensure_baseline_snapshot(pre_opts);
+        }
         let sid = self.current_session_id()?;
         let initial_url = self
             .tabs
@@ -8950,9 +9459,33 @@ impl BrowserManager {
             .map(|t| t.url.clone())
             .unwrap_or_default();
 
+        let mut pre_satisfied_waits = vec![false; steps.len()];
+        if has_mutation_step {
+            for (i, st) in steps.iter().enumerate() {
+                if let BatchStep::WaitFor {
+                    text,
+                    text_gone,
+                    any_text,
+                    download: false,
+                    ..
+                } = st
+                {
+                    if text.is_some() || text_gone.is_some() || !any_text.is_empty() {
+                        pre_satisfied_waits[i] = self.wait_condition_already_satisfied(
+                            &sid,
+                            text.as_deref(),
+                            text_gone.as_deref(),
+                            any_text,
+                        );
+                    }
+                }
+            }
+        }
+
         let batch_start = Instant::now();
         let batch_dl_seq = self.cdp()?.current_download_seq();
         let batch_net_seq = self.cdp()?.last_network_seq(&sid);
+        let mut evidence = ActionEvidence::default();
         let mut logs: Vec<String> = Vec::with_capacity(steps.len());
         let mut mutated_dispatched: usize = 0;
         let mut blocked_reason: Option<ActionBlock> = None;
@@ -8974,7 +9507,11 @@ impl BrowserManager {
 
             let fusable_end = self.compute_fusable_batch_end(steps, next_idx);
             if fusable_end.saturating_sub(next_idx) >= 2 {
-                let consumed = self.try_execute_fused_batch_segment(
+                let no_writes_yet = self
+                    .cdp()
+                    .ok()
+                    .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq);
+                let (consumed, seg_pre_sig) = self.try_execute_fused_batch_segment(
                     &sid,
                     steps,
                     next_idx,
@@ -8989,6 +9526,11 @@ impl BrowserManager {
                     &mut stopped_early,
                 )?;
                 if consumed > 0 {
+                    if no_writes_yet {
+                        if let Some(sig) = seg_pre_sig {
+                            evidence.pre_write_dom_sig = Some(sig);
+                        }
+                    }
                     next_idx += consumed;
                     if stopped_early.is_some() || blocked_reason.is_some() {
                         break;
@@ -9021,6 +9563,14 @@ impl BrowserManager {
                     target,
                     allow_navigation,
                 } => {
+                    if mutated_dispatched > 0
+                        && self
+                            .cdp()
+                            .ok()
+                            .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq)
+                    {
+                        evidence.pre_write_dom_sig = self.capture_dom_write_sig(&sid);
+                    }
                     let target_lbl = target.display_label();
                     let mut step_dispatched = false;
                     let click_attempt =
@@ -9357,6 +9907,14 @@ impl BrowserManager {
                     key,
                     allow_navigation,
                 } => {
+                    if mutated_dispatched > 0
+                        && self
+                            .cdp()
+                            .ok()
+                            .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq)
+                    {
+                        evidence.pre_write_dom_sig = self.capture_dom_write_sig(&sid);
+                    }
                     let cdp = self.cdp().map_err(|err| {
                         format_batch_failure(
                             &logs,
@@ -9566,9 +10124,13 @@ impl BrowserManager {
                         let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
                         match self.wait_for_downloads_impl(&sid, wait_cap) {
                             Ok(files) => {
+                                // Waiting may legitimately return an older download. Only a
+                                // new one can corroborate actions dispatched by this batch.
+                                evidence.download_saved |= mutated_dispatched > 0
+                                    && files.iter().any(|file| file.first_seen >= batch_start);
                                 let names: Vec<String> = files
                                     .iter()
-                                    .map(|(p, bytes)| format!("{} ({} bytes)", p.display(), bytes))
+                                    .map(|file| format!("{} ({} bytes)", file.path.display(), file.bytes))
                                     .collect();
                                 logs.push(format!(
                                     "step {}: wait_for(download=true) -> OK ({})",
@@ -9598,6 +10160,13 @@ impl BrowserManager {
                             wait_cap,
                         ) {
                             Ok(msg) => {
+                                let after_wait = self.cdp()?.last_network_seq(&sid);
+                                let pre_satisfied = !page_reloaded
+                                    && last_step_url == initial_url
+                                    && pre_satisfied_waits.get(idx).copied().unwrap_or(false);
+                                if mutated_dispatched > 0 && !pre_satisfied {
+                                    evidence.waited_through = Some(after_wait);
+                                }
                                 logs.push(format!("step {}: wait_for -> {}", step_no, msg));
                             }
                             Err(err_msg) => {
@@ -9634,6 +10203,11 @@ impl BrowserManager {
             self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false);
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
+        evidence.download_saved = mutated_dispatched > 0
+            && stopped_early.is_none()
+            && logs.len() == steps.len()
+            && (evidence.download_saved
+                || saved_downloads.iter().any(|file| file.first_seen >= batch_start));
         let label = format!("browser_batch({}/{})", logs.len(), steps.len());
         let mut resp = self
             .format_action_response(
@@ -9646,6 +10220,7 @@ impl BrowserManager {
                 opts,
                 diff_mode,
                 (mutated_dispatched > 0).then_some(batch_net_seq),
+                evidence,
             )
             .map_err(|err| {
                 format_batch_failure(
@@ -10104,16 +10679,16 @@ impl BrowserManager {
         Some(out)
     }
 
-    fn append_download_receipt_lines(out: &mut String, downloads: &[(PathBuf, u64)]) {
+    fn append_download_receipt_lines(out: &mut String, downloads: &[SavedDownload]) {
         if downloads.is_empty() {
             return;
         }
         let mut block = String::new();
-        for (path, bytes) in downloads {
+        for file in downloads {
             block.push_str(&format!(
                 "- Download Saved: {} ({} bytes)\n",
-                path.display(),
-                bytes
+                file.path.display(),
+                file.bytes
             ));
         }
         if let Some(pos) = out
@@ -10135,7 +10710,7 @@ impl BrowserManager {
         after_seq: u64,
         timeout: Duration,
         wait_for_start: bool,
-    ) -> Vec<(PathBuf, u64)> {
+    ) -> Vec<SavedDownload> {
         let mut out = Vec::new();
         let Ok((dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) else {
             return out;
@@ -10147,10 +10722,14 @@ impl BrowserManager {
             if let Ok((saved_path, bytes)) = finalize_incoming_download(
                 &dl_dir,
                 &incoming_dir,
-                ev.file_path.as_deref(),
+                &ev.guid,
                 &ev.suggested_filename,
             ) {
-                out.push((saved_path, bytes));
+                out.push(SavedDownload {
+                    path: saved_path,
+                    bytes,
+                    first_seen: ev.first_seen,
+                });
             }
         }
         out
@@ -10160,7 +10739,7 @@ impl BrowserManager {
         &self,
         session_id: &str,
         timeout: Duration,
-    ) -> Result<Vec<(PathBuf, u64)>, String> {
+    ) -> Result<Vec<SavedDownload>, String> {
         let files = self.harvest_downloads(session_id, 0, timeout, true);
         if files.is_empty() {
             return Err(format!(
@@ -10193,11 +10772,11 @@ impl BrowserManager {
             let sid = self.current_session_id()?;
             let files = self.wait_for_downloads_impl(&sid, Duration::from_secs_f64(wait_secs))?;
             let mut out = String::from("Waited for completed download:\n");
-            for (path, bytes) in files {
+            for file in files {
                 out.push_str(&format!(
                     "- Download Saved: {} ({} bytes)\n",
-                    path.display(),
-                    bytes
+                    file.path.display(),
+                    file.bytes
                 ));
             }
             out
@@ -11290,28 +11869,19 @@ impl BrowserManager {
             return Ok((status, section));
         }
         let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
-        let learned_main_only = if main_only_opt.is_some() || selector.is_some() {
-            main_only_opt.unwrap_or(true)
-        } else if !ctx_ephemeral
+        let mut scope = Some(main_only_opt.unwrap_or(true));
+        if main_only_opt.is_none()
+            && selector.is_none()
+            && !ctx_ephemeral
             && (top_frame.url.starts_with("http://") || top_frame.url.starts_with("https://"))
-        {
-            load_site_memory(self.trace_recorder.sessfork_root(), &top_frame.url)
+            && load_site_memory(self.trace_recorder.sessfork_root(), &top_frame.url)
                 .ok()
                 .flatten()
-                .and_then(|m| {
-                    if m.habits.prefer_main_only {
-                        Some(true)
-                    } else if m.habits.main_only_fallbacks > 0 {
-                        Some(false)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(true)
-        } else {
-            true
-        };
-        let expr = build_markdown_extract_expression(selector, learned_main_only)?;
+                .is_some_and(|m| !m.habits.prefer_main_only && m.habits.main_only_fallbacks > 0)
+        {
+            scope = None; // Honor a learned body preference only when no main region exists.
+        }
+        let expr = build_site_markdown_expression(selector, scope)?;
         let now = Instant::now();
         let deadline = if selector.is_none() && condition_met && top_frame.url.starts_with("http") {
             navigation.map_or(now + SPA_HYDRATION_SETTLE_TIMEOUT, |(deadline, _)| deadline)
@@ -11343,12 +11913,17 @@ impl BrowserManager {
                 cursor,
             }),
         )?;
-        if selector.is_none() && cursor.is_none() && response.0.usable() {
+        if selector.is_none()
+            && cursor.is_none()
+            && main_only_opt != Some(false)
+            && response.0.usable()
+            && val["navigationFallback"] != true
+        {
             record_site_markdown_view(
                 self.trace_recorder.sessfork_root(),
                 &top_frame.url,
                 ctx_ephemeral,
-                learned_main_only,
+                val["usedMainOnly"] == true,
                 fell_back,
             );
         }
@@ -12920,6 +13495,12 @@ impl BrowserManager {
         }
         if !self.cfg.handoff_enabled {
             return Err("browser_handoff is disabled by --no-handoff configuration".to_string());
+        }
+        if !self.scoped_tab_active && self.isolated_tab_expired {
+            return Err(
+                "Isolated tab expired. Use browser_tabs to create or select a tab before continuing."
+                    .to_string(),
+            );
         }
 
         match action.trim() {

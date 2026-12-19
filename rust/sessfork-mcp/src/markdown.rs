@@ -8,23 +8,36 @@ pub fn build_markdown_extract_expression(
     selector: Option<&str>,
     main_only: bool,
 ) -> Result<String, String> {
+    build_site_markdown_expression(selector, Some(main_only))
+}
+
+// None denotes a learned body preference, never an explicit mainOnly=false.
+// A real main region on this page takes precedence over a host-wide guess.
+pub fn build_site_markdown_expression(
+    selector: Option<&str>,
+    main_only: Option<bool>,
+) -> Result<String, String> {
     let sel_json = match selector.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => {
             serde_json::to_string(s).map_err(|e| format!("Invalid selector encoding: {}", e))?
         }
         None => "null".to_string(),
     };
-    let main_only_js = if main_only { "true" } else { "false" };
+    // Keep chrome stripping and hydration readiness active when no <main> exists on SPA pages.
+    let main_only_js = match main_only {
+        Some(false) => "false",
+        Some(true) | None => "true",
+    };
     let timing = std::env::var_os("SESSFORK_READ_TIMING").is_some();
 
     Ok(format!(
         r##"(() => {{
   const sel = {sel_json};
-  const mainOnly = {main_only_js};
   // Use rendered content, not raw character counts, to choose the scope.
   // Otherwise a site header can hide a spinner or pollute a valid short reply.
   const body = document.body || document.documentElement;
   const cand = sel ? null : document.querySelector('main, [role="main"]') || document.querySelector('article');
+  const mainOnly = {main_only_js};
   const root = sel ? document.querySelector(sel) : (mainOnly && cand) || body;
   if (!root) {{
     if (sel) {{
@@ -52,7 +65,7 @@ pub fn build_markdown_extract_expression(
   let hasControls = false;
   let hasNavigation = false;
   let inLink = false, linkCount = 0, hasStandaloneText = false;
-  let checkingBody = false, firstBlock = null, bodyEvidence = false;
+  let checkingBody = false, structuredMain = false, firstBlock = null, bodyEvidence = false;
   function noteText(text, node) {{
     if (hasText && (checkingBody ? bodyEvidence : hasStandaloneText)) return;
     if (!/[^\s\u200b-\u200d\u2060\ufeff]/.test(text)) return;
@@ -60,6 +73,14 @@ pub fn build_markdown_extract_expression(
     if (!checkingBody) {{
       // A single word such as "Saved" matters. Ignore only menu separators.
       if (!inLink && /[^\s\u200b-\u200d\u2060\ufeff|·•›»/>\-]/.test(text)) hasStandaloneText = true;
+      return;
+    }}
+
+    // Nodes inside <main> must not self-corroborate via inner <li>/<div> tags during body checks.
+    if (contentRoot && contentRoot !== body && contentRoot.contains(node)) {{
+      if (structuredMain) return;
+      bodyEvidence = !!firstBlock && firstBlock !== body;
+      firstBlock = firstBlock || body;
       return;
     }}
 
@@ -353,10 +374,14 @@ pub fn build_markdown_extract_expression(
   if (!sel && mainOnly && contentRoot !== body && body && normalized.length < 500 &&
       !hasControls && !hasStandaloneText && linkCount >= 3) {{
     const saved = [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence];
+    structuredMain = !!contentRoot.querySelector?.("ul, ol, table, dl");
     checkingBody = true;
     const bodyMd = readScope(body);
     checkingBody = false;
-    if (plainTextLen(bodyMd) >= 240) {{
+    structuredMain = false;
+    // Never discard readable links for a body the readiness check below
+    // would suppress as an unconfirmed single notice.
+    if ((bodyEvidence || hasControls) && plainTextLen(bodyMd) >= 240) {{
       contentRoot = body;
       normalized = bodyMd;
       fellBackToBody = true;
@@ -422,6 +447,7 @@ pub fn build_markdown_extract_expression(
     readyState: String(document.readyState || ""),
     busy: contentRoot.getAttribute?.("aria-busy") === "true" || root.getAttribute?.("aria-busy") === "true",
     pendingChild: hasPendingChild(),
+    usedMainOnly: mainOnly,
     navigationFallback: navigationFallback || undefined,
     fellBackToBody: fellBackToBody && !unconfirmedBody
   }};
@@ -1002,6 +1028,17 @@ mod tests {
         assert!(
             expr.contains("pendingChild: hasPendingChild(),"),
             "result must report hasPendingChild()"
+        );
+
+        let learned_body =
+            build_site_markdown_expression(None, None).expect("learned body expression");
+        assert!(
+            learned_body.contains("const mainOnly = true;"),
+            "learned body hint must keep chrome stripping and SPA readiness active"
+        );
+        assert!(
+            learned_body.contains("structuredMain = !!contentRoot.querySelector"),
+            "structured link directories inside <main> must not self-corroborate single notices"
         );
     }
 }
