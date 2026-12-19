@@ -92,6 +92,7 @@ const SPA_HYDRATION_SETTLE_TIMEOUT: Duration = Duration::from_millis(2500);
 const NAV_START_PROBE_WINDOW: Duration = Duration::from_millis(20);
 const NO_OP_RECHECK_DELAY: Duration = Duration::from_millis(150);
 const NO_OP_IDLE_RECHECK_DELAY: Duration = Duration::from_millis(35);
+const NO_OP_NETWORK_RECHECK_DELAY: Duration = Duration::from_millis(1_200);
 const DEFAULT_MAX_SNAPSHOT_CHARS: usize = 32_000;
 const ISOLATED_WORLD_NAME: &str = "__sessfork_ls_isolated";
 const EVAL_ISOLATED_WORLD_NAME: &str = "__sessfork_eval_isolated";
@@ -4484,14 +4485,62 @@ impl BrowserManager {
         }
     }
 
+    fn trusted_click_supported(&self) -> bool {
+        self.cfg.enable_layout || self.cfg.cdp_url.is_some() || self.default_profile_uses_launcher()
+    }
+
+    #[cfg(test)]
     fn format_loop_guard_suffix(streak: u32) -> String {
+        Self::format_loop_guard_suffix_for_mode(streak, true)
+    }
+
+    fn format_loop_guard_suffix_for_mode(streak: u32, trusted_supported: bool) -> String {
         if streak >= 2 {
-            format!(
-                "\nLOOP_GUARD: Same action repeated {}x with 0 page changes. Stop repeating this call — retry once with trusted=true, wait with browser_wait_for, inspect a different ref/snapshot, or stop and report current state.",
-                streak
-            )
+            if trusted_supported {
+                format!(
+                    "\nLOOP_GUARD: Same action repeated {}x with 0 page changes. Stop repeating this call — retry once with trusted=true, wait with browser_wait_for, inspect a different ref/snapshot, or stop and report current state.",
+                    streak
+                )
+            } else {
+                format!(
+                    "\nLOOP_GUARD: Same action repeated {}x with 0 page changes. Stop repeating this call — wait with browser_wait_for, check browser_network, inspect a different ref/snapshot, or use a layout-enabled profile (--layout) / browser_handoff if real pointer geometry is required.",
+                    streak
+                )
+            }
         } else {
             String::new()
+        }
+    }
+
+    /// Only write requests (POST/PUT/PATCH/DELETE) issued after the action count as
+    /// network-side progress. Background GET polling must never mask a real NO_OP,
+    /// otherwise LOOP_GUARD stops firing on pages that poll continuously.
+    fn collect_triggered_writes(
+        cdp: &CdpPipeClient,
+        sid: &str,
+        prev_net_seq: u64,
+    ) -> Vec<crate::network::NetworkEntry> {
+        cdp.network_entries_since(sid, prev_net_seq)
+            .into_iter()
+            .filter(|e| e.is_write_method())
+            .collect()
+    }
+
+    fn entry_still_inflight(e: &crate::network::NetworkEntry) -> bool {
+        e.status.is_none() && !e.failed && e.encoded_data_length.is_none()
+    }
+
+    fn format_compact_api_list(entries: &[&crate::network::NetworkEntry], limit: usize) -> String {
+        let shown: Vec<String> = entries
+            .iter()
+            .take(limit)
+            .map(|e| e.format_compact_trigger_summary())
+            .collect();
+        let extra = entries.len().saturating_sub(limit);
+        if extra > 0 {
+            format!("{}; +{} more", shown.join("; "), extra)
+        } else {
+            shown.join("; ")
         }
     }
 
@@ -4506,6 +4555,7 @@ impl BrowserManager {
         page_reloaded: bool,
         opts: SnapshotOptions,
         diff_mode: bool,
+        prev_net_seq: Option<u64>,
     ) -> Result<String, String> {
         let prev = self
             .tabs
@@ -4515,11 +4565,13 @@ impl BrowserManager {
         // Fast path for explicitly blocked DOM-state actions (disabled / readonly) in diff mode when we
         // already hold a baseline snapshot: skip redundant AXTree fetch AND preserve `prev` so
         // any concurrent background DOM change is never swallowed.
+        let trusted_supported = self.trusted_click_supported();
         if let Some(ActionBlock::DomState(reason)) = blocked {
             if diff_mode {
                 if let Some(p) = prev {
                     let streak = self.track_no_op_streak(action_label, true);
-                    let loop_hint = Self::format_loop_guard_suffix(streak);
+                    let loop_hint =
+                        Self::format_loop_guard_suffix_for_mode(streak, trusted_supported);
                     let out = format!(
                         "### Page\n- Page URL: {}\n- Page Title: {}\n\n### Receipt\nWARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.{}\n",
                         p.url, p.title, action_label, reason, loop_hint
@@ -4588,25 +4640,42 @@ impl BrowserManager {
         if is_no_op && blocked.is_none() && !should_settle {
             let mut should_recheck_snapshot = true;
             if let Some(ref sid) = sid_opt {
-                let recheck_budget = if self.cdp().is_ok_and(|c| c.has_inflight_network(sid)) {
-                    NO_OP_RECHECK_DELAY
-                } else {
-                    NO_OP_IDLE_RECHECK_DELAY
-                };
+                let mut had_write_activity = false;
                 if let Ok(c) = self.cdp() {
-                    let mut_advanced =
-                        c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
-                    if !mut_advanced
-                        && c.ax_events_supported(sid)
-                        && self
-                            .tabs
-                            .get(self.current_tab)
-                            .filter(|t| !t.has_child_frames)
-                            .and_then(|t| t.ax_cache.as_ref())
-                            .is_some_and(|cache| c.is_ax_cache_up_to_date(sid, cache.ax_seq))
-                    {
-                        should_recheck_snapshot = false;
+                    let new_writes = prev_net_seq
+                        .map(|seq| Self::collect_triggered_writes(c, sid, seq))
+                        .unwrap_or_default();
+                    had_write_activity = !new_writes.is_empty();
+                    if had_write_activity {
+                        if new_writes.iter().any(Self::entry_still_inflight) {
+                            let _ =
+                                c.wait_for_inflight_network_quiet(sid, NO_OP_NETWORK_RECHECK_DELAY);
+                        }
+                        let _ = c.wait_for_mutation_advance(sid, prev_mut_seq, NO_OP_RECHECK_DELAY);
+                    } else {
+                        // Unchanged pre-existing behavior for actions without new writes.
+                        let recheck_budget = if c.has_inflight_network(sid) {
+                            NO_OP_RECHECK_DELAY
+                        } else {
+                            NO_OP_IDLE_RECHECK_DELAY
+                        };
+                        let mut_advanced =
+                            c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
+                        if !mut_advanced
+                            && c.ax_events_supported(sid)
+                            && self
+                                .tabs
+                                .get(self.current_tab)
+                                .filter(|t| !t.has_child_frames)
+                                .and_then(|t| t.ax_cache.as_ref())
+                                .is_some_and(|cache| c.is_ax_cache_up_to_date(sid, cache.ax_seq))
+                        {
+                            should_recheck_snapshot = false;
+                        }
                     }
+                }
+                if had_write_activity {
+                    should_recheck_snapshot = true;
                 }
             } else {
                 thread::sleep(NO_OP_IDLE_RECHECK_DELAY);
@@ -4654,6 +4723,25 @@ impl BrowserManager {
             }
         }
 
+        let triggered_write_entries: Vec<crate::network::NetworkEntry> =
+            match (blocked, prev_net_seq, sid_opt.as_deref()) {
+                (None, Some(seq), Some(sid)) => self
+                    .cdp()
+                    .ok()
+                    .map(|c| Self::collect_triggered_writes(c, sid, seq))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+        let triggered_writes: Vec<&crate::network::NetworkEntry> =
+            triggered_write_entries.iter().collect();
+        let writes_inflight = triggered_writes
+            .iter()
+            .any(|e| Self::entry_still_inflight(e));
+        let network_only_progress = blocked.is_none() && is_no_op && !triggered_writes.is_empty();
+        if network_only_progress {
+            is_no_op = false;
+        }
+
         if url_changed || page_reloaded {
             if let Some(tab) = self.tabs.get_mut(self.current_tab) {
                 tab.staged_uploads.clear();
@@ -4667,7 +4755,7 @@ impl BrowserManager {
             None => is_no_op,
         };
         let no_op_streak = self.track_no_op_streak(action_label, no_op_for_streak);
-        let loop_hint = Self::format_loop_guard_suffix(no_op_streak);
+        let loop_hint = Self::format_loop_guard_suffix_for_mode(no_op_streak, trusted_supported);
 
         // Build structured Action Receipt.
         let receipt = if let Some(block) = blocked {
@@ -4679,6 +4767,19 @@ impl BrowserManager {
                 ActionBlock::Guarded(intercept) => {
                     format_guard_receipt(action_label, intercept, self.cfg.handoff_enabled)
                 }
+            }
+        } else if network_only_progress {
+            let summary = Self::format_compact_api_list(&triggered_writes, 2);
+            if writes_inflight {
+                format!(
+                    "PENDING_NETWORK | {} triggered async request(s) still in flight ({}) with 0 immediate DOM changes. Verify via browser_network or browser_wait_for before retrying to avoid duplicate submission.",
+                    action_label, summary
+                )
+            } else {
+                format!(
+                    "OK | {} triggered write request(s) ({}) with 0 immediate DOM changes. Verify via browser_network or browser_wait_for before retrying.",
+                    action_label, summary
+                )
             }
         } else if is_no_op {
             if opts.interactive_only {
@@ -4728,6 +4829,12 @@ impl BrowserManager {
                     "{} elements ({} interactive)",
                     snap.entries.len(),
                     snap.interactive_count
+                ));
+            }
+            if !triggered_writes.is_empty() {
+                parts.push(format!(
+                    "API: {}",
+                    Self::format_compact_api_list(&triggered_writes, 2)
                 ));
             }
             if parts.is_empty() {
@@ -6222,11 +6329,7 @@ impl BrowserManager {
         scope_modal: Option<bool>,
         extract_markdown: bool,
     ) -> Result<String, String> {
-        if trusted
-            && !self.cfg.enable_layout
-            && self.cfg.cdp_url.is_none()
-            && !self.default_profile_uses_launcher()
-        {
+        if trusted && !self.trusted_click_supported() {
             return Err(
                 "Trusted clicks require layout rendering. Restart sessfork-mcp with --layout (or attach to Chromium via --cdp-url), or omit trusted=true."
                     .to_string(),
@@ -6244,6 +6347,7 @@ impl BrowserManager {
             self.cdp()?.current_nav_start_seq(&sid),
         );
         let prev_dl_seq = self.cdp()?.current_download_seq();
+        let prev_net_seq = self.cdp()?.last_network_seq(&sid);
         self.clear_current_tab_fresh_meta();
         let mut blocked = if trusted {
             self.execute_trusted_click_once(&sid, ref_id, selector)?
@@ -6283,6 +6387,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            Some(prev_net_seq),
         )?;
         Self::append_download_receipt_lines(&mut resp, &saved_downloads);
         if extract_markdown && blocked.is_none() {
@@ -6380,6 +6485,7 @@ impl BrowserManager {
             self.cdp()?.current_load_seq(&sid),
             self.cdp()?.current_nav_start_seq(&sid),
         );
+        let prev_net_seq = self.cdp()?.last_network_seq(&sid);
         self.clear_current_tab_fresh_meta();
         let blocked = self.execute_type_once(&sid, ref_id, selector, text, clear, submit)?;
 
@@ -6404,6 +6510,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            Some(prev_net_seq),
         )
     }
 
@@ -6546,6 +6653,7 @@ impl BrowserManager {
             self.cdp()?.current_load_seq(&sid),
             self.cdp()?.current_nav_start_seq(&sid),
         );
+        let prev_net_seq = self.cdp()?.last_network_seq(&sid);
         self.clear_current_tab_fresh_meta();
         let obj_id = self.resolve_target_object_id(&sid, trimmed_ref, trimmed_sel)?;
         let verified_raw =
@@ -6582,6 +6690,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            Some(prev_net_seq),
         )?;
         if !verified_summary.is_empty() {
             let line = format!(
@@ -6806,6 +6915,7 @@ impl BrowserManager {
             );
         }
 
+        let prev_net_seq = self.cdp()?.last_network_seq(&sid);
         let mut blocked: Option<ActionBlock> = None;
         let mut guard_armed = false;
         if self.cfg.guard_destructive && is_activation_key(key) {
@@ -6900,6 +7010,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            Some(prev_net_seq),
         )
     }
 
@@ -8401,6 +8512,7 @@ impl BrowserManager {
 
         let batch_start = Instant::now();
         let batch_dl_seq = self.cdp()?.current_download_seq();
+        let batch_net_seq = self.cdp()?.last_network_seq(&sid);
         let mut logs: Vec<String> = Vec::with_capacity(steps.len());
         let mut mutated_dispatched: usize = 0;
         let mut blocked_reason: Option<ActionBlock> = None;
@@ -9083,6 +9195,7 @@ impl BrowserManager {
                 page_reloaded,
                 opts,
                 diff_mode,
+                Some(batch_net_seq),
             )
             .map_err(|err| {
                 format_batch_failure(
@@ -15662,5 +15775,79 @@ mod tests {
                 vec!["oid-201".to_string(), "oid-202".to_string()],
             ]
         );
+    }
+
+    #[test]
+    fn loop_guard_and_compact_api_receipt_respect_layout_mode() {
+        let with_layout = BrowserManager::format_loop_guard_suffix_for_mode(2, true);
+        assert!(with_layout.contains("LOOP_GUARD:"));
+        assert!(with_layout.contains("trusted=true"));
+
+        let zero_layout = BrowserManager::format_loop_guard_suffix_for_mode(2, false);
+        assert!(zero_layout.contains("LOOP_GUARD:"));
+        assert!(
+            !zero_layout.contains("trusted=true"),
+            "zero-layout loop guard must not suggest trusted=true: {}",
+            zero_layout
+        );
+        assert!(zero_layout.contains("browser_network"));
+
+        let mk_entry = |seq: u64, method: &str, url: &str, status: Option<u16>, failed: bool| {
+            crate::network::NetworkEntry {
+                seq,
+                request_id: std::sync::Arc::from(format!("req-{}", seq)),
+                method: method.to_string(),
+                url: url.to_string(),
+                resource_type: "Fetch".to_string(),
+                status,
+                mime_type: "application/json".to_string(),
+                failed,
+                error_text: None,
+                encoded_data_length: status.map(|_| 42),
+                request_had_auth: false,
+                request_auth_header_names: Vec::new(),
+                request_auth_scheme: None,
+                request_custom_header_names: Vec::new(),
+                request_content_type: None,
+                safe_response_headers: Vec::new(),
+            }
+        };
+        let e1 = mk_entry(
+            10,
+            "POST",
+            "https://example.com/api/submit",
+            Some(200),
+            false,
+        );
+        let e2 = mk_entry(11, "POST", "https://example.com/api/audit", None, false);
+        let e3 = mk_entry(12, "DELETE", "https://example.com/api/draft", None, true);
+        let refs = vec![&e1, &e2, &e3];
+        let summary = BrowserManager::format_compact_api_list(&refs, 2);
+        assert!(summary.contains("POST https://example.com/api/submit -> 200 [r10]"));
+        assert!(summary.contains("POST https://example.com/api/audit -> inflight [r11]"));
+        assert!(summary.contains("+1 more"));
+        assert!(e3
+            .format_compact_trigger_summary()
+            .contains("DELETE https://example.com/api/draft -> FAILED [r12]"));
+
+        // Background GET polling must never count as write progress (keeps NO_OP / LOOP_GUARD intact).
+        let poll = mk_entry(13, "GET", "https://example.com/api/poll", None, false);
+        assert!(!poll.is_write_method());
+        assert!(BrowserManager::entry_still_inflight(&poll));
+        assert!(e1.is_write_method() && !BrowserManager::entry_still_inflight(&e1));
+        assert!(!BrowserManager::entry_still_inflight(&e3));
+
+        // Aborted / 404 static assets stay in the lowest eviction tier; failed API calls are kept.
+        let mut aborted_img = mk_entry(14, "GET", "https://cdn.example.com/a.png", None, true);
+        aborted_img.resource_type = "Image".to_string();
+        assert_eq!(aborted_img.eviction_priority(false), 0);
+        let mut img_404 = mk_entry(15, "GET", "https://cdn.example.com/b.png", Some(404), false);
+        img_404.resource_type = "Image".to_string();
+        assert_eq!(img_404.eviction_priority(false), 0);
+        let mut xhr_fail = mk_entry(16, "GET", "https://example.com/api/x", None, true);
+        xhr_fail.resource_type = "XHR".to_string();
+        assert_eq!(xhr_fail.eviction_priority(false), 2);
+        assert_eq!(poll.eviction_priority(false), 1);
+        assert_eq!(aborted_img.eviction_priority(true), 2);
     }
 }

@@ -2,7 +2,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-pub const MAX_NETWORK_ENTRIES_PER_SESSION: usize = 200;
+pub const MAX_NETWORK_ENTRIES_PER_SESSION: usize = 400;
 pub const DEFAULT_SHAPE_MAX_DEPTH: usize = 6;
 pub const DEFAULT_SHAPE_MAX_BYTES: usize = 2_048;
 pub const DEFAULT_SHAPE_SAMPLE_STRING_LEN: usize = 80;
@@ -59,6 +59,60 @@ impl NetworkEntry {
     pub fn login_wall_hint(&self) -> Option<&'static str> {
         detect_login_wall(self.status, &self.mime_type, &self.resource_type, None)
     }
+
+    pub fn is_write_method(&self) -> bool {
+        !matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
+    }
+
+    /// Priority tier for ring-buffer eviction (higher = kept longer):
+    /// 2 = write methods, in-flight requests, or failed/4xx/5xx Fetch/XHR/Document;
+    /// 1 = normal Fetch/XHR/Document GETs;
+    /// 0 = static assets, scripts, images, fonts (including aborted/404 ones).
+    pub fn eviction_priority(&self, is_inflight: bool) -> u8 {
+        let api_or_doc = matches!(self.resource_type.as_str(), "Fetch" | "XHR" | "Document");
+        if is_inflight
+            || self.is_write_method()
+            || (api_or_doc && (self.failed || self.status.is_some_and(|s| s >= 400)))
+        {
+            2
+        } else if api_or_doc {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Compact single-line receipt summary (safe post-redaction URL, bounded length).
+    pub fn format_compact_trigger_summary(&self) -> String {
+        let state = if self.failed {
+            "FAILED".to_string()
+        } else if let Some(code) = self.status {
+            code.to_string()
+        } else {
+            "inflight".to_string()
+        };
+        let short_url = truncate_url_for_summary(&self.url, 72);
+        format!(
+            "{} {} -> {} [{}]",
+            self.method,
+            short_url,
+            state,
+            self.handle()
+        )
+    }
+}
+
+fn truncate_url_for_summary(url: &str, max_chars: usize) -> Cow<'_, str> {
+    if url.chars().count() <= max_chars {
+        return Cow::Borrowed(url);
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out = String::with_capacity(keep + 3);
+    for ch in url.chars().take(keep) {
+        out.push(ch);
+    }
+    out.push_str("...");
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

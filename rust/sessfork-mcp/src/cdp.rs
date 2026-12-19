@@ -237,6 +237,37 @@ impl NetworkSessionState {
                 .push_back((Arc::from(request_id), hints));
         }
     }
+
+    /// Evict the oldest lowest-priority entry when the per-session ring buffer is full.
+    /// Keeps write methods (`POST`/`PUT`/`PATCH`/`DELETE`), 4xx/5xx failures, and in-flight
+    /// requests ahead of static/media/script GET noise, while preserving FIFO within each tier.
+    fn evict_for_insert(&mut self) {
+        while self.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
+            let mut victim_pos = 0usize;
+            let mut victim_prio = u8::MAX;
+            for (idx, id) in self.order.iter().enumerate() {
+                let is_inflight = self.inflight_ids.contains(id);
+                let prio = self
+                    .entries
+                    .get(id)
+                    .map(|e| e.eviction_priority(is_inflight))
+                    .unwrap_or(0);
+                if prio < victim_prio {
+                    victim_prio = prio;
+                    victim_pos = idx;
+                    if prio == 0 {
+                        break;
+                    }
+                }
+            }
+            if let Some(old) = self.order.remove(victim_pos) {
+                self.inflight_ids.remove(&old);
+                self.entries.remove(&old);
+            } else {
+                break;
+            }
+        }
+    }
 }
 
 struct NetworkResponseUpdate<'a> {
@@ -261,6 +292,7 @@ struct SharedState {
     top_frames: Mutex<HashMap<String, (String, String)>>,
     console_logs: Mutex<HashMap<String, VecDeque<String>>>,
     network_logs: Mutex<HashMap<String, NetworkSessionState>>,
+    network_cv: Condvar,
     webmcp: Mutex<HashMap<String, WebMcpSessionState>>,
     webmcp_cv: Condvar,
     downloads: Mutex<DownloadTracker>,
@@ -286,6 +318,7 @@ impl SharedState {
             top_frames: Mutex::new(HashMap::new()),
             console_logs: Mutex::new(HashMap::new()),
             network_logs: Mutex::new(HashMap::new()),
+            network_cv: Condvar::new(),
             webmcp: Mutex::new(HashMap::new()),
             webmcp_cv: Condvar::new(),
             downloads: Mutex::new(DownloadTracker::default()),
@@ -325,6 +358,9 @@ impl SharedState {
         }
         if let Ok(_guard) = self.downloads.lock() {
             self.download_cv.notify_all();
+        }
+        if let Ok(_guard) = self.network_logs.lock() {
+            self.network_cv.notify_all();
         }
     }
 
@@ -1218,7 +1254,8 @@ impl SharedState {
                 map.entry(session_id.to_string()).or_default()
             };
             let early_hints = st.take_pending_hints(clean_id.as_ref());
-            let track_inflight = matches!(clean_type.as_str(), "Fetch" | "XHR" | "Document");
+            let track_inflight = matches!(clean_type.as_str(), "Fetch" | "XHR" | "Document")
+                || !matches!(clean_method.as_str(), "GET" | "HEAD" | "OPTIONS");
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
                 if !method.is_empty() {
                     entry.method = clean_method;
@@ -1237,12 +1274,7 @@ impl SharedState {
                     st.inflight_ids.insert(Arc::clone(&entry.request_id));
                 }
             } else {
-                while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
-                    if let Some(old) = st.order.pop_front() {
-                        st.inflight_ids.remove(&old);
-                        st.entries.remove(&old);
-                    }
-                }
+                st.evict_for_insert();
                 st.next_seq = st.next_seq.saturating_add(1);
                 let seq = st.next_seq;
                 let req_key: Arc<str> = Arc::from(clean_id.as_ref());
@@ -1336,11 +1368,7 @@ impl SharedState {
                     merge_request_header_hints(entry, early);
                 }
             } else {
-                while st.order.len() >= MAX_NETWORK_ENTRIES_PER_SESSION {
-                    if let Some(old) = st.order.pop_front() {
-                        st.entries.remove(&old);
-                    }
-                }
+                st.evict_for_insert();
                 st.next_seq = st.next_seq.saturating_add(1);
                 let seq = st.next_seq;
                 let req_key: Arc<str> = Arc::from(clean_id.as_ref());
@@ -1393,6 +1421,9 @@ impl SharedState {
                         entry.encoded_data_length = encoded_data_length;
                     }
                 }
+                if st.inflight_ids.is_empty() {
+                    self.network_cv.notify_all();
+                }
             }
         }
     }
@@ -1412,6 +1443,9 @@ impl SharedState {
                         entry.error_text = Some(clean_err);
                     }
                 }
+                if st.inflight_ids.is_empty() {
+                    self.network_cv.notify_all();
+                }
             }
         }
     }
@@ -1422,6 +1456,33 @@ impl SharedState {
             .ok()
             .and_then(|m| m.get(session_id).map(|st| !st.inflight_ids.is_empty()))
             .unwrap_or(false)
+    }
+
+    fn wait_for_inflight_network_quiet(&self, session_id: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut map) = self.network_logs.lock() else {
+            return false;
+        };
+        loop {
+            let inflight = map
+                .get(session_id)
+                .is_some_and(|st| !st.inflight_ids.is_empty());
+            if !inflight {
+                return true;
+            }
+            if self.is_closed() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            match self.network_cv.wait_timeout(map, wait_for) {
+                Ok((guard, _)) => map = guard,
+                Err(_) => return false,
+            }
+        }
     }
 
     fn last_network_seq(&self, session_id: &str) -> u64 {
@@ -2523,6 +2584,11 @@ impl CdpPipeClient {
 
     pub fn has_inflight_network(&self, session_id: &str) -> bool {
         self.shared.has_inflight_network(session_id)
+    }
+
+    pub fn wait_for_inflight_network_quiet(&self, session_id: &str, timeout: Duration) -> bool {
+        self.shared
+            .wait_for_inflight_network_quiet(session_id, timeout)
     }
 
     pub fn get_isolated_world(
@@ -4800,5 +4866,176 @@ mod tests {
             shared.drain_ax_deltas(sid, sync_seq2),
             AxDeltaDrain::NeedsFullReload { .. }
         ));
+    }
+
+    #[test]
+    fn network_ring_evicts_static_noise_before_writes_errors_and_inflight() {
+        let shared = Arc::new(SharedState::new());
+        let sid = "NET_TIER";
+
+        // 1. Write request (POST 200)
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "post-submit",
+                    "type": "Fetch",
+                    "request": { "method": "POST", "url": "https://example.com/api/submit", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.responseReceived",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "post-submit",
+                    "type": "Fetch",
+                    "response": { "url": "https://example.com/api/submit", "status": 200, "mimeType": "application/json" }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.loadingFinished",
+                "sessionId": sid,
+                "params": { "requestId": "post-submit", "encodedDataLength": 128 }
+            }),
+            &shared,
+        );
+
+        // 2. 500 error GET
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "get-500",
+                    "type": "XHR",
+                    "request": { "method": "GET", "url": "https://example.com/api/fail", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.responseReceived",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "get-500",
+                    "type": "XHR",
+                    "response": { "url": "https://example.com/api/fail", "status": 500, "mimeType": "application/json" }
+                }
+            }),
+            &shared,
+        );
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.loadingFinished",
+                "sessionId": sid,
+                "params": { "requestId": "get-500", "encodedDataLength": 64 }
+            }),
+            &shared,
+        );
+
+        // 3. Inflight Fetch GET
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "inflight-1",
+                    "type": "Fetch",
+                    "request": { "method": "GET", "url": "https://example.com/api/stream", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+
+        // Flood more than MAX_NETWORK_ENTRIES_PER_SESSION static Image GET requests
+        for idx in 0..(MAX_NETWORK_ENTRIES_PER_SESSION + 60) {
+            let rid = format!("img-{}", idx);
+            dispatch_cdp_message(
+                json!({
+                    "method": "Network.requestWillBeSent",
+                    "sessionId": sid,
+                    "params": {
+                        "requestId": rid,
+                        "type": "Image",
+                        "request": { "method": "GET", "url": format!("https://cdn.example.com/{}.png", idx), "headers": {} }
+                    }
+                }),
+                &shared,
+            );
+            dispatch_cdp_message(
+                json!({
+                    "method": "Network.loadingFinished",
+                    "sessionId": sid,
+                    "params": { "requestId": format!("img-{}", idx), "encodedDataLength": 1024 }
+                }),
+                &shared,
+            );
+        }
+
+        let entries = shared.get_network_entries(sid);
+        assert_eq!(entries.len(), MAX_NETWORK_ENTRIES_PER_SESSION);
+        let ids: HashSet<&str> = entries.iter().map(|e| e.request_id.as_ref()).collect();
+        assert!(
+            ids.contains("post-submit"),
+            "POST write must survive static flood"
+        );
+        assert!(
+            ids.contains("get-500"),
+            "5xx error must survive static flood"
+        );
+        assert!(
+            ids.contains("inflight-1"),
+            "inflight request must survive static flood"
+        );
+        assert!(
+            !ids.contains("img-0"),
+            "oldest static asset should be evicted first"
+        );
+    }
+
+    #[test]
+    fn wait_for_inflight_network_quiet_wakes_on_finish_and_times_out_when_pending() {
+        let shared = Arc::new(SharedState::new());
+        let sid = "NET_WAIT";
+        assert!(shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(50)));
+
+        dispatch_cdp_message(
+            json!({
+                "method": "Network.requestWillBeSent",
+                "sessionId": sid,
+                "params": {
+                    "requestId": "post-1",
+                    "type": "Other",
+                    "request": { "method": "POST", "url": "https://example.com/api/post", "headers": {} }
+                }
+            }),
+            &shared,
+        );
+        assert!(shared.has_inflight_network(sid));
+        assert!(!shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(25)));
+
+        let shared_bg = Arc::clone(&shared);
+        let h = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            dispatch_cdp_message(
+                json!({
+                    "method": "Network.loadingFinished",
+                    "sessionId": sid,
+                    "params": { "requestId": "post-1", "encodedDataLength": 16 }
+                }),
+                &shared_bg,
+            );
+        });
+        assert!(shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(500)));
+        h.join().expect("join network finish thread");
+        assert!(!shared.has_inflight_network(sid));
     }
 }
