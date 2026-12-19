@@ -5509,7 +5509,29 @@ impl BrowserManager {
         let prev_load_seq = self.cdp()?.current_load_seq(&sid);
         let prev_dom_seq = self.cdp()?.current_dom_seq(&sid);
         let nav_timeout = Duration::from_millis(nav_opts.timeout_ms.clamp(1_000, 30_000));
-        let nav_deadline = Instant::now() + nav_timeout;
+        let has_wait_cond_pre = eff_wait_for_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || eff_wait_for_text_gone
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || eff_wait_for_any_text.iter().any(|s| !s.trim().is_empty());
+        let safe_wait_secs = if nav_opts.wait_timeout_secs.is_finite() {
+            let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
+            if has_caller_wait_cond {
+                base
+            } else {
+                base.min(8.0)
+            }
+        } else {
+            8.0
+        };
+        let total_nav_budget = if !paused && has_caller_wait_cond && has_wait_cond_pre {
+            nav_timeout.max(Duration::from_secs_f64(safe_wait_secs))
+        } else {
+            nav_timeout
+        };
+        let nav_deadline = Instant::now() + total_nav_budget;
         self.clear_current_tab_fresh_meta();
         self.cdp()?.clear_cached_top_frame(&sid);
         self.prepare_tab_init_script_for_origin(self.current_tab, trimmed)?;
@@ -5552,14 +5574,10 @@ impl BrowserManager {
             }
         }
 
-        // Share the navigation budget across Markdown readiness phases. Leave
-        // the independent form / snapshot wait timeouts unchanged.
+        // Share the navigation budget across ALL navigation/readiness phases so
+        // `Page.navigate` + `load_wait` + `waitFor*` + `settle` cannot stack past `timeoutMs`.
         let cap_wait = |duration: Duration| {
-            if is_markdown {
-                duration.min(nav_deadline.saturating_duration_since(Instant::now()))
-            } else {
-                duration
-            }
+            duration.min(nav_deadline.saturating_duration_since(Instant::now()))
         };
         // Independent reads already have a page deadline. A streamed document
         // may still be arriving after the interactive load wait has expired.
@@ -5604,17 +5622,7 @@ impl BrowserManager {
         let wait_note = if paused {
             Some("Site preset paused for this URL after a previous miss. Checking the page directly.".to_string())
         } else if has_wait_cond {
-            let safe_wt = if nav_opts.wait_timeout_secs.is_finite() {
-                let base = nav_opts.wait_timeout_secs.clamp(0.5, 25.0);
-                if has_caller_wait_cond {
-                    base
-                } else {
-                    base.min(8.0)
-                }
-            } else {
-                8.0
-            };
-            let w_dur = cap_wait(Duration::from_secs_f64(safe_wt));
+            let w_dur = cap_wait(Duration::from_secs_f64(safe_wait_secs));
             match self.poll_wait_condition(
                 &sid,
                 eff_wait_for_text.as_deref(),
@@ -5641,11 +5649,13 @@ impl BrowserManager {
             tab.last_hinted_host = None;
             tab.pending_combobox_mismatch = None;
         }
-        // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded.
+        // Skip readyState=='complete' 2.5s settle when caller or preset opted into DomContentLoaded,
+        // or when the navigation deadline is already spent.
         let settle = !has_wait_cond
             && !is_markdown
             && effective_wait_until == NavigationWaitUntil::Load
-            && !subresource_timeout_note;
+            && !subresource_timeout_note
+            && Instant::now() < nav_deadline;
         let has_extract = nav_opts.extract != NavigateExtractMode::None;
         let snap_budget = if has_extract && nav_opts.include_snapshot {
             (nav_opts.max_chars / 2).max(512)
@@ -9832,7 +9842,7 @@ impl BrowserManager {
                         .collect();
                     let _ = self
                         .cdp
-                        .call_pipelined(&close_calls, Duration::from_secs(5));
+                        .call_pipelined(&close_calls, Duration::from_secs(3));
                     for (_tid, sid) in &self.targets {
                         if !sid.is_empty() {
                             self.cdp.clear_session_state(sid);
@@ -10037,6 +10047,7 @@ impl BrowserManager {
                     handles.push(s.spawn(move || {
                         let clean_line = |raw: &str| sanitize_reason(Some(raw)).unwrap_or_default();
                         let item_start = Instant::now();
+                        let item_deadline = item_start + timeout;
                         cdp_ref.clear_cached_top_frame(sid);
                         let prev_load = cdp_ref.current_load_seq(sid);
                         let prev_dom = cdp_ref.current_dom_seq(sid);
@@ -10106,10 +10117,13 @@ impl BrowserManager {
                             if let Some(cached) = cdp_ref.cached_top_frame(sid) {
                                 cached
                             } else {
+                                let ft_budget = item_deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .clamp(Duration::from_secs(1), Duration::from_secs(4));
                                 match Self::query_frame_tree_on_cdp(
                                     cdp_ref,
                                     sid,
-                                    Duration::from_secs(4),
+                                    ft_budget,
                                 ) {
                                     Ok((top, _)) => (top.frame_id, top.url),
                                     Err(e) => {
@@ -10139,9 +10153,18 @@ impl BrowserManager {
 
                         // Markdown shares the single-page readiness check. Keep the
                         // original one-shot shell retry for form and summary mode.
-                        let evaluate = || Self::eval_in_isolated_world_on_cdp(
-                            cdp_ref, sid, &top_frame_id, combined_js, Duration::from_secs(5),
-                        );
+                        let evaluate = || {
+                            let eval_budget = item_deadline
+                                .saturating_duration_since(Instant::now())
+                                .clamp(Duration::from_secs(1), Duration::from_secs(5));
+                            Self::eval_in_isolated_world_on_cdp(
+                                cdp_ref,
+                                sid,
+                                &top_frame_id,
+                                combined_js,
+                                eval_budget,
+                            )
+                        };
                         let eval_res = if extract_mode == ScoutExtractMode::Markdown {
                             settle_markdown(cdp_ref, sid, item_start + timeout, "/result/value/extract", evaluate)
                         } else {
