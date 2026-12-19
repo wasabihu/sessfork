@@ -37,6 +37,36 @@ from sessfork.profiles import create_or_update_profile, default_profiles_dir, pr
 from sessfork.state import save_storage_state_atomic
 
 
+class ApiWriteOutputTests(unittest.TestCase):
+    args = ["api", "request", "https://example.invalid/save", "-X", "POST", "--allow-write", "--json"]
+
+    def test_write_json_encoding_failure_returns_safe_error(self) -> None:
+        response = {"ok": True, "status": 201, "data": {"title": "private-中文"}}
+        err = io.StringIO()
+        with mock.patch("sessfork.cli.execute_direct_request", return_value=response) as send:
+            with io.TextIOWrapper(io.BytesIO(), encoding="ascii") as out:
+                with redirect_stdout(out), redirect_stderr(err):
+                    self.assertEqual(main(self.args), 1)
+                out.flush()
+                payload = json.loads(out.buffer.getvalue().decode("ascii"))
+        send.assert_called_once()
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["exit_code"], 1)
+        self.assertIn("Do not resubmit", payload["error"])
+        self.assertNotIn("private", str(payload))
+        self.assertEqual(err.getvalue(), "")
+
+    def test_write_json_broken_stdout_falls_back_to_stderr(self) -> None:
+        out, err = mock.Mock(), io.StringIO()
+        out.write.side_effect = BrokenPipeError("private error detail")
+        with mock.patch("sessfork.cli.execute_direct_request", return_value={"ok": True}) as send:
+            with redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(main(self.args), 1)
+        send.assert_called_once()
+        self.assertIn("Do not resubmit", err.getvalue())
+        self.assertNotIn("private", err.getvalue())
+
+
 class _MockApiHandler(BaseHTTPRequestHandler):
     received: List[Dict[str, Any]] = []
 
@@ -53,8 +83,23 @@ class _MockApiHandler(BaseHTTPRequestHandler):
             }
         )
 
+    def _redirect(self) -> None:
+        self.send_response(int(self.path.rsplit("/", 1)[1]))
+        self.send_header("Location", "/items")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:
+        self._record_req()
+        if self.path.startswith("/redirect/"):
+            return self._redirect()
+        self.send_response(200)
+        self.end_headers()
+
     def do_GET(self) -> None:
         self._record_req()
+        if self.path.startswith("/redirect/"):
+            return self._redirect()
         if self.path.startswith("/items-gzip"):
             payload = {"ok": True, "compressed": True}
             gz = gzip.compress(json.dumps(payload).encode("utf-8"))
@@ -127,12 +172,20 @@ class _MockApiHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length > 0 else b""
         self._record_req(body)
+        if self.path.startswith("/redirect/"):
+            return self._redirect()
+        if self.path == "/limited":
+            self.send_response(429)
+            self.end_headers()
+            return
         raw = json.dumps({"created": True}).encode("utf-8")
         self.send_response(201)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    do_PATCH = do_PUT = do_DELETE = do_POST
 
 
 class DirectApiTests(unittest.TestCase):
@@ -348,6 +401,66 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(res["exit_code"], EXIT_OK)
         self.assertEqual(res["status"], 201)
         self.assertEqual(len(_MockApiHandler.received), 1)
+
+    def test_redirects_never_replay_a_write(self) -> None:
+        base = f"http://127.0.0.1:{self.port}/redirect"
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        for status in (301, 302, 303, 307, 308):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                with self.subTest(status=status, method=method):
+                    requests = _MockApiHandler.received
+                    requests.clear()
+                    result = execute_direct_request(
+                        url=f"{base}/{status}", method=method, allow_write=True,
+                        json_body="{}", allow_private=True, state_file=self.state_file,
+                        extra_headers=["content-LENGTH: 2", "Content-Language: en", "X-Test: keep"],
+                    )
+                    self.assertEqual(requests[0]["body"], "{}")
+                    if status == 303 or (status in (301, 302) and method == "POST"):
+                        self.assertTrue(result["ok"])
+                        self.assertEqual([r["method"] for r in requests], [method, "GET"])
+                        self.assertEqual(requests[1]["path"], "/items")
+                        self.assertEqual(requests[1]["headers"]["x-test"], "keep")
+                        self.assertFalse(any(k.startswith("content-") for k in requests[1]["headers"]))
+                    else:
+                        self.assertEqual(len(requests), 1)
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["exit_code"], 1)
+                        self.assertEqual(result["diagnosis"], "write_redirect_blocked")
+                        self.assertIn("Do not resubmit", result["next_action"])
+            for method in ("HEAD", "GET"):
+                with self.subTest(status=status, method=method):
+                    _MockApiHandler.received.clear()
+                    result = execute_direct_request(
+                        url=f"{base}/{status}", method=method, allow_private=True, state_file=self.state_file,
+                    )
+                    self.assertTrue(result["ok"])
+                    self.assertEqual([r["method"] for r in _MockApiHandler.received], [method, method])
+
+    def test_invalid_output_options_stop_before_dispatch(self) -> None:
+        url = f"http://127.0.0.1:{self.port}/items"
+        save_recipe(name="create", url_template=url, method="POST", allow_write=True, state_file=self.state_file)
+        common = ["--allow-write", "-s", str(self.state_file), "--allow-private"]
+        for action in (["request", url, "-X", "POST"], ["run", "create"]):
+            for options in (["--max-chars", "0"], ["--limit", "-1", "--json"], ["--limit", "-1", "--shape"]):
+                with self.subTest(action=action[0], options=options):
+                    with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                        self.assertEqual(main(["api", *action, *common, *options]), 1)
+                    self.assertEqual(len(_MockApiHandler.received), 0)
+
+    def test_write_output_failure_and_rate_limit_do_not_advise_a_replay(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+        args = ["-X", "POST", "--allow-write", "--allow-private", "-s", str(self.state_file)]
+        err = io.StringIO()
+        with redirect_stderr(err), mock.patch("sessfork.cli.shape_output_text", side_effect=ValueError):
+            self.assertEqual(main(["api", "request", base + "/items", *args]), 1)
+        self.assertEqual(len(_MockApiHandler.received), 1)
+        self.assertIn("Do not resubmit", err.getvalue())
+        with redirect_stderr(err):
+            self.assertEqual(main(["api", "request", base + "/limited", *args]), EXIT_WAF_FALLBACK)
+        self.assertEqual(len(_MockApiHandler.received), 2)
+        self.assertNotIn("Retry", err.getvalue())
 
     def test_auth_expired_waf_and_cross_host_redirect_classification(self) -> None:
         base_url = f"http://127.0.0.1:{self.port}"
@@ -847,6 +960,8 @@ class DirectApiTests(unittest.TestCase):
                 )
         self.assertEqual(attempts["count"], 1)
         self.assertIn("closed TLS unexpectedly", str(cm.exception))
+        self.assertIn("WRITE_STATE_UNKNOWN", str(cm.exception))
+        self.assertNotIn("retry or fall back", str(cm.exception))
 
     def test_plain_http_disconnect_hint_and_empty_recipe_param(self) -> None:
         from urllib.parse import urlparse as _urlparse
@@ -1003,7 +1118,7 @@ class DirectApiTests(unittest.TestCase):
             with mock.patch("sessfork.direct_api.validate_url_and_resolve", return_value=(parsed, resolved)), mock.patch(
                 "sessfork.direct_api._PinnedHTTPSConnection", _PostDispatchTimeoutConn
             ), mock.patch("sessfork.direct_api.time.sleep"):
-                with self.assertRaises(DirectApiError):
+                with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN"):
                     execute_direct_request(
                         url="https://api.example.com/v1/orders",
                         method=mut_method,

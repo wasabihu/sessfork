@@ -893,6 +893,13 @@ pub fn redact_tool_args(tool_name: &str, raw_args: &Value) -> Value {
     Value::Object(safe)
 }
 
+pub(crate) fn receipt_line(text: &str) -> Option<&str> {
+    text.strip_prefix("### Receipt\n")
+        .or_else(|| text.split_once("\n### Receipt\n").map(|(_, tail)| tail))?
+        .lines()
+        .next()
+}
+
 /// Extract structured `(outcome, receipt_line, ax_diff_lines)` from a tool's `Result<String, String>`.
 pub fn summarize_tool_output(
     tool_name: &str,
@@ -922,8 +929,8 @@ pub fn summarize_tool_output(
         }
         Ok(text) => {
             let receipt_owned: String;
-            let receipt_raw: &str = if let Some(pos) = text.find("### Receipt\n") {
-                text[pos + 12..].lines().next().unwrap_or("OK")
+            let receipt_raw: &str = if let Some(line) = receipt_line(text) {
+                line
             } else if matches!(
                 tool_name,
                 "browser_evaluate"
@@ -947,7 +954,15 @@ pub fn summarize_tool_output(
                     .unwrap_or("OK")
             };
 
-            let outcome = if receipt_raw.contains("GUARDED_DESTRUCTIVE")
+            let outcome = if receipt_raw.starts_with("WRITE_FAILED |") {
+                "ERROR"
+            } else if receipt_raw.starts_with("PENDING_NETWORK |")
+                || receipt_raw.starts_with("WRITE_UNCONFIRMED |")
+                || receipt_raw.starts_with("UI_CHANGED |")
+                || receipt_raw.starts_with("INCOMPLETE |")
+            {
+                "UNCONFIRMED"
+            } else if receipt_raw.contains("GUARDED_DESTRUCTIVE")
                 || text.contains("BLOCKED: GUARDED_DESTRUCTIVE")
                 || text.contains("STOPPED_GUARDED")
             {
@@ -988,6 +1003,9 @@ pub fn summarize_tool_output(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StepEvent {
+    // Process-local only. Tabs can share both a context and a URL.
+    #[serde(skip)]
+    tab_id: Option<u64>,
     pub v: u8,
     pub seq: u64,
     pub ts_ms: u64,
@@ -1017,11 +1035,23 @@ struct ActiveTraceStream {
     saturated: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct TraceTab {
+    id: u64,
+    visit: u64,
+}
+
+impl TraceTab {
+    pub fn begin_visit(&mut self) {
+        self.visit = self.visit.saturating_add(1);
+    }
+}
+
 pub struct TraceRecorder {
     sessfork_root: PathBuf,
     ring_capacity: usize,
     next_seq: u64,
-    nav_epoch: u64,
+    next_tab_id: u64,
     rings: HashMap<String, VecDeque<StepEvent>>,
     context_order: VecDeque<String>,
     streams: HashMap<String, ActiveTraceStream>,
@@ -1040,7 +1070,7 @@ impl TraceRecorder {
             sessfork_root,
             ring_capacity: clamped,
             next_seq: 1,
-            nav_epoch: 0,
+            next_tab_id: 1,
             rings: HashMap::new(),
             context_order: VecDeque::new(),
             streams: HashMap::new(),
@@ -1048,8 +1078,10 @@ impl TraceRecorder {
         }
     }
 
-    pub fn bump_nav_epoch(&mut self) {
-        self.nav_epoch = self.nav_epoch.saturating_add(1);
+    pub fn new_tab(&mut self) -> TraceTab {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        TraceTab { id, visit: 0 }
     }
 
     pub fn ring_capacity(&self) -> usize {
@@ -1075,9 +1107,10 @@ impl TraceRecorder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn record_step(
+    pub fn record_tab_step(
         &mut self,
         context_name: &str,
+        tab: Option<TraceTab>,
         ephemeral: bool,
         tool_name: &str,
         dur_ms: u64,
@@ -1099,6 +1132,7 @@ impl TraceRecorder {
             .collect();
 
         let event = StepEvent {
+            tab_id: tab.map(|t| t.id),
             v: 1,
             seq,
             ts_ms: now_unix_ms(),
@@ -1357,12 +1391,14 @@ impl TraceRecorder {
 
         let (mut ok_cnt, mut noop_cnt, mut guard_cnt, mut err_cnt, mut net_alert_steps) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut unconfirmed = 0usize;
         if let Some(events) = ring {
             for ev in events {
                 match ev.outcome.as_str() {
                     "OK" => ok_cnt += 1,
                     "NO_OP" => noop_cnt += 1,
                     "GUARDED" => guard_cnt += 1,
+                    "UNCONFIRMED" => unconfirmed += 1,
                     _ => err_cnt += 1,
                 }
                 if !ev.net_alerts.is_empty() {
@@ -1382,6 +1418,9 @@ impl TraceRecorder {
             "- Outcomes: {} OK, {} NO_OP, {} GUARDED, {} ERROR ({} step(s) with network alerts)\n",
             ok_cnt, noop_cnt, guard_cnt, err_cnt, net_alert_steps
         ));
+        if unconfirmed > 0 {
+            out.push_str(&format!("- Unconfirmed: {unconfirmed}\n"));
+        }
 
         if let Some(events) = ring.filter(|r| !r.is_empty()) {
             let shown_cap = last_n.clamp(1, self.ring_capacity);
@@ -1430,9 +1469,11 @@ impl TraceRecorder {
 
     /// Promote up to `MAX_PLAYBOOK_STEPS` recent successful redacted steps for `current_url`'s host
     /// into a parameterized `SitePlaybook` (never stores typed plaintext or password targets).
+    #[allow(clippy::too_many_arguments)]
     pub fn promote_playbook_from_ring(
         &self,
         context_name: &str,
+        tab: TraceTab,
         current_url: &str,
         ephemeral: bool,
         playbook_id: &str,
@@ -1460,13 +1501,14 @@ impl TraceRecorder {
             )
         })?;
         let take_n = last_n.clamp(1, self.ring_capacity);
-        let skip = ring.len().saturating_sub(take_n);
+        let tab_events = ring.iter().filter(|ev| ev.tab_id == Some(tab.id));
+        let skip = tab_events.clone().count().saturating_sub(take_n);
 
         let mut steps: Vec<PlaybookStepTemplate> = Vec::new();
         let mut params: Vec<String> = Vec::new();
         let mut param_seq = 1usize;
 
-        for ev in ring.iter().skip(skip) {
+        for ev in tab_events.skip(skip) {
             if ev.ephemeral || ev.outcome != "OK" {
                 continue;
             }
@@ -1584,6 +1626,7 @@ impl TraceRecorder {
         context_name: &str,
         current_url: &str,
         ephemeral: bool,
+        tab: TraceTab,
         inline_batch: Option<(&[PlaybookStepTemplate], &[String])>,
     ) -> Option<String> {
         if ephemeral
@@ -1616,7 +1659,7 @@ impl TraceRecorder {
             let mut rev_params: Vec<String> = Vec::new();
             let mut param_seq = 1usize;
 
-            for ev in ring.iter().rev() {
+            for ev in ring.iter().rev().filter(|ev| ev.tab_id == Some(tab.id)) {
                 if ev.ephemeral {
                     break;
                 }
@@ -1729,7 +1772,7 @@ impl TraceRecorder {
         };
 
         let sig = compute_auto_playbook_sig(&route, &steps);
-        let dedup_key = format!("{}|{}|{}", host, self.nav_epoch, sig);
+        let dedup_key = format!("{}|{}|{}|{}", host, tab.id, tab.visit, sig);
         if self.seen_auto_sigs_this_session.contains(&dedup_key) {
             return None;
         }
@@ -1961,6 +2004,21 @@ pub struct PathHabit {
     pub last_visited_secs: u64,
 }
 
+pub const LAYOUT_BLIND_PROMOTE_HITS: u64 = 2;
+const MAX_LAYOUT_ROUTES: usize = 16;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PathLayoutHint {
+    pub path: String,
+    #[serde(default)]
+    pub blind_hits: u64,
+    #[serde(default)]
+    pub needs_layout: bool,
+    #[serde(default)]
+    pub updated_at_secs: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SiteHabits {
@@ -2113,6 +2171,8 @@ pub struct SiteMemory {
     pub wait: Option<SiteWaitPreset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wait_presets: Vec<SiteWaitPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_routes: Vec<PathLayoutHint>,
     #[serde(default)]
     pub known_captcha: KnownCaptcha,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -2133,6 +2193,7 @@ impl SiteMemory {
             quirks: SiteQuirks::default(),
             wait: None,
             wait_presets: Vec::new(),
+            layout_routes: Vec::new(),
             known_captcha: KnownCaptcha::None,
             combobox_aliases: std::collections::BTreeMap::new(),
             playbooks: Vec::new(),
@@ -2199,6 +2260,48 @@ impl SiteMemory {
                 == Some("domcontentloaded")
     }
 
+    pub fn route_needs_layout(&self, target_route: Option<&str>) -> bool {
+        let Some(tr) = target_route.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        self.layout_routes
+            .iter()
+            .any(|r| r.path == tr && r.needs_layout)
+    }
+
+    pub fn record_layout_blind_hit(&mut self, route: &str, now_secs: u64) -> bool {
+        let Some(clean) = sanitize_site_token(route, 96).filter(|s| s.starts_with('/')) else {
+            return false;
+        };
+        if let Some(entry) = self.layout_routes.iter_mut().find(|r| r.path == clean) {
+            entry.blind_hits = entry.blind_hits.saturating_add(1);
+            entry.updated_at_secs = now_secs;
+            if entry.blind_hits >= LAYOUT_BLIND_PROMOTE_HITS {
+                entry.needs_layout = true;
+            }
+            return entry.needs_layout;
+        }
+        if self.layout_routes.len() >= MAX_LAYOUT_ROUTES {
+            if let Some(evict_idx) = self
+                .layout_routes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, r)| (r.needs_layout, r.updated_at_secs))
+                .map(|(idx, _)| idx)
+            {
+                self.layout_routes.remove(evict_idx);
+            }
+        }
+        let promoted = 1 >= LAYOUT_BLIND_PROMOTE_HITS;
+        self.layout_routes.push(PathLayoutHint {
+            path: clean,
+            blind_hits: 1,
+            needs_layout: promoted,
+            updated_at_secs: now_secs,
+        });
+        promoted
+    }
+
     pub fn sanitize_in_place(&mut self) {
         self.habits.last_profile = self
             .habits
@@ -2235,6 +2338,31 @@ impl SiteMemory {
             clean_waits.drain(0..drop_n);
         }
         self.wait_presets = clean_waits;
+        let mut clean_layout: Vec<PathLayoutHint> = Vec::new();
+        for mut lh in self.layout_routes.drain(..) {
+            let Some(clean_path) =
+                sanitize_site_token(&lh.path, 96).filter(|s| s.starts_with('/'))
+            else {
+                continue;
+            };
+            lh.path = clean_path;
+            if lh.blind_hits >= LAYOUT_BLIND_PROMOTE_HITS {
+                lh.needs_layout = true;
+            }
+            if let Some(existing) = clean_layout.iter_mut().find(|x| x.path == lh.path) {
+                existing.blind_hits = existing.blind_hits.max(lh.blind_hits);
+                existing.needs_layout = existing.needs_layout || lh.needs_layout;
+                existing.updated_at_secs = existing.updated_at_secs.max(lh.updated_at_secs);
+            } else {
+                clean_layout.push(lh);
+            }
+        }
+        if clean_layout.len() > MAX_LAYOUT_ROUTES {
+            clean_layout.sort_by_key(|r| (r.needs_layout, r.updated_at_secs));
+            let drop_n = clean_layout.len() - MAX_LAYOUT_ROUTES;
+            clean_layout.drain(0..drop_n);
+        }
+        self.layout_routes = clean_layout;
         let mut clean_aliases = std::collections::BTreeMap::new();
         for (k, v) in &self.combobox_aliases {
             if clean_aliases.len() >= MAX_COMBOBOX_ALIASES {
@@ -3078,6 +3206,23 @@ pub fn record_site_captcha(
     });
 }
 
+pub fn record_site_layout_blind_hit(
+    sessfork_root: &Path,
+    page_url: &str,
+    ephemeral: bool,
+) -> bool {
+    if ephemeral || !(page_url.starts_with("http://") || page_url.starts_with("https://")) {
+        return false;
+    }
+    let route = sanitize_habit_path(page_url);
+    let now = now_unix_secs();
+    let mut promoted = false;
+    let _ = update_site_memory(sessfork_root, page_url, ephemeral, |mem| {
+        promoted = mem.record_layout_blind_hit(&route, now);
+    });
+    promoted
+}
+
 pub fn record_combobox_alias(
     sessfork_root: &Path,
     page_url: &str,
@@ -3349,6 +3494,9 @@ pub fn format_site_hint_line_for_url(
     if mem.habits.prefer_main_only {
         parts.push("preferMainOnly=true".to_string());
     }
+    if mem.route_needs_layout(current_route.as_deref()) {
+        parts.push("needsLayout=true".to_string());
+    }
     if !mem.habits.frequent_paths.is_empty() {
         let routes: Vec<String> = mem
             .habits
@@ -3582,6 +3730,21 @@ mod tests {
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
+    impl TraceRecorder {
+        // Existing single-tab fixtures all share one synthetic session.
+        #[allow(clippy::too_many_arguments)]
+        fn record_step(
+            &mut self, context: &str, ephemeral: bool, tool: &str, dur_ms: u64,
+            before: &str, after: &str, anchor: Option<TargetAnchor>, args: &Value,
+            result: &Result<String, String>, alerts: Vec<String>,
+        ) {
+            self.record_tab_step(
+                context, Some(TraceTab::default()), ephemeral, tool, dur_ms,
+                before, after, anchor, args, result, alerts,
+            );
+        }
+    }
+
     fn temp_root(tag: &str) -> PathBuf {
         let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3631,6 +3794,22 @@ mod tests {
                 parse_trace_ring_steps(bad).is_err(),
                 "expected err for '{bad}'"
             );
+        }
+    }
+
+    #[test]
+    fn write_and_incomplete_receipts_do_not_promote_actions() {
+        for (status, expected) in [
+            ("OK", "OK"),
+            ("WRITE_FAILED", "ERROR"),
+            ("UI_CHANGED", "UNCONFIRMED"),
+            ("WRITE_UNCONFIRMED", "UNCONFIRMED"),
+            ("PENDING_NETWORK", "UNCONFIRMED"),
+            ("INCOMPLETE", "UNCONFIRMED"),
+        ] {
+            let text = format!("### Page\n\n### Receipt\n{status} | example\n\n### Snapshot\nWRITE_FAILED | text");
+            let (outcome, _, _) = summarize_tool_output("browser_click", &Ok(text));
+            assert_eq!(outcome, expected);
         }
     }
 
@@ -4377,7 +4556,7 @@ mod tests {
             Vec::new(),
         );
         let pb = rec
-            .promote_playbook_from_ring("default", &app_url, false, "export_csv", "Export CSV", 10)
+            .promote_playbook_from_ring("default", TraceTab::default(), &app_url, false, "export_csv", "Export CSV", 10)
             .expect("promote playbook");
         assert_eq!(pb.steps.len(), 2);
         assert_eq!(pb.params, vec!["param_1".to_string()]);
@@ -4406,7 +4585,7 @@ mod tests {
             Vec::new(),
         );
         assert!(rec
-            .promote_playbook_from_ring("default", &app_url, false, "bad_pw", "Bad PW", 10)
+            .promote_playbook_from_ring("default", TraceTab::default(), &app_url, false, "bad_pw", "Bad PW", 10)
             .is_err());
 
         // Guard stop does NOT penalize playbook; 2 consecutive real fails mark degraded=true.
@@ -4452,6 +4631,46 @@ mod tests {
     }
 
     #[test]
+    fn playbook_steps_stay_in_one_tab_even_at_identical_urls() {
+        let root = temp_root("tab_playbook");
+        let url = "https://tabs.example.test/report";
+        let mut rec = TraceRecorder::new(root.clone());
+        let mut a = rec.new_tab();
+        let mut b = rec.new_tab();
+        let click = |rec: &mut TraceRecorder, tab, label: &str| {
+            rec.record_tab_step(
+                "default", Some(tab), false, "browser_click", 5, url, url,
+                TargetAnchor::sanitized(None, Some("button"), Some(label), None),
+                &json!({}), &Ok("### Receipt\nOK\n".into()), Vec::new(),
+            );
+        };
+        click(&mut rec, a, "More");
+        click(&mut rec, b, "Details");
+        rec.maybe_auto_promote_playbook("default", url, false, b, None);
+        assert!(load_site_memory(&root, url).unwrap().is_none());
+
+        click(&mut rec, a, "Export");
+        rec.maybe_auto_promote_playbook("default", url, false, a, None);
+        let mem = load_site_memory(&root, url).unwrap().unwrap();
+        assert_eq!(mem.auto_candidates.len(), 1);
+        let manual = rec.promote_playbook_from_ring(
+            "default", a, url, false, "report", "Report", 2,
+        ).unwrap();
+        assert_eq!(manual.steps.len(), 2);
+        let saved = serde_json::to_string(&manual).unwrap();
+        assert!(saved.contains("More") && saved.contains("Export") && !saved.contains("Details"));
+        let trace = serde_json::to_string(&rec.rings["default"]).unwrap();
+        assert!(!trace.contains("tabId"));
+        // Only a new visit in A can count this same batch a second time.
+        b.begin_visit();
+        let batch = Some((manual.steps.as_slice(), manual.params.as_slice()));
+        assert!(rec.maybe_auto_promote_playbook("default", url, false, a, batch).is_none());
+        a.begin_visit();
+        assert!(rec.maybe_auto_promote_playbook("default", url, false, a, batch).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn auto_playbook_promotes_after_two_safe_visits_and_blocks_sensitive_destructive_ephemeral() {
         let root = temp_root("auto_playbook");
         let host = "auto.example.test";
@@ -4462,14 +4681,15 @@ mod tests {
         let click_export = TargetAnchor::sanitized(Some("e2"), Some("menuitem"), Some("Export CSV"), Some("#export-csv"));
         let ok_res = Ok("### Page\n\n### Receipt\nOK\n".to_string());
 
+        let mut tab = TraceTab::default();
         // Visit 1: navigate -> snapshot -> click("More") -> click("Export CSV") -> candidate seen_count=1
-        rec.bump_nav_epoch();
+        tab.begin_visit();
         rec.record_step("default", false, "browser_navigate", 10, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_snapshot", 5, &report_url, &report_url, None, &json!({}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
-        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, tab, None), None);
         rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_export.clone(), &json!({"ref":"e2"}), &ok_res, Vec::new());
-        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, tab, None), None);
 
         let mem1 = load_site_memory(&root, host).unwrap().expect("site mem after visit 1");
         assert!(mem1.playbooks.is_empty());
@@ -4477,16 +4697,16 @@ mod tests {
         assert_eq!(mem1.auto_candidates[0].seen_count, 1);
 
         // Same nav epoch repeated call must NOT double-count into promotion.
-        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+        assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, tab, None), None);
         assert_eq!(load_site_memory(&root, host).unwrap().unwrap().auto_candidates[0].seen_count, 1);
 
         // Visit 2 (new nav epoch): promotes auto_<hash8> and surfaces in - Site Hint!
-        rec.bump_nav_epoch();
+        tab.begin_visit();
         rec.record_step("default", false, "browser_navigate", 10, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_export.clone(), &json!({"ref":"e2"}), &ok_res, Vec::new());
         let promoted_id = rec
-            .maybe_auto_promote_playbook("default", &report_url, false, None)
+            .maybe_auto_promote_playbook("default", &report_url, false, tab, None)
             .expect("promoted on visit 2");
         assert!(promoted_id.starts_with("auto_"));
 
@@ -4501,28 +4721,29 @@ mod tests {
         let del_anchor = TargetAnchor::sanitized(Some("e9"), Some("button"), Some("Delete Account"), Some("#del-btn"));
         let pw_anchor = TargetAnchor::sanitized(Some("e8"), Some("textbox"), Some("Password"), Some("input[type=password]"));
         for _ in 0..2 {
-            rec.bump_nav_epoch();
+            tab.begin_visit();
             rec.record_step("default", false, "browser_navigate", 5, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
             rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
             rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, del_anchor.clone(), &json!({"ref":"e9"}), &ok_res, Vec::new());
-            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, tab, None), None);
 
-            rec.bump_nav_epoch();
+            tab.begin_visit();
             rec.record_step("default", false, "browser_navigate", 5, "about:blank", &report_url, None, &json!({"url": report_url}), &ok_res, Vec::new());
             rec.record_step("default", false, "browser_click", 5, &report_url, &report_url, click_more.clone(), &json!({"ref":"e1"}), &ok_res, Vec::new());
             rec.record_step("default", false, "browser_type", 5, &report_url, &report_url, pw_anchor.clone(), &json!({"ref":"e8","text":"SECRET"}), &ok_res, Vec::new());
-            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, None), None);
+            assert_eq!(rec.maybe_auto_promote_playbook("default", &report_url, false, tab, None), None);
         }
         assert_eq!(load_site_memory(&root, host).unwrap().unwrap().playbooks.len(), 1);
         assert!(load_site_memory(&root, host).unwrap().unwrap().auto_candidates.is_empty());
 
         let ephem_url = "https://ghost.example.test/app";
-        rec.bump_nav_epoch();
+        tab.begin_visit();
         assert_eq!(
             rec.maybe_auto_promote_playbook(
                 "ghost",
                 ephem_url,
                 true,
+                tab,
                 Some((&mem2.playbooks[0].steps, &[]))
             ),
             None
@@ -4543,19 +4764,19 @@ mod tests {
         let click_tab = TargetAnchor::sanitized(Some("e5"), Some("tab"), Some("Metrics"), Some("#tab-metrics"));
         let click_dl = TargetAnchor::sanitized(Some("e6"), Some("button"), Some("Download"), Some("#btn-dl"));
         let dash_url = "https://auto.example.test/dashboard";
-        rec.bump_nav_epoch();
+        tab.begin_visit();
         rec.record_step("default", false, "browser_navigate", 8, "about:blank", dash_url, None, &json!({"url": dash_url}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_evaluate", 4, dash_url, dash_url, None, &json!({"function": "()=>1"}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_tab.clone(), &json!({"ref": "e5"}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_dl.clone(), &json!({"ref": "e6"}), &ok_res, Vec::new());
-        assert_eq!(rec.maybe_auto_promote_playbook("default", dash_url, false, None), None);
-        rec.bump_nav_epoch();
+        assert_eq!(rec.maybe_auto_promote_playbook("default", dash_url, false, tab, None), None);
+        tab.begin_visit();
         rec.record_step("default", false, "browser_navigate", 8, "about:blank", dash_url, None, &json!({"url": dash_url}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_evaluate", 4, dash_url, dash_url, None, &json!({"function": "()=>1"}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_tab, &json!({"ref": "e5"}), &ok_res, Vec::new());
         rec.record_step("default", false, "browser_click", 4, dash_url, dash_url, click_dl, &json!({"ref": "e6"}), &ok_res, Vec::new());
         let promoted_after_eval = rec
-            .maybe_auto_promote_playbook("default", dash_url, false, None)
+            .maybe_auto_promote_playbook("default", dash_url, false, tab, None)
             .expect("trailing clicks after browser_evaluate must promote on visit 2");
         assert!(promoted_after_eval.starts_with("auto_"));
 
@@ -4666,6 +4887,68 @@ mod tests {
         // On /plain, no unrelated route wait condition leaks into the hint line.
         let hint_plain = format_site_hint_line_for_url(&mem6, Some(&plain_url)).unwrap();
         assert!(!hint_plain.contains("wait={"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn route_scoped_needs_layout_promotes_after_two_hits_and_is_backwards_compatible() {
+        let root = std::env::temp_dir().join(format!(
+            "sessfork_layout_route_memory_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("mkdir temp root");
+        let host = "social.example.test";
+        let profile_url = format!("https://{}/wasabi1029", host);
+        let compose_url = format!("https://{}/compose/post", host);
+
+        // Backwards compatibility: legacy SiteMemory JSON without `layoutRoutes` deserializes cleanly.
+        let legacy_json = json!({
+            "schemaVersion": 1,
+            "host": host,
+            "updatedAtSecs": 100,
+            "habits": { "visitCount": 3 }
+        });
+        let legacy_mem: SiteMemory =
+            serde_json::from_value(legacy_json).expect("legacy SiteMemory deserialization");
+        assert!(legacy_mem.layout_routes.is_empty());
+        assert!(!legacy_mem.route_needs_layout(Some("/wasabi1029")));
+
+        // Ephemeral mode never persists to disk.
+        assert!(!record_site_layout_blind_hit(&root, &profile_url, true));
+        assert!(load_site_memory(&root, host).unwrap().is_none());
+
+        // First hit records blind_hits=1 without promoting needsLayout=true (prevents one-off false positives).
+        assert!(!record_site_layout_blind_hit(&root, &profile_url, false));
+        let mem1 = load_site_memory(&root, host).unwrap().expect("mem1");
+        assert_eq!(mem1.layout_routes.len(), 1);
+        assert_eq!(mem1.layout_routes[0].blind_hits, 1);
+        assert!(!mem1.layout_routes[0].needs_layout);
+        assert!(!mem1.route_needs_layout(Some("/wasabi1029")));
+        if let Some(h1) = format_site_hint_line_for_url(&mem1, Some(&profile_url)) {
+            assert!(!h1.contains("needsLayout=true"));
+        }
+
+        // Second hit on the same normalized path promotes needsLayout=true only for that route.
+        assert!(record_site_layout_blind_hit(&root, &profile_url, false));
+        let mem2 = load_site_memory(&root, host).unwrap().expect("mem2");
+        assert!(mem2.route_needs_layout(Some("/wasabi1029")));
+        assert!(!mem2.route_needs_layout(Some("/compose/post")));
+        let hint_profile =
+            format_site_hint_line_for_url(&mem2, Some(&profile_url)).expect("profile hint");
+        assert!(
+            hint_profile.contains("needsLayout=true"),
+            "expected needsLayout=true on promoted path: {}",
+            hint_profile
+        );
+        if let Some(hint_compose) = format_site_hint_line_for_url(&mem2, Some(&compose_url)) {
+            assert!(
+                !hint_compose.contains("needsLayout=true"),
+                "unrelated route must not inherit needsLayout=true: {}",
+                hint_compose
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

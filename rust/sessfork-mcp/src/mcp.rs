@@ -29,7 +29,7 @@ fn tool_annotations(
 }
 
 pub fn tools_manifest() -> Value {
-    Value::Array(vec![
+    let tools = vec![
         json!({
             "name": "browser_navigate",
             "description": "Navigate the current tab to a URL, optionally waiting for DOMContentLoaded/SPA text conditions and extracting Markdown/forms/tables in one call.",
@@ -50,7 +50,8 @@ pub fn tools_manifest() -> Value {
                     "waitForAnyText": { "type": "array", "items": { "type": "string" }, "description": "Optional race-wait text branches (e.g. bilingual labels + login indicators) before snapshot" },
                     "waitTimeoutSecs": { "type": "number", "description": "Timeout in seconds for waitFor* condition (0.5..25, default: 10)" },
                     "extract": { "type": "string", "enum": ["markdown", "forms", "table"], "description": "Optionally extract clean Markdown, structured forms, or the first table in the same single turn" },
-                    "useSiteHints": { "type": "boolean", "description": "Apply local host site wait presets and inject - Site Hint header (default: true)" }
+                    "useSiteHints": { "type": "boolean", "description": "Apply local host site wait presets and inject - Site Hint header (default: true)" },
+                    "newTab": { "type": "boolean", "description": "Open a new tab (returns - Tab ID; exclusive with tabId)" }
                 },
                 "required": ["url"]
             }
@@ -167,7 +168,8 @@ pub fn tools_manifest() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "new", "select", "close"], "default": "list" },
-                    "index": { "type": "integer", "description": "0-based tab index for select/close" },
+                    "index": { "type": "integer", "minimum": 0, "description": "0-based tab index for select/close" },
+                    "tabId": { "type": "string", "description": "Stable tabId for select/close" },
                     "isolatedContext": { "type": "string", "description": "Named isolated cookie/storage context for action='new'" },
                     "profile": { "type": "string", "description": "Pre-registered local sessfork profile name for action='new' (applies its configured proxy, timezone/locale, and isolated state; arbitrary proxyServer URLs are disallowed)" }
                 }
@@ -196,9 +198,9 @@ pub fn tools_manifest() -> Value {
                     "selector": { "type": "string", "description": "Fallback CSS selector" },
                     "element": { "type": "string", "description": "Human-readable element label (optional)" },
                     "trusted": { "type": "boolean", "description": "Dispatch real CDP mouseMoved/mousePressed/mouseReleased events at the box-model quad center (requires --layout or --cdp-url; satisfies isTrusted=true listeners)" },
-                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
-                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" },
                     "extract": { "type": "string", "enum": ["markdown"], "description": "Append 'markdown' body text" }
                 }
             }
@@ -215,9 +217,9 @@ pub fn tools_manifest() -> Value {
                     "text": { "type": "string", "description": "Text to type" },
                     "clear": { "type": "boolean", "description": "Replace existing value (default: true)" },
                     "submit": { "type": "boolean", "description": "Press Enter / submit form after typing and settle navigation" },
-                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
-                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
                 },
                 "required": ["text"]
             }
@@ -230,9 +232,9 @@ pub fn tools_manifest() -> Value {
                 "type": "object",
                 "properties": {
                     "key": { "type": "string" },
-                    "compact": { "type": "boolean", "description": "Zero-layout distilled view" },
-                    "diff": { "type": "boolean", "description": "Return only +/- delta diff" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
                 },
                 "required": ["key"]
             }
@@ -251,9 +253,9 @@ pub fn tools_manifest() -> Value {
                         "items": { "type": "string" },
                         "description": "Absolute local file paths inside --upload-root (or [] to clear)"
                     },
-                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
-                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
                 },
                 "required": ["paths"]
             }
@@ -282,9 +284,9 @@ pub fn tools_manifest() -> Value {
                     "playbook": { "type": "string", "description": "Saved same-origin SitePlaybook ID to replay instead of 'steps'" },
                     "params": { "type": "object", "description": "Runtime parameter values for {{param}} placeholders inside 'playbook'" },
                     "savePlaybook": { "type": "object", "description": "Persist successful 'steps' as a parameterized same-origin playbook: { id, name?, paramKeys? }" },
-                    "compact": { "type": "boolean", "description": "Zero-layout distilled view (interactive controls + headings/alerts only)" },
-                    "diff": { "type": "boolean", "description": "Return only +/- delta diff (omits snapshot on NO_OP)" },
-                    "scopeModal": { "type": "boolean", "description": "Scope output to topmost active modal dialog when present" }
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
                 }
             }
         }),
@@ -478,7 +480,86 @@ pub fn tools_manifest() -> Value {
             "annotations": tool_annotations("Close Browser Session", false, false, true, false),
             "inputSchema": { "type": "object", "properties": {} }
         }),
-    ])
+    ];
+    let mut manifest = Value::Array(tools);
+    inject_optional_tab_id_schema(&mut manifest, false);
+    manifest
+}
+
+fn tool_supports_scoped_tab_id(name: &str) -> bool {
+    matches!(
+        name,
+        "browser_navigate"
+            | "browser_snapshot"
+            | "browser_find"
+            | "browser_inspect_forms"
+            | "browser_fill_form"
+            | "browser_extract_table"
+            | "browser_set_storage_state"
+            | "browser_click"
+            | "browser_type"
+            | "browser_press_key"
+            | "browser_file_upload"
+            | "browser_frames"
+            | "browser_batch"
+            | "browser_evaluate"
+            | "browser_navigate_back"
+            | "browser_wait_for"
+            | "browser_console_messages"
+            | "browser_network"
+            | "browser_take_screenshot"
+            | "browser_extract_markdown"
+            | "browser_webmcp_list"
+            | "browser_webmcp_call"
+            | "browser_handoff"
+            | "browser_trace"
+    )
+}
+
+fn inject_optional_tab_id_schema(manifest: &mut Value, compact: bool) {
+    let Some(arr) = manifest.as_array_mut() else {
+        return;
+    };
+    let short_schema = json!({ "type": "string" });
+    let nav_schema = json!({
+        "type": "string",
+        "description": "Optional stable tabId to target without changing the active tab"
+    });
+    for tool in arr.iter_mut() {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !tool_supports_scoped_tab_id(name) {
+            continue;
+        }
+        let schema = if !compact && name == "browser_navigate" {
+            &nav_schema
+        } else {
+            &short_schema
+        };
+        if let Some(props) = tool
+            .pointer_mut("/inputSchema/properties")
+            .and_then(Value::as_object_mut)
+        {
+            props
+                .entry("tabId".to_string())
+                .or_insert_with(|| schema.clone());
+        }
+    }
+}
+
+fn parse_optional_tab_id(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("tabId") {
+        None => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("Parameter 'tabId' must be a non-empty tab ID string".to_string());
+            }
+            Ok(Some(trimmed))
+        }
+        Some(_) => Err("Parameter 'tabId' must be a string".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -497,10 +578,10 @@ pub const CORE_TOOLSET_NAMES: &[&str] = &[
 /// Compact 9-tool orthogonal manifest (`--toolset core`) cutting per-turn LLM schema tax by ~5x
 /// while `dispatch_tool` continues accepting all 27 tools.
 pub fn core_tools_manifest() -> Value {
-    Value::Array(vec![
+    let mut manifest = Value::Array(vec![
         json!({
             "name": "browser_navigate",
-            "description": "Navigate to http(s) URL; optional wait/extract (markdown|forms|table).",
+            "description": "Navigate to http(s) URL; optional wait/extract (markdown|forms|table) or newTab.",
             "annotations": tool_annotations("Navigate to URL", false, false, false, true),
             "inputSchema": {
                 "type": "object",
@@ -513,7 +594,8 @@ pub fn core_tools_manifest() -> Value {
                     "waitForText": { "type": "string" },
                     "waitForTextGone": { "type": "string" },
                     "waitForAnyText": { "type": "array", "items": { "type": "string" } },
-                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"] }
+                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"] },
+                    "newTab": { "type": "boolean" }
                 },
                 "required": ["url"]
             }
@@ -633,13 +715,16 @@ pub fn core_tools_manifest() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "new", "select", "close"], "default": "list" },
-                    "index": { "type": "integer" },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "tabId": { "type": "string" },
                     "isolatedContext": { "type": "string" },
                     "profile": { "type": "string" }
                 }
             }
         }),
-    ])
+    ]);
+    inject_optional_tab_id_schema(&mut manifest, true);
+    manifest
 }
 
 #[cfg(test)]
@@ -691,7 +776,9 @@ pub fn tools_manifest_for_browser(browser: &BrowserManager) -> Value {
                     }
                 }));
             }
-            Value::Array(tools)
+            let mut manifest = Value::Array(tools);
+            inject_optional_tab_id_schema(&mut manifest, true);
+            manifest
         }
     }
 }
@@ -750,6 +837,76 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let requested_tab_id = match parse_optional_tab_id(&args) {
+                Ok(v) => v.map(ToString::to_string),
+                Err(e) => {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": e }],
+                            "isError": true
+                        }
+                    }));
+                }
+            };
+            if let Some(ref tid) = requested_tab_id {
+                if tool_name == "browser_close" {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "Parameter 'tabId' is not supported by 'browser_close' (use browser_tabs action='close' with tabId to close a single tab)" }],
+                            "isError": true
+                        }
+                    }));
+                }
+                if tool_name == "browser_scout" {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "Parameter 'tabId' is not supported by 'browser_scout'" }],
+                            "isError": true
+                        }
+                    }));
+                }
+                if tool_name == "browser_navigate"
+                    && args.get("newTab").and_then(Value::as_bool) == Some(true)
+                {
+                    return Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": "Parameters 'newTab' and 'tabId' cannot be combined" }],
+                            "isError": true
+                        }
+                    }));
+                }
+                let _ = tid;
+            }
+            let scoped_prev_tab = if let Some(ref tid) = requested_tab_id {
+                if tool_supports_scoped_tab_id(tool_name) {
+                    match browser.activate_tab_by_id_scoped(tid) {
+                        Ok(prev) => Some(prev),
+                        Err(e) => {
+                            return Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": e }],
+                                    "isError": true
+                                }
+                            }));
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             let trace_snap = if tool_name != "browser_trace" {
                 Some(browser.begin_tool_trace(tool_name, &args))
             } else {
@@ -760,11 +917,22 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
             if let Some(snap) = trace_snap {
                 browser.finish_tool_trace(snap, tool_name, &args, started.elapsed(), &outcome);
             }
+            if let Some(prev_tab) = scoped_prev_tab {
+                browser.restore_tab_after_scoped(prev_tab);
+            }
             if outcome.is_ok() && !matches!(tool_name, "browser_close" | "browser_trace") {
                 browser.touch_activity();
             }
             let (text, is_error) = match outcome {
-                Ok(t) => (t, false),
+                Ok(t) => {
+                    let failed_write = matches!(
+                        tool_name,
+                        "browser_click" | "browser_type" | "browser_press_key"
+                            | "browser_batch" | "browser_file_upload"
+                    ) && crate::trace::receipt_line(&t)
+                        .is_some_and(|line| line.starts_with("WRITE_FAILED |"));
+                    (t, failed_write)
+                }
                 Err(e) => (e, true),
             };
             Some(json!({
@@ -815,6 +983,17 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .get("useSiteHints")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
+            let new_tab = match args.get("newTab") {
+                None => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err("Parameter 'newTab' must be a boolean".to_string());
+                }
+            };
+            let explicit_tab_id = parse_optional_tab_id(args)?.is_some();
+            if new_tab && explicit_tab_id {
+                return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
+            }
             let timeout_ms = args
                 .get("timeoutMs")
                 .and_then(|v| v.as_u64())
@@ -852,6 +1031,8 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 wait_until,
                 wait_until_explicit,
                 use_site_hints,
+                new_tab,
+                explicit_tab_id,
                 timeout_ms,
                 wait_for_text,
                 wait_for_text_gone,
@@ -981,13 +1162,19 @@ fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Resu
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("list");
+            // Only an omitted index may default to the current tab on close.
             let index = args
                 .get("index")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as usize);
+                .map(|v| {
+                    v.as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("Parameter 'index' must be a non-negative integer")
+                })
+                .transpose()?;
+            let tab_id = parse_optional_tab_id(args)?;
             let iso = args.get("isolatedContext").and_then(|v| v.as_str());
             let profile = args.get("profile").and_then(|v| v.as_str());
-            browser.tool_tabs(action, index, iso, profile)
+            browser.tool_tabs(action, index, tab_id, iso, profile)
         }
         "browser_set_storage_state" => {
             let filename = args
@@ -3031,6 +3218,156 @@ mod tests {
             assert!(
                 txt.contains("Parameter 'ref'"),
                 "expected clear ref validation error, got: {}",
+                txt
+            );
+        }
+    }
+
+    #[test]
+    fn tab_id_and_new_tab_schema_and_fail_closed_validation() {
+        for (label, manifest) in [
+            ("full", tools_manifest()),
+            ("core", core_tools_manifest()),
+        ] {
+            let arr = manifest.as_array().expect("manifest array");
+            let nav = arr
+                .iter()
+                .find(|t| t["name"] == "browser_navigate")
+                .expect("browser_navigate");
+            assert_eq!(
+                nav["inputSchema"]["properties"]["newTab"]["type"],
+                json!("boolean"),
+                "{label} browser_navigate missing newTab"
+            );
+            assert_eq!(
+                nav["inputSchema"]["properties"]["tabId"]["type"],
+                json!("string"),
+                "{label} browser_navigate missing tabId"
+            );
+            let tabs = arr
+                .iter()
+                .find(|t| t["name"] == "browser_tabs")
+                .expect("browser_tabs");
+            assert_eq!(
+                tabs["inputSchema"]["properties"]["tabId"]["type"],
+                json!("string"),
+                "{label} browser_tabs missing tabId"
+            );
+            assert_eq!(tabs["inputSchema"]["properties"]["index"]["minimum"], 0);
+            for tool in arr {
+                let name = tool["name"].as_str().unwrap_or("");
+                let has_tab_id = tool.pointer("/inputSchema/properties/tabId").is_some();
+                if matches!(name, "browser_scout" | "browser_close") {
+                    assert!(
+                        !has_tab_id,
+                        "{label} tool {name} must not expose tabId"
+                    );
+                } else {
+                    assert!(has_tab_id, "{label} tool {name} must expose tabId");
+                }
+            }
+        }
+
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_tab_id_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_tab_id"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+
+        let cases = [
+            (
+                801,
+                "browser_snapshot",
+                json!({ "tabId": "" }),
+                "Parameter 'tabId'",
+            ),
+            (
+                802,
+                "browser_snapshot",
+                json!({ "tabId": 123 }),
+                "Parameter 'tabId'",
+            ),
+            (
+                803,
+                "browser_snapshot",
+                json!({ "tabId": "NONEXISTENT_TAB" }),
+                "Unknown tabId 'NONEXISTENT_TAB'",
+            ),
+            (
+                804,
+                "browser_close",
+                json!({ "tabId": "T1" }),
+                "not supported by 'browser_close'",
+            ),
+            (
+                805,
+                "browser_scout",
+                json!({ "urls": ["https://example.com"], "tabId": "T1" }),
+                "not supported by 'browser_scout'",
+            ),
+            (
+                806,
+                "browser_navigate",
+                json!({ "url": "https://example.com", "newTab": true, "tabId": "T1" }),
+                "cannot be combined",
+            ),
+            (
+                807,
+                "browser_navigate",
+                json!({ "url": "https://example.com", "newTab": "yes" }),
+                "Parameter 'newTab' must be a boolean",
+            ),
+            (
+                808,
+                "browser_tabs",
+                json!({ "action": "new", "tabId": "T1" }),
+                "only supported with browser_tabs action='select' or 'close'",
+            ),
+            (
+                809,
+                "browser_tabs",
+                json!({ "action": "list", "tabId": "T1" }),
+                "only supported with browser_tabs action='select' or 'close'",
+            ),
+            (810, "browser_tabs", json!({"action":"close","index":-1}), "Parameter 'index'"),
+            (811, "browser_tabs", json!({"action":"close","index":null}), "Parameter 'index'"),
+            (812, "browser_tabs", json!({"action":"close","index":"0"}), "Parameter 'index'"),
+            (813, "browser_tabs", json!({"action":"close","tabId":null}), "Parameter 'tabId'"),
+            (814, "browser_tabs", json!({"action":"select","index":1.5}), "Parameter 'index'"),
+        ];
+        for (id, tool_name, arguments, expected_substr) in cases {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": arguments }
+                }),
+                &mut mgr,
+            )
+            .expect("jsonrpc error response");
+            assert_eq!(resp["result"]["isError"], true, "case {id} must error");
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                txt.contains(expected_substr),
+                "case {id} expected '{}', got: {}",
+                expected_substr,
                 txt
             );
         }

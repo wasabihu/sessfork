@@ -6,13 +6,135 @@
 //! security guards are exercised by unit & live tests on macOS/Linux as well as Windows.
 
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::process::{Child, ChildStderr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_STDERR_TAIL_LINES: usize = 16;
+const MAX_STDERR_LINE_CHARS: usize = 240;
+const MAX_STDERR_TOTAL_BYTES: usize = 4096;
+
+/// Bounded, ANSI-stripped, secret-redacting ring buffer of recent Moli `stderr` lines.
+/// Safe to update from a background drain thread and snapshot when CDP transport closes.
+pub(crate) struct StderrTailBuffer {
+    lines: Mutex<VecDeque<String>>,
+    total_bytes: Mutex<usize>,
+}
+
+impl StderrTailBuffer {
+    pub(crate) fn new() -> Self {
+        Self {
+            lines: Mutex::new(VecDeque::with_capacity(MAX_STDERR_TAIL_LINES)),
+            total_bytes: Mutex::new(0),
+        }
+    }
+
+    pub(crate) fn push_raw_line(&self, raw: &str) {
+        let Some(clean) = sanitize_stderr_diagnostic_line(raw) else {
+            return;
+        };
+        let Ok(mut lines) = self.lines.lock() else {
+            return;
+        };
+        let Ok(mut total) = self.total_bytes.lock() else {
+            return;
+        };
+        while lines.len() >= MAX_STDERR_TAIL_LINES
+            || total.saturating_add(clean.len()) > MAX_STDERR_TOTAL_BYTES
+        {
+            if let Some(evicted) = lines.pop_front() {
+                *total = total.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        *total = total.saturating_add(clean.len());
+        lines.push_back(clean);
+    }
+
+    pub(crate) fn snapshot_summary(&self, max_lines: usize, max_chars: usize) -> Option<String> {
+        if max_lines == 0 || max_chars == 0 {
+            return None;
+        }
+        let Ok(lines) = self.lines.lock() else {
+            return None;
+        };
+        if lines.is_empty() {
+            return None;
+        }
+        let take_n = lines.len().min(max_lines);
+        let start = lines.len() - take_n;
+        let mut out = String::new();
+        for (i, line) in lines.iter().skip(start).enumerate() {
+            if i > 0 {
+                out.push_str(" | ");
+            }
+            out.push_str(line);
+        }
+        if out.chars().count() > max_chars {
+            let mut truncated: String = out.chars().take(max_chars.saturating_sub(3)).collect();
+            truncated.push_str("...");
+            Some(truncated)
+        } else {
+            Some(out)
+        }
+    }
+}
+
+fn sanitize_stderr_diagnostic_line(raw: &str) -> Option<String> {
+    let stripped = strip_ansi_escapes(raw);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    let looks_sensitive = low.contains("cookie:")
+        || low.contains("set-cookie:")
+        || low.contains("authorization:")
+        || low.contains("bearer ")
+        || low.contains("token=")
+        || low.contains("password=")
+        || low.contains("secret=")
+        || low.contains("api_key=");
+    if looks_sensitive {
+        return Some("<redacted stderr line>".to_string());
+    }
+    let single_line: String = trimmed
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(MAX_STDERR_LINE_CHARS)
+        .collect();
+    let normalized = single_line.trim();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized.to_string())
+    }
+}
+
+/// Continuously drain a child's `stderr` on a background thread so the OS pipe can never block,
+/// retaining the bounded, redacted tail in `tail` for crash/disconnect diagnostics.
+#[cfg(unix)]
+pub(crate) fn spawn_stderr_tail_drain(stderr: ChildStderr, tail: Arc<StderrTailBuffer>) {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        loop {
+            let mut buf = Vec::new();
+            match reader.by_ref().take(8192).read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let line = String::from_utf8_lossy(&buf);
+                    tail.push_raw_line(&line);
+                }
+            }
+        }
+    });
+}
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
@@ -155,6 +277,15 @@ pub(crate) fn read_moli_bound_port_from_stderr(
     child: &mut Child,
     timeout: Duration,
 ) -> Result<u16, String> {
+    read_moli_bound_port_from_stderr_with_tail(stderr, child, timeout, None)
+}
+
+pub(crate) fn read_moli_bound_port_from_stderr_with_tail(
+    stderr: ChildStderr,
+    child: &mut Child,
+    timeout: Duration,
+    tail_buf: Option<Arc<StderrTailBuffer>>,
+) -> Result<u16, String> {
     let (tx, rx) = mpsc::channel::<Result<u16, String>>();
     thread::spawn(move || {
         let mut reader = BufReader::new(stderr);
@@ -170,9 +301,16 @@ pub(crate) fn read_moli_bound_port_from_stderr(
                         if let Some(port) = parse_listening_loopback_port(&line) {
                             let _ = tx.send(Ok(port));
                             sent = true;
-                        } else if tail.len() < 512 {
-                            tail.push_str(&strip_ansi_escapes(&line));
+                        } else {
+                            if let Some(ref tb) = tail_buf {
+                                tb.push_raw_line(&line);
+                            }
+                            if tail.len() < 512 {
+                                tail.push_str(&strip_ansi_escapes(&line));
+                            }
                         }
+                    } else if let Some(ref tb) = tail_buf {
+                        tb.push_raw_line(&line);
                     }
                 }
                 Err(_) => break,
@@ -1225,5 +1363,33 @@ mod tests {
                 "expected SSRF / invalid --cdp-url to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn stderr_tail_buffer_strips_ansi_redacts_secrets_and_stays_bounded() {
+        let buf = StderrTailBuffer::new();
+        assert_eq!(buf.snapshot_summary(4, 300), None);
+
+        buf.push_raw_line("   \n");
+        assert_eq!(buf.snapshot_summary(4, 300), None);
+
+        buf.push_raw_line("\x1b[31mERROR\x1b[0m renderer pipe closed\n");
+        buf.push_raw_line("DEBUG Authorization: Bearer super-secret-jwt\n");
+        buf.push_raw_line("WARN Cookie: session=secret_value\n");
+        buf.push_raw_line("FATAL ipc frame exceeded 16 MiB\n");
+
+        let summary = buf.snapshot_summary(4, 400).expect("summary");
+        assert!(summary.contains("ERROR renderer pipe closed"));
+        assert!(summary.contains("FATAL ipc frame exceeded 16 MiB"));
+        assert!(!summary.contains("super-secret-jwt"));
+        assert!(!summary.contains("secret_value"));
+        assert!(summary.contains("<redacted stderr line>"));
+
+        // Ring eviction keeps most recent lines when pushed past capacity.
+        for i in 0..32 {
+            buf.push_raw_line(&format!("line-{i}\n"));
+        }
+        let recent = buf.snapshot_summary(3, 200).expect("recent");
+        assert_eq!(recent, "line-29 | line-30 | line-31");
     }
 }

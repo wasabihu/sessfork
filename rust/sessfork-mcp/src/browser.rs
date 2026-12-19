@@ -67,11 +67,12 @@ use crate::trace::{
     anchor_looks_sensitive, clear_site_memory, delete_site_playbook, format_site_hint_line_for_url,
     load_site_memory, looks_like_secret_or_pii, parse_role_and_name_from_ax_key,
     record_combobox_alias, record_playbook_outcome, record_site_captcha,
-    record_site_interaction_quirks, record_site_markdown_view, record_site_navigation,
-    record_site_wait_success, remove_combobox_alias, resolve_sessfork_root, sanitize_habit_path,
+    record_site_interaction_quirks, record_site_layout_blind_hit, record_site_markdown_view,
+    record_site_navigation, record_site_wait_success, remove_combobox_alias, resolve_sessfork_root,
+    sanitize_habit_path,
     sanitize_site_token, update_site_memory, upsert_site_playbook, validate_param_key,
     validate_playbook_id, validate_site_host, KnownCaptcha, PlaybookStepTemplate, SitePlaybook,
-    SiteWaitPreset, TargetAnchor, TraceAction, TraceRecorder,
+    SiteWaitPreset, TargetAnchor, TraceAction, TraceRecorder, TraceTab,
 };
 use crate::webmcp::{format_invocation_outcome, format_tool_catalog, select_tool, FrameOriginInfo};
 use serde_json::{json, Value};
@@ -355,6 +356,8 @@ pub struct NavigateCallOptions {
     pub wait_until: NavigationWaitUntil,
     pub wait_until_explicit: bool,
     pub use_site_hints: bool,
+    pub new_tab: bool,
+    pub explicit_tab_id: bool,
     pub timeout_ms: u64,
     pub wait_for_text: Option<String>,
     pub wait_for_text_gone: Option<String>,
@@ -374,6 +377,8 @@ impl Default for NavigateCallOptions {
             wait_until: NavigationWaitUntil::Load,
             wait_until_explicit: false,
             use_site_hints: true,
+            new_tab: false,
+            explicit_tab_id: false,
             timeout_ms: 20_000,
             wait_for_text: None,
             wait_for_text_gone: None,
@@ -1366,6 +1371,7 @@ struct StagedUpload {
 }
 
 struct TabState {
+    trace_tab: TraceTab,
     target_id: String,
     session_id: String,
     context_name: String,
@@ -1391,6 +1397,7 @@ struct TabState {
     pending_combobox_mismatch: Option<(String, String, String)>,
     consecutive_no_op: Option<(String, u32)>,
     last_observed_popup_seq: u64,
+    last_layout_blind_recorded_nav: Option<(u64, String)>,
 }
 
 impl TabState {
@@ -1469,6 +1476,7 @@ pub struct BrowserManager {
     contexts: HashMap<String, ContextState>,
     tabs: Vec<TabState>,
     current_tab: usize,
+    scoped_tab_active: bool,
     active_default_storage_state: Option<PathBuf>,
     default_state_fingerprint: Option<(SystemTime, u64)>,
     default_state_host_cookies: HashMap<String, usize>,
@@ -1480,6 +1488,13 @@ pub struct BrowserManager {
     trace_recorder: TraceRecorder,
     // Session-only backoff for a mismatched path preset, scoped to one exact URL.
     paused_waits: HashMap<u64, Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BatchOutcome {
+    Complete,
+    Incomplete,
+    Guarded,
 }
 
 struct FormBatchOutcome {
@@ -1525,6 +1540,7 @@ impl BrowserManager {
             contexts: HashMap::new(),
             tabs: Vec::new(),
             current_tab: 0,
+            scoped_tab_active: false,
             active_default_storage_state,
             default_state_fingerprint: None,
             default_state_host_cookies: HashMap::new(),
@@ -1685,6 +1701,10 @@ impl BrowserManager {
         &mut self,
         hydrate_default_state: bool,
     ) -> Result<(), String> {
+        // Never respawn into a blank default tab after resolving an explicit target.
+        if self.scoped_tab_active {
+            return self.require_tab_connection();
+        }
         if let Some(ref cdp) = self.cdp {
             if !cdp.is_closed() {
                 self.last_activity = Some(Instant::now());
@@ -2543,6 +2563,7 @@ impl BrowserManager {
         }
 
         self.tabs.push(TabState {
+            trace_tab: self.trace_recorder.new_tab(),
             target_id,
             session_id,
             context_name: context_name.to_string(),
@@ -2568,6 +2589,7 @@ impl BrowserManager {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         });
         let idx = self.tabs.len() - 1;
         self.current_tab = idx;
@@ -3315,6 +3337,117 @@ impl BrowserManager {
             .ok_or_else(|| "No active tab open".to_string())
     }
 
+    fn require_tab_connection(&self) -> Result<(), String> {
+        if self.cdp.as_ref().is_none_or(CdpPipeClient::is_closed) {
+            return Err("Tab connection lost; call browser_tabs list to refresh tab IDs".to_string());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate_tab_by_id_scoped(
+        &mut self,
+        tab_id: &str,
+    ) -> Result<Option<String>, String> {
+        let Some(target_idx) = self.tabs.iter().position(|t| t.target_id == tab_id) else {
+            return Err(format!(
+                "Unknown tabId '{}' (open tabs: {}; call browser_tabs to inspect active tab IDs)",
+                tab_id,
+                self.tabs.len()
+            ));
+        };
+        self.require_tab_connection()?;
+        Ok(self.activate_tab_scoped(target_idx))
+    }
+
+    fn activate_tab_scoped(&mut self, target_idx: usize) -> Option<String> {
+        let prev_target_id = self.tabs.get(self.current_tab).map(|t| t.target_id.clone());
+        self.current_tab = target_idx;
+        self.scoped_tab_active = true;
+        prev_target_id
+    }
+
+    pub(crate) fn restore_tab_after_scoped(&mut self, prev_target_id: Option<String>) {
+        self.scoped_tab_active = false;
+        if self.tabs.is_empty() {
+            self.current_tab = 0;
+            return;
+        }
+        if let Some(prev) = prev_target_id {
+            if let Some(idx) = self.tabs.iter().position(|t| t.target_id == prev) {
+                self.current_tab = idx;
+                return;
+            }
+        }
+        if self.current_tab >= self.tabs.len() {
+            self.current_tab = self.tabs.len() - 1;
+        }
+    }
+
+    fn resolve_tab_index_for_action(
+        &self,
+        action: &str,
+        index: Option<usize>,
+        tab_id: Option<&str>,
+        default_to_current: bool,
+    ) -> Result<usize, String> {
+        match (tab_id, index) {
+            (Some(tid), Some(idx)) => {
+                let Some(found) = self.tabs.iter().position(|t| t.target_id == tid) else {
+                    return Err(format!(
+                        "Unknown tabId '{}' (open tabs: {}; call browser_tabs to inspect active tab IDs)",
+                        tid,
+                        self.tabs.len()
+                    ));
+                };
+                if found != idx {
+                    return Err(format!(
+                        "Conflicting 'tabId' ('{}', index {}) and 'index' ({}) for browser_tabs action='{}'",
+                        tid, found, idx, action
+                    ));
+                }
+                Ok(found)
+            }
+            (Some(tid), None) => self
+                .tabs
+                .iter()
+                .position(|t| t.target_id == tid)
+                .ok_or_else(|| {
+                    format!(
+                        "Unknown tabId '{}' (open tabs: {}; call browser_tabs to inspect active tab IDs)",
+                        tid,
+                        self.tabs.len()
+                    )
+                }),
+            (None, Some(idx)) => {
+                if idx >= self.tabs.len() {
+                    return Err(format!(
+                        "Tab index {} out of range (open tabs: {})",
+                        idx,
+                        self.tabs.len()
+                    ));
+                }
+                Ok(idx)
+            }
+            (None, None) => {
+                if default_to_current {
+                    if self.current_tab >= self.tabs.len() {
+                        return Err(format!(
+                            "Tab index {} out of range (open tabs: {})",
+                            self.current_tab,
+                            self.tabs.len()
+                        ));
+                    }
+                    Ok(self.current_tab)
+                } else {
+                    Err(format!(
+                        "browser_tabs action='{}' requires 'tabId' or 'index'",
+                        action
+                    ))
+                }
+            }
+        }
+    }
+
     fn format_open_tabs(&self) -> String {
         let mut out = String::from("### Open tabs\n");
         for (i, t) in self.tabs.iter().enumerate() {
@@ -3323,19 +3456,26 @@ impl BrowserManager {
             } else {
                 ""
             };
-            let title = if t.title.is_empty() {
+            let title = if !t.title.is_empty() {
+                &t.title
+            } else if t.url.is_empty() || t.url == "about:blank" {
                 "about:blank"
             } else {
-                &t.title
+                "(untitled)"
             };
             let env_suffix = self
                 .contexts
                 .get(&t.context_name)
                 .map(|c| c.env.redacted_suffix())
                 .unwrap_or_default();
+            let id_suffix = if t.target_id.is_empty() {
+                String::new()
+            } else {
+                format!(" [tabId={}]", t.target_id)
+            };
             out.push_str(&format!(
-                "- {}: {}[{}]({}){}\n",
-                i, marker, title, t.url, env_suffix
+                "- {}: {}[{}]({}){}{}\n",
+                i, marker, title, t.url, env_suffix, id_suffix
             ));
         }
         let avail_profiles = self.list_registered_profile_names();
@@ -4491,6 +4631,155 @@ impl BrowserManager {
         self.cfg.enable_layout || self.cfg.cdp_url.is_some() || self.default_profile_uses_launcher()
     }
 
+    fn parse_virtual_list_blind_probe(val: &Value) -> Option<String> {
+        let blind = val.get("blind").and_then(Value::as_bool).unwrap_or(false);
+        if !blind {
+            return None;
+        }
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("virtualized list container rendered 0 items");
+        Some(reason.to_string())
+    }
+
+    fn format_zero_layout_virtual_list_hint(reason: &str, promoted_needs_layout: bool) -> String {
+        let route_note = if promoted_needs_layout {
+            " (route marked needsLayout=true)"
+        } else {
+            ""
+        };
+        format!(
+            "- Layout Hint: WARN: zero-layout mode may omit virtualized list items ({}); re-verify with sessfork-browser or restart sessfork-mcp with --layout before assuming items are absent{}\n",
+            reason, route_note
+        )
+    }
+
+    fn insert_header_lines(out: &mut String, header_lines: &str) {
+        if header_lines.is_empty() {
+            return;
+        }
+        if let Some(pos) = out.find("\n\n") {
+            out.insert_str(pos + 1, header_lines);
+        } else {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(header_lines);
+        }
+    }
+
+    fn detect_zero_layout_virtual_list_hint(&mut self, record_memory: bool) -> Option<String> {
+        // Zero overhead when real layout rendering is already enabled (--layout / --cdp-url / launcher).
+        if self.trusted_click_supported() {
+            return None;
+        }
+        let (sid, url) = {
+            let tab = self.tabs.get(self.current_tab)?;
+            (tab.session_id.clone(), tab.url.clone())
+        };
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url_looks_like_auth_wall(&url)
+        {
+            return None;
+        }
+        const VIRTUAL_LIST_BLIND_PROBE_JS: &str = r#"(() => {
+  try {
+    if (document.querySelector(
+      '[role="dialog"][aria-modal="true"], article, [role="article"], ' +
+      '[data-testid="tweet"], [data-testid="cellInnerDiv"], ' +
+      '[data-testid="emptyState"], [data-testid="loginButton"]'
+    )) {
+      return { blind: false, reason: '' };
+    }
+    // Read the whole page only for a potential warning. Always inspect the live DOM.
+    function checkPageText(reason) {
+      const bodyText = ((document.body && document.body.innerText) || '').trim();
+      if (
+        bodyText.length < 40 ||
+        /(no posts yet|nothing to see here|hasn't posted|还没有发帖|还没有帖子|暂无内容|暂时没有)/i.test(bodyText)
+      ) {
+        return { blind: false, reason: '' };
+      }
+      return { blind: true, reason };
+    }
+    const primaryCol = document.querySelector('[data-testid="primaryColumn"]');
+    if (primaryCol) {
+      const timeline = primaryCol.querySelector(
+        'section[role="region"], [aria-label*="timeline" i], [aria-label*="时间线"], [aria-label*="時間軸"]'
+      );
+      if (timeline) {
+        const tlText = (timeline.innerText || '').trim();
+        if (tlText.length < 160) {
+          return checkPageText('timeline/virtual-list skeleton rendered 0 items');
+        }
+      }
+    }
+    const virtNodes = document.querySelectorAll(
+      '.ReactVirtualized__Grid, .ReactVirtualized__List, [data-virtualized], [data-testid*="virtual" i], .vue-recycle-scroller, cdk-virtual-scroll-viewport, [role="feed"]'
+    );
+    for (const el of virtNodes) {
+      const role = (el.getAttribute('role') || '').toLowerCase();
+      const isGenericFeed = role === 'feed' && !el.matches(
+        '.ReactVirtualized__Grid, .ReactVirtualized__List, [data-virtualized], [data-testid*="virtual" i], .vue-recycle-scroller, cdk-virtual-scroll-viewport'
+      );
+      if (isGenericFeed) {
+        const styleAttr = (el.getAttribute('style') || '').toLowerCase();
+        const firstStyle = (el.firstElementChild && el.firstElementChild.getAttribute('style') || '').toLowerCase();
+        const hasVirtStyle = /min-height|height:|position:\s*relative|transform:/i.test(styleAttr + ' ' + firstStyle);
+        if (!hasVirtStyle) continue;
+      }
+      const hasItems = !!el.querySelector('article, [role="article"], [role="listitem"], [role="row"], li, [data-index]');
+      if (!hasItems && (el.innerText || '').trim().length < 80) {
+        return checkPageText('virtualized list container rendered 0 items');
+      }
+    }
+    return { blind: false, reason: '' };
+  } catch (_) {
+    return { blind: false, reason: '' };
+  }
+})()"#;
+        let eval_res = self
+            .cdp()
+            .ok()?
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": VIRTUAL_LIST_BLIND_PROBE_JS,
+                    "returnByValue": true,
+                }),
+                Some(&sid),
+                Duration::from_secs(2),
+            )
+            .ok()?;
+        let val = eval_res.pointer("/result/value")?;
+        let reason = Self::parse_virtual_list_blind_probe(val)?;
+
+        let mut promoted = false;
+        let (_ctx_name, ctx_ephemeral, _ctx_prof) = self.current_context_trace_meta();
+        if record_memory && !ctx_ephemeral {
+            let nav_seq = self.cdp().ok().map_or(0, |c| c.current_nav_start_seq(&sid));
+            let already_recorded = self
+                .tabs
+                .get(self.current_tab)
+                .and_then(|t| t.last_layout_blind_recorded_nav.as_ref())
+                .is_some_and(|(s, u)| *s == nav_seq && *u == url);
+            if !already_recorded {
+                promoted = record_site_layout_blind_hit(
+                    self.trace_recorder.sessfork_root(),
+                    &url,
+                    ctx_ephemeral,
+                );
+                if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+                    tab.last_layout_blind_recorded_nav = Some((nav_seq, url));
+                }
+            }
+        }
+        Some(Self::format_zero_layout_virtual_list_hint(&reason, promoted))
+    }
+
     #[cfg(test)]
     fn format_loop_guard_suffix(streak: u32) -> String {
         Self::format_loop_guard_suffix_for_mode(streak, true)
@@ -4524,12 +4813,39 @@ impl BrowserManager {
     ) -> Vec<crate::network::NetworkEntry> {
         cdp.network_entries_since(sid, prev_net_seq)
             .into_iter()
-            .filter(|e| e.is_write_method())
+            .filter(|e| e.involves_write())
             .collect()
     }
 
     fn entry_still_inflight(e: &crate::network::NetworkEntry) -> bool {
-        e.status.is_none() && !e.failed && e.encoded_data_length.is_none()
+        !e.failed && !e.finished
+    }
+
+    fn action_allows_learning(response: &str) -> bool {
+        crate::trace::receipt_line(response)
+            .is_some_and(|line| line == "OK" || line.starts_with("OK |"))
+    }
+
+    fn write_status(writes: &[&crate::network::NetworkEntry], ui_changed: bool) -> &'static str {
+        // A failed auxiliary request cannot establish that the primary write failed.
+        let failures = writes
+            .iter()
+            .filter(|e| e.failed || e.status.is_some_and(|s| s >= 400))
+            .count();
+        if failures > 0 && failures < writes.len() {
+            "WRITE_UNCONFIRMED"
+        } else if failures > 0 {
+            "WRITE_FAILED"
+        } else if writes.iter().any(|e| Self::entry_still_inflight(e)) {
+            "PENDING_NETWORK"
+        } else if ui_changed && writes.iter().all(|e| {
+            e.redirected_write.is_none() && matches!(e.status, Some(200..=299))
+        }) {
+            "UI_CHANGED"
+        } else {
+            // A transport-level 2xx (possibly after a redirect) is no business receipt.
+            "WRITE_UNCONFIRMED"
+        }
     }
 
     fn format_compact_api_list(entries: &[&crate::network::NetworkEntry], limit: usize) -> String {
@@ -4649,11 +4965,14 @@ impl BrowserManager {
                         .unwrap_or_default();
                     had_write_activity = !new_writes.is_empty();
                     if had_write_activity {
-                        if new_writes.iter().any(Self::entry_still_inflight) {
-                            let _ =
-                                c.wait_for_inflight_network_quiet(sid, NO_OP_NETWORK_RECHECK_DELAY);
+                        if let Some(seq) = prev_net_seq {
+                            if new_writes.iter().any(Self::entry_still_inflight) {
+                                c.wait_for_writes_since(sid, seq, NO_OP_NETWORK_RECHECK_DELAY);
+                            }
                         }
-                        let _ = c.wait_for_mutation_advance(sid, prev_mut_seq, NO_OP_RECHECK_DELAY);
+                        // The request itself is already observable. Use the same short
+                        // DOM grace as an idle page instead of a second full network wait.
+                        let _ = c.wait_for_mutation_advance(sid, prev_mut_seq, NO_OP_IDLE_RECHECK_DELAY);
                     } else {
                         // Unchanged pre-existing behavior for actions without new writes.
                         let recheck_budget = if c.has_inflight_network(sid) {
@@ -4736,11 +5055,8 @@ impl BrowserManager {
             };
         let triggered_writes: Vec<&crate::network::NetworkEntry> =
             triggered_write_entries.iter().collect();
-        let writes_inflight = triggered_writes
-            .iter()
-            .any(|e| Self::entry_still_inflight(e));
-        let network_only_progress = blocked.is_none() && is_no_op && !triggered_writes.is_empty();
-        if network_only_progress {
+        let network_only_progress = is_no_op && !triggered_writes.is_empty();
+        if !triggered_writes.is_empty() {
             is_no_op = false;
         }
 
@@ -4769,19 +5085,6 @@ impl BrowserManager {
                 ActionBlock::Guarded(intercept) => {
                     format_guard_receipt(action_label, intercept, self.cfg.handoff_enabled)
                 }
-            }
-        } else if network_only_progress {
-            let summary = Self::format_compact_api_list(&triggered_writes, 2);
-            if writes_inflight {
-                format!(
-                    "PENDING_NETWORK | {} triggered async request(s) still in flight ({}) with 0 immediate DOM changes. Verify via browser_network or browser_wait_for before retrying to avoid duplicate submission.",
-                    action_label, summary
-                )
-            } else {
-                format!(
-                    "OK | {} triggered write request(s) ({}) with 0 immediate DOM changes. Verify via browser_network or browser_wait_for before retrying.",
-                    action_label, summary
-                )
             }
         } else if is_no_op {
             if opts.interactive_only {
@@ -4834,12 +5137,16 @@ impl BrowserManager {
                 ));
             }
             if !triggered_writes.is_empty() {
-                parts.push(format!(
-                    "API: {}",
-                    Self::format_compact_api_list(&triggered_writes, 2)
-                ));
-            }
-            if parts.is_empty() {
+                let status = Self::write_status(&triggered_writes, !parts.is_empty());
+                if network_only_progress {
+                    parts.push("0 immediate DOM changes".to_string());
+                }
+                parts.push(Self::format_compact_api_list(&triggered_writes, 2));
+                format!(
+                    "{status} | {action_label} | {}. Do not repeat. Verify the result via browser_network or browser_wait_for.",
+                    parts.join(" | ")
+                )
+            } else if parts.is_empty() {
                 format!("OK | {}", action_label)
             } else {
                 format!("OK | {}", parts.join(" | "))
@@ -5217,9 +5524,17 @@ impl BrowserManager {
         &mut self,
         action: &str,
         index: Option<usize>,
+        tab_id: Option<&str>,
         isolated_context: Option<&str>,
         profile: Option<&str>,
     ) -> Result<String, String> {
+        let trimmed_tab_id = tab_id.map(str::trim).filter(|s| !s.is_empty());
+        if trimmed_tab_id.is_some() && !matches!(action, "select" | "close") {
+            return Err(
+                "Parameter 'tabId' is only supported with browser_tabs action='select' or 'close'"
+                    .to_string(),
+            );
+        }
         let loaded_profile = match (action, profile.map(str::trim).filter(|s| !s.is_empty())) {
             ("new", Some(prof_name)) => Some(
                 load_named_profile(&self.cfg.profiles_dir, prof_name).map_err(|e| {
@@ -5239,7 +5554,11 @@ impl BrowserManager {
             }
             _ => None,
         };
-        self.ensure_started()?;
+        if matches!(action, "select" | "close") {
+            self.require_tab_connection()?;
+        } else {
+            self.ensure_started()?;
+        }
         match action {
             "list" => Ok(self.format_open_tabs()),
             "new" => {
@@ -5260,15 +5579,12 @@ impl BrowserManager {
                 Ok(self.format_open_tabs())
             }
             "select" => {
-                let idx = index
-                    .ok_or_else(|| "browser_tabs action='select' requires 'index'".to_string())?;
-                if idx >= self.tabs.len() {
-                    return Err(format!(
-                        "Tab index {} out of range (open tabs: {})",
-                        idx,
-                        self.tabs.len()
-                    ));
-                }
+                let idx = self.resolve_tab_index_for_action(
+                    "select",
+                    index,
+                    trimmed_tab_id,
+                    false,
+                )?;
                 self.current_tab = idx;
                 let mut out = self.format_open_tabs();
                 if let Some(hint) = self.maybe_site_hint_for_current_tab(false) {
@@ -5278,10 +5594,8 @@ impl BrowserManager {
                 Ok(out)
             }
             "close" => {
-                let idx = index.unwrap_or(self.current_tab);
-                if idx >= self.tabs.len() {
-                    return Err(format!("Tab index {} out of range", idx));
-                }
+                let idx =
+                    self.resolve_tab_index_for_action("close", index, trimmed_tab_id, true)?;
                 let removed = self.tabs.remove(idx);
                 let _ = self.cdp()?.call(
                     "Target.closeTarget",
@@ -5373,6 +5687,20 @@ impl BrowserManager {
         self.tool_navigate_with_options(url, &opts)
     }
 
+    fn navigation_profile_tab(
+        &mut self,
+        profile: &LoadedProfile,
+        new_tab: bool,
+    ) -> Result<usize, String> {
+        let ctx = format!("profile:{}", profile.config.name);
+        if !new_tab {
+            if let Some(idx) = self.tabs.iter().position(|tab| tab.context_name == ctx) {
+                return Ok(idx);
+            }
+        }
+        self.open_tab_in_context_with_profile(&ctx, Some(profile), true)
+    }
+
     pub fn tool_navigate_with_options(
         &mut self,
         url: &str,
@@ -5388,10 +5716,20 @@ impl BrowserManager {
                 trimmed
             ));
         }
-        self.ensure_started()?;
-        self.trace_recorder.bump_nav_epoch();
-        let reload_note = self.maybe_auto_reload_default_state();
-        let (ctx_name_pre, ctx_ephemeral_pre, _ctx_prof_pre) = self.current_context_trace_meta();
+        if nav_opts.new_tab && nav_opts.explicit_tab_id {
+            return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
+        }
+        // Do not respawn into default when the originating isolated tab went stale.
+        if nav_opts.new_tab
+            && self.tabs.get(self.current_tab).is_some_and(|t| t.context_name != "default")
+        {
+            self.require_tab_connection()?;
+            self.last_activity = Some(Instant::now());
+        } else {
+            self.ensure_started()?;
+        }
+        // Only the default context may opt into remembered profile routing.
+        let (ctx_name_pre, ctx_ephemeral_pre, _) = self.current_context_trace_meta();
         let pre_mem = if !ctx_ephemeral_pre
             && nav_opts.use_site_hints
             && (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
@@ -5403,7 +5741,8 @@ impl BrowserManager {
             None
         };
         let mut auto_routed_profile: Option<String> = None;
-        if ctx_name_pre == "default"
+        if !nav_opts.explicit_tab_id
+            && ctx_name_pre == "default"
             && !ctx_ephemeral_pre
             && self.cfg.default_profile.is_none()
             && nav_opts.use_site_hints
@@ -5414,21 +5753,13 @@ impl BrowserManager {
                     if let Some(ref pref_name) = mem.habits.preferred_profile {
                         if let Ok(loaded) = load_named_profile(&self.cfg.profiles_dir, pref_name) {
                             if loaded.config.launcher.is_none() && !loaded.config.ephemeral {
-                                let target_ctx = format!("profile:{}", loaded.config.name);
-                                if let Some(existing_idx) =
-                                    self.tabs.iter().position(|t| t.context_name == target_ctx)
-                                {
-                                    self.current_tab = existing_idx;
-                                    auto_routed_profile = Some(loaded.config.name);
-                                } else if self
-                                    .open_tab_in_context_with_profile(
-                                        &target_ctx,
-                                        Some(&loaded),
-                                        true,
-                                    )
-                                    .is_ok()
-                                {
-                                    auto_routed_profile = Some(loaded.config.name);
+                                match self.navigation_profile_tab(&loaded, nav_opts.new_tab) {
+                                    Ok(idx) => {
+                                        self.current_tab = idx;
+                                        auto_routed_profile = Some(loaded.config.name);
+                                    }
+                                    Err(err) if nav_opts.new_tab => return Err(err),
+                                    Err(_) => {}
                                 }
                             }
                         }
@@ -5436,6 +5767,10 @@ impl BrowserManager {
                 }
             }
         }
+        if nav_opts.new_tab && auto_routed_profile.is_none() {
+            self.open_tab_in_context(&ctx_name_pre)?;
+        }
+        let reload_note = self.maybe_auto_reload_default_state();
         let target_route = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             Some(sanitize_habit_path(trimmed))
         } else {
@@ -5552,6 +5887,10 @@ impl BrowserManager {
                     return Err(navigation_error(&err));
                 }
             }
+        }
+
+        if let Some(tab) = self.tabs.get_mut(self.current_tab) {
+            tab.trace_tab.begin_visit();
         }
 
         // Share the navigation budget across Markdown readiness phases. Leave
@@ -5711,6 +6050,14 @@ impl BrowserManager {
         )?;
 
         let mut extra_headers = String::new();
+        if let Some(tid) = self
+            .tabs
+            .get(self.current_tab)
+            .map(|t| t.target_id.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            extra_headers.push_str(&format!("- Tab ID: {}\n", tid));
+        }
         if isolated_read {
             extra_headers.push_str(&format!(
                 "- Read timing ms: {} {}\n",
@@ -5781,11 +6128,15 @@ impl BrowserManager {
                     &nav_opts.wait_for_any_text,
                 );
             }
+            let layout_hint = self.detect_zero_layout_virtual_list_hint(nav_opts.use_site_hints);
             if nav_opts.use_site_hints {
                 if let Some(site_hint_line) = self.maybe_site_hint_for_current_tab(true) {
                     extra_headers.push_str(&site_hint_line);
                     extra_headers.push('\n');
                 }
+            }
+            if let Some(lh) = layout_hint {
+                extra_headers.push_str(&lh);
             }
         }
         if !event_seen {
@@ -5863,7 +6214,12 @@ impl BrowserManager {
         // Explicit `browser_snapshot` defaults to full view unless `diff=true` is explicitly passed.
         let diff_mode = diff.unwrap_or(false);
         let Some(raw_ref) = root_ref else {
-            return self.format_page_response(true, max_chars, false, opts, diff_mode, false);
+            let mut out =
+                self.format_page_response(true, max_chars, false, opts, diff_mode, false)?;
+            if let Some(lh) = self.detect_zero_layout_virtual_list_hint(true) {
+                Self::insert_header_lines(&mut out, &lh);
+            }
+            return Ok(out);
         };
 
         let r = raw_ref.trim();
@@ -6570,12 +6926,37 @@ impl BrowserManager {
         Ok((canonical_strings, basenames))
     }
 
+    const MOLI_SINGLE_REQUEST_UPLOAD_LIMIT_BYTES: u64 = 16 * 1024 * 1024;
+
+    fn annotate_upload_transport_error(
+        err: String,
+        max_file_bytes: u64,
+        is_managed_moli: bool,
+    ) -> String {
+        if is_managed_moli
+            && max_file_bytes >= Self::MOLI_SINGLE_REQUEST_UPLOAD_LIMIT_BYTES
+            && (err.contains("CDP transport is closed") || err.contains("CDP pipe is closed"))
+        {
+            format!(
+                "{} (hint: Moli closes the CDP session when a page submits a >=16 MiB single-request upload; use sessfork-browser or --cdp-url Chromium for large media uploads)",
+                err
+            )
+        } else {
+            err
+        }
+    }
+
     fn set_file_input_on_cdp(
         cdp: &CdpPipeClient,
         sid: &str,
         obj_id: &str,
         canonical_strings: &[String],
     ) -> Result<String, String> {
+        let max_file_bytes = canonical_strings
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .max()
+            .unwrap_or(0);
         if let Err(err) = cdp.call(
             "DOM.setFileInputFiles",
             json!({ "objectId": obj_id, "files": canonical_strings }),
@@ -6588,7 +6969,11 @@ impl BrowserManager {
                     err
                 ));
             }
-            return Err(err);
+            return Err(Self::annotate_upload_transport_error(
+                err,
+                max_file_bytes,
+                cdp.is_managed_child(),
+            ));
         }
 
         let mut verified_summary = String::new();
@@ -7615,33 +8000,26 @@ impl BrowserManager {
             let steps = Self::materialize_playbook_steps(&pb, params)?;
             let res = self.tool_batch(&steps, compact, diff, scope_modal);
             match res {
-                Ok(mut resp) => {
-                    let guarded =
-                        resp.contains("GUARDED_DESTRUCTIVE") || resp.contains("STOPPED_GUARDED");
-                    let stopped_blocked = resp.contains("STOPPED_BLOCKED");
-                    let succeeded = !guarded && !stopped_blocked;
+                Ok((mut resp, outcome)) => {
                     let stats = record_playbook_outcome(
                         self.trace_recorder.sessfork_root(),
                         &cur_url,
                         ctx_ephemeral,
                         &pb_id,
-                        succeeded,
-                        guarded,
+                        outcome == BatchOutcome::Complete,
+                        outcome == BatchOutcome::Guarded,
                     )
                     .ok()
                     .flatten();
                     if let Some((ok_c, fail_c, deg)) = stats {
-                        let note = if guarded {
-                            format!(
-                                "\n- Playbook: '{}' hit GUARDED_DESTRUCTIVE (health preserved: {}ok/{}fail)\n",
-                                pb_id, ok_c, fail_c
-                            )
+                        let status = if outcome == BatchOutcome::Complete {
+                            "replayed"
                         } else {
-                            format!(
-                                "\n- Playbook: replayed '{}' ({}ok/{}fail, degraded={})\n",
-                                pb_id, ok_c, fail_c, deg
-                            )
+                            "incomplete"
                         };
+                        let note = format!(
+                            "\n- Playbook: {status} '{pb_id}' ({ok_c}ok/{fail_c}fail, degraded={deg})\n"
+                        );
                         if let Some(pos) = resp.find("\n### Receipt\n") {
                             resp.insert_str(pos, &note);
                         } else {
@@ -7708,11 +8086,8 @@ impl BrowserManager {
             } else {
                 (None, None)
             };
-            let mut resp = self.tool_batch(steps, compact, diff, scope_modal)?;
-            let clean_batch = !resp.contains("GUARDED_DESTRUCTIVE")
-                && !resp.contains("STOPPED_GUARDED")
-                && !resp.contains("STOPPED_BLOCKED")
-                && !resp.contains("STOPPED_TIMEOUT");
+            let (mut resp, outcome) = self.tool_batch(steps, compact, diff, scope_modal)?;
+            let clean_batch = outcome == BatchOutcome::Complete;
             if let Some(mut pb) = pending_pb {
                 if clean_batch {
                     let cur_url = self
@@ -7746,15 +8121,18 @@ impl BrowserManager {
                 }
             } else if let Some(pb) = pending_auto_pb {
                 if clean_batch
-                    && !resp.contains("STOPPED_NAVIGATED")
+                    && Self::action_allows_learning(&resp)
                     && (start_url.starts_with("http://") || start_url.starts_with("https://"))
                 {
-                    let _ = self.trace_recorder.maybe_auto_promote_playbook(
-                        &ctx_name,
-                        &start_url,
-                        ctx_ephemeral,
-                        Some((&pb.steps, &pb.params)),
-                    );
+                    if let Some(tab) = self.tabs.get(self.current_tab) {
+                        let _ = self.trace_recorder.maybe_auto_promote_playbook(
+                            &ctx_name,
+                            &start_url,
+                            ctx_ephemeral,
+                            tab.trace_tab,
+                            Some((&pb.steps, &pb.params)),
+                        );
+                    }
                 }
             }
             Ok(resp)
@@ -8490,13 +8868,40 @@ impl BrowserManager {
         Ok(consumed)
     }
 
-    pub fn tool_batch(
+    fn batch_outcome(
+        blocked: Option<&ActionBlock>,
+        stopped: bool,
+        logged_steps: usize,
+        total_steps: usize,
+        mutations: usize,
+        response: &str,
+    ) -> BatchOutcome {
+        // The final step can be blocked even when every step has a log entry.
+        if matches!(blocked, Some(ActionBlock::Guarded(_))) {
+            return BatchOutcome::Guarded;
+        }
+        if blocked.is_some() || stopped || logged_steps != total_steps {
+            return BatchOutcome::Incomplete;
+        }
+        // A wait-only batch can complete without any visible page changes.
+        let line = crate::trace::receipt_line(response).unwrap_or_default();
+        let wait_only_noop = mutations == 0 && line.starts_with("WARNING: NO_OP |");
+        // An explicit UI sequence can finish before an async job does.
+        // The job itself remains unconfirmed and cannot drive auto-promotion.
+        let ui_completed = mutations > 0 && line.starts_with("UI_CHANGED |");
+        if !wait_only_noop && !ui_completed && !Self::action_allows_learning(response) {
+            return BatchOutcome::Incomplete;
+        }
+        BatchOutcome::Complete
+    }
+
+    fn tool_batch(
         &mut self,
         steps: &[BatchStep],
         compact: Option<bool>,
         diff: Option<bool>,
         scope_modal: Option<bool>,
-    ) -> Result<String, String> {
+    ) -> Result<(String, BatchOutcome), String> {
         if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
             return Err(format!(
                 "browser_batch requires 1..={} steps (got {})",
@@ -8969,10 +9374,13 @@ impl BrowserManager {
                             }
                             Err("guard_blocked") => {
                                 let label = format!("browser_batch.press_key({})", key);
-                                return Ok(self.format_dialog_guard_blocked_response(
-                                    &label,
-                                    &dialog,
-                                    &last_step_url,
+                                return Ok((
+                                    self.format_dialog_guard_blocked_response(
+                                        &label,
+                                        &dialog,
+                                        &last_step_url,
+                                    ),
+                                    BatchOutcome::Guarded,
                                 ));
                             }
                             Err(_) => {
@@ -9171,7 +9579,13 @@ impl BrowserManager {
                     } else if let Some(sec) = seconds {
                         let remaining_wall =
                             MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
-                        let sleep_dur = Duration::from_secs_f64(*sec).min(remaining_wall);
+                        let sleep_dur = Duration::from_secs_f64(*sec);
+                        if sleep_dur > remaining_wall {
+                            stopped_early = Some(format!(
+                                "STOPPED_TIMEOUT before step {step_no} (insufficient time for wait)"
+                            ));
+                            break;
+                        }
                         thread::sleep(sleep_dur);
                         logs.push(format!(
                             "step {}: wait_for({:.2}s) -> OK",
@@ -9207,6 +9621,14 @@ impl BrowserManager {
                     &format!("post-batch snapshot failed: {}", err),
                 )
             })?;
+        let outcome = Self::batch_outcome(
+            blocked_reason.as_ref(),
+            stopped_early.is_some(),
+            logs.len(),
+            steps.len(),
+            mutated_dispatched,
+            &resp,
+        );
         let mut batch_section = String::from("\n### Batch\n");
         for line in &logs {
             batch_section.push_str("- ");
@@ -9214,6 +9636,10 @@ impl BrowserManager {
             batch_section.push('\n');
         }
         if let Some(reason) = stopped_early {
+            if let Some(pos) = resp.find("\n### Receipt\nOK |") {
+                let start = pos + "\n### Receipt\n".len();
+                resp.replace_range(start..start + 2, "INCOMPLETE");
+            }
             batch_section.push_str("- ");
             batch_section.push_str(&reason);
             batch_section.push('\n');
@@ -9224,7 +9650,7 @@ impl BrowserManager {
             resp.push_str(&batch_section);
         }
         Self::append_download_receipt_lines(&mut resp, &saved_downloads);
-        Ok(resp)
+        Ok((resp, outcome))
     }
 
     pub fn tool_navigate_back(&mut self) -> Result<String, String> {
@@ -10827,8 +11253,15 @@ impl BrowserManager {
         cursor: Option<&str>,
     ) -> Result<String, String> {
         self.ensure_started()?;
-        self.read_markdown(selector, max_chars, main_only_opt, None, true, cursor)
-            .map(|(_, text)| text)
+        let mut text = self
+            .read_markdown(selector, max_chars, main_only_opt, None, true, cursor)
+            .map(|(_, text)| text)?;
+        if selector.is_none() && cursor.is_none() {
+            if let Some(lh) = self.detect_zero_layout_virtual_list_hint(true) {
+                Self::insert_header_lines(&mut text, &lh);
+            }
+        }
+        Ok(text)
     }
 
     fn read_markdown(
@@ -13324,9 +13757,9 @@ impl BrowserManager {
             None
         };
         let switched_ctx = active_ctx != snap.context_name;
-        let (rec_ctx, rec_ephem, url_before_for_rec, url_after) = if tool_name == "browser_tabs"
-            && outcome.is_ok()
-            && !matches!(tabs_action, Some("close"))
+        let (rec_ctx, rec_ephem, url_before_for_rec, url_after) = if (tool_name == "browser_tabs"
+            && outcome.is_ok() && !matches!(tabs_action, Some("close")))
+            || (tool_name == "browser_navigate" && switched_ctx)
         {
             let before = if switched_ctx {
                 String::new()
@@ -13388,8 +13821,10 @@ impl BrowserManager {
         }
 
         let dur_ms = elapsed.as_millis() as u64;
-        self.trace_recorder.record_step(
+        let trace_tab = self.tabs.get(self.current_tab).map(|tab| tab.trace_tab);
+        self.trace_recorder.record_tab_step(
             &rec_ctx,
+            trace_tab,
             rec_ephem,
             tool_name,
             dur_ms,
@@ -13409,9 +13844,7 @@ impl BrowserManager {
         let is_noop_ok = outcome
             .as_ref()
             .is_ok_and(|txt| txt.contains("WARNING: NO_OP"));
-        let is_clean_ok = outcome.as_ref().is_ok_and(|txt| {
-            !txt.contains("WARNING: NO_OP") && !txt.contains("GUARDED_DESTRUCTIVE")
-        });
+        let is_clean_ok = outcome.as_ref().is_ok_and(|txt| Self::action_allows_learning(txt));
         let trusted_click_ok = is_click && trusted_flag && is_clean_ok;
         let untrusted_click_noop = is_click && !trusted_flag && is_noop_ok;
         let site_url = if !url_after.is_empty() && url_after != "about:blank" {
@@ -13434,9 +13867,11 @@ impl BrowserManager {
                 "browser_click" | "browser_type" | "browser_press_key"
             )
         {
-            let _ = self
-                .trace_recorder
-                .maybe_auto_promote_playbook(&rec_ctx, site_url, rec_ephem, None);
+            if let Some(tab) = trace_tab {
+                let _ = self.trace_recorder.maybe_auto_promote_playbook(
+                    &rec_ctx, site_url, rec_ephem, tab, None,
+                );
+            }
         }
     }
 
@@ -13482,6 +13917,7 @@ impl BrowserManager {
                     .unwrap_or(pb_id);
                 let pb = self.trace_recorder.promote_playbook_from_ring(
                     &ctx_name,
+                    self.tabs.get(self.current_tab).ok_or("No active tab open")?.trace_tab,
                     &target_url,
                     ephemeral,
                     pb_id,
@@ -14441,6 +14877,7 @@ mod tests {
             ref_map.insert(format!("e{}", i), 100 + i as i64);
         }
         mgr.tabs.push(TabState {
+            trace_tab: TraceTab::default(),
             target_id: "t1".to_string(),
             session_id: "s1".to_string(),
             context_name: "default".to_string(),
@@ -14466,6 +14903,7 @@ mod tests {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         });
 
         // 1. 5 CSS selector fields -> 1 single Runtime.evaluate call (with inline postCheck)
@@ -14644,6 +15082,40 @@ mod tests {
     }
 
     #[test]
+    fn batch_learning_requires_completed_steps_and_a_clean_action_receipt() {
+        use BatchOutcome::{Complete, Guarded, Incomplete};
+        let outcome = BrowserManager::batch_outcome;
+        let ok = "### Page\n\n### Receipt\nOK | URL changed\n\n### Snapshot\nSTOPPED_TIMEOUT\n";
+        assert_eq!(outcome(None, false, 2, 2, 1, ok), Complete);
+        assert_eq!(outcome(None, true, 1, 2, 1, ok), Incomplete);
+        assert_eq!(outcome(None, true, 0, 1, 0, ok), Incomplete);
+        assert_eq!(outcome(None, false, 1, 2, 1, ok), Incomplete);
+
+        let disabled = ActionBlock::DomState("disabled".into());
+        assert_eq!(outcome(Some(&disabled), false, 2, 2, 1, ok), Incomplete);
+        let guard = ActionBlock::Guarded(GuardIntercept {
+            layer: "pre_gate",
+            kind: "click".into(),
+            target_summary: "fixture".into(),
+            signal: "guard".into(),
+            dirty_controls: 0,
+        });
+        assert_eq!(outcome(Some(&guard), true, 1, 2, 0, ok), Guarded);
+
+        for status in ["WRITE_FAILED", "WRITE_UNCONFIRMED", "PENDING_NETWORK"] {
+            let receipt = format!("### Page\n\n### Receipt\n{status} | request\n");
+            assert_eq!(outcome(None, false, 1, 1, 1, &receipt), Incomplete);
+            assert_eq!(outcome(None, false, 1, 1, 0, &receipt), Incomplete);
+        }
+        let noop = "### Page\n\n### Receipt\nWARNING: NO_OP | no visible changes\n";
+        assert_eq!(outcome(None, false, 1, 1, 1, noop), Incomplete);
+        assert_eq!(outcome(None, false, 1, 1, 0, noop), Complete);
+        let queued = "### Receipt\nUI_CHANGED | job queued\n";
+        assert_eq!(outcome(None, false, 1, 1, 1, queued), Complete);
+        assert!(!BrowserManager::action_allows_learning(queued));
+    }
+
+    #[test]
     fn compute_fusable_batch_end_coalesces_form_steps_with_single_trailing_click() {
         let base = std::env::temp_dir().join(format!("sf_l3_fuse_{}", std::process::id()));
         let cfg = BrowserConfig {
@@ -14675,6 +15147,7 @@ mod tests {
         let mut selector_ref_map = HashMap::new();
         selector_ref_map.insert("f1".to_string(), "#agree".to_string());
         mgr.tabs.push(TabState {
+            trace_tab: TraceTab::default(),
             target_id: "t1".to_string(),
             session_id: "s1".to_string(),
             context_name: "default".to_string(),
@@ -14700,6 +15173,7 @@ mod tests {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         });
 
         let mk_ref = |r: &str| BatchTarget {
@@ -14885,6 +15359,8 @@ mod tests {
             failed: false,
             error_text: None,
             encoded_data_length: Some(128),
+            redirected_write: None,
+            finished: true,
             request_had_auth: false,
             request_auth_header_names: Vec::new(),
             request_auth_scheme: None,
@@ -15108,6 +15584,7 @@ mod tests {
             toolset: ToolsetMode::Full,
         });
         let mk_tab = |tid: &str, sid: &str| TabState {
+            trace_tab: TraceTab::default(),
             target_id: tid.to_string(),
             session_id: sid.to_string(),
             context_name: "default".to_string(),
@@ -15133,6 +15610,7 @@ mod tests {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         };
         mgr.cdp = Some(client);
         mgr.tabs.push(mk_tab("T0", "S0"));
@@ -15530,6 +16008,7 @@ mod tests {
         });
         mgr.cdp = Some(cdp);
         mgr.tabs.push(TabState {
+            trace_tab: TraceTab::default(),
             target_id: "T1".to_string(),
             session_id: "S1".to_string(),
             context_name: "default".to_string(),
@@ -15555,6 +16034,7 @@ mod tests {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         });
 
         // 1. Full snapshot traverses same-origin iframe, isolates cross-origin + sandboxed iframes.
@@ -15768,6 +16248,7 @@ mod tests {
         ref_frame_map.insert("e3".to_string(), "F_SAME".to_string());
 
         mgr.tabs.push(TabState {
+            trace_tab: TraceTab::default(),
             target_id: "T1".to_string(),
             session_id: "S1".to_string(),
             context_name: "default".to_string(),
@@ -15793,6 +16274,7 @@ mod tests {
             pending_combobox_mismatch: None,
             consecutive_no_op: None,
             last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
         });
 
         // 1. Batch fusion breaks cleanly between top-frame e1 and child-frame e2, while fusing e2+e3 inside F_SAME.
@@ -15863,6 +16345,8 @@ mod tests {
                 failed,
                 error_text: None,
                 encoded_data_length: status.map(|_| 42),
+                redirected_write: None,
+                finished: status.is_some(),
                 request_had_auth: false,
                 request_auth_header_names: Vec::new(),
                 request_auth_scheme: None,
@@ -15880,6 +16364,19 @@ mod tests {
         );
         let e2 = mk_entry(11, "POST", "https://example.com/api/audit", None, false);
         let e3 = mk_entry(12, "DELETE", "https://example.com/api/draft", None, true);
+        let mut headers_only = e1.clone();
+        headers_only.finished = false;
+        let http_error = mk_entry(15, "POST", "https://example.com/status", Some(500), false);
+        assert_eq!(BrowserManager::write_status(&[&e1], false), "WRITE_UNCONFIRMED");
+        assert_eq!(BrowserManager::write_status(&[&e1], true), "UI_CHANGED");
+        assert_eq!(BrowserManager::write_status(&[&headers_only], true), "PENDING_NETWORK");
+        assert_eq!(BrowserManager::write_status(&[&http_error], true), "WRITE_FAILED");
+        assert_eq!(BrowserManager::write_status(&[&e3, &http_error], false), "WRITE_FAILED");
+        for mixed in [[&e2, &e3], [&e1, &http_error], [&http_error, &e1], [&e3, &e1]] {
+            for changed in [true, false] {
+                assert_eq!(BrowserManager::write_status(&mixed, changed), "WRITE_UNCONFIRMED");
+            }
+        }
         let refs = vec![&e1, &e2, &e3];
         let summary = BrowserManager::format_compact_api_list(&refs, 2);
         assert!(summary.contains("POST https://example.com/api/submit -> 200 [r10]"));
@@ -15908,5 +16405,211 @@ mod tests {
         assert_eq!(xhr_fail.eviction_priority(false), 2);
         assert_eq!(poll.eviction_priority(false), 1);
         assert_eq!(aborted_img.eviction_priority(true), 2);
+    }
+
+    #[test]
+    fn tab_id_scoped_activation_restore_and_open_tabs_format() {
+        let mut mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_tab_scope"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+            toolset: ToolsetMode::Full,
+        });
+
+        let mk_tab = |tid: &str, sid: &str, url: &str, title: &str| TabState {
+            trace_tab: TraceTab::default(),
+            target_id: tid.to_string(),
+            session_id: sid.to_string(),
+            context_name: "default".to_string(),
+            url: url.to_string(),
+            title: title.to_string(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ref_map: HashMap::new(),
+            scope_ref_map: HashMap::new(),
+            ref_frame_map: HashMap::new(),
+            ref_top_nav_seq: 0,
+            has_child_frames: false,
+            selector_ref_map: HashMap::new(),
+            ref_registry: RefRegistry::default(),
+            last_snapshot: None,
+            last_subtree_snapshot: None,
+            ax_cache: None,
+            ax_dirty_without_events: false,
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+            consecutive_no_op: None,
+            last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
+        };
+
+        mgr.tabs.push(mk_tab("TGT_A", "SID_A", "https://a.example/", "Site A"));
+        mgr.tabs.push(mk_tab("TGT_B", "SID_B", "https://b.example/", "Site B"));
+        mgr.current_tab = 1;
+
+        let open_list = mgr.format_open_tabs();
+        assert!(open_list.contains("- 0: [Site A](https://a.example/) [tabId=TGT_A]"));
+        assert!(open_list.contains("- 1: (current) [Site B](https://b.example/) [tabId=TGT_B]"));
+        mgr.tabs[0].title.clear();
+        assert!(mgr.format_open_tabs().contains("[(untitled)](https://a.example/)"));
+
+        // A stale ID cannot trigger a respawn or redirect the operation to the default tab.
+        let stale = mgr.activate_tab_by_id_scoped("TGT_A").unwrap_err();
+        assert!(stale.contains("Tab connection lost"));
+        assert_eq!(mgr.current_tab, 1);
+        assert!(!mgr.scoped_tab_active);
+
+        // Simulate losing the connection after selecting TGT_A, before dispatch.
+        let prev = mgr.activate_tab_scoped(0);
+        assert_eq!(prev.as_deref(), Some("TGT_B"));
+        assert_eq!(mgr.current_tab, 0);
+        assert_eq!(mgr.current_session_id().as_deref(), Ok("SID_A"));
+        assert_eq!(mgr.ensure_started(), Err(stale));
+
+        // Even if tab 0 shifts after inserting before TGT_B, restore follows target_id.
+        mgr.tabs.insert(
+            0,
+            mk_tab("TGT_PRE", "SID_PRE", "https://pre.example/", "Pre"),
+        );
+        mgr.restore_tab_after_scoped(prev);
+        assert!(!mgr.scoped_tab_active);
+        assert_eq!(mgr.current_tab, 2);
+        assert_eq!(mgr.current_session_id().as_deref(), Ok("SID_B"));
+
+        // Negative control: unknown tabId fails closed without mutating current_tab.
+        let err = mgr
+            .activate_tab_by_id_scoped("TGT_GONE")
+            .expect_err("unknown tabId must fail closed");
+        assert!(err.contains("Unknown tabId 'TGT_GONE'"));
+        assert_eq!(mgr.current_tab, 2);
+
+        // Action index resolution: by tabId, by index, consistent pair, conflicting pair, missing.
+        assert_eq!(
+            mgr.resolve_tab_index_for_action("select", None, Some("TGT_A"), false),
+            Ok(1)
+        );
+        assert_eq!(
+            mgr.resolve_tab_index_for_action("select", Some(1), Some("TGT_A"), false),
+            Ok(1)
+        );
+        let conflict = mgr
+            .resolve_tab_index_for_action("select", Some(0), Some("TGT_A"), false)
+            .expect_err("conflicting tabId and index must error");
+        assert!(conflict.contains("Conflicting"));
+        let missing_select = mgr
+            .resolve_tab_index_for_action("select", None, None, false)
+            .expect_err("select without tabId or index must error");
+        assert!(missing_select.contains("requires 'tabId' or 'index'"));
+        assert_eq!(
+            mgr.resolve_tab_index_for_action("close", None, None, true),
+            Ok(2)
+        );
+        assert!(mgr
+            .resolve_tab_index_for_action("close", None, Some("TGT_GONE"), true)
+            .is_err());
+
+        // Normal navigation can reuse a remembered profile tab. A new tab needs
+        // a fresh CDP target and must fail here rather than returning the old index.
+        mgr.tabs[1].context_name = "profile:demo".to_string();
+        let profile = LoadedProfile {
+            config: serde_json::from_value(json!({"name":"demo"})).unwrap(),
+            proxy: None,
+            state_path: PathBuf::new(),
+        };
+        assert_eq!(mgr.navigation_profile_tab(&profile, false), Ok(1));
+        assert!(mgr.navigation_profile_tab(&profile, true).is_err());
+        assert_eq!(mgr.tabs[1].url, "https://a.example/");
+        assert_eq!(mgr.current_tab, 2);
+
+        mgr.tabs[2].context_name = "isolated-B".to_string();
+        let opts = NavigateCallOptions { new_tab: true, ..Default::default() };
+        let err = mgr.tool_navigate_with_options("about:blank", &opts).unwrap_err();
+        assert!(err.contains("Tab connection lost"));
+        assert_eq!(mgr.current_session_id().as_deref(), Ok("SID_B"));
+    }
+
+    #[test]
+    fn zero_layout_virtual_list_probe_parsing_and_header_insertion() {
+        assert_eq!(
+            BrowserManager::parse_virtual_list_blind_probe(&json!({ "blind": false, "reason": "" })),
+            None
+        );
+        assert_eq!(
+            BrowserManager::parse_virtual_list_blind_probe(&json!({
+                "blind": true,
+                "reason": "timeline/virtual-list skeleton rendered 0 items"
+            })),
+            Some("timeline/virtual-list skeleton rendered 0 items".to_string())
+        );
+
+        let hint1 = BrowserManager::format_zero_layout_virtual_list_hint(
+            "timeline/virtual-list skeleton rendered 0 items",
+            false,
+        );
+        assert!(hint1.starts_with("- Layout Hint: WARN:"));
+        assert!(hint1.contains("sessfork-browser"));
+        assert!(hint1.contains("--layout"));
+        assert!(!hint1.contains("needsLayout=true"));
+
+        let hint2 = BrowserManager::format_zero_layout_virtual_list_hint(
+            "virtualized list container rendered 0 items",
+            true,
+        );
+        assert!(hint2.contains("needsLayout=true"));
+
+        let mut page =
+            "### Page\n- Page URL: https://x.com/wasabi1029\n- Page Title: X\n\n### Snapshot\n```yaml\n- heading \"X\"\n```\n"
+                .to_string();
+        BrowserManager::insert_header_lines(&mut page, &hint1);
+        assert!(page.contains("- Page Title: X\n- Layout Hint: WARN:"));
+        assert!(page.contains("\n\n### Snapshot\n"));
+    }
+
+    #[test]
+    fn upload_transport_closed_annotation_only_triggers_for_large_files_on_moli() {
+        let base = "CDP transport is closed (moli exited with code 0)".to_string();
+        // Positive: managed Moli + >=16 MiB file + CDP transport closed adds actionable hint.
+        let large_moli =
+            BrowserManager::annotate_upload_transport_error(base.clone(), 16 * 1024 * 1024, true);
+        assert!(large_moli.starts_with(&base));
+        assert!(large_moli.contains(">=16 MiB"));
+        assert!(large_moli.contains("sessfork-browser"));
+
+        // Negative controls: <16 MiB, external Chromium (--cdp-url), or unrelated errors stay unchanged.
+        assert_eq!(
+            BrowserManager::annotate_upload_transport_error(
+                base.clone(),
+                16 * 1024 * 1024 - 1,
+                true
+            ),
+            base
+        );
+        assert_eq!(
+            BrowserManager::annotate_upload_transport_error(base.clone(), 50 * 1024 * 1024, false),
+            base
+        );
+        let other = "CDP DOM.setFileInputFiles error: Node not found".to_string();
+        assert_eq!(
+            BrowserManager::annotate_upload_transport_error(other.clone(), 50 * 1024 * 1024, true),
+            other
+        );
     }
 }

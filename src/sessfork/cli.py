@@ -21,6 +21,7 @@ from sessfork.direct_api import (
     DEFAULT_TIMEOUT_SECS,
     EXIT_ERROR,
     EXIT_OK,
+    READ_ONLY_METHODS,
     VALID_FORMATS,
     DirectApiError,
     delete_recipe,
@@ -35,6 +36,7 @@ from sessfork.direct_api import (
     save_recipe,
     shape_output_text,
     suggest_projection_py,
+    validate_output_options,
 )
 from sessfork.crypto import (
     BROWSER_KEYRING_MAP,
@@ -931,6 +933,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
         return 0
 
     as_json = bool(getattr(args, "as_json", False))
+    write_response_received = False
     try:
         if args.api_action == "list":
             res = list_recipes(args.state_file)
@@ -976,6 +979,9 @@ def _run_api_cli(api_argv: List[str]) -> int:
             )
             return EXIT_OK
 
+        if args.api_action in ("get", "request"):
+            validate_output_options(args.fmt, args.limit, args.max_chars)
+
         if args.api_action == "get":
             pick = _parse_pick_fields(args.pick)
             res = execute_direct_request(
@@ -1016,6 +1022,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 timeout_secs=args.timeout,
                 allow_private=args.allow_private,
             )
+            write_response_received = args.method.strip().upper() not in READ_ONLY_METHODS
             return _emit_api_execution_result(
                 res,
                 as_json=as_json,
@@ -1044,7 +1051,8 @@ def _run_api_cli(api_argv: List[str]) -> int:
             root = args.root if args.root is not None else recipe.get("root")
             limit = args.limit if args.limit is not None else recipe.get("limit")
             fmt = args.fmt if args.fmt is not None else str(recipe.get("format") or "compact")
-            max_chars = args.max_chars if args.max_chars is not None else int(recipe.get("max_chars") or DEFAULT_MAX_CHARS)
+            max_chars = args.max_chars if args.max_chars is not None else recipe.get("max_chars", DEFAULT_MAX_CHARS)
+            validate_output_options(fmt, limit, max_chars)
             res = execute_direct_request(
                 url=url,
                 method=method,
@@ -1058,6 +1066,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 timeout_secs=args.timeout,
                 allow_private=bool(args.allow_private),
             )
+            write_response_received = method.strip() not in READ_ONLY_METHODS
             return _emit_api_execution_result(
                 res,
                 as_json=as_json,
@@ -1070,6 +1079,18 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 shape_only=args.shape,
             )
     except (DirectApiError, CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
+        if write_response_received:
+            message = "write response received but output failed. Verify the result. Do not resubmit."
+            if as_json and isinstance(exc, UnicodeEncodeError):
+                # Encoding failed before stdout accepted the response. Never echo the payload.
+                try:
+                    payload = {"ok": False, "exit_code": EXIT_ERROR, "error": message}
+                    print(json.dumps(payload, ensure_ascii=True), flush=True)
+                    return EXIT_ERROR
+                except (ValueError, OSError):
+                    pass
+            print(f"sessfork api: {message}", file=sys.stderr)
+            return EXIT_ERROR
         if as_json:
             print(json.dumps({"ok": False, "exit_code": EXIT_ERROR, "error": str(exc)}, ensure_ascii=False))
         else:

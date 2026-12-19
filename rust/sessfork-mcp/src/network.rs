@@ -29,12 +29,15 @@ pub struct NetworkEntry {
     pub seq: u64,
     pub request_id: Arc<str>,
     pub method: String,
+    /// First write hop, already redacted. CDP reuses the request ID on redirects.
+    pub redirected_write: Option<Box<str>>,
     /// Always stored post-redaction (`redact_url`) and single-line sanitized.
     pub url: String,
     pub resource_type: String,
     pub status: Option<u16>,
     pub mime_type: String,
     pub failed: bool,
+    pub finished: bool,
     /// Always stored post-redaction (`redact_text`) and single-line sanitized.
     pub error_text: Option<String>,
     pub encoded_data_length: Option<u64>,
@@ -64,6 +67,20 @@ impl NetworkEntry {
         !matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
     }
 
+    pub fn involves_write(&self) -> bool {
+        self.is_write_method() || self.redirected_write.is_some()
+    }
+
+    pub fn remember_write_redirect(&mut self, status: Option<u16>) {
+        if self.is_write_method() && self.redirected_write.is_none() {
+            let code = status.map_or_else(|| "redirect".to_string(), |s| s.to_string());
+            self.redirected_write = Some(
+                format!("{} {} -> {code} -> ", self.method, truncate_url_for_summary(&self.url, 72))
+                    .into_boxed_str(),
+            );
+        }
+    }
+
     /// Priority tier for ring-buffer eviction (higher = kept longer):
     /// 2 = write methods, in-flight requests, or failed/4xx/5xx Fetch/XHR/Document;
     /// 1 = normal Fetch/XHR/Document GETs;
@@ -71,7 +88,7 @@ impl NetworkEntry {
     pub fn eviction_priority(&self, is_inflight: bool) -> u8 {
         let api_or_doc = matches!(self.resource_type.as_str(), "Fetch" | "XHR" | "Document");
         if is_inflight
-            || self.is_write_method()
+            || self.involves_write()
             || (api_or_doc && (self.failed || self.status.is_some_and(|s| s >= 400)))
         {
             2
@@ -93,7 +110,8 @@ impl NetworkEntry {
         };
         let short_url = truncate_url_for_summary(&self.url, 72);
         format!(
-            "{} {} -> {} [{}]",
+            "{}{} {} -> {} [{}]",
+            self.redirected_write.as_deref().unwrap_or(""),
             self.method,
             short_url,
             state,
@@ -2143,6 +2161,8 @@ mod tests {
             failed,
             error_text: None,
             encoded_data_length: Some(128),
+            redirected_write: None,
+            finished: true,
             request_had_auth: false,
             request_auth_header_names: Vec::new(),
             request_auth_scheme: None,

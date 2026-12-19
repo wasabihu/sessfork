@@ -6,11 +6,14 @@ use crate::network::{
     NetworkEntry, RequestHeaderHints, MAX_NETWORK_ENTRIES_PER_SESSION,
 };
 use crate::webmcp::WebMcpTool;
+#[cfg(unix)]
+use crate::ws_cdp::spawn_stderr_tail_drain;
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
 use crate::ws_cdp::{
-    connect_loopback_ws_addr, parse_loopback_cdp_endpoint, read_moli_bound_port_from_stderr,
-    read_next_ws_message_into, resolve_loopback_cdp_ws, wait_for_ws_debugger_path, WsFrameWriter,
+    connect_loopback_ws_addr, parse_loopback_cdp_endpoint,
+    read_moli_bound_port_from_stderr_with_tail, read_next_ws_message_into, resolve_loopback_cdp_ws,
+    wait_for_ws_debugger_path, StderrTailBuffer, WsFrameWriter,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1227,14 +1230,19 @@ impl SharedState {
         &self,
         session_id: &str,
         request_id: &str,
-        method: &str,
-        raw_url: &str,
+        params: &Value,
         resource_type: &str,
-        hints: RequestHeaderHints,
     ) {
         if session_id.is_empty() || request_id.is_empty() {
             return;
         }
+        let request = &params["request"];
+        let method = request["method"].as_str().unwrap_or("GET");
+        let raw_url = request["url"].as_str().unwrap_or("");
+        let hints = request["headers"]
+            .as_object()
+            .map(extract_request_header_hints)
+            .unwrap_or_default();
         let redacted_url = redact_url(raw_url);
         let clean_method = if method.is_empty() {
             "GET".to_string()
@@ -1257,6 +1265,17 @@ impl SharedState {
             let track_inflight = matches!(clean_type.as_str(), "Fetch" | "XHR" | "Document")
                 || !matches!(clean_method.as_str(), "GET" | "HEAD" | "OPTIONS");
             if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
+                if params.get("redirectResponse").is_some() || entry.method != clean_method {
+                    let status = params["redirectResponse"]["status"].as_f64().map(|n| n as u16);
+                    entry.remember_write_redirect(status.or(entry.status));
+                    entry.status = None;
+                    entry.finished = false;
+                    entry.encoded_data_length = None;
+                    entry.failed = false;
+                    entry.error_text = None;
+                    entry.safe_response_headers.clear();
+                    entry.mime_type.clear();
+                }
                 if !method.is_empty() {
                     entry.method = clean_method;
                 }
@@ -1270,7 +1289,7 @@ impl SharedState {
                 if let Some(ref early) = early_hints {
                     merge_request_header_hints(entry, early);
                 }
-                if track_inflight && !entry.failed && entry.encoded_data_length.is_none() {
+                if (track_inflight || entry.involves_write()) && !entry.failed && !entry.finished {
                     st.inflight_ids.insert(Arc::clone(&entry.request_id));
                 }
             } else {
@@ -1286,6 +1305,8 @@ impl SharedState {
                     seq,
                     request_id: Arc::clone(&req_key),
                     method: clean_method,
+                    redirected_write: None,
+                    finished: false,
                     url: redacted_url,
                     resource_type: clean_type,
                     status: None,
@@ -1377,6 +1398,8 @@ impl SharedState {
                     seq,
                     request_id: Arc::clone(&req_key),
                     method: "GET".to_string(),
+                    redirected_write: None,
+                    finished: false,
                     url: redacted_url,
                     resource_type: if clean_type.is_empty() {
                         "Other".to_string()
@@ -1417,12 +1440,13 @@ impl SharedState {
             if let Some(st) = map.get_mut(session_id) {
                 st.inflight_ids.remove(clean_id.as_ref());
                 if let Some(entry) = st.entries.get_mut(clean_id.as_ref()) {
+                    entry.finished = true;
                     if encoded_data_length.is_some() {
                         entry.encoded_data_length = encoded_data_length;
                     }
-                }
-                if st.inflight_ids.is_empty() {
-                    self.network_cv.notify_all();
+                    if entry.involves_write() {
+                        self.network_cv.notify_all();
+                    }
                 }
             }
         }
@@ -1442,9 +1466,9 @@ impl SharedState {
                     if !clean_err.is_empty() {
                         entry.error_text = Some(clean_err);
                     }
-                }
-                if st.inflight_ids.is_empty() {
-                    self.network_cv.notify_all();
+                    if entry.involves_write() {
+                        self.network_cv.notify_all();
+                    }
                 }
             }
         }
@@ -1458,15 +1482,17 @@ impl SharedState {
             .unwrap_or(false)
     }
 
-    fn wait_for_inflight_network_quiet(&self, session_id: &str, timeout: Duration) -> bool {
+    fn wait_for_writes_since(&self, session_id: &str, after_seq: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let Ok(mut map) = self.network_logs.lock() else {
             return false;
         };
         loop {
-            let inflight = map
-                .get(session_id)
-                .is_some_and(|st| !st.inflight_ids.is_empty());
+            let inflight = map.get(session_id).is_some_and(|st| {
+                st.inflight_ids.iter().any(|id| {
+                    st.entries.get(id).is_some_and(|e| e.seq > after_seq && e.involves_write())
+                })
+            });
             if !inflight {
                 return true;
             }
@@ -1866,12 +1892,13 @@ fn encode_cdp_command(
 }
 
 pub struct CdpPipeClient {
-    child: Option<Child>,
+    child: Mutex<Option<Child>>,
     #[cfg(windows)]
     _job: Option<Win32JobGuard>,
     writer: Arc<Mutex<Option<CdpWriter>>>,
     next_id: AtomicU64,
     shared: Arc<SharedState>,
+    stderr_tail: Option<Arc<StderrTailBuffer>>,
     reader_thread: Option<JoinHandle<()>>,
 }
 
@@ -1932,7 +1959,7 @@ impl CdpPipeClient {
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         // Move pipe ends safely onto FD 3 (read by moli) and FD 4 (written by moli).
         // First relocate above FD 4 if either happened to land on 3 or 4, avoiding dup2 clobbering.
@@ -1981,7 +2008,7 @@ impl CdpPipeClient {
             });
         }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 close_fd_quiet(r_in);
@@ -2000,6 +2027,11 @@ impl CdpPipeClient {
         close_fd_quiet(r_in);
         close_fd_quiet(w_out);
 
+        let stderr_tail = Arc::new(StderrTailBuffer::new());
+        if let Some(stderr) = child.stderr.take() {
+            spawn_stderr_tail_drain(stderr, Arc::clone(&stderr_tail));
+        }
+
         let write_file = unsafe { File::from_raw_fd(w_in) };
         let read_file = unsafe { File::from_raw_fd(r_out) };
         let shared = Arc::new(SharedState::new());
@@ -2010,10 +2042,11 @@ impl CdpPipeClient {
         });
 
         let client = Self {
-            child: Some(child),
+            child: Mutex::new(Some(child)),
             writer: Arc::new(Mutex::new(Some(CdpWriter::Pipe(write_file)))),
             next_id: AtomicU64::new(1),
             shared,
+            stderr_tail: Some(stderr_tail),
             reader_thread: Some(reader_thread),
         };
 
@@ -2109,15 +2142,20 @@ impl CdpPipeClient {
             }
         };
 
-        let port =
-            match read_moli_bound_port_from_stderr(stderr, &mut child, Duration::from_secs(10)) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e);
-                }
-            };
+        let stderr_tail = Arc::new(StderrTailBuffer::new());
+        let port = match read_moli_bound_port_from_stderr_with_tail(
+            stderr,
+            &mut child,
+            Duration::from_secs(10),
+            Some(Arc::clone(&stderr_tail)),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
 
         let ws_path = match wait_for_ws_debugger_path(port, &mut child, Duration::from_secs(10)) {
             Ok(p) => p,
@@ -2148,12 +2186,13 @@ impl CdpPipeClient {
         });
 
         let client = Self {
-            child: Some(child),
+            child: Mutex::new(Some(child)),
             #[cfg(windows)]
             _job: job,
             writer,
             next_id: AtomicU64::new(1),
             shared,
+            stderr_tail: Some(stderr_tail),
             reader_thread: Some(reader_thread),
         };
 
@@ -2196,12 +2235,13 @@ impl CdpPipeClient {
         });
 
         let client = Self {
-            child: None,
+            child: Mutex::new(None),
             #[cfg(windows)]
             _job: None,
             writer,
             next_id: AtomicU64::new(1),
             shared,
+            stderr_tail: None,
             reader_thread: Some(reader_thread),
         };
 
@@ -2212,6 +2252,52 @@ impl CdpPipeClient {
             Duration::from_secs(10),
         )?;
         Ok(client)
+    }
+
+    pub fn is_managed_child(&self) -> bool {
+        self.stderr_tail.is_some()
+    }
+
+    fn poll_child_exit_label(&self) -> Option<String> {
+        // Brief non-blocking + bounded 30ms grace so a child that just closed FD 4 on exit
+        // surfaces its exit code/signal cleanly instead of racing ahead of `try_wait()`.
+        for attempt in 0..4 {
+            let status_opt = {
+                let Ok(mut guard) = self.child.lock() else {
+                    return None;
+                };
+                let child = guard.as_mut()?;
+                match child.try_wait() {
+                    Ok(Some(st)) => Some(st),
+                    Ok(None) => None,
+                    Err(_) => return None,
+                }
+            };
+            if let Some(status) = status_opt {
+                return Some(format_exit_status_label(status));
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        None
+    }
+
+    fn format_closed_error(&self, base: &str) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(2);
+        if let Some(exit_label) = self.poll_child_exit_label() {
+            parts.push(format!("moli {}", exit_label));
+        }
+        if let Some(ref tail) = self.stderr_tail {
+            if let Some(summary) = tail.snapshot_summary(4, 360) {
+                parts.push(format!("stderr: {}", summary));
+            }
+        }
+        if parts.is_empty() {
+            base.to_string()
+        } else {
+            format!("{} ({})", base, parts.join("; "))
+        }
     }
 
     pub fn call(
@@ -2249,7 +2335,8 @@ impl CdpPipeClient {
                 .lock()
                 .map_err(|_| "CDP pending map poisoned".to_string())?;
             if self.shared.is_closed() {
-                return Err("CDP pipe is closed".to_string());
+                drop(pending);
+                return Err(self.format_closed_error("CDP pipe is closed"));
             }
             pending.insert(
                 id,
@@ -2289,10 +2376,11 @@ impl CdpPipeClient {
                 .lock()
                 .map_err(|_| "CDP writer lock poisoned".to_string())?;
             let Some(ref mut w) = *guard else {
+                drop(guard);
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     pending.remove(&id);
                 }
-                return Err("CDP transport is closed".to_string());
+                return Err(self.format_closed_error("CDP transport is closed"));
             };
             if let Err(e) = w.send_json(&encoded) {
                 if let Ok(mut pending) = self.shared.pending.lock() {
@@ -2318,7 +2406,9 @@ impl CdpPipeClient {
             }
             // mark_closed drops the pending senders. A local disconnect
             // is not evidence that the remote page timed out.
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("CDP transport is closed".to_string()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(self.format_closed_error("CDP transport is closed"))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     pending.remove(&id);
@@ -2400,7 +2490,8 @@ impl CdpPipeClient {
                 .lock()
                 .map_err(|_| "CDP pending map poisoned".to_string())?;
             if self.shared.is_closed() {
-                return Err("CDP pipe is closed".to_string());
+                drop(pending);
+                return Err(self.format_closed_error("CDP pipe is closed"));
             }
             for (id, call) in txs {
                 pending.insert(id, call);
@@ -2427,12 +2518,13 @@ impl CdpPipeClient {
                 .lock()
                 .map_err(|_| "CDP writer lock poisoned".to_string())?;
             let Some(ref mut w) = *guard else {
+                drop(guard);
                 if let Ok(mut pending) = self.shared.pending.lock() {
                     for id in &ids {
                         pending.remove(id);
                     }
                 }
-                return Err("CDP transport is closed".to_string());
+                return Err(self.format_closed_error("CDP transport is closed"));
             };
             if let Err(e) = w.send_json_batch(&encoded_frames) {
                 if let Ok(mut pending) = self.shared.pending.lock() {
@@ -2475,7 +2567,7 @@ impl CdpPipeClient {
                         }
                     }
                     if err == mpsc::RecvTimeoutError::Disconnected {
-                        return Err("CDP transport is closed".to_string());
+                        return Err(self.format_closed_error("CDP transport is closed"));
                     }
                     return Err(format!(
                         "CDP {} timed out after {}ms",
@@ -2496,10 +2588,11 @@ impl CdpPipeClient {
             reader_loop(read_file, reader_shared);
         });
         Self {
-            child: None,
+            child: Mutex::new(None),
             writer: Arc::new(Mutex::new(Some(CdpWriter::Pipe(write_file)))),
             next_id: AtomicU64::new(1),
             shared,
+            stderr_tail: None,
             reader_thread: Some(reader_thread),
         }
     }
@@ -2586,9 +2679,8 @@ impl CdpPipeClient {
         self.shared.has_inflight_network(session_id)
     }
 
-    pub fn wait_for_inflight_network_quiet(&self, session_id: &str, timeout: Duration) -> bool {
-        self.shared
-            .wait_for_inflight_network_quiet(session_id, timeout)
+    pub fn wait_for_writes_since(&self, session_id: &str, after_seq: u64, timeout: Duration) -> bool {
+        self.shared.wait_for_writes_since(session_id, after_seq, timeout)
     }
 
     pub fn get_isolated_world(
@@ -3087,23 +3179,10 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if !request_id.is_empty() {
-                let method = msg
-                    .pointer("/params/request/method")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("GET");
-                let raw_url = msg
-                    .pointer("/params/request/url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
                 let resource_type = msg
                     .pointer("/params/type")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Other");
-                let hints = msg
-                    .pointer("/params/request/headers")
-                    .and_then(|v| v.as_object())
-                    .map(extract_request_header_hints)
-                    .unwrap_or_default();
                 if resource_type.eq_ignore_ascii_case("Document") {
                     let fid = msg
                         .pointer("/params/frameId")
@@ -3114,14 +3193,7 @@ fn dispatch_cdp_message(msg: Value, shared: &Arc<SharedState>) {
                         shared.bump_nav_start(session_id);
                     }
                 }
-                shared.record_network_request(
-                    session_id,
-                    request_id,
-                    method,
-                    raw_url,
-                    resource_type,
-                    hints,
-                );
+                shared.record_network_request(session_id, request_id, &msg["params"], resource_type);
             }
         }
         "Network.requestWillBeSentExtraInfo" if !session_id.is_empty() => {
@@ -3323,11 +3395,29 @@ fn terminate_child_process_group(child: &mut Child, term_grace: Duration) {
     terminate_child_process_group_with_eof(child, term_grace, None);
 }
 
+fn format_exit_status_label(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("exited with code {}", code);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return format!("terminated by signal {}", sig);
+        }
+    }
+    format!("exited ({})", status)
+}
+
 impl Drop for CdpPipeClient {
     fn drop(&mut self) {
         // When attached to an external browser (`child: None`), NEVER send `Browser.close` — only
         // close our WebSocket cleanly so the externally managed Chromium/CEF/Moli stays alive.
-        let owned_child = self.child.is_some();
+        let owned_child = self
+            .child
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some());
         let is_ws = self
             .writer
             .lock()
@@ -3342,7 +3432,8 @@ impl Drop for CdpPipeClient {
                 w.close_graceful();
             }
         }
-        if let Some(mut child) = self.child.take() {
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = child_opt {
             // Wait for FD 4 EOF (all processes in the child group closed FD 4) before reaping the
             // leader; keeping the leader unreaped until EOF pins its PGID so timeout teardown can
             // safely `killpg` any surviving grandchildren.
@@ -4316,6 +4407,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn closed_transport_surfaces_stderr_tail_and_preserves_prefix() {
+        let mut c2s = [0 as libc::c_int; 2];
+        let mut s2c = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(c2s.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(s2c.as_mut_ptr()) }, 0);
+
+        // The request fits in the pipe. EOF may be observed before any write,
+        // so keep the read end open without ever blocking on a peer read.
+        let _peer = unsafe { File::from_raw_fd(c2s[0]) };
+        let cli_write = unsafe { File::from_raw_fd(c2s[1]) };
+        let cli_read = unsafe { File::from_raw_fd(s2c[0]) };
+        drop(unsafe { File::from_raw_fd(s2c[1]) });
+
+        let mut cdp = CdpPipeClient::from_pipe_files_for_test(cli_read, cli_write);
+        let tail = Arc::new(StderrTailBuffer::new());
+        tail.push_raw_line("\x1b[31mERROR\x1b[0m upload frame too large\n");
+        cdp.stderr_tail = Some(tail);
+
+        let err = cdp
+            .call("DOM.setFileInputFiles", json!({}), None, Duration::from_secs(2))
+            .expect_err("closed pipe must error");
+        assert!(
+            err.starts_with("CDP pipe is closed") || err.starts_with("CDP transport is closed"),
+            "unexpected prefix: {err}"
+        );
+        assert!(
+            err.contains("stderr: ERROR upload frame too large"),
+            "expected stderr tail in diagnostic error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn call_pipelined_batches_commands_and_collects_out_of_order_results() {
         let mut c2s = [0 as libc::c_int; 2];
         let mut s2c = [0 as libc::c_int; 2];
@@ -5002,10 +5126,12 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_inflight_network_quiet_wakes_on_finish_and_times_out_when_pending() {
+    fn wait_for_writes_ignores_polling_and_preserves_redirects_until_finished() {
         let shared = Arc::new(SharedState::new());
         let sid = "NET_WAIT";
-        assert!(shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(50)));
+        assert!(shared.wait_for_writes_since(sid, 0, Duration::from_millis(50)));
+        shared.record_network_request(sid, "poll", &json!({"request":{"method":"GET"}}), "Fetch");
+        let before = shared.last_network_seq(sid);
 
         dispatch_cdp_message(
             json!({
@@ -5020,7 +5146,18 @@ mod tests {
             &shared,
         );
         assert!(shared.has_inflight_network(sid));
-        assert!(!shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(25)));
+        shared.record_network_request(
+            sid, "post-1",
+            &json!({"request":{"method":"GET","url":"https://example.com/done"},
+                "redirectResponse":{"status":303}}), "Fetch",
+        );
+        let writes = shared.get_network_entries_since(sid, before);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].method, "GET");
+        assert!(writes[0].involves_write());
+        assert!(writes[0].format_compact_trigger_summary().contains("POST https://example.com/api/post -> 303 -> GET"));
+        assert!(!shared.wait_for_writes_since(sid, before, Duration::from_millis(25)));
+        assert!(shared.wait_for_writes_since(sid, writes[0].seq, Duration::ZERO));
 
         let shared_bg = Arc::clone(&shared);
         let h = thread::spawn(move || {
@@ -5029,13 +5166,16 @@ mod tests {
                 json!({
                     "method": "Network.loadingFinished",
                     "sessionId": sid,
-                    "params": { "requestId": "post-1", "encodedDataLength": 16 }
+                    "params": { "requestId": "post-1" }
                 }),
                 &shared_bg,
             );
         });
-        assert!(shared.wait_for_inflight_network_quiet(sid, Duration::from_millis(500)));
+        assert!(shared.wait_for_writes_since(sid, before, Duration::from_millis(500)));
         h.join().expect("join network finish thread");
+        assert!(shared.get_network_entries_since(sid, before)[0].finished);
+        assert!(shared.has_inflight_network(sid));
+        shared.record_network_finished(sid, "poll", Some(16));
         assert!(!shared.has_inflight_network(sid));
     }
 }

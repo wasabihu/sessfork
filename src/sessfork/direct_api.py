@@ -754,6 +754,7 @@ def execute_direct_request(
     ssl_ctx: Optional[ssl.SSLContext] = None
     last_cookie_count = 0
     last_missing_keys: List[str] = []
+    write_dispatched = False
 
     for hop in range(MAX_REDIRECTS + 1):
         parsed, resolved_ips = validate_url_and_resolve(cur_url, allow_private=allow_private)
@@ -764,6 +765,13 @@ def execute_direct_request(
             header_from_ls=header_from_ls,
             extra_headers=parsed_extra_headers,
         )
+        if write_dispatched and norm_method == "GET":
+            # Headers are rebuilt on each hop, including any vault mappings.
+            req_headers = {
+                k: v for k, v in req_headers.items()
+                if not k.lower().startswith("content-")
+                and k.lower() not in ("transfer-encoding", "trailer", "digest", "expect")
+            }
         last_cookie_count = cookie_count
         last_missing_keys = missing_keys
 
@@ -811,6 +819,7 @@ def execute_direct_request(
                     if callable(connect_fn):
                         connect_fn()
                     request_dispatched = True
+                    write_dispatched = write_dispatched or not is_readonly
                     conn.request(norm_method, req_target, body=body_bytes, headers=req_headers)
                     resp = conn.getresponse()
                     status = int(resp.status)
@@ -843,10 +852,15 @@ def execute_direct_request(
         if last_exc is not None:
             hint = ""
             if _is_transient_disconnect(last_exc):
-                if isinstance(last_exc, ssl.SSLError):
-                    hint = " (hint: proxy or CDN closed TLS unexpectedly; retry or fall back to L2 `sessfork-mcp`)"
-                else:
-                    hint = " (hint: remote peer or proxy closed the connection unexpectedly; retry or fall back to L2 `sessfork-mcp`)"
+                cause = (
+                    "proxy or CDN closed TLS" if isinstance(last_exc, ssl.SSLError)
+                    else "remote peer or proxy closed the connection"
+                )
+                hint = f" ({cause} unexpectedly)"
+                if not write_dispatched:
+                    hint += " (hint: retry or fall back to L2 `sessfork-mcp`)"
+            if write_dispatched:
+                hint += " (WRITE_STATE_UNKNOWN: verify the original write before any further action. Do not resubmit.)"
             raise DirectApiError(f"HTTP request to '{host}' failed: {last_exc}{hint}") from last_exc
 
         if status in (301, 302, 303, 307, 308):
@@ -863,24 +877,32 @@ def execute_direct_request(
             next_host = (next_parsed.hostname or "").lower()
             cur_host = host.lower()
             is_login = _is_login_redirect(next_url)
-            if next_host != cur_host or is_login:
+            to_get = (status == 303 and norm_method != "HEAD") or (status in (301, 302) and norm_method == "POST")
+            # --allow-write authorizes one write, never a second write on redirect.
+            would_replay = not is_readonly and not to_get
+            if next_host != cur_host or is_login or would_replay:
                 elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
                 vault_hint = f" --vault {resolved_vault}" if resolved_vault else ""
-                diagnosis = "auth_redirect_blocked" if is_login else "cross_host_redirect_blocked"
-                next_action = (
-                    (
+                diagnosis = "write_redirect_blocked"
+                if is_login:
+                    diagnosis = "auth_redirect_blocked"
+                elif next_host != cur_host:
+                    diagnosis = "cross_host_redirect_blocked"
+                if write_dispatched:
+                    next_action = f"Stopped HTTP {status} redirect. Verify the original write before any further action. Do not resubmit."
+                elif is_login:
+                    next_action = (
                         f"Stopped login redirect to '{next_host}' without forwarding credentials. "
                         f"Run `sessfork {cur_host}{vault_hint}` to refresh session or inspect in L2 `sessfork-mcp`."
                     )
-                    if is_login
-                    else (
+                else:
+                    next_action = (
                         f"Stopped cross-host redirect to '{next_host}' without forwarding credentials. "
                         f"Retry directly against '{next_host}' if it is an API endpoint, or inspect in L2 `sessfork-mcp`."
                     )
-                )
                 return {
                     "ok": False,
-                    "exit_code": EXIT_AUTH_EXPIRED,
+                    "exit_code": EXIT_ERROR if diagnosis == "write_redirect_blocked" else EXIT_AUTH_EXPIRED,
                     "method": norm_method,
                     "url": redact_url_for_display(cur_url),
                     "redirect_target": redact_url_for_display(next_url),
@@ -897,7 +919,7 @@ def execute_direct_request(
                 }
             if hop >= MAX_REDIRECTS:
                 raise DirectApiError(f"Exceeded max same-host redirects ({MAX_REDIRECTS})")
-            if status in (301, 302, 303) and norm_method == "POST":
+            if to_get:
                 norm_method = "GET"
                 body_bytes = None
             cur_url = next_url
@@ -926,6 +948,8 @@ def execute_direct_request(
         )
         if classified is not None:
             exit_code, diag, next_act = classified
+            if write_dispatched and exit_code == EXIT_WAF_FALLBACK:
+                next_act = f"Received HTTP {status}. Verify the original write before any further action. Do not resubmit."
             return {
                 "ok": False,
                 "exit_code": exit_code,
@@ -1066,6 +1090,18 @@ def _format_tsv_or_table(data: Any, *, pick_fields: Sequence[str], is_table: boo
     return "\n".join(lines)
 
 
+def validate_output_options(fmt: str, limit: Optional[int], max_chars: int) -> str:
+    """Check formatting options before a request can have side effects."""
+    norm_fmt = fmt.strip().lower()
+    if norm_fmt not in VALID_FORMATS:
+        raise DirectApiError(f"Unsupported format {fmt!r}: expected one of {', '.join(sorted(VALID_FORMATS))}")
+    if not isinstance(max_chars, int) or max_chars <= 0:
+        raise DirectApiError("--max-chars must be positive")
+    if limit is not None and (not isinstance(limit, int) or limit < 0):
+        raise DirectApiError("--limit must be non-negative")
+    return norm_fmt
+
+
 def shape_output_text(
     result: Dict[str, Any],
     *,
@@ -1077,13 +1113,7 @@ def shape_output_text(
     include_meta: bool = False,
 ) -> str:
     """Apply `--root`, `--pick`, `--limit`, `--format`, and `--max-chars` without echoing credentials."""
-    norm_fmt = fmt.strip().lower()
-    if norm_fmt not in VALID_FORMATS:
-        raise DirectApiError(f"Unsupported format {fmt!r}: expected one of {', '.join(sorted(VALID_FORMATS))}")
-    if max_chars <= 0:
-        raise DirectApiError("--max-chars must be positive")
-    if limit is not None and limit < 0:
-        raise DirectApiError("--limit must be non-negative")
+    norm_fmt = validate_output_options(fmt, limit, max_chars)
 
     data = result.get("data")
     if data is not None:
@@ -1548,9 +1578,7 @@ def save_recipe(
         raise DirectApiError(
             f"Refusing non-read-only recipe method '{norm_method}' without --allow-write"
         )
-    norm_fmt = fmt.strip().lower()
-    if norm_fmt not in VALID_FORMATS:
-        raise DirectApiError(f"Unsupported format {fmt!r}")
+    norm_fmt = validate_output_options(fmt, limit, max_chars)
 
     canonical_json_body: Optional[str] = None
     if json_body is not None:
