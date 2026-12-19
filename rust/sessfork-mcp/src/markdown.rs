@@ -51,14 +51,19 @@ pub fn build_markdown_extract_expression(
   let hasText = false;
   let hasControls = false;
   let hasNavigation = false;
+  let inLink = false, linkCount = 0, hasStandaloneText = false;
   let checkingBody = false, firstBlock = null, bodyEvidence = false;
   function noteText(text, node) {{
-    if (hasText && (!checkingBody || bodyEvidence)) return;
+    if (hasText && (checkingBody ? bodyEvidence : hasStandaloneText)) return;
     if (!/[^\s\u200b-\u200d\u2060\ufeff]/.test(text)) return;
     hasText = true;
-    if (!checkingBody) return;
+    if (!checkingBody) {{
+      // A single word such as "Saved" matters. Ignore only menu separators.
+      if (!inLink && /[^\s\u200b-\u200d\u2060\ufeff|·•›»/>\-]/.test(text)) hasStandaloneText = true;
+      return;
+    }}
 
-    // Only the fallback from an empty main region needs corroboration.
+    // Corroborate the surrounding body before using it as the main content.
     // Inline formatting in a single notice must not count as extra paragraphs.
     let block = null, structured = false;
     for (let p = node.nodeType === 3 ? node.parentNode : node; p && p !== body; p = p.parentNode) {{
@@ -249,10 +254,15 @@ pub fn build_markdown_extract_expression(
     }}
 
     if (tag === "A") {{
-      const label = renderChildren(node, ctx, depth).trim();
       const href = attrString(node, "href", "href");
+      const linked = href && !href.toLowerCase().startsWith("javascript:");
+      const parentLink = inLink;
+      inLink = parentLink || linked;
+      const label = renderChildren(node, ctx, depth).trim();
+      inLink = parentLink;
       if (!label) return "";
-      if (!href || href.toLowerCase().startsWith("javascript:")) return label;
+      if (!linked) return label;
+      linkCount++;
       return "[" + label.replace(/\]/g, "\\]") + "](" + href + ")";
     }}
 
@@ -337,24 +347,22 @@ pub fn build_markdown_extract_expression(
     .replace(/[#>*`_|~-]+/g, " ")
     .replace(/\s+/g, " ")
     .trim().length;
-  // Only replace a short main region when it is a link-dominated nav shell; a short
-  // but genuine main (confirmation / error page) must keep its own content.
-  const mdLinkCount = (md) => (md.match(/\[[^\]]*\]\([^)]*\)/g) || []).length;
-  if (!sel && mainOnly && !fellBackToBody && contentRoot !== body && body && normalized.length < 500) {{
-    const curPlain = plainTextLen(normalized);
-    if (curPlain < 80 && mdLinkCount(normalized) >= 3) {{
-      const saved = [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence];
-      checkingBody = true;
-      const bodyMd = readScope(body);
-      checkingBody = false;
-      const bodyPlain = plainTextLen(bodyMd);
-      if (bodyPlain >= 240 && bodyPlain >= Math.max(curPlain, 1) * 4) {{
-        contentRoot = body;
-        normalized = bodyMd;
-        fellBackToBody = true;
-      }} else {{
-        [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence] = saved;
-      }}
+  // Count real, rendered links in the first pass. Images and literal Markdown
+  // can look like links in the output, but do not establish a navigation shell.
+  let navigationFallback = false;
+  if (!sel && mainOnly && contentRoot !== body && body && normalized.length < 500 &&
+      !hasControls && !hasStandaloneText && linkCount >= 3) {{
+    const saved = [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence];
+    checkingBody = true;
+    const bodyMd = readScope(body);
+    checkingBody = false;
+    if (plainTextLen(bodyMd) >= 240) {{
+      contentRoot = body;
+      normalized = bodyMd;
+      fellBackToBody = true;
+      navigationFallback = true;
+    }} else {{
+      [hasText, hasControls, hasNavigation, firstBlock, bodyEvidence] = saved;
     }}
   }}
 
@@ -414,6 +422,7 @@ pub fn build_markdown_extract_expression(
     readyState: String(document.readyState || ""),
     busy: contentRoot.getAttribute?.("aria-busy") === "true" || root.getAttribute?.("aria-busy") === "true",
     pendingChild: hasPendingChild(),
+    navigationFallback: navigationFallback || undefined,
     fellBackToBody: fellBackToBody && !unconfirmedBody
   }};
 }})()"##,
@@ -652,7 +661,11 @@ pub fn format_markdown_response(
         }
     }
     if fell_back {
-        out.push_str("- Scope Hint: No readable text in main content; used <body> instead\n");
+        if parsed["navigationFallback"] == true {
+            out.push_str("- Scope Hint: Main content contained only links; used <body> instead\n");
+        } else {
+            out.push_str("- Scope Hint: No readable text in main content; used <body> instead\n");
+        }
     }
     out.push_str("\n### Markdown\n");
     if !matches!(status, ReadStatus::Empty | ReadStatus::Loading)
@@ -939,7 +952,6 @@ mod tests {
         assert!(expr_full.contains("fellBackToBody"));
         assert!(expr_full.contains("available containers:"));
         assert!(expr_full.contains("plainTextLen"));
-        assert!(expr_full.contains("mdLinkCount(normalized) >= 3"));
 
         let fb = render(
             "https://creem.test/dashboard",
@@ -954,6 +966,21 @@ mod tests {
         .expect("fallback note");
         assert!(fb.contains("Scope Hint: No readable text in main content"));
         assert!(fb.contains("TidyUse MRR $0.00"));
+    }
+
+    #[test]
+    fn markdown_navigation_fallback_keeps_short_text_and_reports_links_only() {
+        let expr = build_markdown_extract_expression(None, true).expect("main-only expression");
+        assert!(expr.contains("!hasControls && !hasStandaloneText && linkCount >= 3"));
+        let parsed = serde_json::json!({
+            "ok": true,
+            "markdown": "Dashboard",
+            "fellBackToBody": true,
+            "navigationFallback": true
+        });
+        let output = render("https://a.test", &parsed, 1000).unwrap();
+        assert!(output.contains("Scope Hint: Main content contained only links"));
+        assert!(!output.contains("No readable text"));
     }
 
     #[test]

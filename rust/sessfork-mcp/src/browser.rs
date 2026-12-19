@@ -1477,11 +1477,11 @@ pub struct BrowserManager {
     tabs: Vec<TabState>,
     current_tab: usize,
     scoped_tab_active: bool,
+    isolated_tab_expired: bool,
     active_default_storage_state: Option<PathBuf>,
     default_state_fingerprint: Option<(SystemTime, u64)>,
     default_state_host_cookies: HashMap<String, usize>,
     last_activity: Option<Instant>,
-    last_observed_download_seq: u64,
     active_handoff: Option<ActiveHandoff>,
     last_handoff_started: Option<Instant>,
     guard_token: String,
@@ -1541,11 +1541,11 @@ impl BrowserManager {
             tabs: Vec::new(),
             current_tab: 0,
             scoped_tab_active: false,
+            isolated_tab_expired: false,
             active_default_storage_state,
             default_state_fingerprint: None,
             default_state_host_cookies: HashMap::new(),
             last_activity: None,
-            last_observed_download_seq: 0,
             active_handoff: None,
             last_handoff_started: None,
             guard_token: generate_guard_token(),
@@ -1686,11 +1686,21 @@ impl BrowserManager {
                 launched.cleanup();
             }
         }
+        self.clear_disconnected_tabs();
+        true
+    }
+
+    fn clear_disconnected_tabs(&mut self) {
+        // Listing tabs after a restart may create a default tab. It does not
+        // explicitly select a replacement for the expired isolated context.
+        self.isolated_tab_expired |= self
+            .tabs
+            .get(self.current_tab)
+            .is_some_and(|t| t.context_name != "default");
         self.contexts.clear();
         self.tabs.clear();
         self.current_tab = 0;
         self.last_activity = None;
-        true
     }
 
     fn ensure_started(&mut self) -> Result<(), String> {
@@ -1716,10 +1726,7 @@ impl BrowserManager {
             if let Some(mut launched) = self.active_launched.take() {
                 launched.cleanup();
             }
-            self.contexts.clear();
-            self.tabs.clear();
-            self.current_tab = 0;
-            self.last_activity = None;
+            self.clear_disconnected_tabs();
         }
         let default_profile_loaded = if let Some(ref prof_name) = self.cfg.default_profile {
             let loaded = match self.preloaded_default_profile.take() {
@@ -4827,11 +4834,18 @@ impl BrowserManager {
     }
 
     fn write_status(writes: &[&crate::network::NetworkEntry], ui_changed: bool) -> &'static str {
-        // A failed auxiliary request cannot establish that the primary write failed.
-        let failures = writes
-            .iter()
-            .filter(|e| e.failed || e.status.is_some_and(|s| s >= 400))
-            .count();
+        // A lost reply or failed confirmation page cannot tell us whether
+        // the original write took effect. Only direct HTTP errors count.
+        let mut failures = 0;
+        for e in writes {
+            let http_error = e.status.is_some_and(|s| s >= 400);
+            if e.failed || http_error {
+                if !http_error || e.redirected_write.is_some() {
+                    return "WRITE_UNCONFIRMED";
+                }
+                failures += 1;
+            }
+        }
         if failures > 0 && failures < writes.len() {
             "WRITE_UNCONFIRMED"
         } else if failures > 0 {
@@ -4885,7 +4899,8 @@ impl BrowserManager {
         // any concurrent background DOM change is never swallowed.
         let trusted_supported = self.trusted_click_supported();
         if let Some(ActionBlock::DomState(reason)) = blocked {
-            if diff_mode {
+            // A later blocked step does not cancel earlier dispatched batch steps.
+            if diff_mode && prev_net_seq.is_none() {
                 if let Some(p) = prev {
                     let streak = self.track_no_op_streak(action_label, true);
                     let loop_hint =
@@ -4947,7 +4962,7 @@ impl BrowserManager {
             Vec::new()
         };
 
-        let mut is_no_op = blocked.is_some()
+        let mut is_no_op = (blocked.is_some() && prev_net_seq.is_none())
             || (new_popups.is_empty()
                 && comparable
                 && !title_changed
@@ -5045,8 +5060,8 @@ impl BrowserManager {
         }
 
         let triggered_write_entries: Vec<crate::network::NetworkEntry> =
-            match (blocked, prev_net_seq, sid_opt.as_deref()) {
-                (None, Some(seq), Some(sid)) => self
+            match (prev_net_seq, sid_opt.as_deref()) {
+                (Some(seq), Some(sid)) => self
                     .cdp()
                     .ok()
                     .map(|c| Self::collect_triggered_writes(c, sid, seq))
@@ -5055,7 +5070,7 @@ impl BrowserManager {
             };
         let triggered_writes: Vec<&crate::network::NetworkEntry> =
             triggered_write_entries.iter().collect();
-        let network_only_progress = is_no_op && !triggered_writes.is_empty();
+        let network_only_progress = blocked.is_none() && is_no_op && !triggered_writes.is_empty();
         if !triggered_writes.is_empty() {
             is_no_op = false;
         }
@@ -5067,17 +5082,16 @@ impl BrowserManager {
             }
         }
 
-        let no_op_for_streak = match blocked {
-            Some(ActionBlock::Guarded(_)) => false,
-            Some(ActionBlock::DomState(_)) => true,
-            None => is_no_op,
-        };
+        let no_op_for_streak = is_no_op && !matches!(blocked, Some(ActionBlock::Guarded(_)));
         let no_op_streak = self.track_no_op_streak(action_label, no_op_for_streak);
         let loop_hint = Self::format_loop_guard_suffix_for_mode(no_op_streak, trusted_supported);
 
         // Build structured Action Receipt.
-        let receipt = if let Some(block) = blocked {
+        let receipt = if let Some(block) = blocked.filter(|_| triggered_writes.is_empty()) {
             match block {
+                ActionBlock::DomState(reason) if !is_no_op => format!(
+                    "INCOMPLETE | {action_label} | Later step blocked: target is {reason}. Check earlier steps before retrying."
+                ),
                 ActionBlock::DomState(reason) => format!(
                     "WARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.{}",
                     action_label, reason, loop_hint
@@ -5137,11 +5151,22 @@ impl BrowserManager {
                 ));
             }
             if !triggered_writes.is_empty() {
-                let status = Self::write_status(&triggered_writes, !parts.is_empty());
+                let status =
+                    Self::write_status(&triggered_writes, blocked.is_none() && !parts.is_empty());
                 if network_only_progress {
                     parts.push("0 immediate DOM changes".to_string());
                 }
                 parts.push(Self::format_compact_api_list(&triggered_writes, 2));
+                if let Some(block) = blocked {
+                    parts.push(match block {
+                        ActionBlock::DomState(reason) => {
+                            format!("Later step blocked: target is {reason}")
+                        }
+                        ActionBlock::Guarded(intercept) => {
+                            format_guard_receipt(action_label, intercept, self.cfg.handoff_enabled)
+                        }
+                    });
+                }
                 format!(
                     "{status} | {action_label} | {}. Do not repeat. Verify the result via browser_network or browser_wait_for.",
                     parts.join(" | ")
@@ -5576,6 +5601,7 @@ impl BrowserManager {
                         .unwrap_or("default");
                     let _ = self.open_tab_in_context(ctx_name)?;
                 }
+                self.isolated_tab_expired = false;
                 Ok(self.format_open_tabs())
             }
             "select" => {
@@ -5586,6 +5612,7 @@ impl BrowserManager {
                     false,
                 )?;
                 self.current_tab = idx;
+                self.isolated_tab_expired = false;
                 let mut out = self.format_open_tabs();
                 if let Some(hint) = self.maybe_site_hint_for_current_tab(false) {
                     out.push_str(&hint);
@@ -5720,6 +5747,12 @@ impl BrowserManager {
             return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
         }
         // Do not respawn into default when the originating isolated tab went stale.
+        if nav_opts.new_tab && self.isolated_tab_expired {
+            return Err(
+                "Isolated tab expired. Use browser_tabs to create or select a tab before using newTab."
+                    .to_string(),
+            );
+        }
         if nav_opts.new_tab
             && self.tabs.get(self.current_tab).is_some_and(|t| t.context_name != "default")
         {
@@ -6727,7 +6760,7 @@ impl BrowserManager {
         let saved_downloads = if blocked.is_some() {
             Vec::new()
         } else {
-            self.harvest_downloads(prev_dl_seq, Duration::from_millis(2_500))
+            self.harvest_downloads(&sid, prev_dl_seq, Duration::from_millis(2_500), false)
         };
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
@@ -6745,7 +6778,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
-            Some(prev_net_seq),
+            blocked.is_none().then_some(prev_net_seq),
         )?;
         Self::append_download_receipt_lines(&mut resp, &saved_downloads);
         if extract_markdown && blocked.is_none() {
@@ -6868,7 +6901,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
-            Some(prev_net_seq),
+            blocked.is_none().then_some(prev_net_seq),
         )
     }
 
@@ -7397,7 +7430,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
-            Some(prev_net_seq),
+            blocked.is_none().then_some(prev_net_seq),
         )
     }
 
@@ -9531,7 +9564,7 @@ impl BrowserManager {
                         let remaining_wall =
                             MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
                         let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
-                        match self.wait_for_downloads_impl(wait_cap) {
+                        match self.wait_for_downloads_impl(&sid, wait_cap) {
                             Ok(files) => {
                                 let names: Vec<String> = files
                                     .iter()
@@ -9597,7 +9630,8 @@ impl BrowserManager {
             }
         }
 
-        let saved_downloads = self.harvest_downloads(batch_dl_seq, Duration::from_millis(2_500));
+        let saved_downloads =
+            self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false);
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         let label = format!("browser_batch({}/{})", logs.len(), steps.len());
@@ -9611,7 +9645,7 @@ impl BrowserManager {
                 page_reloaded,
                 opts,
                 diff_mode,
-                Some(batch_net_seq),
+                (mutated_dispatched > 0).then_some(batch_net_seq),
             )
             .map_err(|err| {
                 format_batch_failure(
@@ -10096,37 +10130,20 @@ impl BrowserManager {
     }
 
     fn harvest_downloads(
-        &mut self,
+        &self,
+        session_id: &str,
         after_seq: u64,
-        wait_in_progress: Duration,
+        timeout: Duration,
+        wait_for_start: bool,
     ) -> Vec<(PathBuf, u64)> {
         let mut out = Vec::new();
         let Ok((dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.cfg.output_dir) else {
             return out;
         };
-
-        let mut events = self
-            .cdp()
-            .map(|c| c.collect_completed_downloads_since(after_seq))
-            .unwrap_or_default();
-
-        let needs_wait = !wait_in_progress.is_zero()
-            && self.cdp().is_ok_and(|c| c.has_in_progress_downloads())
-            && (events.is_empty() || events.iter().any(|e| e.file_path.is_none()));
-        if needs_wait {
-            if let Ok(c) = self.cdp() {
-                let waited = c.wait_for_download_since(after_seq, wait_in_progress);
-                if !waited.is_empty() {
-                    events = waited;
-                }
-            }
-        }
-
-        let mut max_seq = self.last_observed_download_seq;
-        for ev in events {
-            if ev.completed_seq > max_seq {
-                max_seq = ev.completed_seq;
-            }
+        let Ok(cdp) = self.cdp() else {
+            return out;
+        };
+        for ev in cdp.take_downloads(session_id, after_seq, timeout, wait_for_start) {
             if let Ok((saved_path, bytes)) = finalize_incoming_download(
                 &dl_dir,
                 &incoming_dir,
@@ -10136,41 +10153,22 @@ impl BrowserManager {
                 out.push((saved_path, bytes));
             }
         }
-        self.last_observed_download_seq = max_seq;
         out
     }
 
     fn wait_for_downloads_impl(
-        &mut self,
+        &self,
+        session_id: &str,
         timeout: Duration,
     ) -> Result<Vec<(PathBuf, u64)>, String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let after_seq = self.last_observed_download_seq;
-            let got = self.harvest_downloads(after_seq, Duration::from_millis(200));
-            if !got.is_empty() {
-                return Ok(got);
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "Timed out waiting for completed download after {:.1}s",
-                    timeout.as_secs_f64()
-                ));
-            }
-            let slice = remaining.min(Duration::from_millis(120));
-            if let Ok(c) = self.cdp() {
-                let waited = c.wait_for_download_since(after_seq, slice);
-                if !waited.is_empty() {
-                    let final_got = self.harvest_downloads(after_seq, Duration::from_millis(200));
-                    if !final_got.is_empty() {
-                        return Ok(final_got);
-                    }
-                }
-            } else {
-                thread::sleep(slice);
-            }
+        let files = self.harvest_downloads(session_id, 0, timeout, true);
+        if files.is_empty() {
+            return Err(format!(
+                "Timed out waiting for completed download after {:.1}s",
+                timeout.as_secs_f64()
+            ));
         }
+        Ok(files)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10192,7 +10190,8 @@ impl BrowserManager {
         self.ensure_started()?;
         let mut msg = if download {
             let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
-            let files = self.wait_for_downloads_impl(Duration::from_secs_f64(wait_secs))?;
+            let sid = self.current_session_id()?;
+            let files = self.wait_for_downloads_impl(&sid, Duration::from_secs_f64(wait_secs))?;
             let mut out = String::from("Waited for completed download:\n");
             for (path, bytes) in files {
                 out.push_str(&format!(
@@ -14102,6 +14101,7 @@ impl BrowserManager {
     }
 
     pub fn tool_close(&mut self) -> Result<String, String> {
+        self.isolated_tab_expired = false;
         self.paused_waits.clear();
         self.trace_recorder.seal_all_streams();
         self.trace_recorder.purge_ephemeral_rings();
@@ -16371,7 +16371,12 @@ mod tests {
         assert_eq!(BrowserManager::write_status(&[&e1], true), "UI_CHANGED");
         assert_eq!(BrowserManager::write_status(&[&headers_only], true), "PENDING_NETWORK");
         assert_eq!(BrowserManager::write_status(&[&http_error], true), "WRITE_FAILED");
-        assert_eq!(BrowserManager::write_status(&[&e3, &http_error], false), "WRITE_FAILED");
+        assert_eq!(BrowserManager::write_status(&[&e3], true), "WRITE_UNCONFIRMED");
+        assert_eq!(BrowserManager::write_status(&[&e3, &http_error], false), "WRITE_UNCONFIRMED");
+        let mut confirmation = http_error.clone();
+        confirmation.remember_write_redirect(Some(303));
+        confirmation.method = "GET".into();
+        assert_eq!(BrowserManager::write_status(&[&confirmation], false), "WRITE_UNCONFIRMED");
         for mixed in [[&e2, &e3], [&e1, &http_error], [&http_error, &e1], [&e3, &e1]] {
             for changed in [true, false] {
                 assert_eq!(BrowserManager::write_status(&mixed, changed), "WRITE_UNCONFIRMED");

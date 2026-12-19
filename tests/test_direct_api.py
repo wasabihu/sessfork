@@ -67,6 +67,71 @@ class ApiWriteOutputTests(unittest.TestCase):
         self.assertNotIn("private", err.getvalue())
 
 
+class ApiWriteReceiptTests(unittest.TestCase):
+    def _run(self, replies, method="PUT", **options):
+        conn = mock.Mock()
+        self.sent = conn.request.call_args_list
+        responses = []
+        for status, headers, body in replies:
+            resp = mock.Mock(status=status)
+            resp.getheaders.return_value = list(headers.items())
+            resp.getheader.return_value = ""
+            resp.read.side_effect = [body, b""]
+            responses.append(resp)
+        conn.getresponse.side_effect = responses
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 80))]
+        with mock.patch("sessfork.direct_api.load_storage_state", return_value={}), \
+             mock.patch("socket.getaddrinfo", return_value=addresses), \
+             mock.patch("sessfork.direct_api._PinnedHTTPConnection", return_value=conn):
+            return execute_direct_request(
+                url="http://127.0.0.1/save", method=method, allow_write=True, allow_private=True, **options
+            )
+
+    def test_condition_headers_belong_to_original_resource(self) -> None:
+        conditions = ["If-Match", "IF-None-Match", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Range"]
+        chain = [(303, {"Location": "/receipt"}, b""), (302, {"Location": "/final"}, b""), (200, {}, b"{}")]
+        for method in ("PUT", "GET"):
+            with self.subTest(method=method):
+                self._run(chain, method, extra_headers=[f"{key}: *" for key in conditions] + ["X-Keep: yes"])
+                self.assertEqual([call.args[0] for call in self.sent], [method, "GET", "GET"])
+                for i, call in enumerate(self.sent):
+                    headers = call.kwargs["headers"]
+                    self.assertEqual(headers["X-Keep"], "yes")
+                    for key in conditions:
+                        self.assertEqual(key in headers, i == 0 or method == "GET", key)
+
+    def test_failed_confirmation_does_not_imply_write_failed(self) -> None:
+        for status in (500, 401, 429):
+            with self.subTest(status=status):
+                result = self._run([(303, {"Location": "/receipt"}, b""), (status, {}, b"")])
+                self.assertEqual([call.args[0] for call in self.sent], ["PUT", "GET"])
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], status)
+                self.assertIn("WRITE_STATE_UNKNOWN", result["next_action"])
+                self.assertIn("Do not resubmit", result["next_action"])
+                direct = self._run([(status, {}, b"")], "GET")
+                self.assertEqual(direct["exit_code"], result["exit_code"])
+                self.assertNotIn("WRITE_STATE_UNKNOWN", direct["next_action"])
+
+    def test_unexpected_304_is_not_a_write_receipt(self) -> None:
+        replies = [(303, {"Location": "/receipt"}, b""), (304, {}, b"")]
+        result = self._run(replies)
+        self.assertFalse(result["ok"])
+        self.assertIn("WRITE_STATE_UNKNOWN", result["next_action"])
+        self.assertTrue(self._run(replies, method="GET")["ok"])
+
+    def test_unreadable_write_response_warns_before_resubmission(self) -> None:
+        for reply in [
+            (307, {}, b""), (201, {}, b"large"),
+            (303, {"Location": "http://127.0.0.1:invalid/receipt"}, b""),
+            (303, {"Location": "http://[invalid/receipt"}, b""),
+        ]:
+            with self.subTest(status=reply[0]):
+                with self.assertRaisesRegex(DirectApiError, "WRITE_STATE_UNKNOWN.*Do not resubmit"):
+                    self._run([reply], max_body_bytes=2)
+                self.assertEqual(len(self.sent), 1)
+
+
 class _MockApiHandler(BaseHTTPRequestHandler):
     received: List[Dict[str, Any]] = []
 
@@ -109,6 +174,9 @@ class _MockApiHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(gz)))
             self.end_headers()
             self.wfile.write(gz)
+        elif self.path == "/items" and self.headers.get("If-None-Match"):
+            self.send_response(304)
+            self.end_headers()
         elif self.path.startswith("/items"):
             payload = {
                 "ok": True,
@@ -413,13 +481,16 @@ class DirectApiTests(unittest.TestCase):
                     result = execute_direct_request(
                         url=f"{base}/{status}", method=method, allow_write=True,
                         json_body="{}", allow_private=True, state_file=self.state_file,
-                        extra_headers=["content-LENGTH: 2", "Content-Language: en", "X-Test: keep"],
+                        extra_headers=["content-LENGTH: 2", "Content-Language: en", "X-Test: keep", "If-None-Match: *"],
                     )
                     self.assertEqual(requests[0]["body"], "{}")
                     if status == 303 or (status in (301, 302) and method == "POST"):
                         self.assertTrue(result["ok"])
                         self.assertEqual([r["method"] for r in requests], [method, "GET"])
                         self.assertEqual(requests[1]["path"], "/items")
+                        self.assertEqual(requests[0]["headers"]["if-none-match"], "*")
+                        self.assertEqual(result["status"], 200)
+                        self.assertEqual(result["data"]["data"]["items"][0]["id"], 101)
                         self.assertEqual(requests[1]["headers"]["x-test"], "keep")
                         self.assertFalse(any(k.startswith("content-") for k in requests[1]["headers"]))
                     else:

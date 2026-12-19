@@ -32,6 +32,22 @@ class _E2ETestHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
+    writes: list[str] = []
+
+    def do_POST(self) -> None:
+        self.writes.append(self.path)
+        if self.path == "/lost-reply":
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+            return
+        if self.path == "/redirect-save":
+            self.send_response(303)
+            self.send_header("Location", "/receipt-error")
+        else:
+            self.send_response(500)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         status = 200
@@ -50,6 +66,29 @@ const data = {{ cookie: {json.dumps(cookie_hdr)}, ls }};
 document.getElementById('out').textContent = JSON.stringify(data);
 document.title = 'WHOAMI:' + JSON.stringify(data);
 </script></body></html>"""
+        elif parsed.path == "/action-receipts":
+            html = """<!doctype html><title>Receipts</title>
+<button id="redirect" onclick="fetch('/redirect-save',{method:'POST'})">Submit</button>
+<button id="drop" onclick="fetch('/lost-reply',{method:'POST'})">Submit</button>
+<button id="post" onclick="fetch('/save-error',{method:'POST'}).then(()=>this.textContent='Result')">Save</button>
+<button id="locked" disabled>Disabled</button>
+<button id="show" onclick="this.textContent='Expanded'">Show</button>
+<a href="/document" download="fromA.txt" id="doc">Document</a>"""
+        elif parsed.path == "/receipt-error":
+            status, html = 500, "Receipt unavailable"
+        elif parsed.path == "/document":
+            self.send_response(200)
+            self.send_header("Content-Disposition", 'attachment; filename="fromA.txt"')
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"synthetic")
+            return
+        elif parsed.path == "/checkout":
+            n = parse_qs(parsed.query)["links"][0]
+            links = "".join(f'<a href="/r{i}">ref{i}</a>' for i in range(2 if n == "2" else 3))
+            content = "" if n == "nav" else "<h1>Order accepted</h1><p>Saved!</p>"
+            html = ("<!doctype html><html><head><title>Checkout</title></head><body><div>" + "Terms apply to orders in this store. " * 40
+                    + f"</div><main>{content}{links}</main></body></html>")
         elif parsed.path == "/read":
             case = parse_qs(parsed.query).get("case", ["late"])[0]
             initial = {
@@ -2301,6 +2340,115 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertEqual(json.loads(city_state2), {"sel": "nyc", "combo": "", "hp": ""})
             finally:
                 client.close()
+
+    def _receipt_client(self, idle: int = 60) -> _MCPClient:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        tmp = tempfile.TemporaryDirectory(prefix="sf_e2e_receipts_")
+        self.addCleanup(tmp.cleanup)
+        client = _MCPClient(RUST_MCP_BIN, [
+            f"--moli={MOLI_BIN}", f"--output-dir={tmp.name}/out", f"--idle-timeout-secs={idle}",
+        ])
+        self.addCleanup(client.close)
+        client.initialize()
+        return client
+
+    def test_13_uncertain_writes_and_blocked_batch(self) -> None:
+        client = self._receipt_client()
+        url = self.origin + "/action-receipts"
+        _E2ETestHandler.writes.clear()
+        for selector, path in [("#redirect", "/redirect-save"), ("#drop", "/lost-reply")]:
+            with self.subTest(selector=selector):
+                self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+                error, text = client.call_tool("browser_click", {"selector": selector})
+                self.assertEqual(_E2ETestHandler.writes.count(path), 1)
+                self.assertFalse(error, text)
+                self.assertIn("WRITE_UNCONFIRMED", text)
+                self.assertIn("Do not repeat", text)
+        locked = {"action": "click", "selector": "#locked"}
+        steps = [{"action": "click", "selector": "#post"}, {"action": "wait_for", "text": "Result", "time": 1}]
+        for index, (blocked, diff) in enumerate([(False, False), (True, False), (True, True)], 1):
+            with self.subTest(blocked=blocked, diff=diff):
+                self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+                batch = steps + [locked] if blocked else steps
+                error, text = client.call_tool("browser_batch", {"steps": batch, "diff": diff})
+                self.assertEqual(_E2ETestHandler.writes.count("/save-error"), index)
+                self.assertTrue(error, text)
+                self.assertIn("WRITE_FAILED", text)
+                self.assertIn("/save-error -> 500", text)
+                self.assertNotIn("WARNING: NO_OP", text)
+                if blocked:
+                    self.assertIn("disabled", text)
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "click", "selector": "#show"}, locked], "diff": True,
+        })
+        self.assertFalse(error, text)
+        self.assertIn("INCOMPLETE", text)
+        self.assertIn("Expanded", text)
+        error, text = client.call_tool("browser_batch", {"steps": [locked], "diff": True})
+        self.assertFalse(error, text)
+        self.assertIn("WARNING: NO_OP", text)
+        self.assertNotIn("WRITE_FAILED", text)
+
+    def test_13_download_stays_with_originating_tab(self) -> None:
+        client = self._receipt_client()
+        tabs = []
+        for ctx in ("separateA", "separateB"):
+            error, text = client.call_tool("browser_tabs", {"action": "new", "isolatedContext": ctx})
+            self.assertFalse(error, text)
+            error, text = client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})
+            self.assertFalse(error, text)
+            tabs.append(re.findall(r"- Tab ID: (\S+)", text)[0])
+        a, b = tabs
+        self.assertNotEqual(a, b)
+        error, text = client.call_tool("browser_evaluate", {
+            "tabId": a, "function": "()=>document.getElementById('doc').click()",
+        })
+        self.assertFalse(error, text)
+        error, text = client.call_tool("browser_wait_for", {"tabId": b, "download": True, "time": 0.5})
+        self.assertTrue(error, text)
+        self.assertIn("Timed out", text)
+        self.assertNotIn("fromA", text)
+        error, text = client.call_tool("browser_wait_for", {"tabId": a, "download": True, "time": 2})
+        self.assertFalse(error, text)
+        self.assertIn("fromA.txt (9 bytes)", text)
+
+    def test_13_new_tab_after_isolated_idle(self) -> None:
+        client = self._receipt_client(idle=1)
+        url = self.origin + "/action-receipts"
+        new = {"action": "new", "isolatedContext": "separateB"}
+        self.assertFalse(client.call_tool("browser_tabs", new)[0])
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+        time.sleep(1.5)
+        for list_tabs in (False, True):
+            if list_tabs:
+                self.assertFalse(client.call_tool("browser_tabs", {"action": "list"})[0])
+            error, text = client.call_tool("browser_navigate", {"url": url, "newTab": True})
+            self.assertTrue(error, text)
+            self.assertIn("browser_tabs", text)
+        self.assertFalse(client.call_tool("browser_tabs", new)[0])
+        error, text = client.call_tool("browser_navigate", {"url": url, "newTab": True})
+        self.assertFalse(error, text)
+        self.assertIn("Context: separateB", client.call_tool("browser_trace", {"action": "summary"})[1])
+
+    def test_13_short_confirmation_keeps_main_content(self) -> None:
+        client = self._receipt_client()
+        for links in ("2", "3", "nav"):
+            with self.subTest(links=links):
+                error, text = client.call_tool("browser_navigate", {
+                    "url": f"{self.origin}/checkout?links={links}", "snapshot": False,
+                    "useSiteHints": False, "waitForText": "ref1",
+                })
+                self.assertFalse(error, text)
+                # Explicit scope keeps learned site preferences out of this check.
+                error, text = client.call_tool("browser_extract_markdown", {"mainOnly": True})
+                self.assertFalse(error, text)
+                if links == "nav":
+                    self.assertIn("Terms apply", text)
+                    self.assertIn("only links", text)
+                else:
+                    self.assertIn("Saved!", text)
+                    self.assertIn("Order accepted", text)
+                    self.assertNotIn("Terms apply", text)
 
 
 if __name__ == "__main__":

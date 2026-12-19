@@ -45,6 +45,10 @@ RECIPES_SCHEMA_VERSION = 1
 READ_ONLY_METHODS = frozenset({"GET", "HEAD"})
 ALLOWED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 VALID_FORMATS = frozenset({"compact", "json", "tsv", "table"})
+_WRITE_UNCONFIRMED = (
+    "WRITE_STATE_UNKNOWN: the original write request was sent. "
+    "Verify its outcome before any further action. Do not resubmit."
+)
 
 _RECIPE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
@@ -757,7 +761,13 @@ def execute_direct_request(
     write_dispatched = False
 
     for hop in range(MAX_REDIRECTS + 1):
-        parsed, resolved_ips = validate_url_and_resolve(cur_url, allow_private=allow_private)
+        reading_receipt = write_dispatched and norm_method == "GET"
+        try:
+            parsed, resolved_ips = validate_url_and_resolve(cur_url, allow_private=allow_private)
+        except (DirectApiError, ValueError):
+            if reading_receipt:
+                raise DirectApiError(f"Could not resolve confirmation GET. {_WRITE_UNCONFIRMED}") from None
+            raise
         req_headers, cookie_count, missing_keys = _build_vault_headers_and_cookies(
             state_data=state_data,
             url=cur_url,
@@ -765,12 +775,15 @@ def execute_direct_request(
             header_from_ls=header_from_ls,
             extra_headers=parsed_extra_headers,
         )
-        if write_dispatched and norm_method == "GET":
-            # Headers are rebuilt on each hop, including any vault mappings.
+        if reading_receipt:
+            # Each hop rebuilds headers. The receipt has its own representation and validators.
             req_headers = {
                 k: v for k, v in req_headers.items()
                 if not k.lower().startswith("content-")
-                and k.lower() not in ("transfer-encoding", "trailer", "digest", "expect")
+                and k.lower() not in (
+                    "transfer-encoding", "trailer", "digest", "expect",
+                    "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "if-range", "range",
+                )
             }
         last_cookie_count = cookie_count
         last_missing_keys = missing_keys
@@ -830,6 +843,10 @@ def execute_direct_request(
                         raw_body = _read_bounded_body(resp, max_body_bytes)
                     last_exc = None
                     break
+                except DirectApiError as exc:
+                    if write_dispatched:
+                        raise DirectApiError(f"{exc}. {_WRITE_UNCONFIRMED}") from exc
+                    raise
                 except ValueError:
                     raise DirectApiError(
                         f"HTTP client rejected malformed request header or target for '{host}' (value redacted)"
@@ -865,15 +882,21 @@ def execute_direct_request(
 
         if status in (301, 302, 303, 307, 308):
             location = resp_headers_low.get("location", "").strip()
+            write_hint = f". {_WRITE_UNCONFIRMED}" if write_dispatched else ""
             if not location:
-                raise DirectApiError(f"HTTP {status} redirect without Location header")
-            next_url = urljoin(cur_url, location)
-            next_parsed = urlparse(next_url)
+                raise DirectApiError(f"HTTP {status} redirect without Location header{write_hint}")
+            try:
+                next_url = urljoin(cur_url, location)
+                next_parsed = urlparse(next_url)
+            except ValueError:
+                if write_dispatched:
+                    raise DirectApiError(f"Invalid HTTP {status} redirect{write_hint}") from None
+                raise
             next_scheme = next_parsed.scheme.lower()
             if next_scheme not in ("http", "https"):
-                raise DirectApiError(f"Blocked redirect to unsupported scheme: {next_scheme!r}")
+                raise DirectApiError(f"Blocked redirect to unsupported scheme: {next_scheme!r}{write_hint}")
             if scheme == "https" and next_scheme == "http":
-                raise DirectApiError("Blocked insecure HTTPS->HTTP redirect downgrade")
+                raise DirectApiError(f"Blocked insecure HTTPS->HTTP redirect downgrade{write_hint}")
             next_host = (next_parsed.hostname or "").lower()
             cur_host = host.lower()
             is_login = _is_login_redirect(next_url)
@@ -918,7 +941,7 @@ def execute_direct_request(
                     "body_bytes": len(raw_body),
                 }
             if hop >= MAX_REDIRECTS:
-                raise DirectApiError(f"Exceeded max same-host redirects ({MAX_REDIRECTS})")
+                raise DirectApiError(f"Exceeded max same-host redirects ({MAX_REDIRECTS}){write_hint}")
             if to_get:
                 norm_method = "GET"
                 body_bytes = None
@@ -946,6 +969,12 @@ def execute_direct_request(
             vault=resolved_vault,
             url=cur_url,
         )
+        # A 304 for the confirmation resource contains no new receipt.
+        ok = 200 <= status < 400 and not (reading_receipt and status == 304)
+        receipt_warning = (
+            f"Confirmation GET returned HTTP {status}. {_WRITE_UNCONFIRMED}"
+            if reading_receipt and (classified is not None or not ok) else None
+        )
         if classified is not None:
             exit_code, diag, next_act = classified
             if write_dispatched and exit_code == EXIT_WAF_FALLBACK:
@@ -961,13 +990,12 @@ def execute_direct_request(
                 "matched_cookies": cookie_count,
                 "missing_vault_keys": missing_keys,
                 "diagnosis": diag,
-                "next_action": next_act,
+                "next_action": receipt_warning or next_act,
                 "data": parsed_json if is_json else None,
                 "raw_text": None if is_json else text_body[:512],
                 "body_bytes": len(raw_body),
             }
 
-        ok = 200 <= status < 400
         return {
             "ok": ok,
             "exit_code": EXIT_OK if ok else EXIT_ERROR,
@@ -979,7 +1007,7 @@ def execute_direct_request(
             "matched_cookies": cookie_count,
             "missing_vault_keys": missing_keys,
             "diagnosis": "ok" if ok else f"http_{status}",
-            "next_action": None if ok else f"Target returned HTTP {status}.",
+            "next_action": receipt_warning or (None if ok else f"Target returned HTTP {status}."),
             "data": parsed_json if is_json else None,
             "raw_text": None if is_json else text_body,
             "body_bytes": len(raw_body),
