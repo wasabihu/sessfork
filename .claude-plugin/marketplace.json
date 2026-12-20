@@ -4,14 +4,14 @@
     "name": "Wasabi",
     "url": "https://github.com/wasabihu"
   },
-  "description": "Zero-focus-theft headless AI browser MCP server and Chrome/Edge session forker (~2.67 MiB pure-Rust CDP MCP with on-demand packs, -83.3% schema tokens, 51/51 adversarial security probes).",
+  "description": "Zero-focus-theft headless AI browser MCP server and Chrome/Edge session forker (~2.67 MiB pure-Rust CDP MCP with on-demand packs, -83.3% schema tokens, 53/53 adversarial security probes).",
   "plugins": [
     {
       "name": "sessfork",
       "displayName": "sessfork",
       "source": "./",
       "description": "Fork live Chrome auth sessions into isolated profile vaults with pluggable session providers, on-demand MCP packs, serve-api, and 2-phase human handoff via a ~2.67 MiB zero-Tokio Rust CDP MCP server.",
-      "version": "0.8.0",
+      "version": "0.8.1",
       "author": {
         "name": "Wasabi",
         "url": "https://github.com/wasabihu"

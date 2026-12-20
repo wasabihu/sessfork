@@ -736,6 +736,10 @@ impl PackState {
                 pack.description()
             ));
         }
+        lines.push(
+            "Invoke enabled tools directly, or via browser_load_pack(action='call', tool='<name>', arguments={...}) if host hides dynamically added tools."
+                .to_string(),
+        );
         lines.push(format!(
             "Tip: for strict clients, pin --packs {}",
             self.active_pin_csv()
@@ -794,7 +798,7 @@ impl PackState {
 
         if action == "enable" && include_schemas {
             lines.push(
-                "Inline tool signatures (callable immediately even if host ignores list_changed):"
+                "Inline tool signatures (call directly if host refreshed tools, or via browser_load_pack(action='call', tool='<name>', arguments={...})):"
                     .to_string(),
             );
             let mut seen = PackSet::EMPTY;
@@ -810,6 +814,10 @@ impl PackState {
             }
         }
 
+        lines.push(
+            "Invoke enabled tools directly, or via browser_load_pack(action='call', tool='<name>', arguments={...}) if host hides dynamically added tools."
+                .to_string(),
+        );
         lines.push(format!(
             "Tip: for strict clients, pin --packs {}",
             self.active_pin_csv()

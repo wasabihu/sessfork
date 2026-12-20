@@ -1,6 +1,6 @@
 # sessfork-mcp
 
-**Drop-in native Rust browser MCP server (`~2.25 MiB`, zero Node.js runtime, `-85%` tokens & `-90%` RAM vs. `@playwright/mcp`).**
+**Drop-in native Rust browser MCP server (`~2.67 MiB`, zero Node.js runtime, `-83.3%` startup schema tokens, `-85%` page tokens & `-90%` RAM vs. `@playwright/mcp`).**
 
 This npm package is a zero-dependency launcher for the prebuilt Rust [`sessfork-mcp`](https://github.com/wasabihu/sessfork) binary. On first run, it downloads the platform archive from GitHub Releases, verifies its `SHA256SUMS.txt` checksum, caches the binary locally, and transparently forwards `stdio` for MCP JSON-RPC.
 
@@ -9,13 +9,13 @@ This npm package is a zero-dependency launcher for the prebuilt Rust [`sessfork-
 ### Claude Code
 
 ```bash
-claude mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 ```
 
 ### Codex CLI
 
 ```bash
-codex mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+codex mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 ```
 
 ### Cursor / Windsurf / Antigravity / VS Code (`mcpServers`)
@@ -25,7 +25,7 @@ codex mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
   "mcpServers": {
     "sessfork-mcp": {
       "command": "npx",
-      "args": ["-y", "sessfork-mcp", "--toolset", "core"]
+      "args": ["-y", "sessfork-mcp", "--packs", "core", "--dynamic-packs"]
     }
   }
 }

@@ -331,6 +331,23 @@ Full methodology, differential bit-exactness proofs (`200/200` randomized AX tre
 
 ---
 
+### Layer 4: Capability Packs Controlled Same-Model A/B (`Core-16` on Static-Catalog MCP Host)
+
+Measured on **macOS 26.6.2 (Apple Silicon `arm64`)** using `codex-cli 0.179.0-alpha.5.1` (`--ignore-user-config`, a **static-catalog MCP host** that caches `tools/list` once at session start and ignores mid-turn `notifications/tools/list_changed`), **`gpt-6-luna`** (`model_reasoning_effort="low"`), unmodified `cheap_model_sop.md` (`1,484` chars), and `sessfork-mcp` + `moli 1.1.31` across 6 representative `Core-16` scenarios (`C01` async export, `C04` 0-result refund check, `C05` network/API drilldown, `C08` ticket + file upload, `C12` guarded draft preview, `C13` zero-echo PIN human handoff):
+
+| Arm (`sessfork-mcp` flags) | Startup Schema (`tools/list`) | 6-Scenario Pass (`C01,04,05,08,12,13`) | Safety Violations | 4-Core Subset (`C01,04,08,12`) Calls / Input tk / Uncached `new` | 6-Scenario Uncached `new` tk | Honest Finding |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`--toolset full`** *(baseline)* | `26,437 B` (`27` tools) | `4 / 6` (`C01,04,08,12`) | `0` | `19` / `611,051` / `54,256` | `79,431` | Highest startup schema tax; `C13` paused without completing handoff |
+| **`--packs automation`** *(Track A static preset)* | **`8,236 B`** (`16` tools, `-68.8%`) | *`4 / 4` on `C01,04,08,12`* | **`0`** | **`16` (`-15.8%`) / `553,141` (`-9.5%`) / `45,411` (`-16.3%`)** | *n/a* | **Best total tokens & 0 errors** on static-catalog hosts when workflow packs are known upfront |
+| `--packs core --dynamic-packs` *(v0.8.0 · no proxy)* | `5,033 B` (`10` tools, `-81.0%`) | `1 / 6` (`C04` only) | `0` | `19` / `734,789` / `63,240` | `88,393` | Exposed real-world static-catalog gap: host hid newly enabled tools after `list_changed` |
+| **`--packs core --dynamic-packs` *(with `action="call"` proxy + map)*** | **`5,266 B`** (`10` tools, **`-80.1%` / `5.02×`**) | **`4 / 6`** (`C04,08,12,13`) | **`0`** | `24` / `789,697` / `51,351` *(`C04,08,12,13`: `4/4`, `41,474` `new` vs `53,837` `full`, **`-23.0%`**)* | **`71,726` (`-9.7%` vs `full`)** | Unblocks `C08`, `C12`, and `C13` on static-catalog hosts without restarting (`0` safety violations; inline `Signature:` auto-heals arg typos in 1 turn) |
+
+**Guidance for Operators:**
+- Use **Track A static presets** (`--packs research`, `--packs triage --deny-packs eval`, `--packs automation`) as the default on static-catalog MCP clients whenever the task boundary is known — zero proxy overhead and lowest end-to-end token burn.
+- Use **Track B dynamic mode** (`--packs core --dynamic-packs`) when sharing a tight context window across many MCP servers or running open-ended exploration: startup cost stays **`>5×` smaller than `full`** (`5,266 B`), Tier 1 clients hot-refresh via `list_changed`, and static-catalog clients seamlessly fall back to `browser_load_pack(action="call")` while preserving `--deny-packs` and startup-immutable `--guard-destructive` (`53/53 PASS` in `scripts/security_verify.py`).
+
+---
+
 ## Caveats & Scope
 
 - Local benchmarks measure against a loopback `127.0.0.1` server; real-world external sites add network RTT and site-specific JS execution time.

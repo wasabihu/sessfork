@@ -14,7 +14,7 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`51/51`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
+**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`53/53`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
 
 ![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
 
@@ -24,27 +24,27 @@
 
 AI coding agents hit three walls when automating the web: **Playwright MCP burns 100k+ tokens and gigabytes of RAM**, **fresh headless profiles hit login/2FA walls**, and **attaching directly to your live Chrome steals your window focus and exposes every open tab**.
 
-| Pain Point | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.0`)** |
+| Pain Point | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.1`)** |
 | :--- | :---: | :---: | :--- |
 | **Already logged in (no 2FA wall)?** | Fresh profile (login wall) | Shares entire Chrome | **Domain-allowlist fork** *(only sites you name)* |
 | **Steals your Chrome window focus?** | Separate browser | Yes (hijacks active tabs) | **Never** — silent background headless |
-| **MCP Schema & Page Token Cost** | `7,242` tk schema / `174k` run | Raw DOM / AX bloat | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,259` tk (`--dynamic-packs`, `5.25×`) / `-85%` page tokens** |
+| **MCP Schema & Page Token Cost** | `7,242` tk schema / `174k` run | Raw DOM / AX bloat | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,317` tk (`--dynamic-packs`, `5.02×`) / `-85%` page tokens** |
 | **12× Heavy-DOM RAM & Cold Start** | `2.44 GB` / `1,788 ms` | Main Chrome RSS | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` faster)** |
 | **Runtime Dependencies** | Node.js + Playwright | Node.js + Chrome | **Zero** (`~2.67 MiB` Rust MCP + stdlib Python CLI) |
 
 *(12× Heavy-DOM numbers independently verified by the `lexmount/moli` team on Apple M4 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839).)*
 
 > [!NOTE]
-> **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `51/51` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
+> **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `53/53` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
 > 1. **Pure Rust Browser MCP only *(never touches Chrome cookies or OS Keychain)*:** Use `sessfork-mcp` as a drop-in, token-saving replacement for `@playwright/mcp` over [`moli`](https://github.com/lexmount/moli) or any local Chromium `--cdp-url`.
 > 2. **+ Chrome Session Forking *(optional, least-privilege)*:** Fork **only** the domains you allowlist (`sessfork github.com linear.app`) into an isolated `0600` Playwright `storageState` — never hand an agent your entire Chrome profile, banking tabs, or corporate SSO. Prefer zero Keychain prompts? Pass `--no-cookies` (SPA/JWT) or use the auditable Chrome/Edge Companion Extension.
 
 <details>
-<summary><strong>What's new in <code>v0.8.0</code></strong> — On-Demand MCP Capability Packs (<code>-83.3%</code> Schema), Pluggable Session Providers, 22-Module Rust Engine + <code>ActionHook</code> &amp; <code>51/51</code> Security</summary>
+<summary><strong>What's new in <code>v0.8.1</code></strong> — On-Demand MCP Capability Packs (<code>-83.3%</code> Schema + Static-Client Proxy), Pluggable Session Providers, 22-Module Rust Engine + <code>ActionHook</code> &amp; <code>53/53</code> Security</summary>
 
-- **L2 Orthogonal MCP Capability Packs & On-Demand Loading (`--packs` / `--deny-packs` / `--dynamic-packs`):** Partitions all 27 tools into 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus startup-immutable `guard`. `--packs core` cuts startup schema to **`4,426 B` (`~1,107` tk, `-83.3%` / `5.97×`)**; `--packs core --dynamic-packs` starts at **`5,033 B` (`~1,259` tk, `-81.0%` / `5.25×`)** and dynamically loads packs via `browser_load_pack` + `notifications/tools/list_changed`; `--deny-packs eval` physically blocks JS eval across list/call/dynamic load.
+- **L2 Orthogonal MCP Capability Packs & On-Demand Loading (`--packs` / `--deny-packs` / `--dynamic-packs`):** Partitions all 27 tools into 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus startup-immutable `guard`. `--packs core` cuts startup schema to **`4,426 B` (`~1,107` tk, `-83.3%` / `5.97×`)**; `--packs core --dynamic-packs` starts at **`5,266 B` (`~1,317` tk, `-80.1%` / `5.02×`)** and dynamically loads or proxies packs via `browser_load_pack` (`notifications/tools/list_changed` + `action="call"` universal proxy for static-catalog MCP hosts); `--deny-packs eval` physically blocks JS eval across list, direct call, dynamic enable, and proxy calls.
 - **L1 Pluggable StorageState Provider Protocol (`sessfork.provider.v1`):** Demotes Chrome decryption to one built-in provider alongside `native-host`, `fingerprint-vendor`, and `file-import`, plus fail-closed external `sessfork-provider-<name>` discovery, single-writer `0600` `O_NOFOLLOW` staging, Zero-Secret-Echo scanning, domain re-filtering, TTL clamping, and atomic `provenance.json` sidecar (`sessfork providers list|health`).
-- **Phase 1 Modular Rust Engine & Zero-Overhead `ActionHook`:** Replaced monolithic 17.2k-LOC `browser.rs` with 22 cohesive `src/browser/*.rs` submodules + cycle-free `primitives.rs`, static-dispatch `ActionHook` (`GuardHook`/`TraceHook`), disjoint 4-field `BrowserManager`, and expanded `51/51 PASS` (`D1..D17`) live adversarial security suite — still **`~2.67 MiB`** with **zero new dependencies**.
+- **Phase 1 Modular Rust Engine & Zero-Overhead `ActionHook`:** Replaced monolithic 17.2k-LOC `browser.rs` with 22 cohesive `src/browser/*.rs` submodules + cycle-free `primitives.rs`, static-dispatch `ActionHook` (`GuardHook`/`TraceHook`), disjoint 4-field `BrowserManager`, and expanded `53/53 PASS` (`D1..D18`) live adversarial security suite — still **`~2.67 MiB`** with **zero new dependencies**.
 - **Built on `v0.7.0` Core Foundations:** Same-origin Site Memory & drift self-heal (`~/.sessfork/sites/{host}.json`), Layer 1–3 perf (`296×` `--refresh` short-circuit, `80.2×` incremental AX delta sync, `7.2×` fused batch), 3-primitive fingerprint browser launchers, 128-step RAM flight recorder (`browser_trace`), `carryDomState` human handoff, and L1 `sessfork api`. Full breakdown in [docs/benchmarks.md](docs/benchmarks.md), [docs/rfc-pluginization-on-demand.md](docs/rfc-pluginization-on-demand.md), and [CHANGELOG.md](CHANGELOG.md).
 
 </details>
@@ -59,7 +59,7 @@ Want `-85%` tokens and `-90%` RAM in Claude Code, Cursor, or Codex CLI right now
 
 ```bash
 # Claude Code (one-liner via npx — downloads SHA-256 verified prebuilt Rust binary)
-# --packs core --dynamic-packs starts at 5,033 B (~1,259 tk, 5.25x smaller than full) and loads packs on demand
+# --packs core --dynamic-packs starts at 5,266 B (~1,317 tk, 5.02x smaller than full) and works on both dynamic & static-catalog MCP hosts
 claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 
 # Or install the ~2.67 MiB native binary via Homebrew (macOS & Linux)
@@ -122,13 +122,13 @@ uv tool install -e .
 Auto-detects installed AI tools (**Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Gemini CLI**, **WorkBuddy**, **Windsurf**, **Codex CLI**), registers the background MCP server, and installs the global Agent `SKILL.md` (inspect [`install.sh`](install.sh) first if you prefer):
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --with-rust-mcp
 ```
 
 Want to fork your first domains in the very same command? Append them directly:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *(Note: On each cookie fork, macOS asks to read `"Chrome Safe Storage"` from Keychain — click **Allow**. For pure LocalStorage JWT sites, pass `--no-cookies` for zero Keychain prompts. Once installed, reload MCP servers once in your AI editor or run `/mcp` in CLI.)*
@@ -263,7 +263,7 @@ Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7
 brew install wasabihu/tap/sessfork-mcp
 
 # Or install via verified release script (SHA-256 verified, no Cargo needed)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --rust-mcp-only
 
 # Or build from source (Rust >=1.88; auto-used by --engine moli / dual)
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -276,9 +276,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## Isolated Profile Vaults, Fingerprint Launchers, `serve-api`, Site Memory & Handoff (`v0.8.0`)
+## Isolated Profile Vaults, Fingerprint Launchers, `serve-api`, Site Memory & Handoff (`v0.8.1`)
 
-Beyond zero-focus single-profile forking, `v0.8.0` builds on `v0.7.0` with pluggable `sessfork.provider.v1` session providers, 9 orthogonal on-demand MCP capability packs (`--packs` / `--deny-packs` / `--dynamic-packs`), same-origin Site Memory (`~/.sessfork/sites/{host}.json`), 3-layer first-principles performance optimizations, fingerprint browser launchers (`attach` / `binary` / `http`), semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, a configurable 128-step RAM flight recorder (`browser_trace`), opt-in `--guard-destructive`, multi-profile vaults, programmatic CDP pools, and `carryDomState` prefilled human review windows:
+Beyond zero-focus single-profile forking, `v0.8.1` builds on `v0.7.0` with pluggable `sessfork.provider.v1` session providers, 9 orthogonal on-demand MCP capability packs (`--packs` / `--deny-packs` / `--dynamic-packs` + universal static-client `action="call"` proxy), same-origin Site Memory (`~/.sessfork/sites/{host}.json`), 3-layer first-principles performance optimizations, fingerprint browser launchers (`attach` / `binary` / `http`), semantic DOM lookup (`browser_find` / `browser_extract_table`), zero-echo cascading `browser_fill_form`, native CDP download archival, a configurable 128-step RAM flight recorder (`browser_trace`), opt-in `--guard-destructive`, multi-profile vaults, programmatic CDP pools, and `carryDomState` prefilled human review windows:
 
 ### 1. Named Profile Vaults, Fingerprint Launchers & Preflight Leak Guard
 
@@ -359,9 +359,9 @@ sessfork api run items.list --param page=1
 ### 6. Capability Packs (`--packs` / `--dynamic-packs`), Pluggable Providers (`sessfork.provider.v1`) & Module Boundaries
 
 - **Orthogonal MCP Capability Packs (`rust/sessfork-mcp`, zero external deps, `~2.67 MiB` single binary)**: All `27` tools remain compiled in one static binary and partition cleanly into **9 disjoint Tool Packs** (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus **1 startup-immutable Policy Pack (`guard`)**:
-  - **Track A (static, 100% client compatible)**: `--packs core` advertises `9` tools in **`4,426 B` / `~1,107 tk`** (**`-83.3%` / `5.97×`** smaller than default `26,437 B` `full`; presets: `minimal`, `research` `~1,599 tk`, `triage` `~1,900 tk` `-71.3%`, `automation` `~2,059 tk`, `all` compact `13,504 B`). Legacy `--toolset full` (`26,437 B`) and `--toolset core` (`5,019 B`, 9-base) remain 100% backward-compatible.
-  - **Track B (dynamic on-demand)**: `--packs core --dynamic-packs` starts at **`5,033 B` / `~1,259 tk`** (**`-81.0%` / `5.25×`** smaller than `full`, `9` core tools + `browser_load_pack`), emits `notifications/tools/list_changed`, and includes inline parameter cards for clients that ignore `list_changed`.
-  - **Fail-closed `--deny-packs` & immutable `guard`**: `--deny-packs eval` removes `browser_evaluate` / `browser_frames` from `tools/list`, blocks direct `tools/call`, and rejects dynamic `browser_load_pack` enable attempts; `guard` can only be set at startup (never disabled by LLM; `--packs triage --no-guard-destructive` exits code `2`).
+  - **Track A (static presets — recommended default for static-catalog MCP clients & focused workflows)**: `--packs core` advertises `9` tools in **`4,426 B` / `~1,107 tk`** (**`-83.3%` / `5.97×`** smaller than default `26,437 B` `full`; presets: `minimal`, `research` `~1,599 tk`, `triage` `~1,900 tk` `-71.3%`, `automation` `~2,059 tk` `-68.8%`, `all` compact `13,504 B`). On static-catalog hosts (e.g. Codex CLI), pinning `--packs automation` eliminates proxy hops and cuts both tool calls (`-15.8%`) and end-to-end input tokens (`-9.5%` total / `-16.3%` uncached) vs `full` at `100%` pass (`4/4`, see [docs/benchmarks.md](docs/benchmarks.md)). Legacy `--toolset full` (`26,437 B`) and `--toolset core` (`5,019 B`, 9-base) remain 100% backward-compatible.
+  - **Track B (dynamic on-demand — best for multi-MCP context budgets & ad-hoc exploration)**: `--packs core --dynamic-packs` starts at **`5,266 B` / `~1,317 tk`** (**`-80.1%` / `5.02×`** smaller than `full`, `9` core tools + `839 B` `browser_load_pack` with built-in pack→tool map), emits `notifications/tools/list_changed`, returns 1-line inline param cards, AND provides `browser_load_pack(action="call", tool="<name>", arguments={...})` so static-catalog MCP hosts that ignore `list_changed` can invoke optional packs mid-session without restarting.
+  - **Fail-closed `--deny-packs` & immutable `guard`**: `--deny-packs eval` removes `browser_evaluate` / `browser_frames` from `tools/list`, blocks direct `tools/call`, and rejects `browser_load_pack` (`enable`/`disable`/`call`) before any state mutation; `guard` can only be set at startup (never disabled by LLM; `action="call"` reuses the full `GuardHook` pipeline; `--packs triage --no-guard-destructive` exits code `2`).
 - **Pluggable StorageState Providers (`sessfork.provider.v1`)**:
   ```bash
   # Inspect built-in (chrome-local, native-host, fingerprint-vendor, file-import) & external sessfork-provider-* plugins
@@ -551,12 +551,12 @@ Need to silently capture authenticated Notion, Feishu, Confluence, or internal r
 # Unit & multi-process concurrency tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Reproducible 51/51 adversarial security verification (`D1..D17`) & 5-scenario stress test
+# Reproducible 53/53 adversarial security verification (`D1..D18`) & 5-scenario stress test
 SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `5.97×` `--packs core` / `5.25×` `--dynamic-packs` schema savings, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `51/51 PASS` across `D1..D17`).
+See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `5.97×` `--packs core` / `5.02×` `--dynamic-packs` schema savings, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `53/53 PASS` across `D1..D18`).
 
 ## Commercial Support & Async Engineering
 

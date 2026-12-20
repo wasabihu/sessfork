@@ -56,7 +56,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 brew install wasabihu/tap/sessfork-mcp
 
 # Option C · Install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --rust-mcp-only
 ```
 
 **Windows (PowerShell — 1 command, zero Python / zero Node.js; auto-installs `moli.exe`, registers fixed extension ID, wires AI clients):**
@@ -137,7 +137,7 @@ Want your Moli MCP agent to browse **authenticated** sites (GitHub, Linear, Noti
 
 ```bash
 # Install full sessfork + sessfork-mcp together, then enable Dual mode (Rust Moli primary + lazy 0 MB Chrome fallback)
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --with-rust-mcp
 sessfork --engine dual
 sessfork github.com linear.app
 ```
@@ -166,8 +166,8 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 | `--diff` | off | Default `click`/`type`/`press_key` to Action Receipts (`OK` / `WARNING: NO_OP`) + shift-invariant `+/-` diffs (cuts 8-step cumulative input tokens by **85.4%**) |
 | `--toolset <full\|core>` | `full` (`27` tools) | Legacy binary switch (`SESSFORK_MCP_TOOLSET`): `full` (`26,437 B` / `~6,610 tk`, 27 verbose tools) or `core` (`5,019 B` / `~1,255 tk`, 9-base compact tools; conflicts fail-closed with `--packs`, exit `2`) |
 | `--packs <CSV\|preset>` | none (uses `--toolset`) | Orthogonal Capability Packs (`SESSFORK_MCP_PACKS`): 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) + startup-immutable Policy Pack `guard`, or presets `minimal` (`core`, `4,426 B` / `~1,107 tk`, **`-83.3%` / `5.97×`**), `research` (`core,extract`, `~1,599 tk`), `triage` (`core,extract,handoff,guard`, `~1,900 tk`, `-71.3%`), `automation` (`core,forms,batch,handoff`, `~2,059 tk`), `all` (`27` compact tools, `13,504 B`) |
-| `--deny-packs <CSV>` | none | Fail-closed pack deny-list (`SESSFORK_MCP_DENY_PACKS`, e.g. `--deny-packs eval`): removes tools from `tools/list`, rejects direct `tools/call`, and blocks dynamic `browser_load_pack` (`core` and `guard` cannot be denied, exit `2`) |
-| `--dynamic-packs` | off | Enable `browser_load_pack` (`606 B`) + `capabilities.tools.listChanged = true` (`SESSFORK_MCP_DYNAMIC_PACKS=1`). `--packs core --dynamic-packs` starts at **`5,033 B` / `~1,259 tk`** (`-81.0%` / `5.25×` vs `full`), emits `notifications/tools/list_changed`, and returns inline param cards for clients that ignore notifications (`guard` remains startup-immutable) |
+| `--deny-packs <CSV>` | none | Fail-closed pack deny-list (`SESSFORK_MCP_DENY_PACKS`, e.g. `--deny-packs eval`): removes tools from `tools/list`, rejects direct `tools/call`, and blocks dynamic `browser_load_pack` (`enable`/`disable`/`call`) (`core` and `guard` cannot be denied, exit `2`) |
+| `--dynamic-packs` | off | Enable `browser_load_pack` (`839 B`, includes compact pack→tool map) + `capabilities.tools.listChanged = true` (`SESSFORK_MCP_DYNAMIC_PACKS=1`). `--packs core --dynamic-packs` starts at **`5,266 B` / `~1,317 tk`** (`-80.1%` / `5.02×` vs `full`), emits `notifications/tools/list_changed`, returns inline param cards, and supports `action="call"` universal proxy for static-catalog hosts (`guard` remains startup-immutable and reuses the full `GuardHook` pipeline) |
 | `--schema-style <auto\|compact\|full>` | `auto` | Schema verbosity (`SESSFORK_MCP_SCHEMA_STYLE`): `auto` uses `compact` for `--packs` and `full` for default `--toolset full` |
 | `--trace-steps <N>` | `128` (`1..=1024`) | In-RAM per-context `browser_trace` ring buffer capacity (`SESSFORK_TRACE_STEPS` also supported; zero default disk writes; use `browser_trace(action="save"\|"start")` to persist redacted `0600` `.jsonl` files and same-origin `~/.sessfork/sites/{host}.json` memory) |
 | `--guard-destructive` | off (`--no-guard-destructive` to disable) | Opt-in pre-execution fence (`SESSFORK_GUARD_DESTRUCTIVE`) blocking destructive clicks, `submit=true` fills, Enter submits, `<script>`/navigation `browser_evaluate` escapes, and unconfirmed `browser_webmcp_call` writes unless `confirmDestructive=true` (conflicts fail-closed with `--packs` containing `guard`/`triage`, exit `2`) |
@@ -185,7 +185,7 @@ All **27 tools** remain compiled inside the single `~2.67 MiB` (`2,804,128 B`) s
 | Default `--toolset full` (verbose) | `27` | `26,437 B` | `6,610 tk` | baseline (`1.00×`) |
 | Legacy `--toolset core` (9-base, `--no-handoff`) | `9` | `5,019 B` | `1,255 tk` | `-81.0%` (`5.27×`) |
 | **`--packs core`** *(Track A · static)* | `9` | **`4,426 B`** | **`1,107 tk`** | **`-83.3%` (`5.97×`)** |
-| **`--packs core --dynamic-packs`** *(Track B · on-demand)* | `10` | **`5,033 B`** | **`1,259 tk`** | **`-81.0%` (`5.25×`)** |
+| **`--packs core --dynamic-packs`** *(Track B · on-demand + proxy)* | `10` | **`5,266 B`** | **`1,317 tk`** | **`-80.1%` (`5.02×`)** |
 | **`--packs research`** (`core,extract`) | `13` | `6,393 B` | `1,599 tk` | `-75.8%` (`4.14×`) |
 | **`--packs triage --deny-packs eval`** (`core,extract,handoff,guard`) | `15` | `7,599 B` | `1,900 tk` | `-71.3%` (`3.48×`) |
 | **`--packs automation`** (`core,forms,batch,handoff`) | `16` | `8,236 B` | `2,059 tk` | `-68.8%` (`3.21×`) |

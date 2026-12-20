@@ -14,7 +14,7 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-一键安装扩展-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw 接入指南](docs/openclaw.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`51/51`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/) · [商业支持与安全审计](#商业支持与异步工程定制)
+[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw 接入指南](docs/openclaw.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`53/53`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/) · [商业支持与安全审计](#商业支持与异步工程定制)
 
 ![sessfork 30 秒 npx 纯 Rust MCP 实测演示](docs/assets/sessfork-demo-npx.gif)
 
@@ -24,27 +24,27 @@
 
 让 AI 编程助手操作网页通常踩三个坑：**官方 Playwright MCP 动辄烧掉 10 万+ Token 和几 GB 内存**、**空白无头浏览器每次进站都撞登录/2FA 墙**、**直连前台 Chrome 又会疯狂抢焦点乱切标签页**。
 
-| 核心痛点 | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.0`)** |
+| 核心痛点 | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.1`)** |
 | :--- | :---: | :---: | :--- |
 | **直接带登录态（免重登 / 免 2FA）？** | 空白环境（撞登录墙） | 暴露整个 Chrome | **按域名白名单最小权限分叉** |
 | **会抢占你正在看的 Chrome 窗口？** | 独立窗口 | 会（打断前台操作） | **绝不抢焦点** — 纯后台静默无头 |
-| **工具 Schema 与页面 Token 消耗** | `7,242` tk / `174k` 单任务 | 原始 DOM/AX 膨胀 | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,259` tk (`--dynamic-packs`, `5.25×`) / 省 85% 页面 Token** |
+| **工具 Schema 与页面 Token 消耗** | `7,242` tk / `174k` 单任务 | 原始 DOM/AX 膨胀 | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,317` tk (`--dynamic-packs`, `5.02×`) / 省 85% 页面 Token** |
 | **12 路重型 DOM 内存与冷启动** | `2.44 GB` / `1,788 ms` | 复用主 Chrome 内存 | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` 提速)** |
 | **运行时依赖** | Node.js + Playwright | Node.js + Chrome | **零依赖**（`~2.67 MiB` Rust MCP + 标准库 CLI） |
 
 *（12 路重型 DOM 数据已由 `lexmount/moli` 团队在 Apple M4 上独立复现验证 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839)。）*
 
 > [!NOTE]
-> **两种独立用法，按需选用 —— 100% 本地运行、零云端、零遥测、`51/51` 对抗安全验证全绿（[docs/security-report.md](docs/security-report.md)）：**
+> **两种独立用法，按需选用 —— 100% 本地运行、零云端、零遥测、`53/53` 对抗安全验证全绿（[docs/security-report.md](docs/security-report.md)）：**
 > 1. **纯 Rust 浏览器 MCP 模式 *（完全不碰 Chrome Cookie 或系统钥匙串）*：** 直接替代 `@playwright/mcp`（`~2.67 MiB` 单文件、按需能力包省 83% Schema Token、省 90% 内存），支持 [`moli`](https://github.com/lexmount/moli) 或 `--cdp-url` 接入任意本地 Chromium。
 > 2. **+ Chrome 登录态无感分叉 *（可选，域名白名单最小权限）*：** 只提取你显式指定的域名（如 `sessfork github.com linear.app`）写入 `0600` 隔离 `storageState`，绝不把网银、邮箱、公司 SSO 和整个 Chrome 目录交给 AI。不想弹钥匙串授权？SPA 站加 `--no-cookies`，或直接用开源可审的 Chrome/Edge 伴生扩展手动点一下授权。
 
 <details>
-<summary><strong>查看 <code>v0.8.0</code> 完整更新亮点</strong> — 按需能力包（Schema 直降 <code>83.3%</code>）、可插拔会话来源协议、22 模块 Rust 引擎与 <code>51/51</code> 安全验证</summary>
+<summary><strong>查看 <code>v0.8.1</code> 完整更新亮点</strong> — 按需能力包（Schema 直降 <code>83.3%</code> + 静态客户端代理）、可插拔会话来源协议、22 模块 Rust 引擎与 <code>53/53</code> 安全验证</summary>
 
-- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,426 B`（`~1,107` tk，`-83.3%` / `5.97×`）**；`--packs core --dynamic-packs` 首屏仅 **`5,033 B`（`~1,259` tk，`-81.0%` / `5.25×`）**，按需通过 `browser_load_pack` 扩容并发出 `notifications/tools/list_changed`；`--deny-packs eval` 在列表、调用与动态加载三处物理封死。
+- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,426 B`（`~1,107` tk，`-83.3%` / `5.97×`）**；`--packs core --dynamic-packs` 首屏仅 **`5,266 B`（`~1,317` tk，`-80.1%` / `5.02×`）**，通过 `browser_load_pack` 发出 `notifications/tools/list_changed` 并内置 `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录 MCP 客户端）；`--deny-packs eval` 在列表、直调、动态加载与代理调用四处物理封死。
 - **L1 可插拔会话来源协议（`sessfork.provider.v1`）：** 把 Chrome 本地解密降格为内置 Provider 之一（与 `native-host`、`fingerprint-vendor`、`file-import` 并列），开放 fail-closed 外部 `sessfork-provider-<name>` 插件协议、单写者 `0600` `O_NOFOLLOW` 暂存、零凭据回显扫描、越权域名二次剥离、TTL 夹紧与 `provenance.json` 来源台账（`sessfork providers list|health`）。
-- **Phase 1 模块化 Rust 引擎与零开销 `ActionHook`：** 将 1.72 万行单体 `browser.rs` 拆解为 22 个高内聚 `src/browser/*.rs` 子模块与零循环依赖 `primitives.rs`，引入静态分发 `ActionHook`（`GuardHook`/`TraceHook`）与 4 字段解耦 `BrowserManager`，安全验证扩充至 **`51/51 PASS`（D1–D17）** —— 仍保持 **`~2.67 MiB`** 单二进制与**零新增依赖**。
+- **Phase 1 模块化 Rust 引擎与零开销 `ActionHook`：** 将 1.72 万行单体 `browser.rs` 拆解为 22 个高内聚 `src/browser/*.rs` 子模块与零循环依赖 `primitives.rs`，引入静态分发 `ActionHook`（`GuardHook`/`TraceHook`）与 4 字段解耦 `BrowserManager`，安全验证扩充至 **`53/53 PASS`（D1–D18）** —— 仍保持 **`~2.67 MiB`** 单二进制与**零新增依赖**。
 - **延续 `v0.7.0` 核心底座：** 同源站点记忆与改版自愈（`~/.sessfork/sites/{host}.json`）、三层底层加速（`296×` `--refresh` 短路、`80.2×` 增量 AX、`7.2×` 融合批处理）、三原语指纹浏览器接管、128 步飞行黑匣子（`browser_trace`）、`carryDomState` 人工复核交接与 L1 `sessfork api`。完整细节见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/rfc-pluginization-on-demand.md](docs/rfc-pluginization-on-demand.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 </details>
@@ -59,11 +59,12 @@
 
 ```bash
 # Claude Code（npx 一行接入，自动下载并校验 SHA-256 预编译 Rust 二进制）
-claude mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+# --packs core --dynamic-packs 首屏仅 5,266 B（~1,317 tk，较 full 缩减 5.02×），兼容动态与静态目录客户端
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 
-# 或通过 Homebrew 安装 ~2.25 MiB 原生二进制（macOS & Linux）
+# 或通过 Homebrew 安装 ~2.67 MiB 原生二进制（macOS & Linux）
 brew install wasabihu/tap/sessfork-mcp
-claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
+claude mcp add sessfork-mcp -- sessfork-mcp --packs core --dynamic-packs
 ```
 
 **Cursor / Windsurf / Antigravity / VS Code（`mcpServers` JSON）：**
@@ -73,11 +74,13 @@ claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
   "mcpServers": {
     "sessfork-mcp": {
       "command": "npx",
-      "args": ["-y", "sessfork-mcp", "--toolset", "core"]
+      "args": ["-y", "sessfork-mcp", "--packs", "core", "--dynamic-packs"]
     }
   }
 }
 ```
+
+> **静态预设 vs 动态按需选型建议**：若你使用**静态目录 MCP 客户端**（如 Codex CLI）且任务边界明确，推荐直接固定轻量静态预设（如 `--packs automation` 仅 `8,236 B` / `-68.8%` 或 `--packs triage --deny-packs eval` 仅 `7,599 B` / `-71.3%`），零代理中转、总调用与 Token 均最低；若上下文同时挂载多个 MCP 服务或需自由探索，使用 `--packs core --dynamic-packs`（`5,266 B` / `-80.1%`），借助 `list_changed` + `action="call"` 代理在所有客户端均可免重启解锁全部 27 工具（实测见 [docs/benchmarks.md](docs/benchmarks.md)）。
 
 *（默认自动接入 [`moli`](https://github.com/lexmount/moli)，也可通过 `--cdp-url http://127.0.0.1:9222` 直连任意本地 Chromium/Chrome —— 详见 [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)。）*
 
@@ -109,13 +112,13 @@ uv tool install -e .
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，注册后台 MCP 服务并安装全局 `SKILL.md`（可先查阅 [`install.sh`](install.sh)）：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --with-rust-mcp
 ```
 
 想顺手同步常用网站登录态，直接把域名接在后面：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- github.com linear.app
 ```
 
 *（提示：提取 Cookie 时 macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可；纯 SPA/JWT 站点加 `--no-cookies` 全程零弹窗。装完在编辑器重载一次 MCP 或终端输入 `/mcp` 生效。）*
@@ -250,7 +253,7 @@ asyncio.run(main())
 brew install wasabihu/tap/sessfork-mcp
 
 # 或通过带 SHA-256 校验的安装脚本下载（免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.0/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.88；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -263,9 +266,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## 隔离 Profile Vault、指纹浏览器接管、`serve-api`、站点记忆与人工接管（`v0.8.0`）
+## 隔离 Profile Vault、指纹浏览器接管、`serve-api`、站点记忆与人工接管（`v0.8.1`）
 
-除了单人日常无抢焦点分叉之外，`v0.8.0` 在 `v0.7.0` 之上新增了可插拔 `sessfork.provider.v1` 会话来源协议与 9 个正交按需 MCP 能力包（`--packs` / `--deny-packs` / `--dynamic-packs`），并与同源站点记忆（`~/.sessfork/sites/{host}.json`）、三层底层加速、指纹浏览器三原语接管、全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
+除了单人日常无抢焦点分叉之外，`v0.8.1` 在 `v0.7.0` 之上新增了可插拔 `sessfork.provider.v1` 会话来源协议与 9 个正交按需 MCP 能力包（`--packs` / `--deny-packs` / `--dynamic-packs` + 静态目录客户端通用 `action="call"` 代理），并与同源站点记忆（`~/.sessfork/sites/{host}.json`）、三层底层加速、指纹浏览器三原语接管、全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
 
 ### 1. 命名 Profile Vault、指纹浏览器接管与启动前防漏熔断
 
@@ -519,12 +522,12 @@ sessfork --setup
 # 单元测试与多进程并发回归测试
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# 可复现的 40/40 对抗安全测试（D1..D15）与 5 维度本地压测
-python3 scripts/security_verify.py
+# 可复现的 53/53 对抗安全测试（D1..D18）与 5 维度本地压测
+SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、增量 AX 同步 `80.2×`、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D15` `40/40` 对抗验证全绿）。
+实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、增量 AX 同步 `80.2×`、融合批处理 `7.2×`、`--packs core` `5.97×` / `--dynamic-packs` `5.02×` 首屏瘦身、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D18` `53/53` 对抗验证全绿）。
 
 ## 商业支持与异步工程定制
 

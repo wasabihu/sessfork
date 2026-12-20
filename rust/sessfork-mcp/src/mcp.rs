@@ -1117,16 +1117,17 @@ pub fn compact_tools_manifest() -> Value {
     manifest
 }
 
-/// Lightweight dynamic capability-pack management meta-tool (`606 B <= 650 B`).
+/// Lightweight dynamic capability-pack management & static-client proxy meta-tool
+/// (`<= 860 B`, keeping `--packs core --dynamic-packs` under `5,280 B` and strictly `>5x` smaller than `full`).
 pub fn load_pack_tool_schema() -> Value {
     json!({
         "name": "browser_load_pack",
-        "description": "List, enable, or disable optional MCP capability packs (extract, forms, batch, network, eval, handoff, trace, webmcp) on demand.",
-        "annotations": tool_annotations("Manage Capability Packs", false, false, true, false),
+        "description": "Load/call optional packs (use action=call,tool,arguments if new tools stay hidden): extract(markdown/table/scout/screenshot), forms(inspect_forms/fill_form/file_upload), batch(batch/wait_for), network(network/console), eval(frames/evaluate), handoff(handoff/storage_state), trace(trace), webmcp(list/call).",
+        "annotations": tool_annotations("Capability Packs", false, false, false, true),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "enable", "disable"], "default": "enable" },
+                "action": { "type": "string", "enum": ["list", "enable", "disable", "call"], "default": "enable" },
                 "packs": {
                     "type": "array",
                     "items": {
@@ -1134,7 +1135,9 @@ pub fn load_pack_tool_schema() -> Value {
                         "enum": ["extract", "forms", "batch", "network", "eval", "handoff", "trace", "webmcp"]
                     }
                 },
-                "includeSchemas": { "type": "boolean" }
+                "includeSchemas": { "type": "boolean" },
+                "tool": { "type": "string" },
+                "arguments": { "type": "object" }
             }
         }
     })
@@ -1321,18 +1324,109 @@ fn tool_call_jsonrpc_response(req_id: Value, text: String, is_error: bool) -> Va
     })
 }
 
+fn execute_regular_tool_call(
+    tool_name: &str,
+    args: &Value,
+    browser: &mut BrowserManager,
+    session: &McpSession,
+) -> (String, bool) {
+    // Fail-closed before tab scoping or tracing so denied tools cannot probe browser state.
+    if let Err(denied_err) = session.pack_state.check_tool_allowed(tool_name) {
+        return (denied_err, true);
+    }
+
+    let requested_tab_id = match parse_optional_tab_id(args) {
+        Ok(v) => v.map(ToString::to_string),
+        Err(e) => return (e, true),
+    };
+    if requested_tab_id.is_some() {
+        if tool_name == "browser_close" {
+            return (
+                "Parameter 'tabId' is not supported by 'browser_close' (use browser_tabs action='close' with tabId to close a single tab)".to_string(),
+                true,
+            );
+        }
+        if tool_name == "browser_scout" {
+            return (
+                "Parameter 'tabId' is not supported by 'browser_scout'".to_string(),
+                true,
+            );
+        }
+        if tool_name == "browser_navigate"
+            && args.get("newTab").and_then(Value::as_bool) == Some(true)
+        {
+            return (
+                "Parameters 'newTab' and 'tabId' cannot be combined".to_string(),
+                true,
+            );
+        }
+    }
+    let scoped_prev_tab = if let Some(ref tid) = requested_tab_id {
+        if tool_supports_scoped_tab_id(tool_name) {
+            match browser.activate_tab_by_id_scoped(tid) {
+                Ok(prev) => Some(prev),
+                Err(e) => return (e, true),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let trace_snap = if tool_name != "browser_trace" {
+        Some(browser.begin_tool_trace(tool_name, args))
+    } else {
+        None
+    };
+    let started = Instant::now();
+    let outcome = dispatch_tool(tool_name, args, browser, session.pack_state.denied_packs());
+    if let Some(snap) = trace_snap {
+        browser.finish_tool_trace(snap, tool_name, args, started.elapsed(), &outcome);
+    }
+    if let Some(prev_tab) = scoped_prev_tab {
+        browser.restore_tab_after_scoped(prev_tab);
+    }
+    if outcome.is_ok() && !matches!(tool_name, "browser_close" | "browser_trace") {
+        browser.touch_activity();
+    }
+    match outcome {
+        Ok(t) => {
+            let failed_write = matches!(
+                tool_name,
+                "browser_click"
+                    | "browser_type"
+                    | "browser_press_key"
+                    | "browser_batch"
+                    | "browser_file_upload"
+            ) && crate::trace::receipt_line(&t)
+                .is_some_and(|line| line.starts_with("WRITE_FAILED |"));
+            (t, failed_write)
+        }
+        Err(e) => (e, true),
+    }
+}
+
 fn handle_browser_load_pack(
     args: &Value,
+    browser: &mut BrowserManager,
     session: &mut McpSession,
-) -> Result<(String, Vec<Value>), String> {
+) -> (String, bool, Vec<Value>) {
     if !session.pack_state.dynamic_packs() {
-        return Err(
+        return (
             "Dynamic pack loading is disabled; start sessfork-mcp with --dynamic-packs (or SESSFORK_MCP_DYNAMIC_PACKS=1) to use browser_load_pack"
                 .to_string(),
+            true,
+            Vec::new(),
         );
     }
     if args.get("tabId").is_some() {
-        return Err("Parameter 'tabId' is not supported by 'browser_load_pack'".to_string());
+        return (
+            "Parameter 'tabId' is not supported at the top level of 'browser_load_pack' (pass 'tabId' inside 'arguments' when using action='call')"
+                .to_string(),
+            true,
+            Vec::new(),
+        );
     }
 
     let action = match args.get("action") {
@@ -1340,54 +1434,150 @@ fn handle_browser_load_pack(
         Some(Value::String(s)) => {
             let low = s.trim().to_ascii_lowercase();
             match low.as_str() {
-                "list" | "enable" | "disable" => low,
+                "list" | "enable" | "disable" | "call" => low,
                 other => {
-                    return Err(format!(
-                        "Invalid browser_load_pack action '{other}': expected 'list', 'enable', or 'disable'"
-                    ));
+                    return (
+                        format!(
+                            "Invalid browser_load_pack action '{other}': expected 'list', 'enable', 'disable', or 'call'"
+                        ),
+                        true,
+                        Vec::new(),
+                    );
                 }
             }
         }
         Some(_) => {
-            return Err(
-                "Parameter 'action' must be a string ('list', 'enable', or 'disable')".to_string(),
+            return (
+                "Parameter 'action' must be a string ('list', 'enable', 'disable', or 'call')"
+                    .to_string(),
+                true,
+                Vec::new(),
             );
         }
     };
+
+    if action == "call" {
+        let target_tool = match args.get("tool") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
+            _ => {
+                return (
+                    "Parameter 'tool' must be a non-empty MCP tool name for action='call'"
+                        .to_string(),
+                    true,
+                    Vec::new(),
+                );
+            }
+        };
+        if target_tool == "browser_load_pack" {
+            return (
+                "Tool 'browser_load_pack' cannot be invoked recursively via action='call'"
+                    .to_string(),
+                true,
+                Vec::new(),
+            );
+        }
+        let Some(target_pack) = tool_pack(target_tool) else {
+            return (
+                format!("Unknown tool '{target_tool}' (not in any sessfork-mcp capability pack)"),
+                true,
+                Vec::new(),
+            );
+        };
+        let target_args = match args.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v @ Value::Object(_)) => v.clone(),
+            Some(_) => {
+                return (
+                    "Parameter 'arguments' must be a JSON object for action='call'".to_string(),
+                    true,
+                    Vec::new(),
+                );
+            }
+        };
+        // Fail-closed BEFORE any dynamic pack mutation, notification, or browser access.
+        if let Err(denied_err) = session.pack_state.check_tool_allowed(target_tool) {
+            return (denied_err, true, Vec::new());
+        }
+        let mut notifications = Vec::new();
+        if target_pack != PackId::Core && !session.pack_state.active_packs().contains(target_pack) {
+            match session.pack_state.enable_packs(&[target_pack]) {
+                Ok(mutation) => {
+                    if mutation.changed {
+                        notifications.push(json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/tools/list_changed"
+                        }));
+                    }
+                }
+                Err(e) => return (e, true, Vec::new()),
+            }
+        }
+        let (mut text, is_error) =
+            execute_regular_tool_call(target_tool, &target_args, browser, session);
+        if is_error
+            && !text.contains("blocked by --deny-packs")
+            && !text.contains("GUARDED_DESTRUCTIVE")
+            && !text.contains("WRITE_FAILED")
+            && !text.contains("Signature:")
+        {
+            if let Some(card) = crate::packs::tool_inline_param_card(target_tool) {
+                text.push_str(&format!("\nSignature: {card}"));
+            }
+        }
+        return (text, is_error, notifications);
+    }
 
     let include_schemas = match args.get("includeSchemas") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
         Some(_) => {
-            return Err("Parameter 'includeSchemas' must be a boolean".to_string());
+            return (
+                "Parameter 'includeSchemas' must be a boolean".to_string(),
+                true,
+                Vec::new(),
+            );
         }
     };
 
     if action == "list" {
-        return Ok((session.pack_state.render_pack_list(), Vec::new()));
+        return (session.pack_state.render_pack_list(), false, Vec::new());
     }
 
-    let raw_packs = args
-        .get("packs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
+    let Some(raw_packs) = args.get("packs").and_then(Value::as_array) else {
+        return (
             format!(
-                "Parameter 'packs' must be a non-empty array of pack names for action='{action}'"
-            )
-        })?;
+                "Parameter 'packs' must be a non-empty array of pack names for action='{action}' (to invoke a tool via proxy, pass action='call' with 'tool' and 'arguments')"
+            ),
+            true,
+            Vec::new(),
+        );
+    };
     let mut parsed_packs = Vec::with_capacity(raw_packs.len());
     for item in raw_packs {
         let Some(name) = item.as_str() else {
-            return Err("Every entry in 'packs' must be a string pack name".to_string());
+            return (
+                "Every entry in 'packs' must be a string pack name".to_string(),
+                true,
+                Vec::new(),
+            );
         };
-        let pack = PackId::parse_single(name)?;
+        let pack = match PackId::parse_single(name) {
+            Ok(p) => p,
+            Err(e) => return (e, true, Vec::new()),
+        };
         parsed_packs.push(pack);
     }
 
     let mutation = if action == "disable" {
-        session.pack_state.disable_packs(&parsed_packs)?
+        match session.pack_state.disable_packs(&parsed_packs) {
+            Ok(m) => m,
+            Err(e) => return (e, true, Vec::new()),
+        }
     } else {
-        session.pack_state.enable_packs(&parsed_packs)?
+        match session.pack_state.enable_packs(&parsed_packs) {
+            Ok(m) => m,
+            Err(e) => return (e, true, Vec::new()),
+        }
     };
     let notifications = if mutation.changed {
         vec![json!({
@@ -1403,7 +1593,7 @@ fn handle_browser_load_pack(
         &mutation,
         include_schemas,
     );
-    Ok((summary, notifications))
+    (summary, false, notifications)
 }
 
 /// Backward-compatible JSON-RPC entry point preserving exact legacy full-toolset behavior.
@@ -1496,113 +1686,15 @@ pub fn handle_jsonrpc_message_with_session(
                 .unwrap_or_else(|| json!({}));
 
             if tool_name == "browser_load_pack" {
-                return match handle_browser_load_pack(&args, session) {
-                    Ok((text, notifications)) => (
-                        Some(tool_call_jsonrpc_response(req_id, text, false)),
-                        notifications,
-                    ),
-                    Err(e) => (Some(tool_call_jsonrpc_response(req_id, e, true)), Vec::new()),
-                };
-            }
-
-            // Fail-closed before tab scoping or tracing so denied tools cannot probe browser state.
-            if let Err(denied_err) = session.pack_state.check_tool_allowed(tool_name) {
+                let (text, is_error, notifications) =
+                    handle_browser_load_pack(&args, browser, session);
                 return (
-                    Some(tool_call_jsonrpc_response(req_id, denied_err, true)),
-                    Vec::new(),
+                    Some(tool_call_jsonrpc_response(req_id, text, is_error)),
+                    notifications,
                 );
             }
 
-            let requested_tab_id = match parse_optional_tab_id(&args) {
-                Ok(v) => v.map(ToString::to_string),
-                Err(e) => {
-                    return (Some(tool_call_jsonrpc_response(req_id, e, true)), Vec::new());
-                }
-            };
-            if let Some(ref tid) = requested_tab_id {
-                if tool_name == "browser_close" {
-                    return (
-                        Some(tool_call_jsonrpc_response(
-                            req_id,
-                            "Parameter 'tabId' is not supported by 'browser_close' (use browser_tabs action='close' with tabId to close a single tab)".to_string(),
-                            true,
-                        )),
-                        Vec::new(),
-                    );
-                }
-                if tool_name == "browser_scout" {
-                    return (
-                        Some(tool_call_jsonrpc_response(
-                            req_id,
-                            "Parameter 'tabId' is not supported by 'browser_scout'".to_string(),
-                            true,
-                        )),
-                        Vec::new(),
-                    );
-                }
-                if tool_name == "browser_navigate"
-                    && args.get("newTab").and_then(Value::as_bool) == Some(true)
-                {
-                    return (
-                        Some(tool_call_jsonrpc_response(
-                            req_id,
-                            "Parameters 'newTab' and 'tabId' cannot be combined".to_string(),
-                            true,
-                        )),
-                        Vec::new(),
-                    );
-                }
-                let _ = tid;
-            }
-            let scoped_prev_tab = if let Some(ref tid) = requested_tab_id {
-                if tool_supports_scoped_tab_id(tool_name) {
-                    match browser.activate_tab_by_id_scoped(tid) {
-                        Ok(prev) => Some(prev),
-                        Err(e) => {
-                            return (
-                                Some(tool_call_jsonrpc_response(req_id, e, true)),
-                                Vec::new(),
-                            );
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            let trace_snap = if tool_name != "browser_trace" {
-                Some(browser.begin_tool_trace(tool_name, &args))
-            } else {
-                None
-            };
-            let started = Instant::now();
-            let outcome = dispatch_tool(tool_name, &args, browser, session.pack_state.denied_packs());
-            if let Some(snap) = trace_snap {
-                browser.finish_tool_trace(snap, tool_name, &args, started.elapsed(), &outcome);
-            }
-            if let Some(prev_tab) = scoped_prev_tab {
-                browser.restore_tab_after_scoped(prev_tab);
-            }
-            if outcome.is_ok() && !matches!(tool_name, "browser_close" | "browser_trace") {
-                browser.touch_activity();
-            }
-            let (text, is_error) = match outcome {
-                Ok(t) => {
-                    let failed_write = matches!(
-                        tool_name,
-                        "browser_click"
-                            | "browser_type"
-                            | "browser_press_key"
-                            | "browser_batch"
-                            | "browser_file_upload"
-                    ) && crate::trace::receipt_line(&t)
-                        .is_some_and(|line| line.starts_with("WRITE_FAILED |"));
-                    (t, failed_write)
-                }
-                Err(e) => (e, true),
-            };
+            let (text, is_error) = execute_regular_tool_call(tool_name, &args, browser, session);
             (
                 Some(tool_call_jsonrpc_response(req_id, text, is_error)),
                 Vec::new(),
@@ -4091,13 +4183,19 @@ mod tests {
         let load_pack = load_pack_tool_schema();
         let load_pack_bytes = serde_json::to_string(&load_pack).unwrap().len();
         assert!(
-            load_pack_bytes <= 650,
-            "browser_load_pack must be <= 650 B, got {} B",
+            load_pack_bytes <= 860,
+            "browser_load_pack must be <= 860 B, got {} B",
             load_pack_bytes
         );
         assert!(
             load_pack.pointer("/inputSchema/properties/tabId").is_none(),
             "browser_load_pack must not expose tabId"
+        );
+        assert!(
+            load_pack["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("forms(") && d.contains("handoff(") && d.contains("action=call")),
+            "browser_load_pack description must carry compact pack->tool map and action=call guidance"
         );
 
         let mut mgr = make_test_browser_manager(ToolsetMode::Full);
@@ -4156,8 +4254,8 @@ mod tests {
         assert_eq!(dyn_tools.as_array().map(Vec::len), Some(10));
         let dyn_payload = serde_json::to_string(&json!({ "tools": dyn_tools })).unwrap();
         assert!(
-            dyn_payload.len() <= 5_200,
-            "--packs core --dynamic-packs must be <= 5,200 B, got {} B",
+            dyn_payload.len() <= 5_280,
+            "--packs core --dynamic-packs must be <= 5,280 B, got {} B",
             dyn_payload.len()
         );
         assert!(
@@ -4463,5 +4561,146 @@ mod tests {
         );
         assert!(legacy_after_names.contains(&"browser_extract_table"));
         assert!(legacy_after_names.contains(&"browser_load_pack"));
+    }
+
+    #[test]
+    fn load_pack_action_call_proxies_tools_and_enforces_fail_closed_security_guards() {
+        let mut mgr = make_test_browser_manager(ToolsetMode::Full);
+        let denied = crate::packs::parse_deny_packs_spec("eval").unwrap();
+
+        // 1. Static session (--dynamic-packs off): action='call' must be hard-rejected.
+        let mut static_session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            denied,
+            false,
+            SchemaStyle::Auto,
+            true,
+        ));
+        let (static_resp, static_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_trace","arguments":{"action":"summary"}}}
+            }),
+            &mut mgr,
+            &mut static_session,
+        );
+        assert!(static_notifs.is_empty());
+        assert_eq!(static_resp.unwrap()["result"]["isError"], true);
+
+        // 2. Dynamic session with --deny-packs eval:
+        let mut session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            denied,
+            true,
+            SchemaStyle::Auto,
+            true,
+        ));
+
+        // 2a. Denied pack tool blocked BEFORE any state mutation, notification, or tab probing.
+        let (eval_resp, eval_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_evaluate","arguments":{"expression":"1+1","tabId":"NONEXISTENT_TAB"}}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert!(eval_notifs.is_empty());
+        let eval_resp = eval_resp.unwrap();
+        assert_eq!(eval_resp["result"]["isError"], true);
+        let eval_txt = eval_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            eval_txt.contains("blocked by --deny-packs") && eval_txt.contains("eval"),
+            "unexpected denied call error: {eval_txt}"
+        );
+        assert!(!session.pack_state.active_packs().contains(PackId::Eval));
+
+        // 2b. Recursive browser_load_pack, unknown tool, secret-reader name, and non-object arguments all fail closed.
+        for (id, bad_args) in [
+            (3, json!({"action":"call","tool":"browser_load_pack","arguments":{"action":"list"}})),
+            (4, json!({"action":"call","tool":"browser_cookie_list","arguments":{}})),
+            (5, json!({"action":"call","tool":"","arguments":{}})),
+            (6, json!({"action":"call","tool":"browser_trace","arguments":"not-an-object"})),
+            (7, json!({"action":"call","tool":"browser_trace","arguments":{"action":"summary"},"tabId":"t1"})),
+        ] {
+            let (resp, notifs) = handle_jsonrpc_message_with_session(
+                &json!({
+                    "jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":"browser_load_pack","arguments":bad_args}
+                }),
+                &mut mgr,
+                &mut session,
+            );
+            assert!(notifs.is_empty(), "id={id} must emit 0 notifications");
+            assert_eq!(resp.unwrap()["result"]["isError"], true, "id={id} must fail closed");
+        }
+        assert!(
+            !session.pack_state.active_packs().contains(PackId::Trace),
+            "malformed arguments/top-level tabId must not mutate active_packs"
+        );
+
+        // 2c. Valid optional tool (browser_trace) auto-activates pack, emits list_changed once, and executes cleanly.
+        let (ok1, notifs1) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":8,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_trace","arguments":{"action":"summary"}}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        let ok1 = ok1.unwrap();
+        assert_eq!(ok1["result"]["isError"], false, "proxy trace call failed: {ok1}");
+        assert_eq!(
+            notifs1,
+            vec![json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})]
+        );
+        assert!(session.pack_state.active_packs().contains(PackId::Trace));
+
+        // 2d. Subsequent proxy call on already-active pack emits 0 notifications.
+        let (ok2, notifs2) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_trace","arguments":{"action":"summary"}}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(ok2.unwrap()["result"]["isError"], false);
+        assert!(notifs2.is_empty());
+
+        // 2e. Parameter error on proxied tool returns helpful inline Signature hint (without touching guard/deny errors).
+        let (param_err, _) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_fill_form","arguments":{"fields":"bad"}}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        let param_err = param_err.unwrap();
+        assert_eq!(param_err["result"]["isError"], true);
+        let param_txt = param_err["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            param_txt.contains("Signature: browser_fill_form("),
+            "expected inline Signature hint on parameter error, got: {param_txt}"
+        );
+
+        // 2f. Core tool via action='call' works without failing dynamic core-mutation checks (e.g. missing url -> param error + Signature).
+        let (core_err, core_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":11,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"call","tool":"browser_navigate","arguments":{}}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert!(core_notifs.is_empty());
+        let core_err = core_err.unwrap();
+        assert_eq!(core_err["result"]["isError"], true);
+        let core_txt = core_err["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            core_txt.contains("Missing required parameter 'url'") && core_txt.contains("Signature: browser_navigate("),
+            "unexpected core proxy error: {core_txt}"
+        );
     }
 }

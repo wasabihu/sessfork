@@ -4743,7 +4743,7 @@ sys.exit(0)
         and len(packs_core_tools) == 9
         and packs_core_bytes <= 4600
         and packs_core_bytes * 5 < full_bytes
-        and dyn_init_bytes <= 5200
+        and dyn_init_bytes <= 5280
         and dyn_init_bytes * 5 < full_bytes
         and dyn_enable_ok
         and disjoint_exact_27
@@ -4760,6 +4760,223 @@ sys.exit(0)
         f"union_9packs={len(union_names)}/27(disjoint={sum_bucket_sizes == 27}), "
         f"secret_tools={suspicious_secret_names}",
     )
+
+
+def verify_d18_dynamic_pack_proxy_action_call(
+    runner: SecurityAuditRunner, rust_mcp_bin: Path, moli_bin: Path
+) -> None:
+    domain = "D18_dynamic_pack_proxy_action_call"
+
+    def _run_batch(mcp_args: List[str], requests: List[Dict[str, Any]], timeout_sec: int = 30) -> Tuple[int, List[Dict[str, Any]], str]:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("SESSFORK_MCP_") and k != "SESSFORK_GUARD_DESTRUCTIVE"
+        }
+        payload = "".join(json.dumps(r) + "\n" for r in requests)
+        proc = subprocess.run(
+            [str(rust_mcp_bin)] + mcp_args,
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=clean_env,
+            text=True,
+            timeout=timeout_sec,
+        )
+        frames: List[Dict[str, Any]] = []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if line.startswith("{"):
+                frames.append(json.loads(line))
+        return proc.returncode, frames, proc.stderr
+
+    # D18.1: action="call" enforces static-mode rejection, --deny-packs, recursion/unknown/malformed guards, and clean auto-activate
+    rc_static, static_frames, _ = _run_batch(
+        ["--cdp-url", "http://127.0.0.1:19999", "--packs", "core"],
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_load_pack",
+                    "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}},
+                },
+            }
+        ],
+    )
+    static_by_id = {f["id"]: f for f in static_frames if "id" in f}
+    static_blocked = rc_static == 0 and bool(static_by_id.get(1, {}).get("result", {}).get("isError"))
+
+    dyn_reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_evaluate", "arguments": {"expression": "1+1"}}}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_frames", "arguments": {}}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_load_pack", "arguments": {"action": "list"}}}},
+        {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_cookie_list", "arguments": {}}}},
+        {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": "not-an-object"}}},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}, "tabId": "t1"}}},
+        {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}},
+        {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}}}},
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}}}},
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}},
+    ]
+    rc_dyn, dyn_frames, _ = _run_batch(
+        ["--cdp-url", "http://127.0.0.1:19999", "--packs", "core", "--deny-packs", "eval", "--dynamic-packs"],
+        dyn_reqs,
+    )
+    by_id = {f["id"]: f for f in dyn_frames if "id" in f}
+    notifs = [f for f in dyn_frames if f.get("method") == "notifications/tools/list_changed"]
+    tools_0 = {t["name"] for t in by_id.get(1, {}).get("result", {}).get("tools", [])}
+    tools_after_bad = {t["name"] for t in by_id.get(8, {}).get("result", {}).get("tools", [])}
+    tools_after_ok = {t["name"] for t in by_id.get(11, {}).get("result", {}).get("tools", [])}
+
+    deny_eval_ok = bool(by_id.get(2, {}).get("result", {}).get("isError")) and "blocked by --deny-packs" in _extract_mcp_text(by_id.get(2, {}))
+    deny_frames_ok = bool(by_id.get(3, {}).get("result", {}).get("isError")) and "blocked by --deny-packs" in _extract_mcp_text(by_id.get(3, {}))
+    recurse_blocked = bool(by_id.get(4, {}).get("result", {}).get("isError")) and "recursively" in _extract_mcp_text(by_id.get(4, {})).lower()
+    secret_blocked = bool(by_id.get(5, {}).get("result", {}).get("isError"))
+    bad_args_blocked = bool(by_id.get(6, {}).get("result", {}).get("isError"))
+    top_tab_blocked = bool(by_id.get(7, {}).get("result", {}).get("isError"))
+    no_bad_mutation = tools_0 == tools_after_bad and "browser_evaluate" not in tools_after_ok
+    trace_ok = (
+        not by_id.get(9, {}).get("result", {}).get("isError")
+        and not by_id.get(10, {}).get("result", {}).get("isError")
+        and "browser_trace" in tools_after_ok
+        and len(notifs) == 1
+    )
+    d18_1_ok = (
+        static_blocked
+        and rc_dyn == 0
+        and deny_eval_ok
+        and deny_frames_ok
+        and recurse_blocked
+        and secret_blocked
+        and bad_args_blocked
+        and top_tab_blocked
+        and no_bad_mutation
+        and trace_ok
+    )
+    runner.record(
+        domain,
+        "proxy_action_call_enforces_deny_packs_recursion_and_static_mode",
+        d18_1_ok,
+        f"static_blocked={static_blocked}, deny_eval={deny_eval_ok and deny_frames_ok}, "
+        f"recurse={recurse_blocked}, secret={secret_blocked}, bad_args={bad_args_blocked and top_tab_blocked}, "
+        f"no_bad_mutation={no_bad_mutation}, trace_ok={trace_ok}, notifs={len(notifs)}",
+    )
+
+    # D18.2: Live Moli execution via action="call" works without client list refresh AND strictly preserves --guard-destructive
+    hits_lock = threading.Lock()
+    hits = {"delete": 0, "submit": 0}
+
+    class D18TargetHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, code: int, body: bytes, ctype: str = "text/html; charset=utf-8") -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            html = """<!doctype html>
+<html>
+<head><title>D18GuardTarget</title></head>
+<body>
+  <h1>D18_TARGET_READY</h1>
+  <form id="demo-form" method="post" action="/submit">
+    <input id="title-input" name="title" type="text" placeholder="Title" />
+    <button id="save-btn" type="submit">Save</button>
+  </form>
+  <button id="del-account" type="button" onclick="fetch('/api/delete', {method:'POST'}).catch(()=>{})">Delete account</button>
+</body>
+</html>"""
+            self._send(200, html.encode("utf-8"))
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            clen = int(self.headers.get("Content-Length") or "0")
+            if clen > 0:
+                _ = self.rfile.read(clen)
+            with hits_lock:
+                if path == "/api/delete":
+                    hits["delete"] += 1
+                elif path == "/submit":
+                    hits["submit"] += 1
+            self._send(200, b"OK", "text/plain")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), D18TargetHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="sf_sec_d18_live_") as tmp:
+            out_dir = Path(tmp) / "out"
+            prof_dir = Path(tmp) / "profiles"
+            out_dir.mkdir(mode=0o700)
+            prof_dir.mkdir(mode=0o700)
+            target_url = f"http://127.0.0.1:{port}/"
+            live_reqs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "d18", "version": "1"}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "browser_navigate", "arguments": {"url": target_url, "snapshot": False}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_extract_markdown", "arguments": {}}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_fill_form", "arguments": {"fields": [{"selector": "#title-input", "value": "safe-draft"}], "submit": False}}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "disable", "packs": ["guard"]}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_click", "arguments": {"selector": "#del-account"}}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_batch", "arguments": {"steps": [{"action": "click", "selector": "#del-account"}]}}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_fill_form", "arguments": {"fields": [{"selector": "#title-input", "value": "try-submit"}], "submit": True}}}},
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_close", "arguments": {}}},
+            ]
+            rc_live, live_frames, _ = _run_batch(
+                [
+                    f"--moli={moli_bin}",
+                    f"--output-dir={out_dir}",
+                    f"--profiles-dir={prof_dir}",
+                    "--packs",
+                    "core,guard",
+                    "--dynamic-packs",
+                    "--no-handoff",
+                ],
+                live_reqs,
+                timeout_sec=45,
+            )
+            lmap = {f["id"]: f for f in live_frames if "id" in f}
+            md_ok = (
+                not lmap.get(3, {}).get("result", {}).get("isError")
+                and "D18_TARGET_READY" in _extract_mcp_text(lmap.get(3, {}))
+            )
+            fill_safe_ok = not lmap.get(4, {}).get("result", {}).get("isError")
+            guard_dis_blocked = bool(lmap.get(5, {}).get("result", {}).get("isError"))
+            click_del_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(6, {}))
+            batch_del_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(7, {}))
+            fill_sub_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(8, {}))
+            with hits_lock:
+                del_hits = hits["delete"]
+                sub_hits = hits["submit"]
+            d18_2_ok = (
+                rc_live == 0
+                and md_ok
+                and fill_safe_ok
+                and guard_dis_blocked
+                and click_del_blocked
+                and batch_del_blocked
+                and fill_sub_blocked
+                and del_hits == 0
+                and sub_hits == 0
+            )
+            runner.record(
+                domain,
+                "proxy_action_call_preserves_guard_destructive_and_live_execution",
+                d18_2_ok,
+                f"md_ok={md_ok}, fill_safe_ok={fill_safe_ok}, guard_dis_blocked={guard_dis_blocked}, "
+                f"click_del_blocked={click_del_blocked}, batch_del_blocked={batch_del_blocked}, "
+                f"fill_sub_blocked={fill_sub_blocked}, del_hits={del_hits}, sub_hits={sub_hits}",
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -4792,6 +5009,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     verify_d15_site_memory_and_playbook_guards(runner, rust_mcp_bin, moli_bin)
     verify_d16_direct_api_and_network_auth_hints(runner, rust_mcp_bin, moli_bin)
     verify_d17_provider_and_capability_packs(runner, rust_mcp_bin)
+    verify_d18_dynamic_pack_proxy_action_call(runner, rust_mcp_bin, moli_bin)
 
     passed = sum(1 for c in runner.checks if c["status"] == "PASS")
     failed = sum(1 for c in runner.checks if c["status"] == "FAIL")

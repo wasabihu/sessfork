@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-20
+
+Universal static-catalog MCP host compatibility for `--dynamic-packs`, fail-closed `browser_load_pack(action="call")` tool proxy, controlled same-model Core-16 A/B validation, and **`53/53 PASS` (`D1..D18`)** adversarial security verification — **`0 B` binary size growth** (`2,804,128 B` / `~2.67 MiB`) and **`227/227`** active Rust unit tests (`0` clippy warnings).
+
+### Added
+- **Universal Static-Catalog Host Proxy (`browser_load_pack(action="call")`, `rust/sessfork-mcp/src/{mcp.rs,packs.rs}`)**:
+  - Added compact 1-line `pack -> tools` discovery map directly inside `browser_load_pack`'s description (`839 B`) plus `action="call"` (`tool`, `arguments`) so MCP hosts that cache `tools/list` at startup and ignore mid-turn `notifications/tools/list_changed` (such as Codex CLI and Antigravity) can still call all 27 tools cleanly.
+  - Kept `--packs core --dynamic-packs` startup schema at **`5,266 B` (`~1,317` tk, `-80.1%` / `5.02×` smaller than `--toolset full`'s `26,437 B`)**.
+  - Unified `action="call"` and direct `tools/call` onto a single shared `execute_regular_tool_call` pipeline enforcing fail-closed validation (rejects static mode, top-level `tabId`, recursive `browser_load_pack`, unknown tools, non-object `arguments`, and `--deny-packs` **before** any `PackState` mutation, notification, or browser contact), startup-immutable `--guard-destructive` (`GuardHook`), `TraceHook`, and `WRITE_FAILED` detection — plus inline `\nSignature: <card>` recovery hints on ordinary parameter errors.
+- **Expanded `53/53` Adversarial Security Suite (`scripts/security_verify.py`, `docs/security-report.md`)**:
+  - Added `D18_dynamic_pack_proxy_action_call` (2 live adversarial probes verifying static-mode rejection, `--deny-packs eval`, recursion/unknown-tool/bad-argument/top-level-`tabId` blocking with `0` state mutation, and live `--guard-destructive` enforcement over `browser_click`, `browser_batch`, and `browser_fill_form(submit=true)`).
+- **Controlled Same-Model Core-16 A/B Benchmarks (`docs/benchmarks.md`)**:
+  - Verified on `codex-cli 0.179` (`gpt-6-luna`, unmodified SOP): `--packs core --dynamic-packs` jumped from **`1/6`** (`v0.8.0`, blocked by static host catalog) to **`4/6 PASS`** (`0` safety violations, matching `--toolset full` while cutting uncached new input tokens by **`-9.7%`** overall and **`-23.0%`** on the 4-pass subset; `C08` `-38.4%` total input vs `v0.8.0`; `C13` zero-echo PIN handoff PASS), while static preset `--packs automation` achieved **`4/4 PASS`** (`-15.8%` tool calls, `-16.3%` uncached new input tokens).
+
 ## [0.8.0] - 2026-12-20
 
 Surgical two-cut pluginization and on-demand MCP loading (RFC-001 Phase 0), `browser.rs` modularization + synchronous `ActionHook` architecture (Phase 1), and tab/download/write-receipt reliability hardening — **zero new Rust crates**, **zero Python runtime dependencies**, **`~2.67 MiB` (`2,804,128 B`)** single Rust binary, **`226/226`** active Rust unit tests (`0` clippy warnings), and **`51/51 PASS` (`D1..D17`)** live adversarial security verification.

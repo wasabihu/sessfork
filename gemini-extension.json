@@ -1,7 +1,7 @@
 {
   "name": "sessfork",
-  "version": "0.8.0",
-  "description": "Fork live Chrome auth sessions (Cookies + LocalStorage) into isolated profile vaults with zero focus theft, plus a ~2.67 MiB pure-Rust CDP MCP server with on-demand capability packs (-83.3% schema tokens, 51/51 security probes).",
+  "version": "0.8.1",
+  "description": "Fork live Chrome auth sessions (Cookies + LocalStorage) into isolated profile vaults with zero focus theft, plus a ~2.67 MiB pure-Rust CDP MCP server with on-demand capability packs (-83.3% schema tokens, 53/53 security probes).",
   "mcpServers": {
     "sessfork": {
       "command": "uvx",

@@ -11,7 +11,7 @@
   - Rust 内核长期模块化蓝图：[`docs/architecture-browser-modularization.md`](./architecture-browser-modularization.md)
   - 内部战略参考（独立归档）：`portfolio-longevity-2026.md`、`primary-axis-90d-plan-2026.md`、`upstream-ecosystem.md`
 
-> **一句话总览（80/20 手术刀切法）**：不做数周大重写，不引入动态库/WASM/子进程工具 RPC；用 3–5 天在两个正交切口下刀——**L1（抗老化切口）**以 `sessfork.provider.v1` 协议把易随 Chrome/OS 演进老化的凭据获取层降级为可替换 Provider，**L2（Token 与市场切口）**将 27 个 MCP 工具零遗漏切分为 9 个 Tool Pack + 1 个 `guard` Policy Pack 并提供静态/动态双轨按需加载（启动 schema 压至 **`4,426 B / ~1,107 tk`，降幅 `-83.3% / 5.97×`**，含动态元工具仅 **`5,033 B / ~1,259 tk`，降幅 `-81.0% / 5.25×`**），且在 Phase 0 对 `browser.rs` 保持 **`0` 行结构改动**。
+> **一句话总览（80/20 手术刀切法）**：不做数周大重写，不引入动态库/WASM/子进程工具 RPC；用 3–5 天在两个正交切口下刀——**L1（抗老化切口）**以 `sessfork.provider.v1` 协议把易随 Chrome/OS 演进老化的凭据获取层降级为可替换 Provider，**L2（Token 与市场切口）**将 27 个 MCP 工具零遗漏切分为 9 个 Tool Pack + 1 个 `guard` Policy Pack 并提供静态/动态双轨按需加载（启动 schema 压至 **`4,426 B / ~1,107 tk`，降幅 `-83.3% / 5.97×`**，含动态元工具与静态客户端代理仅 **`5,266 B / ~1,317 tk`，降幅 `-80.1% / 5.02×`**），且在 Phase 0 对 `browser.rs` 保持 **`0` 行结构改动**。
 
 ---
 
@@ -25,7 +25,7 @@
 2. **消除 MCP 工具膨胀税（L2 Token 效率与市场切口）**：
    - 在完全向后兼容 `--toolset <full|core>` 的前提下，将 `rust/sessfork-mcp/src/mcp.rs` 的全部 **27 个工具**无遗漏切分为正交的 **Capability Packs**，支持：
      - **Track A（100% 客户端兼容）**：静态启动参数 `--packs core,extract,handoff`、`--deny-packs eval`、`--schema-style <auto|compact|full>`。
-     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`606 B / ~152 tk`）+ MCP `notifications/tools/list_changed`，并自带忽略 `list_changed` 客户端的平滑降级卡片。
+     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`839 B / ~210 tk`，自带紧凑 `pack -> tools` 映射）+ MCP `notifications/tools/list_changed` + `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录客户端）。
 3. **冻结低杠杆外围模块，防止仓库继续膨胀**：
    - 明确划定 `Core Kernel` / `Swappable Provider` / `Optional Pack` / `Freeze / Archive / Isolate` 四象限维护红线，对 `ui_server.py`、`vendors.py`、`extension/idor_engine.js`、`moli_bridge.py` 执行功能冻结。
 4. **放大上游生态默认依赖优势**：
@@ -357,22 +357,22 @@
 - **握手能力声明**（`mcp.rs:802`）：
   - 当 `dynamic_packs == true`：`initialize` 返回 `"capabilities": { "tools": { "listChanged": true } }`；
   - 当 `dynamic_packs == false`：维持 `"capabilities": { "tools": {} }`。
-- **轻量元工具 `browser_load_pack`（实测 `606 B / ~152 tk`）**：
+- **轻量元工具 `browser_load_pack`（实测 `839 B / ~210 tk`）**：
   ```json
   {
     "name": "browser_load_pack",
-    "description": "List, enable, or disable optional MCP capability packs (extract, forms, batch, network, eval, handoff, trace, webmcp) on demand.",
+    "description": "Load/call optional packs (use action=call,tool,arguments if new tools stay hidden): extract(markdown/table/scout/screenshot), forms(inspect_forms/fill_form/file_upload), batch(batch/wait_for), network(network/console), eval(frames/evaluate), handoff(handoff/storage_state), trace(trace), webmcp(list/call).",
     "annotations": {
-      "title": "Manage Capability Packs",
+      "title": "Capability Packs",
       "readOnlyHint": false,
       "destructiveHint": false,
-      "idempotentHint": true,
-      "openWorldHint": false
+      "idempotentHint": false,
+      "openWorldHint": true
     },
     "inputSchema": {
       "type": "object",
       "properties": {
-        "action": { "type": "string", "enum": ["list", "enable", "disable"], "default": "enable" },
+        "action": { "type": "string", "enum": ["list", "enable", "disable", "call"], "default": "enable" },
         "packs": {
           "type": "array",
           "items": {
@@ -380,7 +380,9 @@
             "enum": ["extract", "forms", "batch", "network", "eval", "handoff", "trace", "webmcp"]
           }
         },
-        "includeSchemas": { "type": "boolean" }
+        "includeSchemas": { "type": "boolean" },
+        "tool": { "type": "string" },
+        "arguments": { "type": "object" }
       }
     }
   }
@@ -397,7 +399,7 @@
 | :--- | :--- | :--- |
 | **Tier 1（完整支持 MCP `listChanged`）** | 收到 `notifications/tools/list_changed` 后自动重新拉取 `tools/list` | 100% 动态刷新工具列表，LLM 自动获得新 Pack 的完整 `inputSchema`。 |
 | **Tier 2（忽略 `list_changed`，但允许调用未列出的工具名）** | 启动时缓存一次 `tools/list`，但 `tools/call` 不拦截新工具名 | `browser_load_pack(action="enable", includeSchemas=true [default])` 直接在工具返回文本中附带该 Pack 的**极简内联参数签名卡**（每工具 1 行，如 `browser_extract_table(selector?, tableIndex?, filterText?, maxRows?, maxChars?)`），配合 `dispatch_tool` 原生放行非封禁工具，LLM **无需重启、无需刷新 `tools/list` 即可立即正确调用**。 |
-| **Tier 3（严格白名单客户端且忽略 `list_changed`）** | 宿主运行时硬性拒绝一切不在启动 `tools/list` 缓存中的 `tools/call` | `browser_load_pack` 响应末尾附带 1 行可直接复制的静态参数建议（`Tip: for strict clients, pin --packs core,extract,handoff`），无缝退回 100% 兼容的 **Track A**。 |
+| **Tier 3（严格静态目录客户端且忽略 `list_changed`，如 Codex CLI / 部分 IDE）** | 宿主在初始化时锁死 `tools[]` 白名单、不因 `list_changed` 中途刷新，也不允许调用未声明的新工具名 | **无需重启会话**：模型可直接通过已暴露的 `browser_load_pack(action="call", tool="<name>", arguments={...})` 代理调用任意非 `--deny-packs` 工具（自动激活对应 Pack、复用完整 `execute_regular_tool_call` / `--guard-destructive` / `tabId` / Trace 链路，参数错误时自动附带 1 行 `Signature:` 自纠）；响应末尾同时保留静态 `--packs` 固定建议以便零额外中转开销。 |
 
 ### 3.4 实测 JSON Schema 字节与 Token 降幅对照
 
@@ -410,14 +412,14 @@
 | 当前 `--toolset core`（11 armed，含 state+handoff） | `11` | **`6,225 B`** | **`1,557 tk`** | **`-76.5%` (`4.25×`)** | `23,355 tk` |
 | 当前 `--toolset core`（9 base，`--no-handoff`） | `9` | **`5,019 B`** | **`1,255 tk`** | **`-81.0%` (`5.27×`)** | `18,825 tk` |
 | **新 Track A：`--packs core`**（compact） | `9` | **`4,426 B`** | **`1,107 tk`** | **`-83.3%` (`5.97×`)** | **`16,605 tk`**（省 `82,545 tk`） |
-| **新 Track B：`--packs core --dynamic-packs`**（9 + 元工具） | `10` | **`5,033 B`** | **`1,259 tk`** | **`-81.0%` (`5.25×`)** | **`18,885 tk`**（省 `80,265 tk`） |
+| **新 Track B：`--packs core --dynamic-packs`**（9 + 元工具） | `10` | **`5,266 B`** | **`1,317 tk`** | **`-80.1%` (`5.02×`)** | **`19,755 tk`**（省 `79,395 tk`） |
 | **新 Track A：`--packs core,extract`**（`research` 预设） | `13` | **`6,409 B`** | **`1,603 tk`** | **`-75.8%` (`4.12×`)** | `24,045 tk` |
 | **新 Track A：`--packs core,extract,handoff`**（`triage` 预设） | `15` | **`7,615 B`** | **`1,904 tk`** | **`-71.2%` (`3.47×`)** | `28,560 tk` |
 | **新 Track A：`--packs core,forms,batch,handoff`**（`automation`） | `16` | **`8,278 B`** | **`2,070 tk`** | **`-68.7%` (`3.19×`)** | `31,050 tk` |
 | 新 Track A：`--packs core --schema-style full`（verbose） | `9` | **`8,296 B`** | **`2,074 tk`** | `-68.6%` (`3.19×`) | `31,110 tk` |
 | 新 Track A：`--packs all --schema-style compact` | `27` | **`13,664 B`** | **`3,416 tk`** | `-48.3%` (`1.93×`) | `51,240 tk` |
 
-> **口径坦诚说明**：`README.md:31` 中记录的 `1,096 tk` / `-83.1%` 系 `v0.7.0` 早期实测值；后续提交向 `core_tools_manifest()` 追加了 `browser_snapshot.ref`、`browser_click.extract` 与 `browser_fill_form.uploads` 后，当前 `HEAD` (`099fd7c`) 的 `--toolset core`（9 base）实测为 `5,019 B`（`~1,255 tk`，`-81.0%`）。采用新正交 `--packs core` 后，启动 schema 进一步压降至 **`4,426 B`（`~1,107 tk`，`-83.3%` / `5.97×`）**，对比 `@playwright/mcp`（`7,242 tk`）更是降低 **`-84.7%`（`6.54×`）**；即便开启 `--dynamic-packs` 解锁全部 27 工具，启动税仍维持 **`5,033 B`（`~1,259 tk`，`5.25×` 低于 `full` / `5.75×` 低于 Playwright MCP）**。
+> **口径坦诚说明**：`README.md:31` 中记录的 `1,096 tk` / `-83.1%` 系 `v0.7.0` 早期实测值；后续提交向 `core_tools_manifest()` 追加了 `browser_snapshot.ref`、`browser_click.extract` 与 `browser_fill_form.uploads` 后，`--toolset core`（9 base）实测为 `5,019 B`（`~1,255 tk`，`-81.0%`）。采用新正交 `--packs core` 后，启动 schema 进一步压降至 **`4,426 B`（`~1,107 tk`，`-83.3%` / `5.97×`）**，对比 `@playwright/mcp`（`7,242 tk`）更是降低 **`-84.7%`（`6.54×`）**；开启 `--dynamic-packs` 解锁全部 27 工具（含紧凑工具映射与静态客户端 `action="call"` 代理）后，启动税仍稳守 **`5,266 B`（`~1,317 tk`，`-80.1%` / `5.02×` 低于 `full` / `5.50×` 低于 Playwright MCP）**。
 
 ---
 
@@ -552,11 +554,11 @@ cd ../..
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 # 若环境已安装 pytest，亦可等效执行：PYTHONPATH=src pytest -q
 
-# 4. 全量实机对抗安全探针（保留既有 40/40 D1..D15 基线与当前 47/47 D1..D16 + 新增 D17 = 51/51 PASS）
+# 4. 全量实机对抗安全探针（D1..D18 = 53/53 PASS，含 D17 能力包/Provider 与 D18 action="call" 代理护栏）
 SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp \
   python3 scripts/security_verify.py
 
-# 5. 启动 Schema 字节数自动化回归检查（确认 --packs core <= 4,600 B 且 --dynamic-packs <= 5,200 B）
+# 5. 启动 Schema 字节数自动化回归检查（确认 --packs core <= 4,600 B 且 --dynamic-packs <= 5,280 B 并保持 >5x 降幅）
 python3 -c '
 import json, subprocess
 def measure(args):

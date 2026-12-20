@@ -45,7 +45,7 @@ Or add it directly under `mcp.servers` in `~/.openclaw/openclaw.json`:
 
 > **Choosing Capability Packs (`--packs` / `--deny-packs` / `--dynamic-packs`):**
 > - **Recommended for OpenClaw (`--packs triage --deny-packs eval`)**: Expands to `core,extract,handoff` + startup-immutable `guard` (`15` tools, **`7,599 B` / `~1,900 tk`**, **`-71.3%`** vs. `full`) so OpenClaw immediately discovers `browser_handoff`, `browser_extract_table`, and `browser_scout` while physically blocking arbitrary JS execution (`eval`).
-> - **Ultra-lean dynamic mode (`--packs core --deny-packs eval --dynamic-packs --guard-destructive`)**: Starts at **`5,033 B` / `~1,259 tk`** (`-81.0%` / `5.25×` smaller than `full`, `10` tools) and loads `extract`, `forms`, `batch`, `handoff`, or `trace` on demand via `browser_load_pack` (`guard` remains startup-immutable and `eval` stays fail-closed blocked).
+> - **Ultra-lean dynamic mode (`--packs core --deny-packs eval --dynamic-packs --guard-destructive`)**: Starts at **`5,266 B` / `~1,317 tk`** (`-80.1%` / `5.02×` smaller than `full`, `10` tools) and loads or proxies `extract`, `forms`, `batch`, `handoff`, or `trace` on demand via `browser_load_pack` (`list_changed` + `action="call"` fallback for static-catalog hosts; `guard` remains startup-immutable and `eval` stays fail-closed blocked).
 > - **Full 27-tool mode**: Omit `--packs` and pass `["--guard-destructive"]` (or `--packs all,guard`) if you want all `27` tools advertised upfront. Legacy `--toolset core` (`5,019 B`, 9-base) remains 100% backward-compatible.
 
 ### 2. Fork Only the Domain(s) OpenClaw Needs
