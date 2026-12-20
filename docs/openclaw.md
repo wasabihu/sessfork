@@ -16,15 +16,17 @@ Give [OpenClaw](https://openclaw.ai/) fast, least-privilege access to authentica
 
 ### 1. Install `sessfork-mcp` & Register in OpenClaw
 ```bash
-# macOS / Linux native binary (~2.25 MiB, zero Node wrapper overhead)
+# macOS / Linux native binary (~2.67 MiB, zero Node wrapper overhead)
 brew install wasabihu/tap/sessfork-mcp
 
-openclaw mcp set sessfork '{"command":"sessfork-mcp","args":["--guard-destructive"]}'
+# Recommended: triage preset (core,extract,handoff + startup-immutable guard)
+# with JS eval hard-blocked — 15 tools, 7,599 B (~1,900 tk, -71.3% vs full)
+openclaw mcp set sessfork '{"command":"sessfork-mcp","args":["--packs","triage","--deny-packs","eval"]}'
 openclaw mcp doctor
 openclaw mcp probe sessfork
 ```
 
-*(Verified on OpenClaw `2026.12.13`: `openclaw mcp probe sessfork` connects cleanly and discovers all `27 tools`.)*
+*(Verified on OpenClaw `2026.12.13`: `openclaw mcp probe sessfork` connects cleanly; `--packs triage --deny-packs eval` exposes `15 tools` at `~1,900 tk` (`-71.3%` / `3.48×` smaller than `27`-tool `full`) while keeping `--guard-destructive` armed and hard-blocking `browser_evaluate` / `browser_frames` on both `tools/list` and `tools/call`.)*
 
 Or add it directly under `mcp.servers` in `~/.openclaw/openclaw.json`:
 
@@ -34,21 +36,27 @@ Or add it directly under `mcp.servers` in `~/.openclaw/openclaw.json`:
     "servers": {
       "sessfork": {
         "command": "sessfork-mcp",
-        "args": ["--guard-destructive"]
+        "args": ["--packs", "triage", "--deny-packs", "eval"]
       }
     }
   }
 }
 ```
 
-> **Tip on `--toolset core`:** Pass `["-y", "sessfork-mcp", "--toolset", "core", "--guard-destructive"]` to cut advertised MCP schema size by `-83.1%` (9 core tools) when your OpenClaw setup only needs core navigation/form tools. Keep the default `full` toolset above when you want OpenClaw's tool registry to discover `browser_handoff`, `browser_extract_table`, `browser_scout`, and `browser_trace` directly from `tools/list`.
+> **Choosing Capability Packs (`--packs` / `--deny-packs` / `--dynamic-packs`):**
+> - **Recommended for OpenClaw (`--packs triage --deny-packs eval`)**: Expands to `core,extract,handoff` + startup-immutable `guard` (`15` tools, **`7,599 B` / `~1,900 tk`**, **`-71.3%`** vs. `full`) so OpenClaw immediately discovers `browser_handoff`, `browser_extract_table`, and `browser_scout` while physically blocking arbitrary JS execution (`eval`).
+> - **Ultra-lean dynamic mode (`--packs core --deny-packs eval --dynamic-packs --guard-destructive`)**: Starts at **`5,033 B` / `~1,259 tk`** (`-81.0%` / `5.25×` smaller than `full`, `10` tools) and loads `extract`, `forms`, `batch`, `handoff`, or `trace` on demand via `browser_load_pack` (`guard` remains startup-immutable and `eval` stays fail-closed blocked).
+> - **Full 27-tool mode**: Omit `--packs` and pass `["--guard-destructive"]` (or `--packs all,guard`) if you want all `27` tools advertised upfront. Legacy `--toolset core` (`5,019 B`, 9-base) remains 100% backward-compatible.
 
 ### 2. Fork Only the Domain(s) OpenClaw Needs
 ```bash
 # Example: allow OpenClaw to inspect your authenticated Linear & GitHub queues
 sessfork linear.app github.com
 
-# Refresh all forked domains later (zero MCP restart needed — auto hot-reloads)
+# Windows Chrome 127+ (v20 ABE) or zero Keychain prompts via Companion Extension:
+sessfork linear.app github.com --provider native-host
+
+# Refresh all forked domains later (provenance-aware, zero MCP restart needed — auto hot-reloads)
 sessfork --refresh
 ```
 

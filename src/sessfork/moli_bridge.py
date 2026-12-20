@@ -1,3 +1,10 @@
+# =============================================================================
+# FROZEN MODULE — RFC-001 §4 (Freeze (Legacy))
+# Maintenance boundary: Legacy Node `@playwright/mcp` + loopback TCP CDP bridge
+# is superseded by native Rust `sessfork-mcp` anonymous pipe transport. Keep
+# binary discovery helpers intact; P0/P1 security and crash fixes ONLY, no new flags.
+# =============================================================================
+
 """Zero-dependency managed Moli CDP bridge for `@playwright/mcp`.
 
 When an AI client starts `sessfork --mcp-bridge moli`, this module:

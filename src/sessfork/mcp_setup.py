@@ -45,9 +45,95 @@ DEFAULT_PLAYWRIGHT_MCP_PKG = "@playwright/mcp@0.0.85"
 BROWSER_EXECUTABLE_ENV = "SESSFORK_BROWSER_EXECUTABLE_PATH"
 CDP_ENDPOINT_ENV = "SESSFORK_CDP_ENDPOINT"
 VALID_ENGINES = ("chrome", "moli", "dual")
+VALID_TOOL_PACKS = (
+    "core",
+    "extract",
+    "forms",
+    "batch",
+    "network",
+    "eval",
+    "handoff",
+    "trace",
+    "webmcp",
+)
+VALID_POLICY_PACKS = ("guard",)
+VALID_PACK_PRESETS = ("minimal", "research", "triage", "automation", "all")
+VALID_PACK_TOKENS = frozenset((*VALID_TOOL_PACKS, *VALID_POLICY_PACKS, *VALID_PACK_PRESETS))
+VALID_DENIABLE_PACKS = frozenset(p for p in VALID_TOOL_PACKS if p != "core")
 _DISABLE_PINNING_VALUES = frozenset({"system", "none"})
 _DISABLE_CDP_VALUES = frozenset({"none", "local", "off"})
 _HEADLESS_SHELL_DIR_RE = re.compile(r"^chromium_headless_shell-(\d+)$")
+
+
+def normalize_packs_spec(raw: Optional[str]) -> Optional[str]:
+    """Validate and normalize a `--packs` CSV/preset string fail-closed (RFC-001 §3.3)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"packs must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ValueError("packs must be a non-empty comma-separated pack list or preset")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError(f"Invalid control characters in --packs: {raw!r}")
+    normalized: List[str] = []
+    seen: set[str] = set()
+    for part in text.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            raise ValueError(f"Empty pack token in --packs: {raw!r}")
+        if tok not in VALID_PACK_TOKENS:
+            raise ValueError(
+                f"Unknown pack or preset {tok!r} in --packs; valid packs: "
+                f"{', '.join(VALID_TOOL_PACKS)}, {', '.join(VALID_POLICY_PACKS)}; "
+                f"presets: {', '.join(VALID_PACK_PRESETS)}"
+            )
+        if tok not in seen:
+            seen.add(tok)
+            normalized.append(tok)
+    return ",".join(normalized)
+
+
+def packs_enables_guard(raw: Optional[str]) -> bool:
+    """Return True when a `--packs` spec activates the `guard` policy pack (e.g. `guard` or `triage`)."""
+    norm = normalize_packs_spec(raw)
+    if not norm:
+        return False
+    tokens = {tok.strip().lower() for tok in norm.split(",") if tok.strip()}
+    return bool(tokens & {"guard", "triage"})
+
+
+def normalize_deny_packs_spec(raw: Optional[str]) -> Optional[str]:
+    """Validate and normalize a `--deny-packs` CSV string fail-closed (`core`/`guard` cannot be denied)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(f"deny_packs must be a string, got {type(raw).__name__}")
+    text = raw.strip()
+    if not text:
+        raise ValueError("deny_packs must be a non-empty comma-separated list of packs (or 'none' to clear)")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        raise ValueError(f"Invalid control characters in --deny-packs: {raw!r}")
+    if text.lower() == "none":
+        return ""
+    normalized: List[str] = []
+    seen: set[str] = set()
+    for part in text.split(","):
+        tok = part.strip().lower()
+        if not tok:
+            raise ValueError(f"Empty pack token in --deny-packs: {raw!r}")
+        if tok == "core":
+            raise ValueError("Cannot deny required pack 'core' in --deny-packs")
+        if tok == "guard":
+            raise ValueError("Cannot deny policy pack 'guard' in --deny-packs; use --no-guard-destructive")
+        if tok not in VALID_DENIABLE_PACKS:
+            raise ValueError(
+                f"Unknown pack {tok!r} in --deny-packs; valid: {', '.join(sorted(VALID_DENIABLE_PACKS))}"
+            )
+        if tok not in seen:
+            seen.add(tok)
+            normalized.append(tok)
+    return ",".join(normalized)
 
 
 def normalize_cdp_endpoint(raw: str) -> Optional[str]:
@@ -275,6 +361,50 @@ def _strip_toolset_args(args: Sequence[str]) -> List[str]:
     return cleaned
 
 
+def _strip_packs_args(args: Sequence[str]) -> List[str]:
+    """Remove any existing `--packs` flags from unmanaged extra_args."""
+    cleaned: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--packs":
+            i += 2
+            continue
+        if a.startswith("--packs="):
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+    return cleaned
+
+
+def _strip_deny_packs_args(args: Sequence[str]) -> List[str]:
+    """Remove any existing `--deny-packs` flags from unmanaged extra_args."""
+    cleaned: List[str] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--deny-packs":
+            i += 2
+            continue
+        if a.startswith("--deny-packs="):
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+    return cleaned
+
+
+def _strip_dynamic_packs_args(args: Sequence[str]) -> List[str]:
+    """Remove any existing `--dynamic-packs` / `--no-dynamic-packs` flags from unmanaged extra_args."""
+    cleaned: List[str] = []
+    for a in args:
+        if a in ("--dynamic-packs", "--no-dynamic-packs") or a.startswith("--dynamic-packs="):
+            continue
+        cleaned.append(a)
+    return cleaned
+
+
 def _inspect_profile_launcher(
     profile: Optional[str],
     profiles_dir: Optional[Path],
@@ -319,6 +449,9 @@ def build_managed_moli_mcp_entry(
     profile: Optional[str] = None,
     profiles_dir: Optional[Path] = None,
     toolset: Optional[str] = None,
+    packs: Optional[str] = None,
+    deny_packs: Optional[str] = None,
+    dynamic_packs: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Build a zero-daemon managed Moli or named-profile launcher MCP entry.
 
@@ -336,6 +469,16 @@ def build_managed_moli_mcp_entry(
         raise ValueError("guard_destructive must be a boolean")
     if toolset is not None and toolset not in ("core", "full"):
         raise ValueError(f"toolset must be 'core' or 'full', got {toolset!r}")
+    if packs is not None and toolset is not None:
+        raise ValueError("Cannot combine --packs and --toolset; specify one or the other.")
+    norm_packs = normalize_packs_spec(packs)
+    if norm_packs is not None and packs_enables_guard(norm_packs) and explicit_no_guard:
+        raise ValueError(
+            "Cannot combine --packs containing 'guard' (such as 'triage') with --no-guard-destructive."
+        )
+    norm_deny_packs = normalize_deny_packs_spec(deny_packs)
+    if dynamic_packs is not None and not isinstance(dynamic_packs, bool):
+        raise ValueError("dynamic_packs must be a boolean or None")
 
     norm_profile, resolved_profiles_dir, has_launcher = _inspect_profile_launcher(
         profile,
@@ -390,9 +533,33 @@ def build_managed_moli_mcp_entry(
             eff_extra = _strip_profile_args(eff_extra)
         if toolset is not None:
             eff_extra = _strip_toolset_args(eff_extra)
+            eff_extra = _strip_packs_args(eff_extra)
+        if norm_packs is not None:
+            eff_extra = _strip_packs_args(eff_extra)
+            eff_extra = _strip_toolset_args(eff_extra)
+        if norm_deny_packs is not None:
+            eff_extra = _strip_deny_packs_args(eff_extra)
+        if dynamic_packs is not None:
+            eff_extra = _strip_dynamic_packs_args(eff_extra)
+        inherited_packs = (
+            _extract_cli_arg(eff_extra, "--packs")
+            if (norm_packs is None and toolset is None)
+            else None
+        )
+        effective_packs = norm_packs if norm_packs is not None else inherited_packs
+        if effective_packs is not None and packs_enables_guard(effective_packs) and explicit_no_guard:
+            raise ValueError(
+                "Cannot combine --packs containing 'guard' (such as 'triage') with --no-guard-destructive."
+            )
         args.extend(str(item) for item in eff_extra)
         if toolset == "core":
             args.append("--toolset=core")
+        if norm_packs is not None:
+            args.append(f"--packs={norm_packs}")
+        if norm_deny_packs:
+            args.append(f"--deny-packs={norm_deny_packs}")
+        if dynamic_packs is True:
+            args.append("--dynamic-packs")
         if norm_profile is not None:
             args.append(f"--profile={norm_profile}")
             args.append(f"--profiles-dir={resolved_profiles_dir}")
@@ -403,9 +570,15 @@ def build_managed_moli_mcp_entry(
                 ks = str(k)
                 if ks in ("PATH", "SESSFORK_MOLI_PATH", "PLAYWRIGHT_BROWSERS_PATH"):
                     continue
-                if explicit_no_guard and ks == "SESSFORK_GUARD_DESTRUCTIVE":
+                if (explicit_no_guard or (norm_packs is not None and packs_enables_guard(norm_packs))) and ks == "SESSFORK_GUARD_DESTRUCTIVE":
                     continue
-                if toolset is not None and ks == "SESSFORK_MCP_TOOLSET":
+                if toolset is not None and ks in ("SESSFORK_MCP_TOOLSET", "SESSFORK_MCP_PACKS"):
+                    continue
+                if norm_packs is not None and ks in ("SESSFORK_MCP_PACKS", "SESSFORK_MCP_TOOLSET"):
+                    continue
+                if norm_deny_packs is not None and ks == "SESSFORK_MCP_DENY_PACKS":
+                    continue
+                if dynamic_packs is not None and ks == "SESSFORK_MCP_DYNAMIC_PACKS":
                     continue
                 merged_env[ks] = str(v)
         extra_bins = (str(resolved_moli),) if resolved_moli is not None else ()
@@ -709,6 +882,9 @@ _KNOWN_UNMANAGED_VALUE_FLAGS = frozenset({
     "--profiles-dir",
     "--cdp-url",
     "--toolset",
+    "--packs",
+    "--deny-packs",
+    "--schema-style",
 })
 
 
@@ -1046,7 +1222,7 @@ def target_mcp_config_paths(target: str, home: Optional[Path] = None) -> List[Pa
         legacy_cli = root / ".gemini" / "antigravity-cli" / "mcp_config.json"
         if legacy_cli.is_file():
             paths.append(legacy_cli)
-        if home is None:
+        if home is None and not os.environ.get("SESSFORK_HOME"):
             env_home = Path.home().expanduser()
             if env_home.resolve() != root.resolve() and (env_home / ".gemini").is_dir():
                 env_cfg = env_home / ".gemini" / "config" / "mcp_config.json"
@@ -1118,6 +1294,9 @@ def ensure_mcp_configured(
     profile: Optional[str] = None,
     profiles_dir: Optional[Path] = None,
     toolset: Optional[str] = None,
+    packs: Optional[str] = None,
+    deny_packs: Optional[str] = None,
+    dynamic_packs: Optional[bool] = None,
 ) -> List[Path]:
     """Idempotently register `sessfork-browser` (and `sessfork-moli` in `dual` mode)."""
     if engine is not None and engine not in VALID_ENGINES:
@@ -1128,6 +1307,16 @@ def ensure_mcp_configured(
         raise BrowserProfileError("Cannot combine --engine and --cdp-endpoint in the same command.")
     if toolset is not None and toolset not in ("core", "full"):
         raise ValueError(f"toolset must be 'core' or 'full', got {toolset!r}")
+    if packs is not None and toolset is not None:
+        raise ValueError("Cannot combine --packs and --toolset; specify one or the other.")
+    norm_packs = normalize_packs_spec(packs)
+    if norm_packs is not None and packs_enables_guard(norm_packs) and guard_destructive is False:
+        raise ValueError(
+            "Cannot combine --packs containing 'guard' (such as 'triage') with --no-guard-destructive."
+        )
+    norm_deny_packs = normalize_deny_packs_spec(deny_packs)
+    if dynamic_packs is not None and not isinstance(dynamic_packs, bool):
+        raise ValueError("dynamic_packs must be a boolean or None")
     if max_upload_mb is not None and (
         isinstance(max_upload_mb, bool) or not isinstance(max_upload_mb, int) or not (1 <= max_upload_mb <= 10240)
     ):
@@ -1201,6 +1390,9 @@ def ensure_mcp_configured(
                 profile=req_profile,
                 profiles_dir=req_profiles_dir if req_profile is not None else None,
                 toolset=toolset,
+                packs=norm_packs,
+                deny_packs=deny_packs if norm_deny_packs is not None else None,
+                dynamic_packs=dynamic_packs,
             )
             return {MCP_SERVER_NAME: moli_entry, MCP_MOLI_SERVER_NAME: None}
         if mode == "dual":
@@ -1224,6 +1416,9 @@ def ensure_mcp_configured(
                 profile=req_profile,
                 profiles_dir=req_profiles_dir if req_profile is not None else None,
                 toolset=toolset,
+                packs=norm_packs,
+                deny_packs=deny_packs if norm_deny_packs is not None else None,
+                dynamic_packs=dynamic_packs,
             )
             return {MCP_SERVER_NAME: chrome_entry, MCP_MOLI_SERVER_NAME: moli_entry}
         if mode == "cdp" and custom_cdp:
@@ -1272,7 +1467,11 @@ def ensure_mcp_configured(
                 eff_no_guard = not guard_destructive
             else:
                 eff_guard = bool(existing_guard) if existing_guard is not None else False
-                eff_no_guard = existing_no_guard
+                eff_no_guard = (
+                    False
+                    if (norm_packs is not None and packs_enables_guard(norm_packs))
+                    else existing_no_guard
+                )
 
             if explicit_mode is not None:
                 updates = _build_updates_for_mode(

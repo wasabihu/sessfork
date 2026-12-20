@@ -1,3 +1,9 @@
+/* ============================================================================
+ * FROZEN MODULE — RFC-001 §4 (Freeze & Isolate)
+ * Maintenance boundary: Feature-frozen pending extraction out of the official
+ * Session Bridge extension in v0.9.x/v1.0. P0/P1 security fixes and
+ * `tests/test_idor_engine.py` regression maintenance ONLY — no new IDOR rules.
+ * ============================================================================ */
 "use strict";
 
 const MAX_IDOR_ENDPOINTS = 15;

@@ -4,8 +4,13 @@
 Zero re-login, zero multi-GB Chrome profile copy, zero cloud upload.
 
 Usage:
-    # 1. Fork only the domain you need (zero window focus theft, 0600 JSON)
+    # 1. Fork only the domain you need (zero window focus theft, 0600 JSON;
+    #    provenance metadata stays in sibling provenance.json so storageState stays pure Playwright)
     sessfork docs.example.com --target none --state-file ~/.sessfork/crawl4ai.json
+
+    # 1b. Windows Chrome 127+ (v20 ABE) or zero Keychain prompts via sessfork.provider.v1:
+    #     check `sessfork providers list` or sync via the Companion Extension (`native-host`)
+    sessfork docs.example.com --provider native-host --target none --state-file ~/.sessfork/crawl4ai.json
 
     # 2. Crawl authenticated URLs locally with Crawl4AI
     python3 examples/crawl4ai_auth_crawl.py \
@@ -20,6 +25,9 @@ Usage:
         --out-jsonl ./captured-auth/crawl4ai.jsonl
     python3 skills/xerj-auth-ingest/ingest_to_xerj.py ./captured-auth/crawl4ai.jsonl \
         --out ./xerj-clean --json
+
+    # 4. Optional: pair with lightweight Rust MCP extraction (13 tools, 6,393 B / ~1,599 tk, -75.8%)
+    #    sessfork-mcp --packs core,extract --storage-state ~/.sessfork/crawl4ai.json
 
 Honest boundaries:
     - Complements Crawl4AI's ManagedBrowser (not a replacement for strict

@@ -21,22 +21,28 @@ Run `sessfork` with only the domain(s) needed for the current task (by default, 
 
 ```bash
 sessfork <domain1> [domain2 ...]
-sessfork --refresh                        # Re-fork all domains currently saved in state.json
+sessfork providers list                                       # Inspect built-in & external sessfork-provider-* plugins
+sessfork <domain1> --provider native-host                     # Push sync via Chrome/Edge MV3 extension (Windows v20 / 0 Keychain)
+sessfork <domain1> --provider <name> --ttl 3600               # Sync via external sessfork-provider-<name> with 1h TTL cap
+sessfork --refresh                                            # Provenance-aware refresh grouped by recorded provider
 sessfork profile create <name> --proxy <url> --timezone <IANA> --locale <BCP47>
 sessfork <domain1> --vault <name> -p "Profile 4"
-sessfork profile create <name> --preset fingerprint-chromium   # Isolated fingerprint-chromium launcher
-sessfork profile import                                      # Auto-discover BitBrowser / AdsPower / ShardBrowser
-sessfork --setup --vault <name>                              # Pin a named/fingerprint profile into MCP
-sessfork --setup --toolset core                              # Advertise 9 core tools only (-83.1% schema tokens)
+sessfork profile create <name> --preset fingerprint-chromium  # Isolated fingerprint-chromium launcher
+sessfork profile import                                       # Auto-discover BitBrowser / AdsPower / ShardBrowser (frozen)
+sessfork --setup --vault <name>                               # Pin a named/fingerprint profile into MCP
+sessfork --setup --packs core --dynamic-packs                 # 10 tools at 5,033 B (~1,259 tk, 5.25x smaller) + on-demand packs
+sessfork --setup --packs triage --deny-packs eval             # 15 tools (~1,900 tk, -71.3%) + guard + JS eval hard-blocked
 ```
 
 Examples:
 ```bash
 sessfork github.com linear.app
-sessfork app.supabase.com --no-cookies    # Pure JWT/SPA LocalStorage only (skips Keychain)
+sessfork app.supabase.com --no-cookies                        # Pure JWT/SPA LocalStorage only (skips Keychain)
 sessfork x.com --browser brave
+sessfork github.com --provider native-host                    # Companion Extension sync (records provider in provenance.json)
+sessfork github.com --provider okta-sso --provider-opt profile=corp --ttl 3600
 sessfork github.com --vault work -p "Profile 4"
-sessfork --refresh                        # Refresh all existing saved domains in one pass
+sessfork --refresh                                            # Refresh all saved domains via their recorded providers
 ```
 
 If `sessfork` is not yet on global `$PATH`, run via `uvx` or from a local source checkout:
@@ -71,7 +77,11 @@ Use `sessfork-moli` first for zero-layout reading, targeted lookup, forms, table
   - Honor `preferTrustedClick` (`browser_click(..., trusted=true)`), `waitUntil=domcontentloaded`, `preferredProfile=<name>`, `preferMainOnly` (learned automatically from `browser_extract_markdown`), learned `wait` presets (recorded automatically from `browser_navigate` / `browser_wait_for` conditions), and `knownCaptcha` (stop/handoff immediately; never bypass). Notice `browser_navigate` automatically pre-routes `default` context hits to a validated `preferredProfile` when `authWallOnDefault=true` to avoid wasted 401 redirects.
   - When completing a recurring non-credential, non-destructive multi-step flow manually, you can still name it explicitly with `browser_batch(steps=[...], savePlaybook={"id": "...", "name": "..."})` so future clean sessions replay it in 1–2 turns.
   - Call `browser_trace(action="summary")` to review recent redacted steps, network alerts, and full site hints; pass `action="save"` (or `"start"`/`"stop"`) only when you need a `0600` `.jsonl` trace file. When `--guard-destructive` is enabled, destructive clicks/submits require explicit user confirmation and `confirmDestructive=true`.
-- **Lean schema mode (`--toolset core`)**: Run `sessfork --setup --toolset core` (or `sessfork-mcp --toolset core` / `SESSFORK_MCP_TOOLSET=core`) to advertise only the 9 orthogonal core tools (`-83.1%` schema bytes: `4,383 B` vs `25,941 B`) while retaining 100% `tools/call` compatibility for all 27 tools (including `browser_trace`, `browser_handoff`, `browser_scout`, `browser_webmcp_*` on demand). Omit `--toolset` (default `full`) when maximum MCP client schema discovery compatibility is needed.
+- **Capability Packs & on-demand loading (`--packs` / `--deny-packs` / `--dynamic-packs`)**:
+  - **Static Track A (100% client compatible)**: Pass `--packs core` (`4,426 B` / `~1,107 tk`, **`-83.3%` / `5.97×`** smaller than `26,437 B` `full`), or presets `minimal` (`core`, 9 tools), `research` (`core,extract`, 13 tools / `~1,599 tk`), `triage` (`core,extract,handoff,guard`, 15 tools / `~1,900 tk`, `-71.3%`), `automation` (`core,forms,batch,handoff`, 16 tools / `~2,059 tk`), or `all` (27 compact tools / `13,504 B`).
+  - **Dynamic Track B (`--packs core --dynamic-packs`)**: Starts at **`5,033 B` / `~1,259 tk`** (`-81.0%` / `5.25×` smaller than `full`, 9 core tools + `browser_load_pack`), advertises `capabilities.tools.listChanged = true`, emits `notifications/tools/list_changed` when packs (`extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) are enabled/disabled, and returns compact 1-line inline parameter cards for clients that ignore `list_changed`.
+  - **Fail-closed `--deny-packs` & startup-immutable `guard`**: `--deny-packs eval` removes `browser_evaluate` / `browser_frames` from `tools/list` AND rejects direct `tools/call` + dynamic `browser_load_pack` attempts fail-closed. The `guard` Policy Pack (`--guard-destructive` / `--packs triage`) is startup-immutable and can never be enabled or disabled by the LLM via `browser_load_pack` (`--packs triage --no-guard-destructive` exits code `2`). Legacy `--toolset core` (`5,019 B`, 9-base) and default `--toolset full` (`26,437 B`, 27 tools) remain 100% backward-compatible (cannot be mixed with `--packs`).
+- **Pluggable StorageState Providers (`sessfork.provider.v1`)**: `sessfork providers list [--json]` lists built-in (`chrome-local`, `native-host`, `fingerprint-vendor`, `file-import`) and discovered external `sessfork-provider-<name>` binaries (`~/.sessfork/providers/` `0700` or absolute `PATH`, non-symlink, non-group/world-writable). Providers write only to a pre-created `0600` `O_NOFOLLOW` staging file (`<= 16 MiB`); the coordinator enforces zero-secret-echo scanning, defense-in-depth domain re-filtering (`POLICY_BLOCKED` on 100%-foreign output), TTL clamping (`<= 7d`), and sibling `0600` `provenance.json` recording while keeping `state.json` pure Playwright `{cookies, origins}`.
 - **2-phase non-blocking human takeover & prefilled review (`browser_handoff`)**: Use `browser_handoff` when an authenticated flow hits 2FA/SSO/CAPTCHA **or** when you want the user to visually verify a prefilled form and manually click Submit:
   1. Call `browser_handoff(action="start", reason="...", fields=[...], uploads=[...], carryDomState=true, replaceExisting=true)` — opens a temporary isolated `0700` `--user-data-dir` desktop window on the exact URL without touching the user's primary Chrome profile (automatically reaps closed handoff windows, or replaces any active window cleanly when `replaceExisting=true`). If `fields`/`uploads` or `carryDomState=true` are supplied (including `--upload-root`-validated `valueFromFile` pointers, `waitAfterMs`, dirty non-secret DOM inputs, and `eN`/`fN` refs), they are prefilled, attached, and scrolled to Submit automatically (**never** clicks Submit automatically).
   2. Stop and ask the user to complete manual verification or review and click Submit in that isolated window (**never** attempt to solve or bypass CAPTCHAs/bot checks; if login redirected first, call `browser_handoff(action="fill", handoffId="ho_...", fields=..., uploads=...)` after sign-in).
@@ -84,5 +94,5 @@ Use `sessfork-moli` first for zero-layout reading, targeted lookup, forms, table
 ## Security Guardrails
 
 1. **Least Privilege**: Always pass explicit `<domain>` names (never pass `--all-domains` unless the user explicitly asks for it).
-2. **Zero Secret Leakage**: NEVER run `cat`, `head`, or `view_file` on `~/.sessfork/state.json`, `~/.sessfork/playwright-output/.sessfork-state.json`, or `~/.sessfork/keys.json`, and NEVER call `browser_storage_state`, `browser_cookie_list`, `browser_cookie_get`, `browser_localstorage_list`, `browser_localstorage_get`, `browser_sessionstorage_list`, or `browser_sessionstorage_get` or echo raw cookie/token values into chat or logs (`browser_set_storage_state` is safe because it only loads from disk and never echoes secrets). Use `sessfork --status` to inspect active counts safely.
+2. **Zero Secret Leakage**: NEVER run `cat`, `head`, or `view_file` on `~/.sessfork/state.json`, `~/.sessfork/playwright-output/.sessfork-state.json`, `~/.sessfork/.staging/*`, or `~/.sessfork/keys.json`, and NEVER call `browser_storage_state`, `browser_cookie_list`, `browser_cookie_get`, `browser_localstorage_list`, `browser_localstorage_get`, `browser_sessionstorage_list`, or `browser_sessionstorage_get` or echo raw cookie/token values into chat or logs (`browser_set_storage_state` is safe because it only loads from disk and never echoes secrets). Use `sessfork --status` or `sessfork providers list` to inspect active counts and provider provenance safely.
 3. **No Silent Key Caching**: Never pass `--cache-key` unless the user explicitly asks for it; it persists the derived cookie key on disk and weakens Keychain protection. If the user wants it removed, run `sessfork --purge-keys`.

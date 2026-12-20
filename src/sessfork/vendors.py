@@ -1,3 +1,11 @@
+# =============================================================================
+# FROZEN MODULE — RFC-001 §4 (Freeze & Marginalize)
+# Maintenance boundary: NO new commercial antidetect browser vendor hardcoding.
+# Existing 3 vendors (BitBrowser, AdsPower, ShardBrowser) + fingerprint-chromium
+# are under regression and P0/P1 security maintenance ONLY. New vendors MUST use
+# generic `profile.json` 3-primitive templates or external `sessfork-provider-<vendor>`.
+# =============================================================================
+
 """Configuration-time fingerprint browser discovery, 3-primitive preset builders,
 and seed rotation for BitBrowser, AdsPower, ShardBrowser, and adryfish/fingerprint-chromium.
 

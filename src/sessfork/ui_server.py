@@ -1,3 +1,10 @@
+# =============================================================================
+# FROZEN MODULE — RFC-001 §4 (Freeze -> Deprecate)
+# Maintenance boundary: NO new pages, toggles, charts, or UI controls (new
+# `--packs` and `--provider` capabilities are CLI-only). P0/P1 security fixes
+# (preserving D7 loopback/CSRF/redaction probes) and crash fixes ONLY.
+# =============================================================================
+
 """Zero-dependency local control panel (`sessfork --ui`) strictly bound to 127.0.0.1.
 
 Security guarantees:

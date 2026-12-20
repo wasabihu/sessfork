@@ -51,9 +51,27 @@ from sessfork.mcp_setup import (
     ensure_mcp_configured,
     inspect_mcp_headless_shell,
     install_agent_skills,
+    normalize_deny_packs_spec,
+    normalize_packs_spec,
+    packs_enables_guard,
     target_mcp_config_paths,
 )
 from sessfork.moli_bridge import run_managed_moli_mcp
+from sessfork.providers import (
+    DEFAULT_PROVIDER_TIMEOUT_SECS,
+    EXIT_INVALID_REQUEST,
+    PROVIDER_PROTOCOL,
+    ProviderError,
+    ProviderSyncResult,
+    check_provider_health,
+    group_domains_by_provenance,
+    list_providers,
+    parse_provider_options,
+    sync_with_provider,
+    validate_provider_name,
+    validate_timeout_secs,
+    validate_ttl_secs,
+)
 from sessfork.profiles import (
     VALID_EMULATION_MODES,
     VALID_PROFILE_ENGINES,
@@ -272,10 +290,74 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable --guard-destructive on sessfork-moli during setup/refresh",
     )
     parser.add_argument(
+        "--provider",
+        default=None,
+        help=(
+            "StorageState provider to sync from (built-in: chrome-local, native-host, "
+            "fingerprint-vendor, file-import; or external sessfork-provider-<name>)"
+        ),
+    )
+    parser.add_argument(
+        "--external-provider",
+        action="store_true",
+        help="Resolve --provider from external ~/.sessfork/providers/ or PATH instead of built-in registry",
+    )
+    parser.add_argument(
+        "--ttl",
+        type=int,
+        default=None,
+        metavar="SECS",
+        help="Optional session TTL in seconds (0..604800 / 7d); clamps cookie expires and writes ttl.json",
+    )
+    parser.add_argument(
+        "--provider-opt",
+        action="append",
+        dest="provider_opts",
+        default=[],
+        metavar="KEY=VAL",
+        help="Repeatable key=val option passed via stdin JSON to the selected provider",
+    )
+    parser.add_argument(
+        "--provider-timeout",
+        type=int,
+        default=DEFAULT_PROVIDER_TIMEOUT_SECS,
+        metavar="SECS",
+        help=f"External provider execution timeout in seconds (1..120, default {DEFAULT_PROVIDER_TIMEOUT_SECS})",
+    )
+    parser.add_argument(
         "--toolset",
         choices=("core", "full"),
         default=None,
         help="MCP advertised toolset for sessfork-moli ('full' default; 'core' advertises 9 core tools for -83.1%% schema tokens)",
+    )
+    parser.add_argument(
+        "--packs",
+        default=None,
+        metavar="CSV",
+        help=(
+            "Comma-separated MCP capability packs or preset for sessfork-moli "
+            "(e.g. core,extract,handoff or minimal|research|triage|automation|all; conflicts with --toolset)"
+        ),
+    )
+    parser.add_argument(
+        "--deny-packs",
+        default=None,
+        metavar="CSV",
+        help="Comma-separated MCP capability packs to hard-deny on sessfork-moli (e.g. eval; 'none' clears)",
+    )
+    dynamic_group = parser.add_mutually_exclusive_group()
+    dynamic_group.add_argument(
+        "--dynamic-packs",
+        action="store_true",
+        dest="dynamic_packs",
+        default=None,
+        help="Enable dynamic on-demand MCP pack loading (`browser_load_pack`) on sessfork-moli",
+    )
+    dynamic_group.add_argument(
+        "--no-dynamic-packs",
+        action="store_false",
+        dest="dynamic_packs",
+        help="Disable --dynamic-packs on sessfork-moli during setup/refresh",
     )
     parser.add_argument(
         "--status",
@@ -1100,12 +1182,120 @@ def _run_api_cli(api_argv: List[str]) -> int:
     return EXIT_OK
 
 
+def _run_providers_cli(prov_argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sessfork providers",
+        description="Inspect built-in and external StorageState providers (`sessfork.provider.v1`).",
+    )
+    sub = parser.add_subparsers(dest="providers_action")
+
+    p_list = sub.add_parser("list", help="List built-in and discovered external providers")
+    p_list.add_argument(
+        "-s",
+        "--state-file",
+        type=Path,
+        default=DEFAULT_STATE_PATH,
+        help=f"State path for health context (default: {DEFAULT_STATE_PATH})",
+    )
+    p_list.add_argument(
+        "--no-health",
+        action="store_true",
+        help="Skip optional provider health checks",
+    )
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_health = sub.add_parser("health", help="Run health check for a specific provider")
+    p_health.add_argument("name", help="Provider slug (e.g. chrome-local, native-host, mock)")
+    p_health.add_argument(
+        "--external-provider",
+        action="store_true",
+        help="Force resolving an external sessfork-provider-<name> binary",
+    )
+    p_health.add_argument(
+        "-s",
+        "--state-file",
+        type=Path,
+        default=DEFAULT_STATE_PATH,
+        help=f"State path for health context (default: {DEFAULT_STATE_PATH})",
+    )
+    p_health.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    args = parser.parse_args(prov_argv)
+    if not args.providers_action:
+        parser.print_help()
+        return 0
+
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if args.providers_action == "list":
+            rows = list_providers(
+                include_health=not args.no_health,
+                state_path=args.state_file.expanduser(),
+            )
+            payload = {
+                "ok": True,
+                "protocol": PROVIDER_PROTOCOL,
+                "providers": rows,
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+            else:
+                print(f"Available StorageState providers ({len(rows)}; protocol={PROVIDER_PROTOCOL}):")
+                for row in rows:
+                    kind = row.get("kind", "unknown")
+                    ver = row.get("version", "0.0.0")
+                    health = row.get("health")
+                    status_tag = ""
+                    if isinstance(health, dict):
+                        status_tag = " [ready]" if health.get("ready") else " [not-ready]"
+                    elif row.get("error"):
+                        status_tag = " [error]"
+                    print(f"  - {row['name']} ({kind}, v{ver}){status_tag}: {row.get('description', '')}")
+            return 0
+
+        if args.providers_action == "health":
+            res = check_provider_health(
+                args.name,
+                external_only=args.external_provider,
+                state_path=args.state_file.expanduser(),
+            )
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+            else:
+                state_lbl = "ready" if res.get("ready") else "not-ready"
+                print(f"Provider '{args.name}': {state_lbl} — {res.get('detail', '')}")
+            return 0 if res.get("ok") else 1
+    except ProviderError as exc:
+        if as_json:
+            print(
+                json.dumps(
+                    {"ok": False, "provider": exc.provider, "error": exc.to_dict()},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"sessfork error [{exc.code}]: {exc.message}", file=sys.stderr)
+            if exc.hint:
+                print(f"Hint: {exc.hint}", file=sys.stderr)
+        return exc.exit_code
+    except (BrowserProfileError, ValueError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "profile":
         return _run_profile_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "api":
         return _run_api_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "providers":
+        return _run_providers_cli(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1280,6 +1470,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("sessfork error: cannot pass both --no-cookies and --no-local-storage", file=sys.stderr)
         return 1
 
+    # Fail-closed validation for L1 provider flags and L2 MCP pack conflicts (exit code 2).
+    if args.packs is not None and args.toolset is not None:
+        msg = "Cannot combine --packs and --toolset; specify one or the other."
+        if args.as_json:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            print(f"sessfork error: {msg}", file=sys.stderr)
+        return EXIT_INVALID_REQUEST
+    try:
+        if args.packs is not None:
+            norm_packs_cli = normalize_packs_spec(args.packs)
+            if packs_enables_guard(norm_packs_cli) and args.guard_destructive is False:
+                raise ValueError(
+                    "Cannot combine --packs containing 'guard' (such as 'triage') with --no-guard-destructive."
+                )
+        if args.deny_packs is not None:
+            normalize_deny_packs_spec(args.deny_packs)
+    except ValueError as exc:
+        if args.as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork error: {exc}", file=sys.stderr)
+        return EXIT_INVALID_REQUEST
+
+    try:
+        if args.external_provider and args.provider is None:
+            raise ProviderError(
+                "INVALID_REQUEST",
+                "--external-provider requires --provider <name>.",
+                exit_code=EXIT_INVALID_REQUEST,
+            )
+        if args.provider is not None:
+            validate_provider_name(args.provider)
+        eff_ttl = validate_ttl_secs(args.ttl)
+        eff_provider_timeout = validate_timeout_secs(args.provider_timeout)
+        provider_opts = parse_provider_options(args.provider_opts)
+    except ProviderError as exc:
+        if args.as_json:
+            print(
+                json.dumps(
+                    {"ok": False, "provider": exc.provider, "error": exc.to_dict()},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"sessfork error [{exc.code}]: {exc.message}", file=sys.stderr)
+            if exc.hint:
+                print(f"Hint: {exc.hint}", file=sys.stderr)
+        return exc.exit_code
+
     has_fork_request = False
     domains: List[str] = []
     if args.all_domains:
@@ -1310,10 +1551,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.domains:
         has_fork_request = True
         domains = list(args.domains)
+    elif args.provider is not None and not args.setup:
+        has_fork_request = True
+        domains = []
 
     did_work = False
     updated_mcp: List[Path] = []
     installed_skills: List[Path] = []
+    sync_results: List[ProviderSyncResult] = []
 
     try:
         has_upload_setup_flag = bool(
@@ -1322,6 +1567,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             or args.max_upload_mb is not None
             or args.guard_destructive is not None
             or args.toolset is not None
+            or args.packs is not None
+            or args.deny_packs is not None
+            or args.dynamic_packs is not None
         )
         req_upload_roots = [Path(p) for p in args.upload_roots] if args.upload_roots else None
         if args.setup or (
@@ -1338,6 +1586,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 replace_upload_roots=args.replace_upload_roots,
                 guard_destructive=args.guard_destructive,
                 toolset=args.toolset,
+                packs=args.packs,
+                deny_packs=args.deny_packs,
+                dynamic_packs=args.dynamic_packs,
                 profile=vault_name,
                 profiles_dir=vault_profiles_dir,
             )
@@ -1349,110 +1600,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raise BrowserProfileError(
                     f"Profile '{vault_name}' is ephemeral and cannot persist forked state on disk"
                 )
-            norm_req_domains = (
-                [] if args.all_domains else [normalize_domain_filter(d) for d in domains]
-            )
             include_cookies = not args.no_cookies
             include_ls = not args.no_local_storage
             can_probe_fp = extract_browser_session is _DEFAULT_EXTRACT_BROWSER_SESSION
-            source_fp = ""
-            scope_key = ""
-            short_circuited: Optional[tuple[Path, int, int, int, int]] = None
 
-            if can_probe_fp and not args.replace and not args.refresh_key:
-                source_fp, profile_label = compute_browser_source_fingerprint(
-                    browser=args.browser,
-                    profile=args.profile,
-                    db_path=args.db_path,
-                    leveldb_path=args.leveldb_path,
-                    include_cookies=include_cookies,
-                    include_local_storage=include_ls,
-                )
-                scope_key = build_fork_scope_key(
-                    all_domains=args.all_domains,
-                    browser=args.browser,
-                    profile_label=profile_label,
-                    include_cookies=include_cookies,
-                    include_local_storage=include_ls,
-                    domains=norm_req_domains,
-                )
-                short_circuited = try_short_circuit_unchanged_fork(
-                    scope_key=scope_key,
-                    source_fp=source_fp,
+            if args.provider is not None:
+                provider_groups = [(args.provider, domains)]
+            elif args.refresh and not args.all_domains:
+                provider_groups = group_domains_by_provenance(
+                    domains,
                     state_path=state_path,
-                    mirror_path=mirror_path,
+                    default_provider="chrome-local",
                 )
-
-            if short_circuited is not None:
-                saved_path, up_cookies, tot_cookies, up_ls_keys, tot_origins = short_circuited
             else:
-                cookies, origins, profile_label = extract_browser_session(
-                    domains=domains,
+                provider_groups = [("chrome-local", domains)]
+
+            for idx, (prov_name, group_domains) in enumerate(provider_groups):
+                res = sync_with_provider(
+                    prov_name,
+                    domains=group_domains,
+                    state_path=state_path,
+                    mirror_path=mirror_path,
+                    external_only=bool(args.external_provider and args.provider is not None),
+                    include_cookies=include_cookies,
+                    include_local_storage=include_ls,
+                    ttl_secs=eff_ttl,
+                    vault=vault_name,
+                    timeout_secs=eff_provider_timeout,
+                    options=provider_opts,
+                    replace_all=bool(args.replace and idx == 0),
+                    all_domains=args.all_domains,
                     browser=args.browser,
                     profile=args.profile,
                     db_path=args.db_path,
                     leveldb_path=args.leveldb_path,
-                    include_cookies=include_cookies,
-                    include_local_storage=include_ls,
-                    refresh_key=args.refresh_key,
                     cache_key=args.cache_key,
-                    all_domains=args.all_domains,
+                    refresh_key=args.refresh_key,
+                    extract_fn=extract_browser_session,
+                    can_probe_fp=can_probe_fp,
                 )
-                saved_path, up_cookies, tot_cookies, up_ls_keys, tot_origins = upsert_session_state(
-                    new_cookies=None if args.no_cookies else cookies,
-                    new_origins=None if args.no_local_storage else origins,
-                    refreshed_domains=domains,
-                    state_path=state_path,
-                    replace_all=args.replace,
-                    mirror_path=mirror_path,
-                )
-                if can_probe_fp:
-                    if not source_fp:
-                        source_fp, _ = compute_browser_source_fingerprint(
-                            browser=args.browser,
-                            profile=args.profile,
-                            db_path=args.db_path,
-                            leveldb_path=args.leveldb_path,
-                            include_cookies=include_cookies,
-                            include_local_storage=include_ls,
-                        )
-                    scope_key = build_fork_scope_key(
-                        all_domains=args.all_domains,
-                        browser=args.browser,
-                        profile_label=profile_label,
-                        include_cookies=include_cookies,
-                        include_local_storage=include_ls,
-                        domains=norm_req_domains,
-                    )
-                    record_source_fingerprint_cache(
-                        scope_key=scope_key,
-                        source_fp=source_fp,
-                        upserted_cookies=up_cookies,
-                        upserted_ls_keys=up_ls_keys,
-                        state_path=state_path,
-                    )
-                    if not args.all_domains and norm_req_domains:
-                        saved_doms = list_state_domains(state_path)
-                        if saved_doms and all(
-                            any(sd == rd or sd.endswith("." + rd) for rd in norm_req_domains)
-                            for sd in saved_doms
-                        ):
-                            refresh_scope = build_fork_scope_key(
-                                all_domains=False,
-                                browser=args.browser,
-                                profile_label=profile_label,
-                                include_cookies=include_cookies,
-                                include_local_storage=include_ls,
-                                domains=saved_doms,
-                            )
-                            if refresh_scope != scope_key:
-                                record_source_fingerprint_cache(
-                                    scope_key=refresh_scope,
-                                    source_fp=source_fp,
-                                    upserted_cookies=up_cookies,
-                                    upserted_ls_keys=up_ls_keys,
-                                    state_path=state_path,
-                                )
+                sync_results.append(res)
+
+            last_res = sync_results[-1]
+            saved_path = last_res.state_file
+            up_cookies = sum(r.upserted_cookies for r in sync_results)
+            tot_cookies = last_res.total_cookies
+            up_ls_keys = sum(r.upserted_ls_keys for r in sync_results)
+            tot_origins = last_res.total_origins
+            profile_label = str(last_res.extra.get("source_profile") or last_res.source_label)
+
             if args.target != "none" and vault_name is None:
                 more_mcp = ensure_mcp_configured(
                     [args.target],
@@ -1464,6 +1660,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     replace_upload_roots=args.replace_upload_roots,
                     guard_destructive=args.guard_destructive,
                     toolset=args.toolset,
+                    packs=args.packs,
+                    deny_packs=args.deny_packs,
+                    dynamic_packs=args.dynamic_packs,
                 )
                 for p in more_mcp:
                     if p not in updated_mcp:
@@ -1476,6 +1675,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             saved_path = state_path
             up_cookies = tot_cookies = up_ls_keys = tot_origins = 0
             profile_label = ""
+    except ProviderError as exc:
+        if args.as_json:
+            print(
+                json.dumps(
+                    {"ok": False, "provider": exc.provider, "error": exc.to_dict()},
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(f"sessfork error [{exc.code}]: {exc.message}", file=sys.stderr)
+            if exc.hint:
+                print(f"Hint: {exc.hint}", file=sys.stderr)
+        return exc.exit_code
     except (CryptoError, BrowserProfileError, LevelDBFormatError, ValueError, OSError) as exc:
         if args.as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
@@ -1489,8 +1702,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if args.target != "none"
             else None
         )
-        result = {
+        dropped_cookies = sum(r.dropped_foreign_cookies for r in sync_results)
+        dropped_origins = sum(r.dropped_foreign_origins for r in sync_results)
+        primary_provider = sync_results[0].provider if sync_results else (args.provider or "chrome-local")
+        provider_receipts = [
+            {
+                "provider": r.provider,
+                "provider_version": r.provider_version,
+                "method": r.method,
+                "source_label": r.source_label,
+                "domains": r.domains,
+                "forked_cookies": r.upserted_cookies,
+                "forked_local_storage_keys": r.upserted_ls_keys,
+                "dropped_foreign_cookies": r.dropped_foreign_cookies,
+                "dropped_foreign_origins": r.dropped_foreign_origins,
+                "ttl_expires_at": r.ttl_expires_at,
+                "push_mode": r.push_mode,
+                "guidance": r.guidance,
+                "warnings": r.warnings,
+            }
+            for r in sync_results
+        ]
+        result: Dict[str, Any] = {
             "ok": True,
+            "provider": primary_provider,
+            "providers": provider_receipts,
             "browser": args.browser,
             "source_profile": profile_label,
             "refreshed_domains": domains,
@@ -1498,12 +1734,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "total_cached_cookies": tot_cookies,
             "forked_local_storage_keys": up_ls_keys,
             "total_cached_origins": tot_origins,
+            "dropped_foreign_cookies": dropped_cookies,
+            "dropped_foreign_origins": dropped_origins,
             "state_file": str(saved_path),
             "hot_reload_state_file": str(mirror_path or hot_reload_state_path(saved_path)),
             "mcp_server": MCP_SERVER_NAME,
             "updated_mcp_configs": [str(p) for p in updated_mcp],
             "installed_skills": [str(p) for p in installed_skills],
         }
+        if eff_ttl > 0:
+            result["ttl_secs"] = eff_ttl
+            result["ttl_expires_at"] = sync_results[-1].ttl_expires_at if sync_results else None
         if vault_name is not None:
             result["vault"] = vault_name
         if shell_info is not None:
@@ -1517,17 +1758,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.as_json:
             print(json.dumps(result, indent=2, ensure_ascii=False))
         else:
-            print(
-                f"Forked {up_cookies} cookie(s) + {up_ls_keys} LocalStorage key(s) "
-                f"from {args.browser} ({profile_label}) -> {saved_path} "
-                f"({tot_cookies} cookies, {tot_origins} origins cached)."
-            )
-            if up_cookies == 0 and up_ls_keys == 0:
+            if len(sync_results) == 1 and sync_results[0].provider == "chrome-local":
                 print(
-                    "Note: 0 matching active cookies or LocalStorage keys found. "
-                    f"Check that you are signed in to {', '.join(domains)} in {args.browser}.",
-                    file=sys.stderr,
+                    f"Forked {up_cookies} cookie(s) + {up_ls_keys} LocalStorage key(s) "
+                    f"from {args.browser} ({profile_label}) -> {saved_path} "
+                    f"({tot_cookies} cookies, {tot_origins} origins cached)."
                 )
+                if up_cookies == 0 and up_ls_keys == 0:
+                    print(
+                        "Note: 0 matching active cookies or LocalStorage keys found. "
+                        f"Check that you are signed in to {', '.join(domains)} in {args.browser}.",
+                        file=sys.stderr,
+                    )
+            else:
+                for r in sync_results:
+                    if r.push_mode:
+                        print(f"[{r.provider}] {r.guidance or 'Push-based provider ready.'}")
+                    else:
+                        drop_note = ""
+                        if r.dropped_foreign_cookies or r.dropped_foreign_origins:
+                            drop_note = (
+                                f" (dropped {r.dropped_foreign_cookies} foreign cookie(s), "
+                                f"{r.dropped_foreign_origins} foreign origin(s))"
+                            )
+                        print(
+                            f"Synced {r.upserted_cookies} cookie(s) + {r.upserted_ls_keys} LocalStorage key(s) "
+                            f"via provider '{r.provider}' ({r.source_label}) -> {r.state_file}"
+                            f"{drop_note} ({r.total_cookies} cookies, {r.total_origins} origins cached)."
+                        )
+            for r in sync_results:
+                for warn in r.warnings:
+                    print(f"Warning [{r.provider}]: {warn}", file=sys.stderr)
             for cfg in updated_mcp:
                 print(f"Wired headless MCP '{MCP_SERVER_NAME}' in {cfg}")
             for sk in installed_skills:
@@ -1556,6 +1817,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         }
         if args.toolset is not None:
             payload["toolset"] = args.toolset
+        if args.packs is not None:
+            payload["packs"] = normalize_packs_spec(args.packs)
+        if args.deny_packs is not None:
+            payload["deny_packs"] = normalize_deny_packs_spec(args.deny_packs)
+        if args.dynamic_packs is not None:
+            payload["dynamic_packs"] = args.dynamic_packs
         if vault_name is not None:
             payload["profile"] = vault_name
             if vault_profiles_dir is not None:
@@ -1564,10 +1831,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             print(f"sessfork setup complete (state path: {setup_state.resolve()}).")
+            if args.packs is not None:
+                print(f"  + Packs: {payload['packs']}")
+            if args.deny_packs is not None:
+                print(f"  + Deny packs: {payload['deny_packs'] or '(cleared)'}")
+            if args.dynamic_packs is not None:
+                print(f"  + Dynamic packs: {'enabled' if args.dynamic_packs else 'disabled'}")
             if args.toolset is not None:
                 print(f"  + Toolset: {args.toolset}")
             elif (
                 args.setup
+                and args.packs is None
                 and shell_info.get("rust_mcp_binary")
                 and any(m in ("moli", "dual") for m in shell_info["engine_modes"].values())
             ):
@@ -1704,14 +1978,22 @@ def _emit_status(info: dict, as_json: bool) -> None:
     if info["domains"]:
         print("Cookies:")
         for dom, counts in info["domains"].items():
+            prov_tag = f" [provider={counts['provider']}]" if counts.get("provider") else ""
             print(
                 f"  - {dom}: {counts['active']} active, "
-                f"{counts['http_only']} HttpOnly, {counts['expired']} expired"
+                f"{counts['http_only']} HttpOnly, {counts['expired']} expired{prov_tag}"
             )
     if info.get("origins"):
         print("LocalStorage origins:")
         for orig, count in info["origins"].items():
             print(f"  - {orig}: {count} key(s)")
+    provenance_map = info.get("provenance") or {}
+    if provenance_map:
+        print("Provenance:")
+        for dom, meta in provenance_map.items():
+            src = f" ({meta['sourceLabel']})" if meta.get("sourceLabel") else ""
+            ttl_note = f", ttlExpiresAt={meta['ttlExpiresAt']}" if meta.get("ttlExpiresAt") else ""
+            print(f"  - {dom}: provider={meta['provider']}{src}{ttl_note}")
     if info.get("cached_key_browsers"):
         print(
             "Cached Safe Storage key(s): "
