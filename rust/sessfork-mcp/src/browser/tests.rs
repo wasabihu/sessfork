@@ -1,6 +1,8 @@
 use super::actions::compute_quad_center;
 use super::config::{BrowserConfig, MAX_UPLOAD_FILES};
-use super::extract::{validate_screenshot_filename, write_private_screenshot_file};
+use super::extract::validate_screenshot_filename;
+#[cfg(unix)]
+use super::extract::write_private_screenshot_file;
 use super::frames::{
     authorize_frame_evaluate, build_guarded_frame_eval_expression, collect_frame_tree_node,
     iframe_describe_is_sandboxed_opaque, is_same_origin_http_iframe,
@@ -17,7 +19,10 @@ use super::hooks::{
 use super::state::{ActionEvidence, BatchOutcome, BrowserCore, ContextEnv, TabAxState, TabState};
 use super::BrowserManager;
 use crate::ax::SnapshotOptions;
-use crate::cdp::{ActiveJsDialog, CdpPipeClient, DiscoveredPageTarget};
+use crate::cdp::{ActiveJsDialog, DiscoveredPageTarget};
+#[cfg(unix)]
+use crate::cdp::CdpPipeClient;
+#[cfg(unix)]
 use crate::forms::parse_form_fill_fields;
 use crate::guard::{ActionBlock, GuardIntercept};
 use crate::primitives::{decode_base64, parse_idle_timeout_secs};
@@ -28,10 +33,12 @@ use crate::webmcp::FrameOriginInfo;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::thread;
 use std::time::{Duration, Instant};
 
