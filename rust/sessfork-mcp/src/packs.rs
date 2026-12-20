@@ -493,6 +493,8 @@ pub struct PackState {
     schema_style: SchemaStyle,
     explicit_packs: bool,
     legacy_core_manifest: bool,
+    started_from_legacy_core: bool,
+    disabled_legacy_packs: PackSet,
     guard_policy_enabled: bool,
 }
 
@@ -523,6 +525,8 @@ impl PackState {
             schema_style,
             explicit_packs: false,
             legacy_core_manifest: legacy_core,
+            started_from_legacy_core: legacy_core,
+            disabled_legacy_packs: PackSet::EMPTY,
             guard_policy_enabled,
         }
     }
@@ -548,6 +552,8 @@ impl PackState {
             schema_style,
             explicit_packs: true,
             legacy_core_manifest: false,
+            started_from_legacy_core: false,
+            disabled_legacy_packs: PackSet::EMPTY,
             guard_policy_enabled,
         }
     }
@@ -570,6 +576,14 @@ impl PackState {
 
     pub const fn uses_legacy_core_manifest(&self) -> bool {
         self.legacy_core_manifest
+    }
+
+    pub const fn started_from_legacy_core(&self) -> bool {
+        self.started_from_legacy_core
+    }
+
+    pub const fn disabled_legacy_packs(&self) -> PackSet {
+        self.disabled_legacy_packs
     }
 
     /// Resolves `SchemaStyle::Auto` into whether compact schemas should be emitted.
@@ -631,6 +645,7 @@ impl PackState {
         let mut unchanged_packs = Vec::new();
 
         for &pack in packs {
+            self.disabled_legacy_packs.remove(pack);
             if self.active_packs.insert(pack) {
                 changed = true;
                 changed_packs.push(pack);
@@ -656,7 +671,11 @@ impl PackState {
         let mut unchanged_packs = Vec::new();
 
         for &pack in packs {
-            if self.active_packs.remove(pack) {
+            let removed_active = self.active_packs.remove(pack);
+            let removed_legacy = self.started_from_legacy_core
+                && !self.legacy_core_manifest
+                && self.disabled_legacy_packs.insert(pack);
+            if removed_active || removed_legacy {
                 changed = true;
                 changed_packs.push(pack);
             } else if !changed_packs.contains(&pack) && !unchanged_packs.contains(&pack) {

@@ -491,6 +491,15 @@ def build_managed_moli_mcp_entry(
         raise BrowserProfileError(
             f"Pinning profile '{norm_profile}' in MCP requires the native Rust `sessfork-mcp` binary."
         )
+    if resolved_rust_mcp is None and (
+        norm_packs is not None
+        or bool(norm_deny_packs)
+        or dynamic_packs is True
+        or guard_destructive is True
+    ):
+        raise BrowserProfileError(
+            "Configuring --packs, --deny-packs, --dynamic-packs, or --guard-destructive requires the native Rust `sessfork-mcp` binary."
+        )
 
     resolved_moli = find_moli_binary(moli_bin)
     if resolved_moli is None and not (resolved_rust_mcp is not None and has_launcher):
@@ -1172,24 +1181,26 @@ def inspect_mcp_headless_shell(
 def detect_installed_targets(home: Optional[Path] = None) -> List[str]:
     """Auto-detect installed AI coding agents on the user's machine."""
     root = (home or real_user_home()).expanduser()
+    # When home or SESSFORK_HOME explicitly isolates the root, do not probe host-wide binaries/apps.
+    probe_host = home is None and not os.environ.get("SESSFORK_HOME")
     targets: List[str] = ["antigravity"]
     if (
         (root / ".claude.json").is_file()
         or (root / ".claude").is_dir()
-        or (home is None and shutil.which("claude") is not None)
+        or (probe_host and shutil.which("claude") is not None)
     ):
         targets.append("claude")
-    if (root / ".cursor").is_dir() or (home is None and Path("/Applications/Cursor.app").exists()):
+    if (root / ".cursor").is_dir() or (probe_host and Path("/Applications/Cursor.app").exists()):
         targets.append("cursor")
     if (
         (root / ".config" / "opencode" / "opencode.json").is_file()
         or (root / ".config" / "opencode").is_dir()
-        or (home is None and shutil.which("opencode") is not None)
+        or (probe_host and shutil.which("opencode") is not None)
     ):
         targets.append("opencode")
     # Only wire Gemini CLI when its settings.json or `gemini` binary exists (avoid false-positive on pure Antigravity ~/.gemini).
     if (root / ".gemini" / "settings.json").is_file() or (
-        home is None and shutil.which("gemini") is not None
+        probe_host and shutil.which("gemini") is not None
     ):
         targets.append("gemini")
     if (root / ".workbuddy" / "mcp.json").is_file() or (root / ".workbuddy").is_dir():
@@ -1201,7 +1212,7 @@ def detect_installed_targets(home: Optional[Path] = None) -> List[str]:
     if find_codex_binary() is not None and (
         (root / ".codex" / "config.toml").is_file()
         or (root / ".codex").is_dir()
-        or home is None
+        or probe_host
     ):
         targets.append("codex")
     return targets
@@ -1243,7 +1254,7 @@ def target_mcp_config_paths(target: str, home: Optional[Path] = None) -> List[Pa
         return [root / ".codeium" / "windsurf" / "mcp_config.json"]
     if target == "codex":
         codex_env = os.environ.get("CODEX_HOME", "").strip()
-        if home is None and codex_env:
+        if home is None and codex_env and not os.environ.get("SESSFORK_HOME"):
             return [Path(codex_env).expanduser() / "config.toml"]
         return [root / ".codex" / "config.toml"]
     if target == "all":
@@ -1799,7 +1810,7 @@ def install_agent_skills(home: Optional[Path] = None) -> List[Path]:
     ]
     if (root / ".claude").is_dir():
         destinations.append(root / ".claude" / "skills" / "sessfork" / "SKILL.md")
-    if home is None:
+    if home is None and not os.environ.get("SESSFORK_HOME"):
         env_home = Path.home().expanduser()
         if env_home.resolve() != root.resolve() and (env_home / ".gemini" / "config" / "skills").is_dir():
             destinations.append(env_home / ".gemini" / "config" / "skills" / "sessfork" / "SKILL.md")

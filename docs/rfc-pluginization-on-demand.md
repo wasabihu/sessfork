@@ -9,9 +9,7 @@
   - 既有安全与回归门禁：`docs/security-report.md` 归档 `40/40 PASS (D1..D15)`；当前 `HEAD` `scripts/security_verify.py` 已扩展至 **`47` 项实机对抗探针（`D1..D16`）** + Rust **`215`** 个 `#[test]` 单元测试 + Python **`259`** 个 `unittest` 用例
 - **关联文档**：
   - Rust 内核长期模块化蓝图：[`docs/architecture-browser-modularization.md`](./architecture-browser-modularization.md)
-  - 5/10/20 年产品组合耐久性评估：[`/Users/fengjiali/Documents/promo-radar/products/portfolio-longevity-2026.md`](/Users/fengjiali/Documents/promo-radar/products/portfolio-longevity-2026.md)
-  - 10 年主轴与 90 天收敛计划：[`/Users/fengjiali/Documents/promo-radar/products/primary-axis-90d-plan-2026.md`](/Users/fengjiali/Documents/promo-radar/products/primary-axis-90d-plan-2026.md)
-  - 上游开源生态名录：[`/Users/fengjiali/Documents/promo-radar/products/upstream-ecosystem.md`](/Users/fengjiali/Documents/promo-radar/products/upstream-ecosystem.md)
+  - 内部战略参考（独立归档）：`portfolio-longevity-2026.md`、`primary-axis-90d-plan-2026.md`、`upstream-ecosystem.md`
 
 > **一句话总览（80/20 手术刀切法）**：不做数周大重写，不引入动态库/WASM/子进程工具 RPC；用 3–5 天在两个正交切口下刀——**L1（抗老化切口）**以 `sessfork.provider.v1` 协议把易随 Chrome/OS 演进老化的凭据获取层降级为可替换 Provider，**L2（Token 与市场切口）**将 27 个 MCP 工具零遗漏切分为 9 个 Tool Pack + 1 个 `guard` Policy Pack 并提供静态/动态双轨按需加载（启动 schema 压至 **`4,426 B / ~1,107 tk`，降幅 `-83.3% / 5.97×`**，含动态元工具仅 **`5,033 B / ~1,259 tk`，降幅 `-81.0% / 5.25×`**），且在 Phase 0 对 `browser.rs` 保持 **`0` 行结构改动**。
 
@@ -491,7 +489,7 @@
 
 ## 5. Upstream Ecosystem Default-Dependency Strategy
 
-结合 [`/Users/fengjiali/Documents/promo-radar/products/upstream-ecosystem.md`](/Users/fengjiali/Documents/promo-radar/products/upstream-ecosystem.md) 的现有信任资产与互动红线（90% 真干货解题、零硬广、尊重同仓冷却期），L1 协议化 + L2 Capability Packs 让 `sessfork` 从“全能重工具箱”升级为**上游生态零摩擦默认依赖**。
+结合现有上游生态信任资产与互动红线（90% 真干货解题、零硬广、尊重同仓冷却期），L1 协议化 + L2 Capability Packs 让 `sessfork` 从“全能重工具箱”升级为**上游生态零摩擦默认依赖**。
 
 | 目标生态（Star · 现有信任等级） | 精准产品定位 | 借助 L1/L2 的核心工程卖点 | 最小零负担集成路径（上游 0 代码改动） |
 | :--- | :--- | :--- | :--- |
@@ -542,7 +540,7 @@
 
 ```bash
 # 1. Rust 单元测试与协议不变量（含全部既有 215+ #[test] 用例及新增 packs/provenance 单测）
-cd /Users/fengjiali/Documents/sessfork/rust/sessfork-mcp
+cd rust/sessfork-mcp
 cargo test --locked --all-targets
 
 # 2. Release 单二进制构建与体积/零重依赖校验（必须 <= 2.75 MiB，零新增 crate）
@@ -550,7 +548,7 @@ cargo build --release --locked
 ls -lh target/release/sessfork-mcp
 
 # 3. Python 单元与集成测试（unittest / pytest 任选，覆盖全部 259+ 既有测试与新增 test_providers.py）
-cd /Users/fengjiali/Documents/sessfork
+cd ../..
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 # 若环境已安装 pytest，亦可等效执行：PYTHONPATH=src pytest -q
 

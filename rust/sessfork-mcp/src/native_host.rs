@@ -1436,22 +1436,32 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
                 }
             }
         } else if let Some(val) = a.strip_prefix("--deny-packs=") {
-            if let Err(e) = crate::packs::parse_deny_packs_spec(val) {
-                eprintln!("sessfork-mcp setup: {e}");
-                return 2;
+            let trimmed = val.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                deny_packs_cli = Some(String::new());
+            } else {
+                if let Err(e) = crate::packs::parse_deny_packs_spec(trimmed) {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+                deny_packs_cli = Some(trimmed.to_string());
             }
-            deny_packs_cli = Some(val.trim().to_string());
         } else if a == "--deny-packs" {
             if i + 1 >= args.len() {
                 eprintln!("sessfork-mcp setup: --deny-packs requires a value");
                 return 2;
             }
             i += 1;
-            if let Err(e) = crate::packs::parse_deny_packs_spec(&args[i]) {
-                eprintln!("sessfork-mcp setup: {e}");
-                return 2;
+            let trimmed = args[i].trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                deny_packs_cli = Some(String::new());
+            } else {
+                if let Err(e) = crate::packs::parse_deny_packs_spec(trimmed) {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+                deny_packs_cli = Some(trimmed.to_string());
             }
-            deny_packs_cli = Some(args[i].trim().to_string());
         } else if a == "--dynamic-packs" {
             dynamic_packs_cli = Some(true);
         } else if a == "--no-dynamic-packs" {
@@ -1670,7 +1680,9 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         srv_args.push(format!("--packs={p}"));
     }
     if let Some(ref d) = deny_packs_cli {
-        srv_args.push(format!("--deny-packs={d}"));
+        if !d.is_empty() {
+            srv_args.push(format!("--deny-packs={d}"));
+        }
     }
     if dynamic_packs_cli == Some(true) {
         srv_args.push("--dynamic-packs".to_string());
@@ -2304,6 +2316,22 @@ mod tests {
         assert!(!args3
             .iter()
             .any(|v| v.as_str().is_some_and(|s| s.starts_with("--dynamic-packs"))));
+        // 3b. Clearing inherited --deny-packs=eval with --deny-packs=none removes the flag cleanly.
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--deny-packs=none".into(),
+            ]),
+            0
+        );
+        let doc3b: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let args3b = doc3b["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("args3b");
+        assert!(!args3b
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("--deny-packs"))));
 
         // 4. Fail-closed exit 2 on --packs + --toolset conflict, --deny-packs core, unknown pack.
         for bad_args in [

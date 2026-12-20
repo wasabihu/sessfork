@@ -694,12 +694,24 @@ def discover_external_provider_binary(
         if bin_ok:
             return cand
         if bin_err is not None:
-            policy_violation = bin_err
+            # Fail closed immediately on a tampered/insecure local provider binary rather
+            # than silently falling through to a different executable on PATH.
+            raise ProviderError(
+                "POLICY_BLOCKED",
+                bin_err,
+                exit_code=EXIT_POLICY_BLOCKED,
+                provider=clean_name,
+            )
     elif dir_err is not None:
-        # Only turn an insecure ~/.sessfork/providers dir into a hard policy block if the
-        # requested binary lives there or the directory itself is a symlinked trap.
+        # Turn an insecure ~/.sessfork/providers dir into an immediate hard policy block
+        # if the directory itself is a symlink trap or hosts the requested binary.
         if pdir.is_symlink() or (pdir.is_dir() and (pdir / exe_name).exists()):
-            policy_violation = dir_err
+            raise ProviderError(
+                "POLICY_BLOCKED",
+                dir_err,
+                exit_code=EXIT_POLICY_BLOCKED,
+                provider=clean_name,
+            )
 
     raw_path = os.environ.get("PATH", "") if path_env is None else path_env
     for raw_entry in raw_path.split(os.pathsep):
@@ -1275,20 +1287,29 @@ def describe_external_provider(name: str, exe_path: Path) -> Dict[str, Any]:
             exit_code=EXIT_INTERNAL_ERROR,
             provider=name,
         ) from exc
-    if not isinstance(doc, dict) or doc.get("protocol") != PROVIDER_PROTOCOL:
+    if not isinstance(doc, dict):
+        raise ProviderError(
+            "INVALID_REQUEST",
+            f"Provider '{name}' describe must return a JSON object (got {type(doc).__name__}).",
+            exit_code=EXIT_INVALID_REQUEST,
+            provider=name,
+        )
+    if doc.get("protocol") != PROVIDER_PROTOCOL:
         raise ProviderError(
             "INVALID_REQUEST",
             f"Provider '{name}' returned unsupported protocol {doc.get('protocol')!r} (expected {PROVIDER_PROTOCOL!r}).",
             exit_code=EXIT_INVALID_REQUEST,
             provider=name,
         )
+    raw_platforms = doc.get("platforms")
+    raw_capabilities = doc.get("capabilities")
     return {
         "protocol": PROVIDER_PROTOCOL,
         "name": str(doc.get("name") or name),
         "version": str(doc.get("version") or "0.0.0"),
         "description": str(doc.get("description") or ""),
-        "platforms": list(doc.get("platforms") or []),
-        "capabilities": list(doc.get("capabilities") or []),
+        "platforms": [str(item) for item in raw_platforms] if isinstance(raw_platforms, list) else [],
+        "capabilities": [str(item) for item in raw_capabilities] if isinstance(raw_capabilities, list) else [],
         "requiresUserGesture": bool(doc.get("requiresUserGesture", False)),
         "options": dict(doc.get("options") or {}) if isinstance(doc.get("options"), dict) else {},
         "kind": "external",

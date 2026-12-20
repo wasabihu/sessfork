@@ -1,7 +1,7 @@
 # `sessfork-mcp` 架构演进与 `browser.rs` 模块化抗老化蓝图
 
 > **状态**：**Phase 0 & Phase 1 已落地完成**（`primitives.rs` + 22 个 `src/browser/*.rs` 子模块 + 零开销静态分发 `ActionHook`，实测 `cargo test` **226 passed / 0 failed**、`cargo clippy -D warnings` **0 warnings**、`scripts/security_verify.py` **51/51 PASS**、剥离单二进制 **`2.67 MiB` / `2,804,128 B`**）；**Phase 2（Cargo Workspace 拆分）** 严格维持触发门控暂不启动。配套 RFC：[`docs/rfc-pluginization-on-demand.md`](./rfc-pluginization-on-demand.md)。  
-> **审计目标**：`/Users/fengjiali/Documents/sessfork/rust/sessfork-mcp/`（crate `sessfork-mcp v0.7.0`，Rust 2021，`rust-version = "1.88"`）  
+> **审计目标**：`rust/sessfork-mcp/`（crate `sessfork-mcp v0.7.0`，Rust 2021，`rust-version = "1.88"`）  
 > **核心目标**：在不破坏 **零 Tokio、零外部重依赖、`~2.6 MB` 单二进制** 护城河的前提下，解耦 `browser.rs`（14,864 生产行 / 17,201 总行）的巨型协调器结构，建立清晰的 `sessfork-core` 内核、`ActionHook` 横切边界与可渐进抽离的 Capability Modules，并守住全部高风险安全与状态不变量。
 
 ---

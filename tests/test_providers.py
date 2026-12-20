@@ -1493,6 +1493,137 @@ class ProviderProtocolTests(unittest.TestCase):
                     )
                 self.assertEqual(rc, EXIT_SOURCE_UNAVAILABLE)
 
+    def test_audit_regressions_isolation_all_domains_ttl_malformed_describe_and_fail_closed(self) -> None:
+        from sessfork.chrome import BrowserProfileError
+        from sessfork.mcp_setup import (
+            build_managed_moli_mcp_entry,
+            detect_installed_targets,
+            install_agent_skills,
+            target_mcp_config_paths,
+        )
+        from sessfork.providers import (
+            ProviderError,
+            describe_external_provider,
+            discover_external_provider_binary,
+            list_providers,
+        )
+        from sessfork.state import load_storage_state, prune_state, upsert_session_state
+
+        with tempfile.TemporaryDirectory(prefix="sf_audit_reg_") as tmp:
+            root = Path(tmp)
+            sandbox_home = root / "sandbox_home"
+            host_home = root / "host_home"
+            (host_home / ".gemini" / "config" / "skills").mkdir(parents=True)
+            (host_home / ".codex").mkdir(parents=True)
+            sandbox_home.mkdir(parents=True)
+
+            # 1. SESSFORK_HOME isolates install_agent_skills, codex target path, and detect_installed_targets from host HOME/CODEX_HOME
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SESSFORK_HOME": str(sandbox_home),
+                    "HOME": str(host_home),
+                    "CODEX_HOME": str(host_home / ".codex"),
+                },
+                clear=False,
+            ):
+                written = install_agent_skills()
+                self.assertTrue(all(str(p).startswith(str(sandbox_home)) for p in written))
+                self.assertFalse((host_home / ".gemini" / "config" / "skills" / "sessfork" / "SKILL.md").exists())
+                self.assertEqual(
+                    target_mcp_config_paths("codex"),
+                    [sandbox_home / ".codex" / "config.toml"],
+                )
+                self.assertEqual(detect_installed_targets(), ["antigravity"])
+
+            # 2. --all-domains --ttl writes ttl.json so LocalStorage origins expire on TTL
+            state_path = sandbox_home / ".sessfork" / "state.json"
+            state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            upsert_session_state(
+                new_cookies=[{"name": "sid", "value": "v", "domain": ".app.example.com", "path": "/", "expires": -1}],
+                new_origins=[{"origin": "https://app.example.com", "localStorage": [{"name": "jwt", "value": "tok"}]}],
+                refreshed_domains=[],
+                state_path=state_path,
+                ttl_secs=60,
+            )
+            ttl_file = state_path.parent / "ttl.json"
+            self.assertTrue(ttl_file.is_file())
+            ttl_doc = json.loads(ttl_file.read_text(encoding="utf-8"))
+            self.assertIn("app.example.com", ttl_doc.get("domains", {}))
+            # Force expiry in ttl.json and verify load_storage_state / prune_state drops LocalStorage origin
+            ttl_doc["domains"]["app.example.com"] = 1
+            ttl_file.write_text(json.dumps(ttl_doc), encoding="utf-8")
+            loaded = load_storage_state(state_path)
+            self.assertEqual(loaded["origins"], [])
+            prune_state(state_path=state_path)
+            reloaded = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(reloaded["origins"], [])
+
+            # 3. Malformed non-dict describe JSON & non-list platforms/capabilities never crash with AttributeError/TypeError
+            prov_dir = sandbox_home / ".sessfork" / "providers"
+            prov_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(prov_dir, 0o700)
+            bad_list_bin = _write_mock_provider(
+                prov_dir,
+                "badlist",
+                "import sys\nif sys.argv[1] == 'describe': print('[]')\n",
+                mode=0o700,
+            )
+            with self.assertRaises(ProviderError) as ctx_bad:
+                describe_external_provider("badlist", bad_list_bin)
+            self.assertEqual(ctx_bad.exception.code, "INVALID_REQUEST")
+
+            weird_fields_bin = _write_mock_provider(
+                prov_dir,
+                "weirdfields",
+                "import json, sys\n"
+                "if sys.argv[1] == 'describe':\n"
+                "    print(json.dumps({'protocol':'sessfork.provider.v1','name':'weirdfields','platforms':123,'capabilities':True}))\n"
+                "elif sys.argv[1] == 'health':\n"
+                "    print(json.dumps({'protocol':'sessfork.provider.v1','ok':True,'ready':True}))\n",
+                mode=0o700,
+            )
+            desc_weird = describe_external_provider("weirdfields", weird_fields_bin)
+            self.assertEqual(desc_weird["platforms"], [])
+            self.assertEqual(desc_weird["capabilities"], [])
+            with mock.patch.dict(os.environ, {"SESSFORK_HOME": str(sandbox_home), "PATH": ""}, clear=False):
+                listed = list_providers(base_dir=sandbox_home / ".sessfork", include_health=False)
+                by_name = {item["name"]: item for item in listed}
+                self.assertIn("badlist", by_name)
+                self.assertIn("error", by_name["badlist"])
+
+            # 4. Tampered local ~/.sessfork/providers/ binary fails closed instead of falling through to PATH
+            path_bin_dir = root / "path_bins"
+            _write_mock_provider(path_bin_dir, "shadowed", _STANDARD_MOCK_BODY, mode=0o755)
+            os.chmod(path_bin_dir, 0o755)
+            _write_mock_provider(prov_dir, "shadowed", _STANDARD_MOCK_BODY, mode=0o777)
+            with self.assertRaises(ProviderError) as ctx_shadow:
+                discover_external_provider_binary(
+                    "shadowed",
+                    base_dir=sandbox_home / ".sessfork",
+                    path_env=str(path_bin_dir),
+                )
+            self.assertEqual(ctx_shadow.exception.code, "POLICY_BLOCKED")
+
+            # 5. build_managed_moli_mcp_entry fails closed when --packs/--deny-packs/--dynamic-packs/--guard-destructive requested without Rust sessfork-mcp
+            fake_moli = root / "moli"
+            fake_moli.write_text("#!/bin/sh\necho 'moli 1.1.31'\n", encoding="utf-8")
+            fake_moli.chmod(0o755)
+            with mock.patch("sessfork.mcp_setup.find_rust_mcp_binary", return_value=None):
+                for kwargs in (
+                    {"packs": "triage"},
+                    {"deny_packs": "eval"},
+                    {"dynamic_packs": True},
+                    {"guard_destructive": True},
+                ):
+                    with self.assertRaises(BrowserProfileError):
+                        build_managed_moli_mcp_entry(
+                            state_path=state_path,
+                            moli_bin=fake_moli,
+                            home=sandbox_home,
+                            **kwargs,
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()

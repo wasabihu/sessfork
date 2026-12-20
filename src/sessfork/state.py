@@ -1082,12 +1082,33 @@ def upsert_session_state(
         elif norm_refreshed:
             _remove_ttl_domains_unlocked(norm_refreshed, state_path, mirror_path=mirror_path)
 
-        if ttl_deadline is not None and norm_refreshed:
-            _write_ttl_domains_unlocked(
-                {dom: ttl_deadline for dom in norm_refreshed},
-                state_path,
-                mirror_path=mirror_path,
-            )
+        if ttl_deadline is not None:
+            ttl_target_domains = list(norm_refreshed)
+            if not ttl_target_domains and (new_cookies_list or new_origins_list):
+                derived_ttl_domains: set[str] = set()
+                for item in new_cookies_list or []:
+                    raw_dom = str(item.get("domain", "")).strip().lstrip(".").lower()
+                    if raw_dom:
+                        try:
+                            derived_ttl_domains.add(normalize_domain_filter(raw_dom))
+                        except ValueError:
+                            pass
+                for entry in new_origins_list or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    host = (urlparse(str(entry.get("origin", "")).strip()).hostname or "").lstrip(".").lower()
+                    if host:
+                        try:
+                            derived_ttl_domains.add(normalize_domain_filter(host))
+                        except ValueError:
+                            pass
+                ttl_target_domains = sorted(derived_ttl_domains)
+            if ttl_target_domains:
+                _write_ttl_domains_unlocked(
+                    {dom: ttl_deadline for dom in ttl_target_domains},
+                    state_path,
+                    mirror_path=mirror_path,
+                )
 
         if provenance is not None:
             _upsert_provenance_unlocked(provenance, state_path, replace_all=replace_all)

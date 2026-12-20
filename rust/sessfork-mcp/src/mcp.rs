@@ -728,8 +728,9 @@ pub fn core_tools_manifest() -> Value {
     manifest
 }
 
-/// Compact schemas for all 27 browser tools (stripping verbose per-property descriptions while
-/// preserving all parameters, types, enums, required keys, and truthful MCP annotations).
+/// Compact schemas for all 27 browser tools (stripping verbose per-property descriptions and
+/// low-frequency optional flags while preserving primary parameters, types, enums, required keys,
+/// and truthful MCP annotations; pass `--schema-style full` to advertise every optional parameter).
 pub fn compact_tools_manifest() -> Value {
     let mut manifest = Value::Array(vec![
         json!({
@@ -1185,18 +1186,66 @@ pub fn tools_manifest_for_session(browser: &BrowserManager, session: &McpSession
         } else {
             tools_manifest()
         };
-        match source {
-            Value::Array(arr) => arr
-                .into_iter()
-                .filter(|t| {
-                    t.get("name")
-                        .and_then(Value::as_str)
-                        .and_then(tool_pack)
-                        .is_some_and(|p| active.contains(p) && !denied.contains(p))
-                })
-                .collect(),
-            _ => Vec::new(),
+        let mut combined: Vec<Value> = Vec::new();
+        let mut seen_names: Vec<String> = Vec::new();
+        // When a session started from `--toolset core --dynamic-packs`, additive dynamic enables
+        // preserve the previously advertised legacy core tools (including conditional
+        // `browser_handoff` / `browser_set_storage_state` and legacy core members) unless denied
+        // or explicitly disabled.
+        if session.pack_state.started_from_legacy_core() {
+            let legacy_disabled = session.pack_state.disabled_legacy_packs();
+            let base_legacy = match tools_manifest_for_browser(browser, ToolsetMode::Core) {
+                Value::Array(arr) => arr,
+                _ => Vec::new(),
+            };
+            let legacy_tools: Vec<Value> = if session.pack_state.schema_style() == SchemaStyle::Full
+            {
+                let legacy_names: Vec<String> = base_legacy
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
+                    .collect();
+                match tools_manifest() {
+                    Value::Array(full_arr) => full_arr
+                        .into_iter()
+                        .filter(|t| {
+                            t.get("name")
+                                .and_then(Value::as_str)
+                                .is_some_and(|n| legacy_names.iter().any(|ln| ln == n))
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            } else {
+                base_legacy
+            };
+            for tool in legacy_tools {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(pack) = tool_pack(name) {
+                    if denied.contains(pack) || legacy_disabled.contains(pack) {
+                        continue;
+                    }
+                }
+                seen_names.push(name.to_string());
+                combined.push(tool);
+            }
         }
+        if let Value::Array(arr) = source {
+            for tool in arr {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if seen_names.iter().any(|existing| existing == name) {
+                    continue;
+                }
+                if tool_pack(name).is_some_and(|p| active.contains(p) && !denied.contains(p)) {
+                    seen_names.push(name.to_string());
+                    combined.push(tool);
+                }
+            }
+        }
+        combined
     };
 
     if session.pack_state.dynamic_packs() {
@@ -4349,5 +4398,70 @@ mod tests {
             );
         }
         assert!(legacy_names.contains(&"browser_load_pack"));
+
+        // 11. Regression: additive dynamic enable under `--toolset core --dynamic-packs` must
+        //     preserve previously advertised legacy tools (including `browser_handoff`,
+        //     `browser_set_storage_state`, and legacy core members) while appending the newly enabled pack.
+        let mut handoff_core_mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_packs_test")),
+            cdp_url: None,
+            initial_storage_state: Some(std::env::temp_dir().join("sessfork_legacy_core_state.json")),
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_packs"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        });
+        let (en_leg, en_leg_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":15,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"enable","packs":["extract"]}}
+            }),
+            &mut handoff_core_mgr,
+            &mut legacy_dyn,
+        );
+        assert_eq!(en_leg.unwrap()["result"]["isError"], false);
+        assert_eq!(en_leg_notifs.len(), 1);
+        let (legacy_after, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":16,"method":"tools/list"}),
+            &mut handoff_core_mgr,
+            &mut legacy_dyn,
+        );
+        let legacy_after = legacy_after.unwrap();
+        let legacy_after_names: Vec<&str> = legacy_after["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected_core_tool in CORE_TOOLSET_NAMES {
+            assert!(
+                legacy_after_names.contains(expected_core_tool),
+                "legacy core tool '{expected_core_tool}' vanished after additive enable: {:?}",
+                legacy_after_names
+            );
+        }
+        assert!(
+            legacy_after_names.contains(&"browser_handoff"),
+            "browser_handoff vanished after additive enable under --toolset core --dynamic-packs: {:?}",
+            legacy_after_names
+        );
+        assert!(
+            legacy_after_names.contains(&"browser_set_storage_state"),
+            "browser_set_storage_state vanished after additive enable under --toolset core --dynamic-packs: {:?}",
+            legacy_after_names
+        );
+        assert!(legacy_after_names.contains(&"browser_extract_table"));
+        assert!(legacy_after_names.contains(&"browser_load_pack"));
     }
 }
