@@ -14,7 +14,7 @@
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`40/40`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
+**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`51/51`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Commercial & Audits](#commercial-support--async-engineering)
 
 ![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
 
@@ -28,14 +28,14 @@ AI coding agents hit three walls when automating the web: **Playwright MCP burns
 | :--- | :---: | :---: | :--- |
 | **Already logged in (no 2FA wall)?** | Fresh profile (login wall) | Shares entire Chrome | **Domain-allowlist fork** *(only sites you name)* |
 | **Steals your Chrome window focus?** | Separate browser | Yes (hijacks active tabs) | **Never** — silent background headless |
-| **MCP Schema & Page Token Cost** | `7,242` tk schema / `174k` run | Raw DOM / AX bloat | **`1,096` tk (`--toolset core`) / `-85%` tokens** |
+| **MCP Schema & Page Token Cost** | `7,242` tk schema / `174k` run | Raw DOM / AX bloat | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,259` tk (`--dynamic-packs`, `5.25×`) / `-85%` page tokens** |
 | **12× Heavy-DOM RAM & Cold Start** | `2.44 GB` / `1,788 ms` | Main Chrome RSS | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` faster)** |
-| **Runtime Dependencies** | Node.js + Playwright | Node.js + Chrome | **Zero** (`~2.25 MiB` Rust MCP + stdlib Python CLI) |
+| **Runtime Dependencies** | Node.js + Playwright | Node.js + Chrome | **Zero** (`~2.67 MiB` Rust MCP + stdlib Python CLI) |
 
 *(12× Heavy-DOM numbers independently verified by the `lexmount/moli` team on Apple M4 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839).)*
 
 > [!NOTE]
-> **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `40/40` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
+> **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `51/51` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
 > 1. **Pure Rust Browser MCP only *(never touches Chrome cookies or OS Keychain)*:** Use `sessfork-mcp` as a drop-in, token-saving replacement for `@playwright/mcp` over [`moli`](https://github.com/lexmount/moli) or any local Chromium `--cdp-url`.
 > 2. **+ Chrome Session Forking *(optional, least-privilege)*:** Fork **only** the domains you allowlist (`sessfork github.com linear.app`) into an isolated `0600` Playwright `storageState` — never hand an agent your entire Chrome profile, banking tabs, or corporate SSO. Prefer zero Keychain prompts? Pass `--no-cookies` (SPA/JWT) or use the auditable Chrome/Edge Companion Extension.
 
@@ -60,11 +60,12 @@ Want `-85%` tokens and `-90%` RAM in Claude Code, Cursor, or Codex CLI right now
 
 ```bash
 # Claude Code (one-liner via npx — downloads SHA-256 verified prebuilt Rust binary)
-claude mcp add sessfork-mcp -- npx -y sessfork-mcp --toolset core
+# --packs core --dynamic-packs starts at 5,033 B (~1,259 tk, 5.25x smaller than full) and loads packs on demand
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 
-# Or install the ~2.25 MiB native binary via Homebrew (macOS & Linux)
+# Or install the ~2.67 MiB native binary via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
-claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
+claude mcp add sessfork-mcp -- sessfork-mcp --packs core --dynamic-packs
 ```
 
 **Cursor / Windsurf / Antigravity / VS Code (`mcpServers`):**
@@ -74,7 +75,7 @@ claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
   "mcpServers": {
     "sessfork-mcp": {
       "command": "npx",
-      "args": ["-y", "sessfork-mcp", "--toolset", "core"]
+      "args": ["-y", "sessfork-mcp", "--packs", "core", "--dynamic-packs"]
     }
   }
 }
@@ -84,8 +85,9 @@ claude mcp add sessfork-mcp -- sessfork-mcp --toolset core
 
 ```bash
 brew install wasabihu/tap/sessfork-mcp
-openclaw mcp set sessfork '{"command":"sessfork-mcp","args":["--guard-destructive"]}'
-openclaw mcp probe sessfork   # verifies 27 tools discovered
+# triage = core,extract,handoff + startup-immutable guard; --deny-packs eval hard-blocks JS eval (~1,900 tk, -71.3%)
+openclaw mcp set sessfork '{"command":"sessfork-mcp","args":["--packs","triage","--deny-packs","eval"]}'
+openclaw mcp probe sessfork   # verifies 15 guarded tools discovered (0 JS eval surface)
 openclaw skills install ./examples/openclaw-triage-desk
 ```
 
@@ -355,13 +357,32 @@ sessfork api run items.list --param page=1
 
 - **Fail-closed by default**: Read-only (`GET`/`HEAD`) unless `--allow-write`, SSRF blocks loopback/private targets unless `--allow-private` (runtime-only, never persisted in recipes; local TUN Fake-IP `198.18.0.0/15` is narrowly exempted only for public multi-label FQDNs — see [`docs/security-report.md`](docs/security-report.md)), stops cross-host/login redirects without forwarding cookies (exit `2`), flags WAF/TLS challenges for `sessfork-mcp` L2/L3 fallback (exit `3`), and never prints raw cookies or tokens.
 
+### 6. Capability Packs (`--packs` / `--dynamic-packs`), Pluggable Providers (`sessfork.provider.v1`) & Module Boundaries
+
+- **Orthogonal MCP Capability Packs (`rust/sessfork-mcp`, zero external deps, `~2.67 MiB` single binary)**: All `27` tools remain compiled in one static binary and partition cleanly into **9 disjoint Tool Packs** (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus **1 startup-immutable Policy Pack (`guard`)**:
+  - **Track A (static, 100% client compatible)**: `--packs core` advertises `9` tools in **`4,426 B` / `~1,107 tk`** (**`-83.3%` / `5.97×`** smaller than default `26,437 B` `full`; presets: `minimal`, `research` `~1,599 tk`, `triage` `~1,900 tk` `-71.3%`, `automation` `~2,059 tk`, `all` compact `13,504 B`). Legacy `--toolset full` (`26,437 B`) and `--toolset core` (`5,019 B`, 9-base) remain 100% backward-compatible.
+  - **Track B (dynamic on-demand)**: `--packs core --dynamic-packs` starts at **`5,033 B` / `~1,259 tk`** (**`-81.0%` / `5.25×`** smaller than `full`, `9` core tools + `browser_load_pack`), emits `notifications/tools/list_changed`, and includes inline parameter cards for clients that ignore `list_changed`.
+  - **Fail-closed `--deny-packs` & immutable `guard`**: `--deny-packs eval` removes `browser_evaluate` / `browser_frames` from `tools/list`, blocks direct `tools/call`, and rejects dynamic `browser_load_pack` enable attempts; `guard` can only be set at startup (never disabled by LLM; `--packs triage --no-guard-destructive` exits code `2`).
+- **Pluggable StorageState Providers (`sessfork.provider.v1`)**:
+  ```bash
+  # Inspect built-in (chrome-local, native-host, fingerprint-vendor, file-import) & external sessfork-provider-* plugins
+  sessfork providers list
+  # Sync via Companion Extension (Windows v20 ABE / zero Keychain) or any external sessfork-provider-<name>
+  sessfork github.com linear.app --provider native-host
+  sessfork github.com --provider okta-sso --ttl 3600 --provider-opt profile=corp
+  ```
+  External providers live in `~/.sessfork/providers/` (`0700`) or absolute `PATH` directories, write strictly to a pre-created `0600` `O_NOFOLLOW` staging file (`<= 16 MiB`), and pass through coordinator zero-secret-echo scanning, defense-in-depth domain re-filtering (`POLICY_BLOCKED` on 100%-foreign output), TTL clamping (`<= 7d`), and sibling `0600` `provenance.json` recording while keeping `state.json` pure Playwright `{cookies, origins}`.
+- **Frozen Peripheral Modules (Maintenance Boundary)**: To keep the core kernel lean and prevent feature sprawl, four peripheral modules are explicitly **FROZEN** (security and crash fixes only; no new UI features, vendor SDKs, or legacy bridge flags): `src/sessfork/ui_server.py`, `src/sessfork/vendors.py`, `src/sessfork/moli_bridge.py`, and `extension/idor_engine.js`.
+
 ---
 
 ## Cheat Sheet
 
 | Goal | Command |
 | :--- | :--- |
-| One-time setup (MCP + Skill for all detected agents) | `sessfork --setup` |
+| One-time setup (MCP + Skill for all detected agents) | `sessfork --setup` *(add `--packs core --dynamic-packs` or `--packs triage --deny-packs eval`)* |
+| List built-in & external `sessfork.provider.v1` providers | `sessfork providers list` *(or `sessfork providers health <name>`)* |
+| Fork via a specific provider (e.g. Companion Extension / external) | `sessfork github.com --provider native-host` *(or `--provider <name> --ttl 3600`)* |
 | Direct 0-browser JSON query / replay saved API recipe | `sessfork api get "<url>" --pick id,title --format tsv` / `sessfork api run <name>` |
 | Fork Cookies + LocalStorage for domains | `sessfork github.com linear.app` |
 | Create/list/fork into a named isolated Profile Vault | `sessfork profile create us-qa --timezone America/New_York` / `sessfork github.com --vault us-qa` |
@@ -531,12 +552,12 @@ Need to silently capture authenticated Notion, Feishu, Confluence, or internal r
 # Unit & multi-process concurrency tests
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 
-# Reproducible 40/40 adversarial security verification (`D1..D15`) & 5-scenario stress test
-python3 scripts/security_verify.py
+# Reproducible 51/51 adversarial security verification (`D1..D17`) & 5-scenario stress test
+SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scripts/security_verify.py
 python3 scripts/stress_test.py
 ```
 
-See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `40/40 PASS` across `D1..D15`).
+See [docs/benchmarks.md](docs/benchmarks.md), [docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md), and [docs/security-report.md](docs/security-report.md) for measured macOS ARM64 results (`13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX sync, `7.2×` fused batch pipelines, `5.97×` `--packs core` / `5.25×` `--dynamic-packs` schema savings, `0%` lost updates under 16-process concurrency, `20/20` 50-origin hot reloads, 8 isolated `serve-api` Moli processes at `42.2 MiB`/session avg with `0` orphans, and `51/51 PASS` across `D1..D17`).
 
 ## Commercial Support & Async Engineering
 

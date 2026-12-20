@@ -1,6 +1,6 @@
 # sessfork-mcp — Native Rust CDP MCP Server (Moli & External Chromium/CEF)
 
-A **~2.25 MiB**, **zero-Node.js / zero-Tokio** native Rust CDP MCP server (plus `serve-api` loopback CDP lifecycle REST server and built-in Chrome/Edge Native Messaging host) for [`lexmount/moli`](https://github.com/lexmount/moli) **and any local Chromium / `chrome-headless-shell` / CEF / fingerprint CDP browser via `--cdp-url` or profile launchers** — works **completely standalone on macOS, Linux, and Windows** (no Python, no Chrome required) or paired with [`sessfork`](../../README.md) / the [Companion Extension](../../extension/README.md) to fork live Chrome Cookies & LocalStorage into your background agent browser.
+A **~2.67 MiB**, **zero-Node.js / zero-Tokio** native Rust CDP MCP server (plus `serve-api` loopback CDP lifecycle REST server and built-in Chrome/Edge Native Messaging host) for [`lexmount/moli`](https://github.com/lexmount/moli) **and any local Chromium / `chrome-headless-shell` / CEF / fingerprint CDP browser via `--cdp-url` or profile launchers** — works **completely standalone on macOS, Linux, and Windows** (no Python, no Chrome required) or paired with [`sessfork`](../../README.md) / the [Companion Extension](../../extension/README.md) to fork live Chrome Cookies & LocalStorage into your background agent browser.
 
 On **macOS & Linux**, it talks directly to `moli serve --remote-debugging-pipe` over OS file descriptors 3 & 4 (NUL-framed JSON, zero TCP ports). On **Windows**, it launches `moli.exe serve --host 127.0.0.1 --port 0` (kernel-assigned port, zero TOCTOU) over a pure-std RFC 6455 loopback WebSocket (`34.2 ms` spawn, `0.086 ms/call` vs `23.2 ms` / `0.042 ms/call` on Unix pipe) guarded by a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and `CREATE_NO_WINDOW`. With **`--cdp-url http://127.0.0.1:<port>`**, it also attaches directly to any running loopback Chromium / CEF / stealth-browser CDP endpoint (disposing only its own created isolated contexts on close/EOF without shutting down the host browser) — replacing the `~298 MB` Node.js `@playwright/mcp` wrapper everywhere.
 
@@ -46,13 +46,13 @@ sessfork-mcp --cdp-url http://127.0.0.1:9222
 
 ```bash
 # Option A · Zero-install via npx (downloads SHA-256 verified prebuilt Rust binary on first run)
-claude mcp add moli-browser -- npx -y sessfork-mcp --toolset core
+claude mcp add moli-browser -- npx -y sessfork-mcp --packs core --dynamic-packs
 
 # Install Moli (if not already installed — or use --cdp-url with any local Chromium)
 curl --proto '=https' --tlsv1.2 -fsSL \
   https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh
 
-# Option B · Install prebuilt ~2.25 MiB sessfork-mcp via Homebrew (macOS & Linux)
+# Option B · Install prebuilt ~2.67 MiB sessfork-mcp via Homebrew (macOS & Linux)
 brew install wasabihu/tap/sessfork-mcp
 
 # Option C · Install via verified release script (macOS arm64/x64, Linux x64/arm64, SHA-256 verified)
@@ -164,13 +164,32 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 | `--layout` | off (DOM-first) | Enable Moli's on-demand layout engine (required for screenshots) |
 | `--compact` | off | Default snapshots to zero-layout distilled interactive+semantic view & active-modal scoping |
 | `--diff` | off | Default `click`/`type`/`press_key` to Action Receipts (`OK` / `WARNING: NO_OP`) + shift-invariant `+/-` diffs (cuts 8-step cumulative input tokens by **85.4%**) |
-| `--toolset <full\|core>` | `full` (`27` tools) | `core` advertises `9` orthogonal tools (`-83.1%` live `tools/list` schema tokens, `1,096` vs `6,486` tk) while retaining 100% `tools/call` compatibility (`SESSFORK_MCP_TOOLSET` also supported) |
+| `--toolset <full\|core>` | `full` (`27` tools) | Legacy binary switch (`SESSFORK_MCP_TOOLSET`): `full` (`26,437 B` / `~6,610 tk`, 27 verbose tools) or `core` (`5,019 B` / `~1,255 tk`, 9-base compact tools; conflicts fail-closed with `--packs`, exit `2`) |
+| `--packs <CSV\|preset>` | none (uses `--toolset`) | Orthogonal Capability Packs (`SESSFORK_MCP_PACKS`): 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) + startup-immutable Policy Pack `guard`, or presets `minimal` (`core`, `4,426 B` / `~1,107 tk`, **`-83.3%` / `5.97×`**), `research` (`core,extract`, `~1,599 tk`), `triage` (`core,extract,handoff,guard`, `~1,900 tk`, `-71.3%`), `automation` (`core,forms,batch,handoff`, `~2,059 tk`), `all` (`27` compact tools, `13,504 B`) |
+| `--deny-packs <CSV>` | none | Fail-closed pack deny-list (`SESSFORK_MCP_DENY_PACKS`, e.g. `--deny-packs eval`): removes tools from `tools/list`, rejects direct `tools/call`, and blocks dynamic `browser_load_pack` (`core` and `guard` cannot be denied, exit `2`) |
+| `--dynamic-packs` | off | Enable `browser_load_pack` (`606 B`) + `capabilities.tools.listChanged = true` (`SESSFORK_MCP_DYNAMIC_PACKS=1`). `--packs core --dynamic-packs` starts at **`5,033 B` / `~1,259 tk`** (`-81.0%` / `5.25×` vs `full`), emits `notifications/tools/list_changed`, and returns inline param cards for clients that ignore notifications (`guard` remains startup-immutable) |
+| `--schema-style <auto\|compact\|full>` | `auto` | Schema verbosity (`SESSFORK_MCP_SCHEMA_STYLE`): `auto` uses `compact` for `--packs` and `full` for default `--toolset full` |
 | `--trace-steps <N>` | `128` (`1..=1024`) | In-RAM per-context `browser_trace` ring buffer capacity (`SESSFORK_TRACE_STEPS` also supported; zero default disk writes; use `browser_trace(action="save"\|"start")` to persist redacted `0600` `.jsonl` files and same-origin `~/.sessfork/sites/{host}.json` memory) |
-| `--guard-destructive` | off (`--no-guard-destructive` to disable) | Opt-in pre-execution fence (`SESSFORK_GUARD_DESTRUCTIVE`) blocking destructive clicks, `submit=true` fills, Enter submits, `<script>`/navigation `browser_evaluate` escapes, and unconfirmed `browser_webmcp_call` writes unless `confirmDestructive=true` |
+| `--guard-destructive` | off (`--no-guard-destructive` to disable) | Opt-in pre-execution fence (`SESSFORK_GUARD_DESTRUCTIVE`) blocking destructive clicks, `submit=true` fills, Enter submits, `<script>`/navigation `browser_evaluate` escapes, and unconfirmed `browser_webmcp_call` writes unless `confirmDestructive=true` (conflicts fail-closed with `--packs` containing `guard`/`triage`, exit `2`) |
 | `serve-api [OPTIONS]` | — | Run loopback (`127.0.0.1`) HTTP/1.1 CDP lifecycle REST API (`--port`, `--engine moli\|chrome`, `--max-sessions`, `--idle-timeout-secs`, `--token-file`) |
-| `native-host` | auto-detected on Chrome launch | Run Chrome/Edge Native Messaging host (`com.wasabihu.sessfork`) for the [Companion Extension](../../extension/README.md) |
+| `native-host` | auto-detected on Chrome launch | Run Chrome/Edge Native Messaging host (`com.wasabihu.sessfork`) for the [Companion Extension](../../extension/README.md); atomically records per-domain `0600` `O_NOFOLLOW` `provenance.json` (`provider: "native-host"`, zero secrets) alongside `state.json` |
 | `register-host [--extension-id <ID>]` | fixed ID + `--browser all` | Register Native Messaging manifest in Chrome / Edge / Brave / Chromium (HKCU Registry on Windows, JSON manifest on macOS/Linux; defaults to official fixed extension ID `eipgnmlpcpmadpbignmifidnbjfmlphm`) |
-| `setup --mcp-file <PATH>` | `--name sessfork-moli` · `--format auto` | Atomically wire `sessfork-mcp` into an MCP JSON config (`mcpServers` or auto-detected OpenCode `opencode.json` `mcp` format, zero Python needed) |
+| `setup --mcp-file <PATH>` | `--name sessfork-moli` · `--format auto` | Atomically wire `sessfork-mcp` into an MCP JSON config (`mcpServers` or auto-detected OpenCode `opencode.json` `mcp` format, zero Python needed; supports `--packs`, `--deny-packs`, `--dynamic-packs`, `--toolset`, `--guard-destructive`) |
+
+## Capability Packs & On-Demand Loading (`--packs` / `--dynamic-packs`)
+
+All **27 tools** remain compiled inside the single `~2.67 MiB` (`2,804,128 B`) static binary (zero dynamic libraries, zero per-tool subprocesses) and partition cleanly into **9 disjoint Tool Packs** (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus **1 startup-immutable Policy Pack (`guard`)**:
+
+| Mode | Tools | Measured `{"tools":[...]}` Bytes | ~Tokens / Turn | Savings vs. `full` |
+| :--- | :---: | ---: | ---: | :---: |
+| Default `--toolset full` (verbose) | `27` | `26,437 B` | `6,610 tk` | baseline (`1.00×`) |
+| Legacy `--toolset core` (9-base, `--no-handoff`) | `9` | `5,019 B` | `1,255 tk` | `-81.0%` (`5.27×`) |
+| **`--packs core`** *(Track A · static)* | `9` | **`4,426 B`** | **`1,107 tk`** | **`-83.3%` (`5.97×`)** |
+| **`--packs core --dynamic-packs`** *(Track B · on-demand)* | `10` | **`5,033 B`** | **`1,259 tk`** | **`-81.0%` (`5.25×`)** |
+| **`--packs research`** (`core,extract`) | `13` | `6,393 B` | `1,599 tk` | `-75.8%` (`4.14×`) |
+| **`--packs triage --deny-packs eval`** (`core,extract,handoff,guard`) | `15` | `7,599 B` | `1,900 tk` | `-71.3%` (`3.48×`) |
+| **`--packs automation`** (`core,forms,batch,handoff`) | `16` | `8,236 B` | `2,059 tk` | `-68.8%` (`3.21×`) |
+| `--packs all` *(compact 27 tools)* | `27` | `13,504 B` | `3,376 tk` | `-48.9%` (`1.96×`) |
 
 ## Small-Model Ergonomic Mode (`--compact --diff`, Zero Layout)
 

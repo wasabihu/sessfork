@@ -3574,6 +3574,68 @@ impl Drop for CdpPipeClient {
     }
 }
 
+pub(crate) fn find_or_create_target(
+    cdp: &CdpPipeClient,
+    browser_context_id: Option<&str>,
+) -> Result<(String, String), String> {
+    const TARGET_IO_TIMEOUT: Duration = Duration::from_secs(15);
+    let mut existing_target: Option<String> = None;
+    if browser_context_id.is_none() {
+        if let Ok(resp) = cdp.call("Target.getTargets", json!({}), None, TARGET_IO_TIMEOUT) {
+            if let Some(infos) = resp.get("targetInfos").and_then(|v| v.as_array()) {
+                for info in infos {
+                    if info.get("type").and_then(|v| v.as_str()) == Some("page") {
+                        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
+                            existing_target = Some(tid.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let target_id = if let Some(tid) = existing_target {
+        tid
+    } else {
+        let mut create_params = json!({ "url": "about:blank" });
+        if let Some(ctx_id) = browser_context_id {
+            if let Some(obj) = create_params.as_object_mut() {
+                obj.insert(
+                    "browserContextId".to_string(),
+                    Value::String(ctx_id.to_string()),
+                );
+            }
+        }
+        let tgt = cdp.call("Target.createTarget", create_params, None, TARGET_IO_TIMEOUT)?;
+        tgt.get("targetId")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
+            .to_string()
+    };
+
+    let att = cdp.call(
+        "Target.attachToTarget",
+        json!({ "targetId": &target_id, "flatten": true }),
+        None,
+        TARGET_IO_TIMEOUT,
+    )?;
+    let session_id = att
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
+        .to_string();
+
+    let _ = cdp.call_pipelined(
+        &[
+            ("Page.enable", json!({}), Some(&session_id)),
+            ("Runtime.enable", json!({}), Some(&session_id)),
+        ],
+        TARGET_IO_TIMEOUT,
+    );
+    Ok((target_id, session_id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4412,7 +4474,7 @@ mod tests {
         }
         let bin = if cfg!(windows) { "moli.exe" } else { "moli" };
         candidates.push(
-            crate::native_host::default_home_dir()
+            crate::primitives::default_home_dir()
                 .join(".local")
                 .join("bin")
                 .join(bin),

@@ -1,9 +1,10 @@
 use crate::browser::{
     parse_batch_params, parse_batch_steps, parse_save_playbook_spec, parse_scout_options,
     parse_upload_paths, BrowserManager, NavigateCallOptions, NavigateExtractMode,
-    NavigationWaitUntil, ToolsetMode,
+    NavigationWaitUntil,
 };
 use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
+use crate::packs::{tool_pack, McpSession, PackId, PackSet, SchemaStyle, ToolsetMode};
 use crate::trace::parse_trace_call_args_with_max;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -727,6 +728,483 @@ pub fn core_tools_manifest() -> Value {
     manifest
 }
 
+/// Compact schemas for all 27 browser tools (stripping verbose per-property descriptions while
+/// preserving all parameters, types, enums, required keys, and truthful MCP annotations).
+pub fn compact_tools_manifest() -> Value {
+    let mut manifest = Value::Array(vec![
+        json!({
+            "name": "browser_navigate",
+            "description": "Navigate to http(s) URL; optional wait/extract (markdown|forms|table) or newTab.",
+            "annotations": tool_annotations("Navigate to URL", false, false, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "snapshot": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "waitUntil": { "type": "string", "enum": ["load", "domcontentloaded"] },
+                    "timeoutMs": { "type": "integer" },
+                    "waitForText": { "type": "string" },
+                    "waitForTextGone": { "type": "string" },
+                    "waitForAnyText": { "type": "array", "items": { "type": "string" } },
+                    "extract": { "type": "string", "enum": ["markdown", "forms", "table"] },
+                    "newTab": { "type": "boolean" }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "browser_snapshot",
+            "description": "Capture accessibility snapshot (including same-origin iframes) with [ref=eN]/[ref=cN] handles; pass optional 'ref' to scope to a subtree.",
+            "annotations": tool_annotations("Capture Accessibility Snapshot", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "maxChars": { "type": "integer" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" },
+                    "includeChrome": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_find",
+            "description": "Find AX elements by text, anyOf, or ARIA role with [ref=eN].",
+            "annotations": tool_annotations("Find Page Elements", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "anyOf": { "type": "array", "items": { "type": "string" } },
+                    "role": { "type": "string" },
+                    "maxResults": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_inspect_forms",
+            "description": "Inspect visible forms/controls with labels, options, validation errors, and [ref=fN] handles.",
+            "annotations": tool_annotations("Inspect Page Forms", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_fill_form",
+            "description": "Atomically fill 1..40 fields ([{ref|selector|label, value?, valueFromFile?, checked?, optionLabel?, mode?}]) and optional uploads ([{ref?, selector?, paths:[...]}]).",
+            "annotations": tool_annotations("Fill Structured Form", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fields": { "type": "array", "items": { "type": "object" } },
+                    "uploads": { "type": "array", "items": { "type": "object" } },
+                    "submit": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_extract_table",
+            "description": "Extract visible table/grid as Markdown with [Label ref=tN] handles and optional row filtering.",
+            "annotations": tool_annotations("Extract Structured Table", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "tableIndex": { "type": "integer" },
+                    "filterText": { "type": "string" },
+                    "maxRows": { "type": "integer" },
+                    "maxChars": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_scout",
+            "description": "Scout 1..8 http(s) URLs concurrently and extract forms/emails/CAPTCHA hints or Markdown in one turn.",
+            "annotations": tool_annotations("Scout Multiple URLs", false, false, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "urls": { "type": "array", "items": { "type": "string" } },
+                    "timeoutMs": { "type": "integer" },
+                    "waitUntil": { "type": "string", "enum": ["domcontentloaded", "load"] },
+                    "extract": { "type": "string", "enum": ["forms", "markdown", "summary"] },
+                    "maxCharsPerUrl": { "type": "integer" },
+                    "isolatedContext": { "type": "string" }
+                },
+                "required": ["urls"]
+            }
+        }),
+        json!({
+            "name": "browser_tabs",
+            "description": "Manage tabs (list [default]|new|select|close) with optional isolatedContext or local profile.",
+            "annotations": tool_annotations("Manage Browser Tabs", false, false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "new", "select", "close"], "default": "list" },
+                    "index": { "type": "integer", "minimum": 0 },
+                    "tabId": { "type": "string" },
+                    "isolatedContext": { "type": "string" },
+                    "profile": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_set_storage_state",
+            "description": "Hot-reload Cookies/LocalStorage from a storageState JSON file inside --output-dir (zero credential echo).",
+            "annotations": tool_annotations("Hot-Reload Session Storage State", false, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string" }
+                },
+                "required": ["filename"]
+            }
+        }),
+        json!({
+            "name": "browser_click",
+            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot (optional extract='markdown' to include card/body text).",
+            "annotations": tool_annotations("Click Element", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "trusted": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "extract": { "type": "string", "enum": ["markdown"] }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_type",
+            "description": "Type text into input/textarea by ref or selector with Action Receipt.",
+            "annotations": tool_annotations("Type Text", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "clear": { "type": "boolean" },
+                    "submit": { "type": "boolean" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" }
+                },
+                "required": ["text"]
+            }
+        }),
+        json!({
+            "name": "browser_press_key",
+            "description": "Dispatch a keyboard key press (e.g. 'Enter', 'Escape', 'Tab') and return an Action Receipt.",
+            "annotations": tool_annotations("Press Keyboard Key", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
+                },
+                "required": ["key"]
+            }
+        }),
+        json!({
+            "name": "browser_file_upload",
+            "description": "Upload local files inside --upload-root to <input type=\"file\"> (paths=[] to clear).",
+            "annotations": tool_annotations("Upload Local Files", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "ref": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" },
+                    "scopeModal": { "type": "boolean" }
+                },
+                "required": ["paths"]
+            }
+        }),
+        json!({
+            "name": "browser_frames",
+            "description": "List top frame and child iframes with authoritative origins and sanitized URLs.",
+            "annotations": tool_annotations("List Page Frames", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "browser_batch",
+            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?, trusted?}]) or saved playbook in one call.",
+            "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": { "type": "array", "items": { "type": "object" } },
+                    "playbook": { "type": "string" },
+                    "params": { "type": "object" },
+                    "compact": { "type": "boolean" },
+                    "diff": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_evaluate",
+            "description": "Evaluate JS expression/arrow function in current page or authorized child iframe.",
+            "annotations": tool_annotations("Evaluate JavaScript", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "function": { "type": "string" },
+                    "expression": { "type": "string" },
+                    "frameId": { "type": "string" },
+                    "allowCrossOrigin": { "type": "boolean" },
+                    "expectedOrigin": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_navigate_back",
+            "description": "Go back to the previous page in tab history.",
+            "annotations": tool_annotations("Navigate Back", false, false, false, true),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "browser_wait_for",
+            "description": "Wait for text, textGone, anyText, completed download, or bounded sleep (optional snapshot).",
+            "annotations": tool_annotations("Wait for Page State", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "textGone": { "type": "string" },
+                    "anyText": { "type": "array", "items": { "type": "string" } },
+                    "download": { "type": "boolean" },
+                    "time": { "type": "number" },
+                    "snapshot": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_console_messages",
+            "description": "Return recent browser console log messages for the current tab.",
+            "annotations": tool_annotations("Read Console Messages", true, false, true, false),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "browser_network",
+            "description": "Inspect redacted XHR/Fetch requests and 2KB JSON response shapes via requestId.",
+            "annotations": tool_annotations("Inspect Redacted Network & JSON Shapes", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "string" },
+                    "requestId": { "type": "string" },
+                    "includeStatic": { "type": "boolean" },
+                    "maxEntries": { "type": "integer" },
+                    "clear": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_take_screenshot",
+            "description": "Capture a PNG screenshot into --output-dir (requires --layout).",
+            "annotations": tool_annotations("Capture PNG Screenshot", false, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "filename": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_extract_markdown",
+            "description": "Extract clean structure-first Markdown from current DOM without layout (defaults to main/article).",
+            "annotations": tool_annotations("Extract Clean Markdown", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "mainOnly": { "type": "boolean" },
+                    "cursor": { "type": "string" },
+                    "maxChars": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_webmcp_list",
+            "description": "List native WebMCP tools registered by the current page and child frames.",
+            "annotations": tool_annotations("List Page WebMCP Tools", true, false, true, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "frameId": { "type": "string" },
+                    "waitMs": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_webmcp_call",
+            "description": "Invoke a page-registered WebMCP tool with JSON arguments (zero clicks, inherits auth).",
+            "annotations": tool_annotations("Invoke Page WebMCP Tool", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "arguments": { "type": "object" },
+                    "frameId": { "type": "string" },
+                    "confirm": { "type": "boolean" },
+                    "timeoutMs": { "type": "integer" }
+                },
+                "required": ["name"]
+            }
+        }),
+        json!({
+            "name": "browser_handoff",
+            "description": "Hand off tab to human verification/login window with optional zero-echo prefill fields ([{ref|selector|label, value?|valueFromFile?}]) and uploads ([{ref?, selector?, paths:[...]}]), then pull updated session state back.",
+            "annotations": tool_annotations("Hand Off Tab to Human Window", false, true, false, true),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["start", "fill", "status", "complete", "cancel"] },
+                    "handoffId": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "persist": { "type": "boolean" },
+                    "fields": { "type": "array", "items": { "type": "object" } },
+                    "uploads": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "browser_trace",
+            "description": "Inspect/save redacted flight recorder (128 steps) and manage same-origin SitePlaybooks/hints.",
+            "annotations": tool_annotations("Inspect or Save Session Trace", false, false, false, false),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "save", "start", "stop", "clear", "promote_playbook", "set_site_hint", "delete_playbook", "clear_site_hint"]
+                    },
+                    "last": { "type": "integer" },
+                    "playbookId": { "type": "string" },
+                    "playbookName": { "type": "string" },
+                    "host": { "type": "string" },
+                    "wait": { "type": "object" },
+                    "comboboxAliases": { "type": "object" },
+                    "knownCaptcha": { "type": "string", "enum": ["none", "recaptcha", "hcaptcha", "turnstile"] }
+                }
+            }
+        }),
+        json!({
+            "name": "browser_close",
+            "description": "Close the underlying Moli browser instance cleanly.",
+            "annotations": tool_annotations("Close Browser Session", false, false, true, false),
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+    ]);
+    inject_optional_tab_id_schema(&mut manifest, true);
+    manifest
+}
+
+/// Lightweight dynamic capability-pack management meta-tool (`606 B <= 650 B`).
+pub fn load_pack_tool_schema() -> Value {
+    json!({
+        "name": "browser_load_pack",
+        "description": "List, enable, or disable optional MCP capability packs (extract, forms, batch, network, eval, handoff, trace, webmcp) on demand.",
+        "annotations": tool_annotations("Manage Capability Packs", false, false, true, false),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": { "type": "string", "enum": ["list", "enable", "disable"], "default": "enable" },
+                "packs": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["extract", "forms", "batch", "network", "eval", "handoff", "trace", "webmcp"]
+                    }
+                },
+                "includeSchemas": { "type": "boolean" }
+            }
+        }
+    })
+}
+
+pub fn tools_manifest_for_session(browser: &BrowserManager, session: &McpSession) -> Value {
+    let denied = session.pack_state.denied_packs();
+    let mut tools = if session.pack_state.uses_legacy_core_manifest() {
+        let base_legacy = match tools_manifest_for_browser(browser, ToolsetMode::Core) {
+            Value::Array(arr) => arr,
+            _ => Vec::new(),
+        };
+        let selected = if session.pack_state.schema_style() == SchemaStyle::Full {
+            let legacy_names: Vec<String> = base_legacy
+                .iter()
+                .filter_map(|t| t.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .collect();
+            match tools_manifest() {
+                Value::Array(full_arr) => full_arr
+                    .into_iter()
+                    .filter(|t| {
+                        t.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| legacy_names.iter().any(|ln| ln == n))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            base_legacy
+        };
+        if denied.is_empty() {
+            selected
+        } else {
+            selected
+                .into_iter()
+                .filter(|t| {
+                    t.get("name")
+                        .and_then(Value::as_str)
+                        .and_then(tool_pack)
+                        .is_none_or(|p| !denied.contains(p))
+                })
+                .collect()
+        }
+    } else {
+        let active = session.pack_state.active_packs();
+        let source = if session.pack_state.use_compact_schemas() {
+            compact_tools_manifest()
+        } else {
+            tools_manifest()
+        };
+        match source {
+            Value::Array(arr) => arr
+                .into_iter()
+                .filter(|t| {
+                    t.get("name")
+                        .and_then(Value::as_str)
+                        .and_then(tool_pack)
+                        .is_some_and(|p| active.contains(p) && !denied.contains(p))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+
+    if session.pack_state.dynamic_packs() {
+        tools.push(load_pack_tool_schema());
+    }
+    Value::Array(tools)
+}
+
 #[cfg(test)]
 pub fn tools_manifest_for_mode(mode: ToolsetMode) -> Value {
     match mode {
@@ -735,8 +1213,8 @@ pub fn tools_manifest_for_mode(mode: ToolsetMode) -> Value {
     }
 }
 
-pub fn tools_manifest_for_browser(browser: &BrowserManager) -> Value {
-    match browser.toolset_mode() {
+pub fn tools_manifest_for_browser(browser: &BrowserManager, mode: ToolsetMode) -> Value {
+    match mode {
         ToolsetMode::Full => tools_manifest(),
         ToolsetMode::Core => {
             let mut tools = match core_tools_manifest() {
@@ -783,10 +1261,121 @@ pub fn tools_manifest_for_browser(browser: &BrowserManager) -> Value {
     }
 }
 
+fn tool_call_jsonrpc_response(req_id: Value, text: String, is_error: bool) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "content": [{ "type": "text", "text": text }],
+            "isError": is_error
+        }
+    })
+}
+
+fn handle_browser_load_pack(
+    args: &Value,
+    session: &mut McpSession,
+) -> Result<(String, Vec<Value>), String> {
+    if !session.pack_state.dynamic_packs() {
+        return Err(
+            "Dynamic pack loading is disabled; start sessfork-mcp with --dynamic-packs (or SESSFORK_MCP_DYNAMIC_PACKS=1) to use browser_load_pack"
+                .to_string(),
+        );
+    }
+    if args.get("tabId").is_some() {
+        return Err("Parameter 'tabId' is not supported by 'browser_load_pack'".to_string());
+    }
+
+    let action = match args.get("action") {
+        None | Some(Value::Null) => "enable".to_string(),
+        Some(Value::String(s)) => {
+            let low = s.trim().to_ascii_lowercase();
+            match low.as_str() {
+                "list" | "enable" | "disable" => low,
+                other => {
+                    return Err(format!(
+                        "Invalid browser_load_pack action '{other}': expected 'list', 'enable', or 'disable'"
+                    ));
+                }
+            }
+        }
+        Some(_) => {
+            return Err(
+                "Parameter 'action' must be a string ('list', 'enable', or 'disable')".to_string(),
+            );
+        }
+    };
+
+    let include_schemas = match args.get("includeSchemas") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err("Parameter 'includeSchemas' must be a boolean".to_string());
+        }
+    };
+
+    if action == "list" {
+        return Ok((session.pack_state.render_pack_list(), Vec::new()));
+    }
+
+    let raw_packs = args
+        .get("packs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!(
+                "Parameter 'packs' must be a non-empty array of pack names for action='{action}'"
+            )
+        })?;
+    let mut parsed_packs = Vec::with_capacity(raw_packs.len());
+    for item in raw_packs {
+        let Some(name) = item.as_str() else {
+            return Err("Every entry in 'packs' must be a string pack name".to_string());
+        };
+        let pack = PackId::parse_single(name)?;
+        parsed_packs.push(pack);
+    }
+
+    let mutation = if action == "disable" {
+        session.pack_state.disable_packs(&parsed_packs)?
+    } else {
+        session.pack_state.enable_packs(&parsed_packs)?
+    };
+    let notifications = if mutation.changed {
+        vec![json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/tools/list_changed"
+        })]
+    } else {
+        Vec::new()
+    };
+    let summary = session.pack_state.render_mutation_summary(
+        &action,
+        &parsed_packs,
+        &mutation,
+        include_schemas,
+    );
+    Ok((summary, notifications))
+}
+
+/// Backward-compatible JSON-RPC entry point preserving exact legacy full-toolset behavior.
+#[cfg(test)]
 pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Option<Value> {
+    let mut session = McpSession::from_legacy_toolset(ToolsetMode::Full);
+    handle_jsonrpc_message_with_session(msg, browser, &mut session).0
+}
+
+/// Stateful JSON-RPC handler supporting Capability Packs, `--deny-packs`, and dynamic
+/// `notifications/tools/list_changed` emissions.
+pub fn handle_jsonrpc_message_with_session(
+    msg: &Value,
+    browser: &mut BrowserManager,
+    session: &mut McpSession,
+) -> (Option<Value>, Vec<Value>) {
     let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
     // JSON-RPC notifications have no id and must not receive a response.
-    let req_id = msg.get("id")?.clone();
+    let Some(req_id) = msg.get("id").cloned() else {
+        return (None, Vec::new());
+    };
 
     match method {
         "initialize" => {
@@ -794,39 +1383,59 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 .pointer("/params/protocolVersion")
                 .and_then(|v| v.as_str())
                 .unwrap_or("2024-11-05");
+            let tools_cap = if session.pack_state.dynamic_packs() {
+                json!({ "listChanged": true })
+            } else {
+                json!({})
+            };
+            (
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": client_proto,
+                        "capabilities": { "tools": tools_cap },
+                        "serverInfo": {
+                            "name": SERVER_NAME,
+                            "version": SERVER_VERSION
+                        }
+                    }
+                })),
+                Vec::new(),
+            )
+        }
+        "ping" => (
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "protocolVersion": client_proto,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION
-                    }
-                }
-            }))
-        }
-        "ping" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {}
-        })),
-        "tools/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "tools": tools_manifest_for_browser(browser) }
-        })),
-        "resources/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "resources": [] }
-        })),
-        "prompts/list" => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": { "prompts": [] }
-        })),
+                "result": {}
+            })),
+            Vec::new(),
+        ),
+        "tools/list" => (
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "tools": tools_manifest_for_session(browser, session) }
+            })),
+            Vec::new(),
+        ),
+        "resources/list" => (
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "resources": [] }
+            })),
+            Vec::new(),
+        ),
+        "prompts/list" => (
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": { "prompts": [] }
+            })),
+            Vec::new(),
+        ),
         "tools/call" => {
             let tool_name = msg
                 .pointer("/params/name")
@@ -837,51 +1446,62 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            if tool_name == "browser_load_pack" {
+                return match handle_browser_load_pack(&args, session) {
+                    Ok((text, notifications)) => (
+                        Some(tool_call_jsonrpc_response(req_id, text, false)),
+                        notifications,
+                    ),
+                    Err(e) => (Some(tool_call_jsonrpc_response(req_id, e, true)), Vec::new()),
+                };
+            }
+
+            // Fail-closed before tab scoping or tracing so denied tools cannot probe browser state.
+            if let Err(denied_err) = session.pack_state.check_tool_allowed(tool_name) {
+                return (
+                    Some(tool_call_jsonrpc_response(req_id, denied_err, true)),
+                    Vec::new(),
+                );
+            }
+
             let requested_tab_id = match parse_optional_tab_id(&args) {
                 Ok(v) => v.map(ToString::to_string),
                 Err(e) => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": e }],
-                            "isError": true
-                        }
-                    }));
+                    return (Some(tool_call_jsonrpc_response(req_id, e, true)), Vec::new());
                 }
             };
             if let Some(ref tid) = requested_tab_id {
                 if tool_name == "browser_close" {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": "Parameter 'tabId' is not supported by 'browser_close' (use browser_tabs action='close' with tabId to close a single tab)" }],
-                            "isError": true
-                        }
-                    }));
+                    return (
+                        Some(tool_call_jsonrpc_response(
+                            req_id,
+                            "Parameter 'tabId' is not supported by 'browser_close' (use browser_tabs action='close' with tabId to close a single tab)".to_string(),
+                            true,
+                        )),
+                        Vec::new(),
+                    );
                 }
                 if tool_name == "browser_scout" {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": "Parameter 'tabId' is not supported by 'browser_scout'" }],
-                            "isError": true
-                        }
-                    }));
+                    return (
+                        Some(tool_call_jsonrpc_response(
+                            req_id,
+                            "Parameter 'tabId' is not supported by 'browser_scout'".to_string(),
+                            true,
+                        )),
+                        Vec::new(),
+                    );
                 }
                 if tool_name == "browser_navigate"
                     && args.get("newTab").and_then(Value::as_bool) == Some(true)
                 {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": "Parameters 'newTab' and 'tabId' cannot be combined" }],
-                            "isError": true
-                        }
-                    }));
+                    return (
+                        Some(tool_call_jsonrpc_response(
+                            req_id,
+                            "Parameters 'newTab' and 'tabId' cannot be combined".to_string(),
+                            true,
+                        )),
+                        Vec::new(),
+                    );
                 }
                 let _ = tid;
             }
@@ -890,14 +1510,10 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                     match browser.activate_tab_by_id_scoped(tid) {
                         Ok(prev) => Some(prev),
                         Err(e) => {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "result": {
-                                    "content": [{ "type": "text", "text": e }],
-                                    "isError": true
-                                }
-                            }));
+                            return (
+                                Some(tool_call_jsonrpc_response(req_id, e, true)),
+                                Vec::new(),
+                            );
                         }
                     }
                 } else {
@@ -913,7 +1529,7 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 None
             };
             let started = Instant::now();
-            let outcome = dispatch_tool(tool_name, &args, browser);
+            let outcome = dispatch_tool(tool_name, &args, browser, session.pack_state.denied_packs());
             if let Some(snap) = trace_snap {
                 browser.finish_tool_trace(snap, tool_name, &args, started.elapsed(), &outcome);
             }
@@ -927,35 +1543,50 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
                 Ok(t) => {
                     let failed_write = matches!(
                         tool_name,
-                        "browser_click" | "browser_type" | "browser_press_key"
-                            | "browser_batch" | "browser_file_upload"
+                        "browser_click"
+                            | "browser_type"
+                            | "browser_press_key"
+                            | "browser_batch"
+                            | "browser_file_upload"
                     ) && crate::trace::receipt_line(&t)
                         .is_some_and(|line| line.starts_with("WRITE_FAILED |"));
                     (t, failed_write)
                 }
                 Err(e) => (e, true),
             };
+            (
+                Some(tool_call_jsonrpc_response(req_id, text, is_error)),
+                Vec::new(),
+            )
+        }
+        other => (
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": is_error
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {}", other)
                 }
-            }))
-        }
-        other => Some(json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {}", other)
-            }
-        })),
+            })),
+            Vec::new(),
+        ),
     }
 }
 
-fn dispatch_tool(name: &str, args: &Value, browser: &mut BrowserManager) -> Result<String, String> {
+fn dispatch_tool(
+    name: &str,
+    args: &Value,
+    browser: &mut BrowserManager,
+    denied_packs: PackSet,
+) -> Result<String, String> {
+    if let Some(pack) = tool_pack(name) {
+        if denied_packs.contains(pack) {
+            return Err(format!(
+                "Tool '{name}' is blocked by --deny-packs (pack '{}')",
+                pack.as_str()
+            ));
+        }
+    }
     match name {
         "browser_navigate" => {
             let url = args
@@ -1493,7 +2124,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let init = handle_jsonrpc_message(
@@ -1692,7 +2322,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let too_many_steps: Vec<Value> = (0..13)
@@ -1829,7 +2458,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, arguments, expected_substr) in [
@@ -1935,7 +2563,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -1990,7 +2617,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, args, substr) in [
@@ -2175,7 +2801,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let resp = handle_jsonrpc_message(
@@ -2226,7 +2851,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let _ = handle_jsonrpc_message(
@@ -2263,7 +2887,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, bad_arg) in [
@@ -2349,7 +2972,6 @@ mod tests {
             handoff_enabled: false,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let resp = handle_jsonrpc_message(
@@ -2391,7 +3013,6 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for (req_id, tool_name, arguments, expected_substr) in [
@@ -2538,7 +3159,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         let disabled_resp = handle_jsonrpc_message(
@@ -2603,7 +3223,6 @@ mod tests {
                 crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
             ),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
         let escape_resp = handle_jsonrpc_message(
             &json!({
@@ -2664,7 +3283,6 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         // 1. Trigger a couple of tool calls (including one carrying sensitive text) without spawning Moli.
@@ -2813,7 +3431,6 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         for act in ["save", "start"] {
@@ -2858,7 +3475,6 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: 16,
-            toolset: crate::browser::ToolsetMode::Full,
         });
         let _ = handle_jsonrpc_message(
             &json!({
@@ -2945,7 +3561,6 @@ mod tests {
             handoff_enabled: true,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: crate::browser::ToolsetMode::Full,
         });
 
         // Empty browser_batch and both-set browser_batch must fail closed.
@@ -3083,13 +3698,15 @@ mod tests {
             handoff_enabled: false,
             handoff_timeout: std::time::Duration::from_secs(600),
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: ToolsetMode::Core,
         });
 
-        let list = handle_jsonrpc_message(
+        let mut core_session = McpSession::from_legacy_toolset(ToolsetMode::Core);
+        let list = handle_jsonrpc_message_with_session(
             &json!({"jsonrpc":"2.0","id":501,"method":"tools/list"}),
             &mut mgr,
+            &mut core_session,
         )
+        .0
         .expect("core tools/list");
         assert_eq!(
             list["result"]["tools"].as_array().map(Vec::len),
@@ -3097,7 +3714,7 @@ mod tests {
         );
 
         // Non-listed tools (e.g. browser_trace) remain 100% callable via tools/call.
-        let trace_resp = handle_jsonrpc_message(
+        let trace_resp = handle_jsonrpc_message_with_session(
             &json!({
                 "jsonrpc": "2.0",
                 "id": 502,
@@ -3105,7 +3722,9 @@ mod tests {
                 "params": { "name": "browser_trace", "arguments": { "action": "summary" } }
             }),
             &mut mgr,
+            &mut core_session,
         )
+        .0
         .expect("trace call in core mode");
         assert_eq!(trace_resp["result"]["isError"], false);
 
@@ -3130,12 +3749,14 @@ mod tests {
             default_diff: false,
             guard_destructive: false,
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: ToolsetMode::Core,
         });
-        let armed_list = handle_jsonrpc_message(
+        let mut armed_core_session = McpSession::from_legacy_toolset(ToolsetMode::Core);
+        let armed_list = handle_jsonrpc_message_with_session(
             &json!({"jsonrpc":"2.0","id":503,"method":"tools/list"}),
             &mut armed_mgr,
+            &mut armed_core_session,
         )
+        .0
         .expect("armed core tools/list");
         let armed_names: Vec<&str> = armed_list["result"]["tools"]
             .as_array()
@@ -3195,7 +3816,6 @@ mod tests {
             default_diff: false,
             guard_destructive: false,
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: ToolsetMode::Full,
         });
 
         for (id, bad_args) in [
@@ -3287,7 +3907,6 @@ mod tests {
             default_diff: false,
             guard_destructive: false,
             trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
-            toolset: ToolsetMode::Full,
         });
 
         let cases = [
@@ -3371,5 +3990,364 @@ mod tests {
                 txt
             );
         }
+    }
+
+    fn make_test_browser_manager(_toolset: ToolsetMode) -> BrowserManager {
+        BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("nonexistent_moli_for_packs_test")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles_packs"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: false,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: false,
+            handoff_timeout: std::time::Duration::from_secs(600),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        })
+    }
+
+    #[test]
+    fn compact_manifest_matches_full_annotations_and_meets_rfc_byte_budgets() {
+        let full = tools_manifest();
+        let compact = compact_tools_manifest();
+        let full_arr = full.as_array().expect("full array");
+        let compact_arr = compact.as_array().expect("compact array");
+        assert_eq!(full_arr.len(), 27);
+        assert_eq!(compact_arr.len(), 27);
+
+        for (f, c) in full_arr.iter().zip(compact_arr.iter()) {
+            assert_eq!(f["name"], c["name"], "tool order/name mismatch");
+            assert_eq!(
+                f["annotations"], c["annotations"],
+                "annotations mismatch for {}",
+                f["name"]
+            );
+            assert_eq!(
+                f["inputSchema"].get("required"),
+                c["inputSchema"].get("required"),
+                "required fields mismatch for {}",
+                f["name"]
+            );
+        }
+
+        let load_pack = load_pack_tool_schema();
+        let load_pack_bytes = serde_json::to_string(&load_pack).unwrap().len();
+        assert!(
+            load_pack_bytes <= 650,
+            "browser_load_pack must be <= 650 B, got {} B",
+            load_pack_bytes
+        );
+        assert!(
+            load_pack.pointer("/inputSchema/properties/tabId").is_none(),
+            "browser_load_pack must not expose tabId"
+        );
+
+        let mut mgr = make_test_browser_manager(ToolsetMode::Full);
+        let mut full_session = McpSession::from_legacy_toolset(ToolsetMode::Full);
+        let (full_resp, full_notifs) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut mgr,
+            &mut full_session,
+        );
+        assert!(full_notifs.is_empty());
+        let full_payload = serde_json::to_string(&json!({
+            "tools": full_resp.unwrap()["result"]["tools"]
+        }))
+        .unwrap();
+
+        let mut core_session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            PackSet::EMPTY,
+            false,
+            SchemaStyle::Auto,
+            false,
+        ));
+        let (core_resp, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &mut mgr,
+            &mut core_session,
+        );
+        let core_tools = core_resp.unwrap()["result"]["tools"].clone();
+        assert_eq!(core_tools.as_array().map(Vec::len), Some(9));
+        let core_payload = serde_json::to_string(&json!({ "tools": core_tools })).unwrap();
+        assert!(
+            core_payload.len() <= 4_600,
+            "--packs core must be <= 4,600 B, got {} B",
+            core_payload.len()
+        );
+        assert!(
+            core_payload.len() * 5 < full_payload.len(),
+            "expected >5x reduction, got core={} B vs full={} B",
+            core_payload.len(),
+            full_payload.len()
+        );
+
+        let mut dyn_session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            PackSet::EMPTY,
+            true,
+            SchemaStyle::Auto,
+            false,
+        ));
+        let (dyn_resp, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+            &mut mgr,
+            &mut dyn_session,
+        );
+        let dyn_tools = dyn_resp.unwrap()["result"]["tools"].clone();
+        assert_eq!(dyn_tools.as_array().map(Vec::len), Some(10));
+        let dyn_payload = serde_json::to_string(&json!({ "tools": dyn_tools })).unwrap();
+        assert!(
+            dyn_payload.len() <= 5_200,
+            "--packs core --dynamic-packs must be <= 5,200 B, got {} B",
+            dyn_payload.len()
+        );
+        assert!(
+            dyn_payload.len() * 5 < full_payload.len(),
+            "expected >5x reduction with dynamic packs, got dyn={} B vs full={} B",
+            dyn_payload.len(),
+            full_payload.len()
+        );
+    }
+
+    #[test]
+    fn dynamic_packs_lifecycle_emits_list_changed_and_enforces_denied_packs_fail_closed() {
+        let mut mgr = make_test_browser_manager(ToolsetMode::Full);
+        let denied = crate::packs::parse_deny_packs_spec("eval").unwrap();
+
+        // 1. Dynamic disabled: capabilities.tools == {}, browser_load_pack rejected.
+        let mut static_session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            denied,
+            false,
+            SchemaStyle::Auto,
+            true,
+        ));
+        let (init_static, notifs) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            &mut mgr,
+            &mut static_session,
+        );
+        assert!(notifs.is_empty());
+        assert_eq!(
+            init_static.unwrap()["result"]["capabilities"]["tools"],
+            json!({})
+        );
+        let (load_err, notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"list"}}
+            }),
+            &mut mgr,
+            &mut static_session,
+        );
+        assert!(notifs.is_empty());
+        assert_eq!(load_err.unwrap()["result"]["isError"], true);
+
+        // 2. Dynamic enabled: capabilities.tools.listChanged == true.
+        let mut session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            denied,
+            true,
+            SchemaStyle::Auto,
+            true,
+        ));
+        let (init_dyn, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(
+            init_dyn.unwrap()["result"]["capabilities"]["tools"],
+            json!({ "listChanged": true })
+        );
+
+        // 3. List action emits no notification and shows denied eval + guard immutable.
+        let (list_resp, list_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":4,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"list"}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert!(list_notifs.is_empty());
+        let list_resp = list_resp.unwrap();
+        assert_eq!(list_resp["result"]["isError"], false);
+        let list_txt = list_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(list_txt.contains("eval [denied]"));
+        assert!(list_txt.contains("Tip: for strict clients, pin --packs core,guard"));
+
+        // 4. Enable extract + handoff emits list_changed once, includes Tier 2 cards & Tier 3 hint.
+        let (en_resp, en_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":5,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"enable","packs":["extract","handoff"]}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        let en_resp = en_resp.unwrap();
+        assert_eq!(en_resp["result"]["isError"], false);
+        assert_eq!(
+            en_notifs,
+            vec![json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"})]
+        );
+        let en_txt = en_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(en_txt.contains("browser_extract_table("));
+        assert!(en_txt.contains("browser_handoff("));
+        assert!(en_txt.contains("--packs core,extract,handoff,guard"));
+
+        // tools/list now returns 9 (core) + 4 (extract) + 2 (handoff) + 1 (browser_load_pack) = 16.
+        let (tl_after, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(
+            tl_after.unwrap()["result"]["tools"].as_array().map(Vec::len),
+            Some(16)
+        );
+
+        // 5. Idempotent re-enable emits ZERO notifications; includeSchemas=false hides param cards.
+        let (en_again, again_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"enable","packs":["extract"],"includeSchemas":false}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        let en_again = en_again.unwrap();
+        assert_eq!(en_again["result"]["isError"], false);
+        assert!(again_notifs.is_empty(), "idempotent enable must not emit list_changed");
+        let again_txt = en_again["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!again_txt.contains("browser_extract_table("));
+
+        // 6. Hard-reject core, guard, and denied packs (atomic: mixed with valid pack must not mutate).
+        for bad_packs in [
+            json!(["core"]),
+            json!(["guard"]),
+            json!(["eval"]),
+            json!(["trace", "eval"]),
+        ] {
+            let (err_resp, err_notifs) = handle_jsonrpc_message_with_session(
+                &json!({
+                    "jsonrpc":"2.0","id":8,"method":"tools/call",
+                    "params":{"name":"browser_load_pack","arguments":{"action":"enable","packs": bad_packs}}
+                }),
+                &mut mgr,
+                &mut session,
+            );
+            assert!(err_notifs.is_empty());
+            assert_eq!(err_resp.unwrap()["result"]["isError"], true);
+        }
+        assert!(
+            !session.pack_state.active_packs().contains(PackId::Trace),
+            "rejected batch must not partially enable trace"
+        );
+
+        // 7. Disable emits list_changed once, then idempotent disable emits 0 notifications.
+        let (dis_resp, dis_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":9,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"disable","packs":["extract"]}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(dis_resp.unwrap()["result"]["isError"], false);
+        assert_eq!(dis_notifs.len(), 1);
+        let (dis2_resp, dis2_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":10,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"disable","packs":["extract"]}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(dis2_resp.unwrap()["result"]["isError"], false);
+        assert!(dis2_notifs.is_empty());
+
+        // 8. Fail-closed denied_packs rejection on dispatch_tool BEFORE tab probing.
+        let (eval_denied, _) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":11,"method":"tools/call",
+                "params":{"name":"browser_evaluate","arguments":{"expression":"1+1","tabId":"NONEXISTENT_TAB"}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        let eval_denied = eval_denied.unwrap();
+        assert_eq!(eval_denied["result"]["isError"], true);
+        let denied_txt = eval_denied["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            denied_txt.contains("browser_evaluate") && denied_txt.contains("eval"),
+            "expected tool & pack in deny error, got: {denied_txt}"
+        );
+
+        // 9. Non-denied unlisted tool (browser_trace) remains callable for Tier 2 compatibility.
+        let (trace_ok, _) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":12,"method":"tools/call",
+                "params":{"name":"browser_trace","arguments":{"action":"summary"}}
+            }),
+            &mut mgr,
+            &mut session,
+        );
+        assert_eq!(trace_ok.unwrap()["result"]["isError"], false);
+
+        // 10. Regression: no-op disable under `--toolset core --dynamic-packs` must emit 0
+        //     notifications and preserve exact legacy CORE_TOOLSET_NAMES in tools/list.
+        let mut core_mgr = make_test_browser_manager(ToolsetMode::Core);
+        let mut legacy_dyn = McpSession::new(crate::packs::PackState::new_legacy(
+            ToolsetMode::Core,
+            PackSet::EMPTY,
+            true,
+            SchemaStyle::Auto,
+            false,
+        ));
+        let (noop_resp, noop_notifs) = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc":"2.0","id":13,"method":"tools/call",
+                "params":{"name":"browser_load_pack","arguments":{"action":"disable","packs":["extract"]}}
+            }),
+            &mut core_mgr,
+            &mut legacy_dyn,
+        );
+        assert_eq!(noop_resp.unwrap()["result"]["isError"], false);
+        assert!(
+            noop_notifs.is_empty(),
+            "no-op disable under --toolset core --dynamic-packs must not emit list_changed"
+        );
+        let (legacy_list, _) = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":14,"method":"tools/list"}),
+            &mut core_mgr,
+            &mut legacy_dyn,
+        );
+        let legacy_list = legacy_list.unwrap();
+        let legacy_names: Vec<&str> = legacy_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        for expected_core_tool in CORE_TOOLSET_NAMES {
+            assert!(
+                legacy_names.contains(expected_core_tool),
+                "legacy core tool '{expected_core_tool}' vanished after no-op disable: {:?}",
+                legacy_names
+            );
+        }
+        assert!(legacy_names.contains(&"browser_load_pack"));
     }
 }

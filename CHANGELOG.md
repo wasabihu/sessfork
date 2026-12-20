@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] — v0.8.0 (Phase 0 + Phase 1)
+
+Surgical two-cut pluginization and on-demand MCP loading (RFC-001 Phase 0) plus `browser.rs` modularization and synchronous `ActionHook` architecture (Phase 1) — **zero new Rust crates**, **zero Python runtime dependencies**, **`~2.67 MiB` (`2,804,128 B`)** single Rust binary, **`226/226`** active Rust unit tests (`0` clippy warnings), and **`51/51 PASS` (`D1..D17`)** live adversarial security verification.
+
+### Changed / Architecture (Phase 1)
+- **Dependency-Graph Acyclicity (`rust/sessfork-mcp/src/primitives.rs`, `packs.rs`, `storage.rs`, `cdp.rs`)**:
+  - Extracted zero-upward-dependency `primitives.rs` (CSPRNG, idle timeout parsing, binary discovery, origin/domain allowlist, `0700`/`0600` FS + `StateLockGuard`, loopback validators, Base64), moved `ToolsetMode` to `packs.rs`, `cdp_cookie_to_playwright` to `storage.rs`, and `find_or_create_target` to `cdp.rs` — eliminating all 6 hidden circular/inverted sibling edges.
+- **`browser.rs` Modular Decomposition (`rust/sessfork-mcp/src/browser/*.rs`)**:
+  - Replaced monolithic `src/browser.rs` (`~17,201 LOC`) with **22 cohesive submodules** under `src/browser/` (`mod.rs` `46 LOC`, `config`, `state`, `params`, `hooks`, `lifecycle`, `storage_sync`, `frames`, `snapshot`, `receipt`, `navigate`, `actions`, `wait`, `batch`, `forms_ops`, `extract`, `network_ops`, `eval_ops`, `handoff_ops`, `webmcp_ops`, `trace_ops`, `tests`).
+- **Zero-Overhead Synchronous `ActionHook` & Disjoint-Field `BrowserManager` (`rust/sessfork-mcp/src/browser/{hooks,state,handoff_ops}.rs`)**:
+  - Introduced static-dispatch `ActionHook` trait (`tab_init_commands`, `before_action`, `after_dispatch`, `after_receipt`, `on_teardown`) implemented by `GuardHook` and `TraceHook`, paired with `HandoffController`, a disjoint 4-field `BrowserManager { core, guard, trace, handoff }`, and `TabAxState` — zero new crates, zero `RefCell`/`Mutex`, zero Tokio.
+
+### Added
+- **L1 Pluggable StorageState Provider Protocol (`sessfork.provider.v1`, `src/sessfork/{providers,state,cli}.py`, `rust/sessfork-mcp/src/native_host.rs`, `tests/test_providers.py`)**:
+  - Added built-in provider registry (`chrome-local` default preserving `296×` `--refresh` fingerprint short-circuit, `native-host`, `fingerprint-vendor`, `file-import`) and fail-closed external discovery (`sessfork-provider-<name>` in `0700` `~/.sessfork/providers/` or absolute `PATH`, strict slug regex `^[a-z0-9][a-z0-9-]{0,31}$`, non-symlink & non-group/world-writable).
+  - Enforced single-writer vault security: pre-created `0600` `O_NOFOLLOW` staging file (`<= 16 MiB`, unlinked unconditionally in `finally`), stdin-only JSON requests (zero secrets in `argv`), bounded stdout/stderr (`64 KiB`/`16 KiB`), process-group timeout termination, Zero-Secret-Echo defensive scanner (`POLICY_BLOCKED`), defense-in-depth domain re-filter (100%-foreign `POLICY_BLOCKED`), TTL clamping (`<= 7d`), and standardized exit codes (`0/1/2/10..15`).
+  - Added atomic `0600` `O_NOFOLLOW` `provenance.json` sidecar shared across Python `state.py` and Rust `native_host.rs` (preflight symlink validation before state writes; keeps `state.json` 100% pure Playwright `{cookies, origins}`), plus `sessfork providers list|health [--json]`, `--provider`, `--external-provider`, `--ttl`, `--provider-opt`, and provenance-aware `--refresh`.
+- **L2 Orthogonal MCP Capability Packs & On-Demand Loading (`rust/sessfork-mcp/src/{packs.rs,mcp.rs,main.rs,native_host.rs}`, `src/sessfork/{mcp_setup,cli}.py`)**:
+  - Partitioned all `27` tools into **9 disjoint Tool Packs** (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) plus **1 startup-immutable Policy Pack (`guard`)** and presets (`minimal`, `research`, `triage`, `automation`, `all`) with 100% backward compatibility for default `--toolset full` (`26,437 B`) and `--toolset core` (`5,019 B` 9-base).
+  - **Track A (static)**: `--packs core` cuts advertised startup schema to **`4,426 B` / `~1,107 tk` (`-83.3%` / `5.97×`)**; `--packs triage --deny-packs eval` delivers `15` guarded tools at **`7,599 B` / `~1,900 tk` (`-71.3%`)** with JS `eval` physically blocked.
+  - **Track B (dynamic)**: `--packs core --dynamic-packs` starts at **`5,033 B` / `~1,259 tk` (`-81.0%` / `5.25×`)**, exposes `browser_load_pack` (`606 B`), advertises `capabilities.tools.listChanged = true`, emits `notifications/tools/list_changed`, and returns compact 1-line inline parameter cards for clients that ignore `list_changed`.
+  - Enforced fail-closed `--deny-packs` across `tools/list`, direct `tools/call`, and `browser_load_pack`, startup-immutability of `guard`, and `setup` passthrough across Rust `sessfork-mcp setup` and Python `sessfork --setup`.
+- **Expanded `51/51` Adversarial Security Suite (`scripts/security_verify.py`, `docs/security-report.md`)**:
+  - Added `D17_provider_and_capability_packs` (4 live adversarial probes covering provider foreign-domain drop, 100%-foreign rejection, stdout/stderr Zero-Secret-Echo, bad slugs, symlink/oversize staging, world-writable binary rejection, `--deny-packs` dispatch/dynamic enforcement, `guard` immutability, 9-pack 27-tool disjoint coverage, `>5×` schema savings, `list_changed` notifications, and `0` secret-export tools).
+- **Maintenance Boundaries & Upstream Recipes Sync (`README.md`, `rust/sessfork-mcp/README.md`, `docs/openclaw.md`, `examples/crawl4ai_auth_crawl.py`, `skills/sessfork/SKILL.md`, `src/sessfork/data/SKILL.md`)**:
+  - Marked 4 peripheral modules as explicitly **FROZEN** (`src/sessfork/ui_server.py`, `src/sessfork/vendors.py`, `src/sessfork/moli_bridge.py`, `extension/idor_engine.js`) with comment-only banners and updated OpenClaw (`--packs triage --deny-packs eval`), Crawl4AI (`--provider native-host` / `--packs core,extract`), and Agent Skill guides.
+
 ## [0.7.0] - 2026-12-10
 
 Same-origin procedural Site Memory V1.5+V2 (`SitePlaybook`, `comboboxAliases`, `SiteWaitPreset`, drift self-heal), 3-layer first-principles storage/IPC/AX performance overhaul (`--toolset core`, `13.4×` LevelDB tail pruning, `296.0×` `--refresh` short-circuit, `80.2×` incremental AX delta sync, `7.2×` fused batch pipeline), 3-primitive Fingerprint Browser Launcher integration (`attach`/`binary`/`http` + vendor auto-discovery), Moli SPA settle cache fix, and **`40/40` adversarial security verification (`D1..D15`)**.

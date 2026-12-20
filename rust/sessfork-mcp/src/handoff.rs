@@ -5,18 +5,15 @@
 //! verification/login without blocking MCP tool timeouts, and pulls back strictly domain-scoped
 //! cookies + isolated-world `localStorage` with zero credential echo.
 
-use crate::api_server::{
-    cdp_cookie_to_playwright, fill_csprng_bytes, find_headless_chrome_binary, find_or_create_target,
-};
-use crate::cdp::CdpPipeClient;
-use crate::native_host::{
-    ensure_dir_no_symlink, host_matches_domain, normalize_same_site, origin_host,
-    sanitize_cookie_domain, validate_domain,
+use crate::cdp::{find_or_create_target, CdpPipeClient};
+use crate::primitives::{
+    ensure_dir_no_symlink, fill_csprng_bytes, find_headless_chrome_binary, host_matches_domain,
+    normalize_same_site, origin_host, sanitize_cookie_domain, validate_domain,
 };
 use crate::profile::LoadedProfile;
 use crate::storage::{
-    build_local_storage_init_script, cookies_to_cdp_params_with_stats, normalize_origin,
-    LocalStorageItem, OriginState, PlaywrightCookie, StorageState,
+    build_local_storage_init_script, cdp_cookie_to_playwright, cookies_to_cdp_params_with_stats,
+    normalize_origin, LocalStorageItem, OriginState, PlaywrightCookie, StorageState,
 };
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;

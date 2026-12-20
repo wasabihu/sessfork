@@ -2,7 +2,10 @@
 //! `127.0.0.1` / `localhost` / `[::1]` loopback guards, `/json/version` discovery, and
 //! HTTP/1.1 lifecycle support (zero external crates).
 
-use crate::native_host::ensure_dir_no_symlink;
+use crate::primitives::{
+    ensure_dir_no_symlink, resolve_verified_loopback_addrs, validate_loopback_attach_url,
+    validate_loopback_http_url, LoopbackAttachTarget, LoopbackHost, HTTP_SCHEME, WS_SCHEME,
+};
 use crate::profile::{
     contains_ascii_case_insensitive, reject_symlink_if_exists, HttpStep, LauncherConfig,
     LoadedProfile,
@@ -14,7 +17,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -27,222 +30,6 @@ const DEFAULT_HTTP_START_TIMEOUT: Duration = Duration::from_secs(20);
 const DEFAULT_HTTP_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopbackHost {
-    V4Loopback,
-    V6Loopback,
-    Localhost,
-}
-
-impl LoopbackHost {
-    fn format_authority(self, port: u16) -> String {
-        match self {
-            Self::V4Loopback => format!("127.0.0.1:{port}"),
-            Self::V6Loopback => format!("[::1]:{port}"),
-            Self::Localhost => format!("localhost:{port}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoopbackHttpUrl {
-    pub host: LoopbackHost,
-    pub port: u16,
-    pub path_and_query: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LoopbackAttachTarget {
-    HttpDiscovery {
-        host: LoopbackHost,
-        port: u16,
-    },
-    DirectWs {
-        host: LoopbackHost,
-        port: u16,
-        path: String,
-    },
-}
-
-const HTTP_SCHEME: &str = "http";
-const WS_SCHEME: &str = "ws";
-
-fn parse_loopback_authority(authority: &str) -> Result<(LoopbackHost, u16), String> {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.contains('/')
-        || authority.contains('?')
-        || authority.contains('#')
-        || authority.bytes().any(|b| !b.is_ascii_graphic())
-    {
-        return Err(format!(
-            "Refusing malformed or userinfo-bearing authority '{authority}'"
-        ));
-    }
-
-    if let Some(rest) = authority.strip_prefix('[') {
-        let (inside, after) = rest
-            .split_once(']')
-            .ok_or_else(|| format!("Malformed IPv6 authority '{authority}'"))?;
-        if inside != "::1" && inside != "0:0:0:0:0:0:0:1" {
-            return Err(format!(
-                "Refusing non-loopback IPv6 host '[{inside}]' (only [::1] is permitted)"
-            ));
-        }
-        let port_str = after.strip_prefix(':').ok_or_else(|| {
-            format!("Refusing loopback endpoint without explicit :port ('{authority}')")
-        })?;
-        let port = port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| format!("Refusing invalid loopback port '{port_str}'"))?;
-        return Ok((LoopbackHost::V6Loopback, port));
-    }
-
-    let (host_raw, port_str) = authority.rsplit_once(':').ok_or_else(|| {
-        format!("Refusing loopback endpoint without explicit :port ('{authority}')")
-    })?;
-    if host_raw.contains(':') {
-        return Err(format!(
-            "IPv6 host must be enclosed in brackets ('{authority}')"
-        ));
-    }
-    let host = if host_raw == "127.0.0.1" {
-        LoopbackHost::V4Loopback
-    } else if host_raw.eq_ignore_ascii_case("localhost") {
-        LoopbackHost::Localhost
-    } else {
-        return Err(format!(
-            "Refusing non-loopback host '{host_raw}' (only 127.0.0.1, localhost, or [::1] are permitted)"
-        ));
-    };
-    let port = port_str
-        .parse::<u16>()
-        .ok()
-        .filter(|&p| p > 0)
-        .ok_or_else(|| format!("Refusing invalid loopback port '{port_str}'"))?;
-    Ok((host, port))
-}
-
-/// Validate a strict loopback HTTP URL (`127.0.0.1:<port>`, `localhost:<port>`, or `[::1]:<port>`)
-/// with zero userinfo, fragments, or control characters.
-pub fn validate_loopback_http_url(raw: &str) -> Result<LoopbackHttpUrl, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.bytes().any(|b| !b.is_ascii_graphic() || b == b'#')
-    {
-        return Err("URL must be printable ASCII without whitespace or '#' fragment".to_string());
-    }
-    let http_prefix = format!("{HTTP_SCHEME}://");
-    let rest = trimmed
-        .strip_prefix(&http_prefix)
-        .ok_or_else(|| "Only loopback HTTP URLs are permitted".to_string())?;
-    let (authority, path_and_query) = match rest.find(['/', '?']) {
-        Some(idx) => {
-            let auth = &rest[..idx];
-            let tail = &rest[idx..];
-            let pq = if tail.starts_with('?') {
-                format!("/{tail}")
-            } else {
-                tail.to_string()
-            };
-            (auth, pq)
-        }
-        None => (rest, "/".to_string()),
-    };
-    let (host, port) = parse_loopback_authority(authority)?;
-    Ok(LoopbackHttpUrl {
-        host,
-        port,
-        path_and_query,
-    })
-}
-
-/// Validate an `attach` endpoint (`127.0.0.1:<port>` HTTP discovery or `/devtools/...` WebSocket).
-pub fn validate_loopback_attach_url(raw: &str) -> Result<LoopbackAttachTarget, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 2048
-        || trimmed.bytes().any(|b| !b.is_ascii_graphic() || b == b'#')
-    {
-        return Err(
-            "CDP endpoint must be printable ASCII without whitespace or '#' fragment".to_string(),
-        );
-    }
-    let http_prefix = format!("{HTTP_SCHEME}://");
-    let ws_prefix = format!("{WS_SCHEME}://");
-    if let Some(rest) = trimmed.strip_prefix(&http_prefix) {
-        let authority = rest.strip_suffix('/').unwrap_or(rest);
-        if let Some((auth, path_tail)) = authority.split_once('/') {
-            if !path_tail.eq_ignore_ascii_case("json/version") {
-                return Err(format!(
-                    "HTTP attach URL must not include arbitrary path '/{path_tail}'"
-                ));
-            }
-            let (host, port) = parse_loopback_authority(auth)?;
-            return Ok(LoopbackAttachTarget::HttpDiscovery { host, port });
-        }
-        let (host, port) = parse_loopback_authority(authority)?;
-        return Ok(LoopbackAttachTarget::HttpDiscovery { host, port });
-    }
-    if let Some(rest) = trimmed.strip_prefix(&ws_prefix) {
-        let (authority, path_rest) = rest
-            .split_once('/')
-            .ok_or_else(|| "Direct WebSocket endpoint must include a non-empty path".to_string())?;
-        if path_rest.is_empty() {
-            return Err("Direct WebSocket endpoint path must not be empty".to_string());
-        }
-        let (host, port) = parse_loopback_authority(authority)?;
-        return Ok(LoopbackAttachTarget::DirectWs {
-            host,
-            port,
-            path: format!("/{path_rest}"),
-        });
-    }
-    Err("Only loopback HTTP or WebSocket CDP URLs are permitted".to_string())
-}
-
-/// Resolve a `LoopbackHost` to candidate `SocketAddr`s and fail-closed if DNS/`/etc/hosts` maps
-/// `localhost` to ANY non-loopback IP address.
-pub fn resolve_verified_loopback_addrs(
-    host: LoopbackHost,
-    port: u16,
-) -> Result<Vec<SocketAddr>, String> {
-    if port == 0 {
-        return Err("Refusing port 0 in loopback connection".to_string());
-    }
-    match host {
-        LoopbackHost::V4Loopback => Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
-        LoopbackHost::V6Loopback => Ok(vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))]),
-        LoopbackHost::Localhost => {
-            let resolved: Vec<SocketAddr> = ("localhost", port)
-                .to_socket_addrs()
-                .map_err(|e| format!("Failed to resolve 'localhost:{port}': {e}"))?
-                .collect();
-            if resolved.is_empty() {
-                return Err(format!("'localhost:{port}' resolved to zero addresses"));
-            }
-            for addr in &resolved {
-                if !addr.ip().is_loopback() {
-                    return Err(format!(
-                        "Loopback guard blocked: 'localhost' resolved to non-loopback IP {}",
-                        addr.ip()
-                    ));
-                }
-            }
-            let mut ordered: Vec<SocketAddr> = resolved
-                .iter()
-                .copied()
-                .filter(SocketAddr::is_ipv4)
-                .collect();
-            ordered.extend(resolved.into_iter().filter(SocketAddr::is_ipv6));
-            Ok(ordered)
-        }
-    }
-}
 
 fn primary_cdp_socket_addr(host: LoopbackHost, port: u16) -> Result<SocketAddr, String> {
     let addrs = resolve_verified_loopback_addrs(host, port)?;

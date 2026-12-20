@@ -11,6 +11,8 @@ mod markdown;
 mod mcp;
 mod native_host;
 mod network;
+mod packs;
+mod primitives;
 mod profile;
 mod proxy;
 mod storage;
@@ -19,12 +21,17 @@ mod trace;
 mod webmcp;
 mod ws_cdp;
 
-use browser::{BrowserConfig, BrowserManager, ToolsetMode};
-use native_host::default_home_dir;
+use browser::{BrowserConfig, BrowserManager};
+use packs::{McpSession, PackSet, PackState, ParsedPacks, SchemaStyle, ToolsetMode};
+#[cfg(test)]
+use primitives::local_app_data_moli_candidates;
+use primitives::{
+    default_home_dir, find_moli_binary, parse_idle_timeout_secs, DEFAULT_IDLE_TIMEOUT_SECS,
+};
 use serde_json::Value;
 use std::env;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,93 +76,6 @@ fn mcp_shutdown_requested() -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
-fn local_app_data_moli_candidates(local_app_data: &Path) -> Vec<PathBuf> {
-    vec![
-        // Official `moli-installer.ps1` default location: `%LOCALAPPDATA%\Moli\bin\moli.exe`
-        local_app_data.join("Moli").join("bin").join("moli.exe"),
-        local_app_data.join("moli").join("moli.exe"),
-        local_app_data
-            .join("Programs")
-            .join("Moli")
-            .join("bin")
-            .join("moli.exe"),
-        local_app_data
-            .join("Programs")
-            .join("moli")
-            .join("moli.exe"),
-    ]
-}
-
-pub(crate) fn find_moli_binary(explicit: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(p) = explicit {
-        let pb = PathBuf::from(p);
-        if pb.is_file() {
-            return Ok(pb);
-        }
-        return Err(format!(
-            "Specified --moli binary not found: {}",
-            pb.display()
-        ));
-    }
-    if let Ok(env_p) = env::var("SESSFORK_MOLI_PATH") {
-        let pb = PathBuf::from(env_p.trim());
-        if pb.is_file() {
-            return Ok(pb);
-        }
-    }
-    let bin_name = if cfg!(windows) { "moli.exe" } else { "moli" };
-    if let Ok(path_var) = env::var("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let cand = dir.join(bin_name);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    let home = default_home_dir();
-    let mut candidates = vec![
-        home.join(".local").join("bin").join(bin_name),
-        home.join(".cargo").join("bin").join(bin_name),
-    ];
-    #[cfg(unix)]
-    {
-        candidates.push(PathBuf::from("/opt/homebrew/bin/moli"));
-        candidates.push(PathBuf::from("/usr/local/bin/moli"));
-        // Handle profile-isolated HOME on macOS by also probing /Users/<USER>/.local/bin/moli.
-        if let Ok(user) = env::var("USER") {
-            let trimmed = user.trim();
-            if !trimmed.is_empty()
-                && !trimmed.contains("..")
-                && trimmed
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-            {
-                candidates.push(Path::new("/Users").join(trimmed).join(".local/bin/moli"));
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(local_app) = env::var("LOCALAPPDATA") {
-            let trimmed = local_app.trim();
-            if !trimmed.is_empty() {
-                candidates.extend(local_app_data_moli_candidates(Path::new(trimmed)));
-            }
-        }
-    }
-    for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand);
-        }
-    }
-    if cfg!(windows) {
-        Err("Could not locate `moli.exe`. Install via PowerShell:\n  powershell -ExecutionPolicy ByPass -c \"irm https://github.com/lexmount/moli/releases/latest/download/moli-installer.ps1 | iex\"\nor pass --moli <path>.".to_string())
-    } else {
-        Err("Could not locate `moli` binary. Install via `curl -fsSL https://github.com/lexmount/moli/releases/latest/download/moli-installer.sh | sh` or pass --moli <path>.".to_string())
-    }
-}
-
 fn print_help() {
     println!(
         "sessfork-mcp {} — Native Rust CDP MCP server & Native Messaging host for sessfork + lexmount/moli\n\n\
@@ -187,26 +107,63 @@ fn print_help() {
            --no-guard-destructive  Explicitly disable --guard-destructive (overrides env)\n\
            --trace-steps <N>       In-memory flight recorder ring size per context (default: 128, range: 1..=1024; env: SESSFORK_TRACE_STEPS)\n\
            --toolset <full|core>   MCP tools/list schema mode: 'full' (27 tools, default) or 'core' (9 orthogonal tools, ~5x fewer tokens; env: SESSFORK_MCP_TOOLSET)\n\
+           --packs <CSV|PRESET>    Capability packs (core,extract,forms,batch,network,eval,handoff,trace,webmcp,guard) or preset (minimal|research|triage|automation|all; env: SESSFORK_MCP_PACKS)\n\
+           --deny-packs <CSV>      Fail-closed blocked packs removed from tools/list and rejected on dispatch (cannot deny core; env: SESSFORK_MCP_DENY_PACKS)\n\
+           --dynamic-packs         Enable on-demand browser_load_pack meta-tool + notifications/tools/list_changed (env: SESSFORK_MCP_DYNAMIC_PACKS)\n\
+           --schema-style <MODE>   Tool schema verbosity: 'auto' (default), 'compact', or 'full' (env: SESSFORK_MCP_SCHEMA_STYLE)\n\
            -V, --version           Print version\n\
            -h, --help              Print help",
         env!("CARGO_PKG_VERSION")
     );
 }
 
-fn parse_args_with_profile(
-    args: &[String],
-) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
+#[derive(Default)]
+struct CliEnv<'a> {
+    idle: Option<&'a str>,
+    guard: Option<&'a str>,
+    trace_steps: Option<&'a str>,
+    toolset: Option<&'a str>,
+    packs: Option<&'a str>,
+    deny_packs: Option<&'a str>,
+    dynamic_packs: Option<&'a str>,
+    schema_style: Option<&'a str>,
+}
+
+struct ParsedCli {
+    cfg: BrowserConfig,
+    preloaded_profile: Option<profile::LoadedProfile>,
+    session: McpSession,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<ParsedCli, i32> {
     let env_idle = env::var("SESSFORK_MOLI_IDLE_TIMEOUT_SECS").ok();
     let env_guard = env::var("SESSFORK_GUARD_DESTRUCTIVE").ok();
     let env_trace_steps = env::var("SESSFORK_TRACE_STEPS").ok();
     let env_toolset = env::var("SESSFORK_MCP_TOOLSET").ok();
-    parse_args_with_all_env_ext(
+    let env_packs = env::var("SESSFORK_MCP_PACKS").ok();
+    let env_deny_packs = env::var("SESSFORK_MCP_DENY_PACKS").ok();
+    let env_dynamic_packs = env::var("SESSFORK_MCP_DYNAMIC_PACKS").ok();
+    let env_schema_style = env::var("SESSFORK_MCP_SCHEMA_STYLE").ok();
+    parse_cli_args_with_env(
         args,
-        env_idle.as_deref(),
-        env_guard.as_deref(),
-        env_trace_steps.as_deref(),
-        env_toolset.as_deref(),
+        &CliEnv {
+            idle: env_idle.as_deref(),
+            guard: env_guard.as_deref(),
+            trace_steps: env_trace_steps.as_deref(),
+            toolset: env_toolset.as_deref(),
+            packs: env_packs.as_deref(),
+            deny_packs: env_deny_packs.as_deref(),
+            dynamic_packs: env_dynamic_packs.as_deref(),
+            schema_style: env_schema_style.as_deref(),
+        },
     )
+}
+
+#[cfg(test)]
+fn parse_args_with_profile(
+    args: &[String],
+) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
+    parse_cli_args(args).map(|p| (p.cfg, p.preloaded_profile))
 }
 
 #[cfg(test)]
@@ -234,6 +191,7 @@ fn parse_args_with_all_env(
         .map(|(cfg, _)| cfg)
 }
 
+#[cfg(test)]
 fn parse_args_with_all_env_ext(
     args: &[String],
     env_idle: Option<&str>,
@@ -241,6 +199,20 @@ fn parse_args_with_all_env_ext(
     env_trace_steps: Option<&str>,
     env_toolset: Option<&str>,
 ) -> Result<(BrowserConfig, Option<profile::LoadedProfile>), i32> {
+    parse_cli_args_with_env(
+        args,
+        &CliEnv {
+            idle: env_idle,
+            guard: env_guard,
+            trace_steps: env_trace_steps,
+            toolset: env_toolset,
+            ..CliEnv::default()
+        },
+    )
+    .map(|p| (p.cfg, p.preloaded_profile))
+}
+
+fn parse_cli_args_with_env(args: &[String], env_cfg: &CliEnv<'_>) -> Result<ParsedCli, i32> {
     let mut moli_arg: Option<String> = None;
     let mut cdp_url_arg: Option<String> = None;
     let mut state_arg: Option<PathBuf> = None;
@@ -251,7 +223,7 @@ fn parse_args_with_all_env_ext(
     let mut upload_roots: Vec<PathBuf> = Vec::new();
     let mut max_upload_bytes: u64 = storage::DEFAULT_MAX_UPLOAD_BYTES;
     let mut idle_timeout: Option<Duration> =
-        Some(Duration::from_secs(browser::DEFAULT_IDLE_TIMEOUT_SECS));
+        Some(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS));
     let mut idle_timeout_cli_set = false;
     let mut enable_layout = false;
     let mut default_compact = false;
@@ -265,6 +237,10 @@ fn parse_args_with_all_env_ext(
     let mut trace_steps_cli_set = false;
     let mut toolset = ToolsetMode::Full;
     let mut toolset_cli_set = false;
+    let mut packs_cli: Option<ParsedPacks> = None;
+    let mut deny_packs_cli: Option<PackSet> = None;
+    let mut dynamic_packs_cli: Option<bool> = None;
+    let mut schema_style_cli: Option<SchemaStyle> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -441,7 +417,7 @@ fn parse_args_with_all_env_ext(
                 }
             }
         } else if let Some(val) = a.strip_prefix("--idle-timeout-secs=") {
-            idle_timeout = match browser::parse_idle_timeout_secs(val) {
+            idle_timeout = match parse_idle_timeout_secs(val) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("sessfork-mcp: {}", e);
@@ -455,7 +431,7 @@ fn parse_args_with_all_env_ext(
                 return Err(2);
             }
             i += 1;
-            idle_timeout = match browser::parse_idle_timeout_secs(&args[i]) {
+            idle_timeout = match parse_idle_timeout_secs(&args[i]) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("sessfork-mcp: {}", e);
@@ -509,6 +485,85 @@ fn parse_args_with_all_env_ext(
                 }
             };
             toolset_cli_set = true;
+        } else if let Some(val) = a.strip_prefix("--packs=") {
+            packs_cli = match packs::parse_packs_spec(val) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if a == "--packs" {
+            if i + 1 >= args.len() {
+                eprintln!(
+                    "sessfork-mcp: --packs requires a value (pack CSV or preset: minimal, research, triage, automation, all)"
+                );
+                return Err(2);
+            }
+            i += 1;
+            packs_cli = match packs::parse_packs_spec(&args[i]) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if let Some(val) = a.strip_prefix("--deny-packs=") {
+            deny_packs_cli = match packs::parse_deny_packs_spec(val) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if a == "--deny-packs" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp: --deny-packs requires a comma-separated pack list");
+                return Err(2);
+            }
+            i += 1;
+            deny_packs_cli = match packs::parse_deny_packs_spec(&args[i]) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if a == "--dynamic-packs" {
+            dynamic_packs_cli = Some(true);
+        } else if a == "--no-dynamic-packs" {
+            dynamic_packs_cli = Some(false);
+        } else if let Some(val) = a.strip_prefix("--dynamic-packs=") {
+            dynamic_packs_cli = match packs::parse_bool_flag(val, "--dynamic-packs") {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if let Some(val) = a.strip_prefix("--schema-style=") {
+            schema_style_cli = match SchemaStyle::parse(val) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
+        } else if a == "--schema-style" {
+            if i + 1 >= args.len() {
+                eprintln!(
+                    "sessfork-mcp: --schema-style requires a value ('auto', 'compact', or 'full')"
+                );
+                return Err(2);
+            }
+            i += 1;
+            schema_style_cli = match SchemaStyle::parse(&args[i]) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    eprintln!("sessfork-mcp error: {}", e);
+                    return Err(2);
+                }
+            };
         } else {
             eprintln!("sessfork-mcp: unknown argument '{}'", a);
             return Err(2);
@@ -516,9 +571,14 @@ fn parse_args_with_all_env_ext(
         i += 1;
     }
 
+    if packs_cli.is_some() && toolset_cli_set {
+        eprintln!("sessfork-mcp error: --packs and --toolset cannot be combined");
+        return Err(2);
+    }
+
     if !idle_timeout_cli_set {
-        if let Some(raw_env) = env_idle {
-            idle_timeout = match browser::parse_idle_timeout_secs(raw_env) {
+        if let Some(raw_env) = env_cfg.idle {
+            idle_timeout = match parse_idle_timeout_secs(raw_env) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!(
@@ -532,7 +592,7 @@ fn parse_args_with_all_env_ext(
     }
 
     if !guard_destructive_cli_set {
-        if let Some(raw_guard) = env_guard {
+        if let Some(raw_guard) = env_cfg.guard {
             guard_destructive = match guard::parse_guard_destructive_env(raw_guard) {
                 Ok(b) => b,
                 Err(e) => {
@@ -547,7 +607,7 @@ fn parse_args_with_all_env_ext(
     }
 
     if !trace_steps_cli_set {
-        if let Some(raw_steps) = env_trace_steps {
+        if let Some(raw_steps) = env_cfg.trace_steps {
             trace_ring_steps = match trace::parse_trace_ring_steps(raw_steps) {
                 Ok(n) => n,
                 Err(e) => {
@@ -558,8 +618,25 @@ fn parse_args_with_all_env_ext(
         }
     }
 
-    if !toolset_cli_set {
-        if let Some(raw_ts) = env_toolset {
+    let resolved_packs: Option<ParsedPacks> = if let Some(parsed) = packs_cli {
+        Some(parsed)
+    } else if toolset_cli_set {
+        None
+    } else if env_cfg.packs.is_some() && env_cfg.toolset.is_some() {
+        eprintln!(
+            "sessfork-mcp error: SESSFORK_MCP_PACKS and SESSFORK_MCP_TOOLSET cannot both be set"
+        );
+        return Err(2);
+    } else if let Some(raw_packs) = env_cfg.packs {
+        match packs::parse_packs_spec(raw_packs) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("sessfork-mcp error: invalid SESSFORK_MCP_PACKS: {}", e);
+                return Err(2);
+            }
+        }
+    } else {
+        if let Some(raw_ts) = env_cfg.toolset {
             toolset = match ToolsetMode::parse(raw_ts) {
                 Ok(m) => m,
                 Err(e) => {
@@ -568,7 +645,85 @@ fn parse_args_with_all_env_ext(
                 }
             };
         }
+        None
+    };
+
+    let denied_packs = if let Some(d) = deny_packs_cli {
+        d
+    } else if let Some(raw_deny) = env_cfg.deny_packs {
+        match packs::parse_deny_packs_spec(raw_deny) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "sessfork-mcp error: invalid SESSFORK_MCP_DENY_PACKS: {}",
+                    e
+                );
+                return Err(2);
+            }
+        }
+    } else {
+        PackSet::EMPTY
+    };
+
+    let dynamic_packs = if let Some(b) = dynamic_packs_cli {
+        b
+    } else if let Some(raw_dyn) = env_cfg.dynamic_packs {
+        match packs::parse_bool_flag(raw_dyn, "SESSFORK_MCP_DYNAMIC_PACKS") {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("sessfork-mcp error: {}", e);
+                return Err(2);
+            }
+        }
+    } else {
+        false
+    };
+
+    let schema_style = if let Some(s) = schema_style_cli {
+        s
+    } else if let Some(raw_style) = env_cfg.schema_style {
+        match SchemaStyle::parse(raw_style) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "sessfork-mcp error: invalid SESSFORK_MCP_SCHEMA_STYLE: {}",
+                    e
+                );
+                return Err(2);
+            }
+        }
+    } else {
+        SchemaStyle::Auto
+    };
+
+    if resolved_packs.is_some_and(|p| p.guard_policy) {
+        if guard_destructive_cli_set && !guard_destructive {
+            eprintln!(
+                "sessfork-mcp error: cannot combine --packs containing 'guard' with --no-guard-destructive"
+            );
+            return Err(2);
+        }
+        guard_destructive = true;
     }
+
+    let pack_state = if let Some(parsed) = resolved_packs {
+        PackState::new_explicit(
+            parsed.tool_packs,
+            denied_packs,
+            dynamic_packs,
+            schema_style,
+            guard_destructive,
+        )
+    } else {
+        PackState::new_legacy(
+            toolset,
+            denied_packs,
+            dynamic_packs,
+            schema_style,
+            guard_destructive,
+        )
+    };
+    let session = McpSession::new(pack_state);
 
     if let Some(ref raw_url) = cdp_url_arg {
         if let Err(e) = ws_cdp::parse_loopback_cdp_endpoint(raw_url) {
@@ -619,8 +774,8 @@ fn parse_args_with_all_env_ext(
         }
     };
 
-    Ok((
-        BrowserConfig {
+    Ok(ParsedCli {
+        cfg: BrowserConfig {
             moli_bin,
             cdp_url: cdp_url_arg,
             initial_storage_state: state_arg,
@@ -639,10 +794,10 @@ fn parse_args_with_all_env_ext(
             handoff_enabled,
             handoff_timeout,
             trace_ring_steps,
-            toolset,
         },
         preloaded_profile,
-    ))
+        session,
+    })
 }
 
 enum StdinEvent {
@@ -675,8 +830,12 @@ fn main() {
         }
     }
 
-    let (cfg, preloaded_profile) = match parse_args_with_profile(&args) {
-        Ok(pair) => pair,
+    let ParsedCli {
+        cfg,
+        preloaded_profile,
+        mut session,
+    } = match parse_cli_args(&args) {
+        Ok(parsed) => parsed,
         Err(code) => process::exit(code),
     };
 
@@ -753,12 +912,29 @@ fn main() {
             }
         };
 
-        if let Some(resp) = mcp::handle_jsonrpc_message(&msg, &mut manager) {
+        let (resp_opt, notifications) =
+            mcp::handle_jsonrpc_message_with_session(&msg, &mut manager, &mut session);
+        let mut write_failed = false;
+        if let Some(resp) = resp_opt {
             if let Ok(s) = serde_json::to_string(&resp) {
                 if writeln!(out, "{}", s).is_err() || out.flush().is_err() {
+                    write_failed = true;
+                }
+            }
+        }
+        if write_failed {
+            break;
+        }
+        for notif in notifications {
+            if let Ok(s) = serde_json::to_string(&notif) {
+                if writeln!(out, "{}", s).is_err() || out.flush().is_err() {
+                    write_failed = true;
                     break;
                 }
             }
+        }
+        if write_failed {
+            break;
         }
     }
     // Dropping `manager` closes FD 3 -> sends EOF to `moli serve --remote-debugging-pipe` -> clean exit.
@@ -767,6 +943,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::path::Path;
 
     #[test]
     fn includes_official_windows_moli_installer_bin_path() {
@@ -834,7 +1012,7 @@ mod tests {
         assert_eq!(
             default_cfg.idle_timeout,
             Some(std::time::Duration::from_secs(
-                browser::DEFAULT_IDLE_TIMEOUT_SECS
+                DEFAULT_IDLE_TIMEOUT_SECS
             ))
         );
 
@@ -1134,35 +1312,41 @@ mod tests {
     #[test]
     fn parse_args_supports_toolset_cli_and_env_fail_closed() {
         let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
-        assert_eq!(
-            parse_args_with_all_env_ext(&base, None, None, None, None)
+        assert!(
+            !parse_cli_args_with_env(&base, &CliEnv::default())
                 .unwrap()
-                .0
-                .toolset,
-            ToolsetMode::Full
+                .session
+                .pack_state
+                .uses_legacy_core_manifest()
         );
-        assert_eq!(
-            parse_args_with_all_env_ext(&base, None, None, None, Some("core"))
-                .unwrap()
-                .0
-                .toolset,
-            ToolsetMode::Core
+        assert!(
+            parse_cli_args_with_env(
+                &base,
+                &CliEnv {
+                    toolset: Some("core"),
+                    ..CliEnv::default()
+                },
+            )
+            .unwrap()
+            .session
+            .pack_state
+            .uses_legacy_core_manifest()
         );
-        assert_eq!(
-            parse_args_with_all_env_ext(
+        assert!(
+            parse_cli_args_with_env(
                 &[
                     "--cdp-url=http://127.0.0.1:9222".to_string(),
                     "--toolset=core".to_string(),
                 ],
-                None,
-                None,
-                None,
-                Some("invalid-env"),
+                &CliEnv {
+                    toolset: Some("invalid-env"),
+                    ..CliEnv::default()
+                },
             )
             .unwrap()
-            .0
-            .toolset,
-            ToolsetMode::Core
+            .session
+            .pack_state
+            .uses_legacy_core_manifest()
         );
         assert_eq!(
             parse_args_with_all_env_ext(&base, None, None, None, Some("bogus")).err(),
@@ -1201,5 +1385,153 @@ mod tests {
         assert_eq!(cfg.default_profile.as_deref(), Some("fp-demo"));
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn parse_cli_args_supports_packs_deny_dynamic_schema_style_and_fail_closed_conflicts() {
+        let base = vec!["--cdp-url=http://127.0.0.1:9222".to_string()];
+
+        // 1. Default (no packs/toolset): legacy full verbose, dynamic off, guard off.
+        let default_parsed =
+            parse_cli_args_with_env(&base, &CliEnv::default()).expect("default parsed");
+        assert!(!default_parsed.cfg.guard_destructive);
+        assert!(!default_parsed.session.pack_state.dynamic_packs());
+        assert!(!default_parsed.session.pack_state.use_compact_schemas());
+        assert_eq!(
+            default_parsed.session.pack_state.active_packs(),
+            PackSet::ALL_TOOL_PACKS
+        );
+
+        // 2. --packs triage enables guard_destructive, compact schemas, and core+extract+handoff.
+        let triage = parse_cli_args_with_env(
+            &[
+                "--cdp-url=http://127.0.0.1:9222".to_string(),
+                "--packs=triage".to_string(),
+                "--deny-packs".to_string(),
+                "eval".to_string(),
+                "--dynamic-packs".to_string(),
+            ],
+            &CliEnv::default(),
+        )
+        .expect("triage parsed");
+        assert!(triage.cfg.guard_destructive);
+        assert!(triage.session.pack_state.dynamic_packs());
+        assert!(triage.session.pack_state.use_compact_schemas());
+        assert!(triage
+            .session
+            .pack_state
+            .active_packs()
+            .contains(packs::PackId::Handoff));
+        assert!(triage
+            .session
+            .pack_state
+            .denied_packs()
+            .contains(packs::PackId::Eval));
+
+        // 3. Env vars work when CLI flags omitted; CLI overrides invalid env.
+        let env_parsed = parse_cli_args_with_env(
+            &base,
+            &CliEnv {
+                packs: Some("research,guard"),
+                deny_packs: Some("eval,webmcp"),
+                dynamic_packs: Some("1"),
+                schema_style: Some("full"),
+                ..CliEnv::default()
+            },
+        )
+        .expect("env packs parsed");
+        assert!(env_parsed.cfg.guard_destructive);
+        assert!(env_parsed.session.pack_state.dynamic_packs());
+        assert!(!env_parsed.session.pack_state.use_compact_schemas());
+        assert!(env_parsed
+            .session
+            .pack_state
+            .active_packs()
+            .contains(packs::PackId::Extract));
+        assert!(env_parsed
+            .session
+            .pack_state
+            .denied_packs()
+            .contains(packs::PackId::WebMcp));
+
+        let cli_override = parse_cli_args_with_env(
+            &[
+                "--cdp-url=http://127.0.0.1:9222".to_string(),
+                "--packs=core".to_string(),
+                "--no-dynamic-packs".to_string(),
+                "--schema-style=compact".to_string(),
+            ],
+            &CliEnv {
+                toolset: Some("invalid-env"),
+                dynamic_packs: Some("invalid-env"),
+                schema_style: Some("invalid-env"),
+                ..CliEnv::default()
+            },
+        )
+        .expect("cli overrides env");
+        assert!(!cli_override.session.pack_state.dynamic_packs());
+        assert!(cli_override.session.pack_state.use_compact_schemas());
+
+        // 4. Fail-closed exit code 2 on --packs + --toolset conflict (CLI+CLI and env+env),
+        //    --deny-packs core, unknown packs, invalid schema-style/dynamic-packs, and missing values.
+        let fail_cases: Vec<(Vec<&str>, CliEnv<'_>)> = vec![
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--packs=core", "--toolset=core"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222"],
+                CliEnv {
+                    packs: Some("core"),
+                    toolset: Some("core"),
+                    ..CliEnv::default()
+                },
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--deny-packs=core"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--deny-packs=eval,core"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--packs=doesnotexist"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--packs"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--deny-packs"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--schema-style=verbose"],
+                CliEnv::default(),
+            ),
+            (
+                vec!["--cdp-url=http://127.0.0.1:9222", "--dynamic-packs=maybe"],
+                CliEnv::default(),
+            ),
+            (
+                vec![
+                    "--cdp-url=http://127.0.0.1:9222",
+                    "--packs=triage",
+                    "--no-guard-destructive",
+                ],
+                CliEnv::default(),
+            ),
+        ];
+        for (raw_args, env_cfg) in fail_cases {
+            let owned: Vec<String> = raw_args.iter().map(|s| s.to_string()).collect();
+            assert_eq!(
+                parse_cli_args_with_env(&owned, &env_cfg).err(),
+                Some(2),
+                "expected exit 2 for {:?}",
+                raw_args
+            );
+        }
     }
 }

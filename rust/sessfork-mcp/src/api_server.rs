@@ -1,13 +1,12 @@
 //! Pure-std loopback HTTP/1.1 REST API (`sessfork-mcp serve-api`) for programmatic
 //! isolated profile & CDP session lifecycle management (zero external crates).
 
-use crate::browser::parse_idle_timeout_secs;
-use crate::cdp::CdpPipeClient;
-use crate::find_moli_binary;
+use crate::cdp::{find_or_create_target, CdpPipeClient};
 use crate::launcher::{launch_profile_session, terminate_process_group, LaunchedSession};
-use crate::native_host::{
-    default_home_dir, ensure_dir_no_symlink, host_matches_domain, load_existing_state_strict,
-    normalize_same_site, sanitize_cookie_domain, save_state_and_mirror, write_file_atomic,
+use crate::native_host::{load_existing_state_strict, save_state_and_mirror};
+use crate::primitives::{
+    default_home_dir, ensure_dir_no_symlink, fill_csprng_bytes, find_headless_chrome_binary,
+    find_moli_binary, host_matches_domain, parse_idle_timeout_secs, write_file_atomic,
     StateLockGuard,
 };
 use crate::profile::{
@@ -18,8 +17,8 @@ use crate::profile::{
 };
 use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY_PROBE_TIMEOUT};
 use crate::storage::{
-    build_local_storage_init_script, cookies_to_cdp_params_with_stats, filter_origins_for_domains,
-    load_storage_state_file, PlaywrightCookie, StorageState,
+    build_local_storage_init_script, cdp_cookie_to_playwright, cookies_to_cdp_params_with_stats,
+    filter_origins_for_domains, load_storage_state_file, StorageState,
 };
 #[cfg(windows)]
 use crate::ws_cdp::Win32JobGuard;
@@ -487,32 +486,6 @@ fn epoch_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-pub(crate) fn fill_csprng_bytes(buf: &mut [u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let mut f = fs::File::open("/dev/urandom")
-            .map_err(|e| format!("Failed to open /dev/urandom for API token generation: {e}"))?;
-        f.read_exact(buf)
-            .map_err(|e| format!("Failed to read random bytes from /dev/urandom: {e}"))?;
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        #[link(name = "advapi32")]
-        extern "system" {
-            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
-        }
-        let len_u32 = u32::try_from(buf.len())
-            .map_err(|_| "CSPRNG buffer length exceeds u32::MAX".to_string())?;
-        // SAFETY: `buf.as_mut_ptr()` points to `len_u32` writable bytes owned by `buf`.
-        let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), len_u32) };
-        if ok == 0 {
-            return Err("SystemFunction036 failed to generate CSPRNG bytes".to_string());
-        }
-        Ok(())
-    }
-}
-
 fn generate_hex_token(prefix: &str) -> Result<String, String> {
     let mut raw = [0u8; 32];
     fill_csprng_bytes(&mut raw)?;
@@ -539,131 +512,6 @@ fn constant_time_eq(presented: &[u8], expected: &[u8]) -> bool {
         diff |= pb ^ eb;
     }
     diff == 0
-}
-
-pub(crate) fn find_headless_chrome_binary(explicit: Option<&str>) -> Result<PathBuf, String> {
-    if let Some(raw) = explicit {
-        let pb = PathBuf::from(raw.trim());
-        if pb.is_file() {
-            return Ok(pb);
-        }
-        return Err(format!(
-            "Specified --chrome binary not found: {}",
-            pb.display()
-        ));
-    }
-    if let Ok(env_p) = env::var("SESSFORK_BROWSER_EXECUTABLE_PATH") {
-        let trimmed = env_p.trim();
-        if !trimmed.is_empty()
-            && !trimmed.eq_ignore_ascii_case("system")
-            && !trimmed.eq_ignore_ascii_case("none")
-        {
-            let pb = PathBuf::from(trimmed);
-            if pb.is_file() {
-                return Ok(pb);
-            }
-        }
-    }
-
-    let home = default_home_dir();
-    let mut pw_cache_candidates = Vec::with_capacity(2);
-    pw_cache_candidates.push(if cfg!(target_os = "macos") {
-        home.join("Library").join("Caches").join("ms-playwright")
-    } else if cfg!(windows) {
-        env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| home.join("AppData").join("Local"))
-            .join("ms-playwright")
-    } else {
-        home.join(".cache").join("ms-playwright")
-    });
-    #[cfg(unix)]
-    if let Some(user) = env::var("USER")
-        .ok()
-        .or_else(|| env::var("LOGNAME").ok())
-        .map(|u| u.trim().to_string())
-        .filter(|u| !u.is_empty() && !u.contains('/') && !u.contains('\\') && u != "..")
-    {
-        let real_cache = if cfg!(target_os = "macos") {
-            PathBuf::from("/Users")
-                .join(&user)
-                .join("Library")
-                .join("Caches")
-                .join("ms-playwright")
-        } else {
-            PathBuf::from("/home")
-                .join(&user)
-                .join(".cache")
-                .join("ms-playwright")
-        };
-        if !pw_cache_candidates.contains(&real_cache) {
-            pw_cache_candidates.push(real_cache);
-        }
-    }
-
-    let mut best: Option<(u64, PathBuf)> = None;
-    for pw_cache in pw_cache_candidates {
-        if !pw_cache.is_dir() {
-            continue;
-        }
-        if let Ok(entries) = fs::read_dir(&pw_cache) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if let Some(rev_str) = name.strip_prefix("chromium_headless_shell-") {
-                    if let Ok(rev) = rev_str.parse::<u64>() {
-                        let base = entry.path();
-                        let candidates = [
-                            base.join("chrome-headless-shell-mac-arm64/chrome-headless-shell"),
-                            base.join("chrome-headless-shell-mac-x64/chrome-headless-shell"),
-                            base.join("chrome-headless-shell-linux64/chrome-headless-shell"),
-                            base.join("chrome-headless-shell-linux-arm64/chrome-headless-shell"),
-                            base.join("chrome-headless-shell-win64/chrome-headless-shell.exe"),
-                        ];
-                        for c in candidates {
-                            if c.is_file()
-                                && !fs::symlink_metadata(&c)
-                                    .map(|m| m.file_type().is_symlink())
-                                    .unwrap_or(true)
-                                && best.as_ref().is_none_or(|(r, _)| rev > *r)
-                            {
-                                best = Some((rev, c));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some((_, p)) = best {
-        return Ok(p);
-    }
-
-    #[cfg(target_os = "macos")]
-    let sys_candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let sys_candidates = [
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-        "/usr/bin/google-chrome",
-    ];
-    #[cfg(windows)]
-    let sys_candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    ];
-
-    for c in sys_candidates {
-        let p = PathBuf::from(c);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    Err("Could not locate headless Chrome/Chromium executable (pass --chrome <PATH>)".to_string())
 }
 
 pub(crate) fn parse_warm_pool_size(raw: &str) -> Result<usize, String> {
@@ -1126,67 +974,6 @@ fn spawn_chrome_loopback_process(
     Ok((child, job, resolved_port, resolved_ws))
 }
 
-pub(crate) fn find_or_create_target(
-    cdp: &CdpPipeClient,
-    browser_context_id: Option<&str>,
-) -> Result<(String, String), String> {
-    let mut existing_target: Option<String> = None;
-    if browser_context_id.is_none() {
-        if let Ok(resp) = cdp.call("Target.getTargets", json!({}), None, CDP_IO_TIMEOUT) {
-            if let Some(infos) = resp.get("targetInfos").and_then(|v| v.as_array()) {
-                for info in infos {
-                    if info.get("type").and_then(|v| v.as_str()) == Some("page") {
-                        if let Some(tid) = info.get("targetId").and_then(|v| v.as_str()) {
-                            existing_target = Some(tid.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let target_id = if let Some(tid) = existing_target {
-        tid
-    } else {
-        let mut create_params = json!({ "url": "about:blank" });
-        if let Some(ctx_id) = browser_context_id {
-            if let Some(obj) = create_params.as_object_mut() {
-                obj.insert(
-                    "browserContextId".to_string(),
-                    Value::String(ctx_id.to_string()),
-                );
-            }
-        }
-        let tgt = cdp.call("Target.createTarget", create_params, None, CDP_IO_TIMEOUT)?;
-        tgt.get("targetId")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| "CDP Target.createTarget returned no targetId".to_string())?
-            .to_string()
-    };
-
-    let att = cdp.call(
-        "Target.attachToTarget",
-        json!({ "targetId": &target_id, "flatten": true }),
-        None,
-        CDP_IO_TIMEOUT,
-    )?;
-    let session_id = att
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "CDP Target.attachToTarget returned no sessionId".to_string())?
-        .to_string();
-
-    let _ = cdp.call_pipelined(
-        &[
-            ("Page.enable", json!({}), Some(&session_id)),
-            ("Runtime.enable", json!({}), Some(&session_id)),
-        ],
-        CDP_IO_TIMEOUT,
-    );
-    Ok((target_id, session_id))
-}
-
 fn hydrate_and_emulate_session(
     cdp: &CdpPipeClient,
     session_id: &str,
@@ -1423,48 +1210,6 @@ fn run_preflight_on_cdp(
         CDP_IO_TIMEOUT,
     );
     check_res
-}
-
-pub(crate) fn cdp_cookie_to_playwright(
-    raw: &Value,
-    allowed_domains: &[String],
-) -> Option<PlaywrightCookie> {
-    let name = raw.get("name").and_then(|v| v.as_str())?.trim();
-    let value = raw.get("value").and_then(|v| v.as_str())?;
-    let dom_raw = raw.get("domain").and_then(|v| v.as_str())?;
-    let domain = sanitize_cookie_domain(dom_raw)?;
-    if !allowed_domains
-        .iter()
-        .any(|d| host_matches_domain(&domain, d))
-    {
-        return None;
-    }
-    let path = raw
-        .get("path")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("/")
-        .to_string();
-    let expires = raw
-        .get("expires")
-        .and_then(|v| v.as_f64())
-        .filter(|e| e.is_finite() && *e > 0.0);
-    let http_only = raw
-        .get("httpOnly")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let secure = raw.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
-    let same_site = normalize_same_site(raw.get("sameSite").and_then(|v| v.as_str()));
-    Some(PlaywrightCookie {
-        name: name.to_string(),
-        value: value.to_string(),
-        domain,
-        path,
-        expires,
-        http_only,
-        secure,
-        same_site,
-    })
 }
 
 fn persist_session_cookies(sess: &ManagedApiSession) -> Result<(usize, usize), ApiError> {

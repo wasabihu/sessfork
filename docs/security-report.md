@@ -1,18 +1,18 @@
 # Security Audit & Adversarial Verification Report
 
-> **Scope:** `sessfork` (Python CLI, Studio UI, Profile Vault manager, Fingerprint Launcher bridge, loopback API client, SQLite/LevelDB extractor, state store) and `sessfork-mcp` (native Rust CDP MCP server, `serve-api` REST daemon, `browser_handoff` takeover engine, `browser_trace` + Site Memory, `--guard-destructive`, & Chrome/Edge Native Messaging host, `v0.7.0`).
+> **Scope:** `sessfork` (Python CLI, `sessfork.provider.v1` StorageState provider coordinator, L1 `sessfork api` direct HTTP replay, Studio UI, Profile Vault manager, Fingerprint Launcher bridge, loopback API client, SQLite/LevelDB extractor, state store + `provenance.json` sidecar) and `sessfork-mcp` (native Rust CDP MCP server with orthogonal Capability Packs `--packs`/`--deny-packs`/`--dynamic-packs`, modular `src/browser/*.rs` + `primitives.rs` + synchronous `ActionHook`, `serve-api` REST daemon, `browser_handoff` takeover engine, `browser_trace` + Site Memory, `--guard-destructive`, & Chrome/Edge Native Messaging host, `v0.8.0-dev` / Phase 0 + Phase 1).
 > **Verification Philosophy:** Every security claim below is backed by a **reproducible, zero-dependency adversarial verification script** ([`scripts/security_verify.py`](../scripts/security_verify.py)) plus unit test suites (`cargo test` + `unittest`) that anyone can rerun locally in seconds with zero external network calls and zero real user credentials.
 
 ## Quick Reproduction
 
 ```bash
-# 1. Run live black-box & white-box adversarial verification (40 checks / 15 trust domains D1..D15)
+# 1. Run live black-box & white-box adversarial verification (51 checks / 17 trust domains D1..D17)
 SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scripts/security_verify.py
 
-# 2. Run Rust security & protocol unit tests (154 active tests, 1 ignored bench)
+# 2. Run Rust security & protocol unit tests (226 active tests, 1 ignored bench)
 cd rust/sessfork-mcp && cargo test --locked --all-targets
 
-# 3. Run Python security, profile, vendor & live Rust MCP E2E tests (91 tests)
+# 3. Run Python security, provider, direct-API, profile, vendor & MCP tests
 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
@@ -20,13 +20,13 @@ PYTHONPATH=src python3 -m unittest discover -s tests
 
 ## Executive Summary
 
-Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **`sessfork-mcp 0.7.0`** (`~2.25 MiB` stripped binary, `27` tools with full MCP `annotations`, plus `--toolset core` 9-tool mode), **`moli 1.1.31`**:
+Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **`sessfork-mcp`** (`2.67 MiB` / `2,804,128 B` stripped single binary, `0` new crate deps, `27` tools partitioned across `9` disjoint Tool Packs + startup-immutable `guard` Policy Pack, `--packs core` at `4,426 B` / `-83.3%`, `--packs core --dynamic-packs` at `5,033 B` / `-81.0%`), **`moli 1.1.31`**:
 
 | Suite | Result | Scope |
 | :--- | :---: | :--- |
-| Live Adversarial Verification (`scripts/security_verify.py`) | **40 / 40 PASS (0 FAIL)** | 15 trust boundaries (`D1..D15`), 130+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
-| Rust Unit & Security Tests (`cargo test --locked --all-targets`) | **154 / 154 PASS** *(1 ignored)* | SSRF `--cdp-url` allowlist, proxy/profile slug & symlink guards, `serve-api` auth/bounds, `handoff` scheme/timeout/public-suffix/carryDomState guards, `--guard-destructive` eval fence, flight recorder & site memory sanitization, fingerprint launcher bounds, incremental AX tree equivalence |
-| Python Unit & Security Tests (`unittest`) | **91 / 91 PASS** | Domain allowlist, profile vault & symlink rejection, vendor discovery/redaction, loopback API client bounds, SQLite/LevelDB tail-index parsing & equivalence, `0600`/`0700` file permissions, Studio UI CSRF/Host/Origin/CSP, CLI redaction, GenericAgent SOP, live Rust MCP E2E |
+| Live Adversarial Verification (`scripts/security_verify.py`) | **51 / 51 PASS (0 FAIL)** | 17 trust boundaries (`D1..D17`), 160+ concrete attack vectors against real `sessfork-mcp` binary & Python modules |
+| Rust Unit & Security Tests (`cargo test --locked --all-targets`) | **226 / 226 PASS** *(1 ignored)* | Capability Pack partition/deny/immutability, `ActionHook` (`GuardHook`/`TraceHook`/`HookPair`) ordering & short-circuit, `provenance.json` `0600`/`O_NOFOLLOW` symlink guards, SSRF `--cdp-url` allowlist, proxy/profile slug & symlink guards, `serve-api` auth/bounds, `handoff` guards, `--guard-destructive` eval fence, flight recorder & site memory sanitization, fingerprint launcher bounds, incremental AX tree equivalence |
+| Python Unit & Security Tests (`unittest`) | **259+ PASS** *(incl. `test_providers.py` 15/15, `test_sessfork.py` 32/32)* | `sessfork.provider.v1` protocol/staging/zero-echo/domain-filter/PG-kill, `provenance.json` preflight symlink & TTL clamping, L1 `sessfork api` SSRF/write/recipe guards, domain allowlist, profile vault, vendor redaction, SQLite/LevelDB tail-index parsing, `0600`/`0700` file perms, Studio UI CSRF/Host/Origin/CSP, CLI redaction |
 | Real Desktop Chrome Handoff E2E (macOS `--new-window`) | **PASS** | Real `/Applications/Google Chrome.app` (`1.37 s` launch), `HttpOnly` cookie + `localStorage` return to headless Moli, `0` secret echo, `0o600` persistence, `0` orphans |
 | Hard-Kill & Lifecycle Proofs (`scripts/bench_extended.py`) | **2 / 2 PASS** | `SIGKILL` leaves `0` orphan `moli` processes; external `--cdp-url` Chrome stays alive with `0` leaked targets on both `browser_close` and stdin EOF |
 
@@ -60,12 +60,14 @@ Measured on **macOS 26.6.2 (Apple Silicon `arm64`)**, **`sessfork-mcp 0.7.0`** (
 | **Native Messaging Host & CLI Domain Filter** | Broad cookie harvest (`co.uk`, `github.io`, `com`, blank), userinfo spoofing (`https://github.com@evil.com`), foreign-domain cookie injection, silent credential wipe on corrupt JSON | Strict RFC 1123 + shared public-suffix allowlist; rejects `@` userinfo in both Rust and Python; drops foreign-domain cookies/origins before writing; fail-closed on corrupt `state.json` |
 | **Studio Control Panel (`sessfork --ui`)** | Cross-site CSRF, DNS rebinding, clickjacking, secret leakage in `ps aux` | Binds exclusively to `127.0.0.1`; enforces exact `Host`, `Origin`, `Sec-Fetch-Site`, and 256-bit `X-Sessfork-Token` / HttpOnly session cookie; `0600` auto-POST launcher avoids CLI argv secrets; strict `X-Frame-Options: DENY` + `CSP: frame-ancestors 'none'` |
 | **Process Lifecycle (Unix & Windows)** | Orphan headless browsers lingering with active authenticated contexts after parent crash | Unix uses anonymous pipe FD 3/4 (`--remote-debugging-pipe`, kernel EOF exit on `SIGKILL`); Windows uses Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`); `--cdp-url` `BrowserManager::drop` disposes only `sessfork-mcp`-created isolated contexts without killing the host browser |
+| **StorageState Provider Protocol (`sessfork.provider.v1`)** | Untrusted external provider reading/overwriting `state.json`, echoing cookies/JWTs to LLM stdout/stderr, injecting foreign domains, swapping symlinks, or writing >16 MiB bombs | Strict slug regex (`^[a-z0-9][a-z0-9-]{0,31}$`); non-symlink non-group/world-writable binary discovery; pre-created `0600` `O_NOFOLLOW` staging file (`<= 16 MiB`) always unlinked in `finally`; Zero-Secret-Echo stdout/stderr scanner (`POLICY_BLOCKED`); defense-in-depth domain re-filter (100%-foreign `POLICY_BLOCKED`); atomic `0600` `O_NOFOLLOW` `provenance.json` sidecar validated pre-commit |
+| **MCP Capability Packs (`--packs` / `--deny-packs` / `guard`)** | Prompt injection enabling blocked `browser_evaluate` or disabling `--guard-destructive` at runtime | `--deny-packs` enforced fail-closed in `tools/list`, direct `tools/call` dispatch, and `browser_load_pack`; `guard` Policy Pack is startup-immutable (cannot be enabled/disabled via `browser_load_pack`; `--packs triage --no-guard-destructive` exits code `2`); all 9 disjoint Tool Packs cover 27/27 tools with `0` secret-export tools |
 
 ---
 
 ## Live Adversarial Verification Matrix (`scripts/security_verify.py`)
 
-Every row below was executed directly against the compiled `sessfork-mcp` release binary and Python `sessfork` modules (**`40/40 PASS`** across `D1..D15`):
+Every row below was executed directly against the compiled `sessfork-mcp` release binary and Python `sessfork` modules (**`51/51 PASS`** across `D1..D17`):
 
 | Domain | Check | Vectors Tested | Status | Verified Result |
 | :--- | :--- | :---: | :---: | :--- |
@@ -79,8 +81,8 @@ Every row below was executed directly against the compiled `sessfork-mcp` releas
 | **D5 · Native Host Filtering & Zero-Echo** | `drop_foreign_domain_cookies_and_origins_plus_zero_secret_echo` | Mixed `.example.com` + `.evil.com` + `evil.com/.example.com` cookies + foreign origin | **PASS** | Foreign/slash-injected cookies & origins dropped, `0o600` saved, `0` secret bytes in reply |
 | **D5 · Fail-Closed State Integrity** | `corrupt_state_json_fails_closed_without_wipe` | Truncated/corrupt `state.json` before `sync` | **PASS** | Rejected (`ok: false`), original file preserved intact |
 | **D5 · Native Host Symlink Guard** | `native_host_refuses_symlink_state_file` | Symlinked `~/.sessfork/state.json` | **PASS** | Rejected (`ok: false`), symlink target intact |
-| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `20` tools exposed, `0` credential-read tools |
-| **D6 · MCP Tool Annotations** | `mcp_tool_annotations_complete_and_conservative` | All `20` tools checked for `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` | **PASS** | `20/20` annotated (`6` read-only, `8` destructive/open-world, `0` issues) |
+| **D6 · MCP Tool Surface** | `zero_raw_credential_reader_tools_exposed` | Live `tools/list` audit against 7 forbidden credential-read tool names | **PASS** | `27` tools exposed, `0` credential-read tools |
+| **D6 · MCP Tool Annotations** | `mcp_tool_annotations_complete_and_conservative` | All `27` tools checked for `title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint` | **PASS** | `27/27` annotated (`6` read-only, `8` destructive/open-world checked, `0` issues) |
 | **D6 · CLI Redaction** | `cli_status_json_strictly_redacts_all_secret_values` | Sentinel cookie + JWT in `state.json` via `--status --json` | **PASS** | Valid summary JSON, `0` sentinel bytes in stdout/stderr |
 | **D7 · Studio UI (`--ui`)** | `enforce_session_auth_csrf_dns_rebinding_origin_and_csp` | 6 attacks (unauth GET `/`, unauth `/api/status`, `Host: evil.com`, `Sec-Fetch-Site: cross-site`, missing CSRF token, forged `Origin`) + authed header check | **PASS** | All `6` attacks returned HTTP `403`; authed `200` enforces `DENY`, `nosniff`, `no-store`, `no-referrer`, `frame-ancestors 'none'` |
 | **D8 · Python Domain Allowlist** | `reject_blank_tlds_cctlds_and_shared_cloud_public_suffixes` | 9 (`""`, whitespace, `com`, `co.uk`, `github.io`, `appspot.com`, `vercel.app`, `amazonaws.com`, `https://github.com@evil.com`) | **PASS** | `9/9` rejected with `BrowserProfileError` |
@@ -109,6 +111,17 @@ Every row below was executed directly against the compiled `sessfork-mcp` releas
 | **D15 · Playbook Preserves Guard** | `playbook_replay_preserves_guard_destructive` | Replaying saved playbook containing guarded click under `--guard-destructive` | **PASS** | Re-gated fail-closed (`guarded=True`, `hits=0`, `failCount=0`) |
 | **D15 · Site Memory Symlink Guard** | `symlink_site_file_fail_closed` | Symlinked `~/.sessfork/sites/{host}.json` target | **PASS** | Rejected fail-closed (`isError=True`), target untouched |
 | **D15 · Ephemeral Zero-Disk Site Memory** | `ephemeral_profile_zero_disk_site_memory` | Navigating & running forms inside `--ephemeral` profile | **PASS** | `sites_exists=False` (`0` bytes written to disk) |
+| **D15 · Safe Auto-Playbook Promotion** | `auto_playbook_safe_promotion_and_redline_blocks` | 2× repeated safe vs. password/destructive batches | **PASS** | Safe sequence promoted (`auto_pbs=1`), password/destructive blocked (`has_bad_step=False`, `0` secrets persisted) |
+| **D15 · Preferred Profile Pre-Route** | `preferred_profile_pre_route_and_traversal_fail_closed` | Valid `preferredProfile` auto-route + tampered `../evil` traversal | **PASS** | `pre_routed_ok=True`, `traversal_blocked=True` |
+| **D15 · Wait & MainOnly Learning** | `wait_preset_and_prefer_main_only_learned` | `browser_wait_for` preset + default `mainOnly` hit + automatic empty-`<main>` fallback to `<body>` | **PASS** | `wait_ok=True`, `hit_ok=True`, `fallback_flipped=True` (`mainOnlyFallbacks>=1`, `preferMainOnly=False`) |
+| **D16 · Network Auth Hints Zero-Echo** | `browser_network_auth_hints_zero_secret_echo` | Live auth `Authorization`/CSRF/cookie XHRs + shell-injection query param + telemetry filter + POST search hint | **PASS** | Auth header names & safe single-quoted `CLI Replay Hint` surfaced, `0` secret bytes echoed |
+| **D16 · Direct API Write/SSRF/Redirect** | `direct_api_blocks_writes_ssrf_and_cross_host_redirect` | Default `POST` block, loopback SSRF without `--allow-private`, cross-host 302 redirect | **PASS** | `post=1` (0 hits), `ssrf=1`, `redir=2` (0 secret echo) |
+| **D16 · Direct API Vault Injection** | `direct_api_vault_injection_zero_secret_echo` | Vault cookie/LS header injection + `--shape` zero-raw-value output + CRLF header injection rejection | **PASS** | Vault headers injected on wire, `0` secret bytes on stdout/stderr, CRLF rejected (`rc=1`) |
+| **D16 · Recipe Secret & Symlink Guards** | `recipe_hardcoded_secret_and_symlink_blocked` | Hardcoded `Authorization` header, sensitive JSON body key (`password`), symlinked `api-recipes.json` | **PASS** | All `3` vectors rejected fail-closed (`rc=1`) |
+| **D17 · Provider Scope & Zero-Echo** | `provider_foreign_domain_drop_and_zero_secret_echo` | Real mock `sessfork-provider-*` returning mixed allowed+foreign cookies/origins, 100%-foreign staging, stdout cookie echo, stderr JWT echo | **PASS** | Foreign entries dropped & logged in `0600` `provenance.json`, 100%-foreign & stdout/stderr secret echoes aborted (`rc=15` `POLICY_BLOCKED`, `0` leaked bytes, `0` leftover staging files) |
+| **D17 · Provider Staging & Slug Guards** | `provider_staging_symlink_oversize_and_bad_slug_blocked` | `5` bad slugs (`../evil`, `UpperCase`, `has space`, `bad/slash`, `""`), symlink staging swap, `>16 MiB` staging bomb, `0777` world-writable binary | **PASS** | `5/5` bad slugs exited code `2`; symlink, oversize & world-writable binary blocked (`rc=15` `POLICY_BLOCKED`, binary never executed, `state.json` byte-intact, `0` leftover staging) |
+| **D17 · Pack Deny-List & `guard` Immutability** | `packs_deny_list_enforced_on_dispatch_and_dynamic_load` | `--packs core --deny-packs eval --dynamic-packs`: `tools/list`, direct `tools/call(browser_evaluate\|browser_frames)`, `browser_load_pack` on `eval`/`guard`/`core`, plus `--packs triage --no-guard-destructive` | **PASS** | `eval` absent & blocked on dispatch + dynamic load (`0` spurious notifications), `guard` immutable (both unarmed & armed), all `4` startup conflicts exited code `2` |
+| **D17 · 27-Tool Packs & Zero Secret Tools** | `packs_27_tool_coverage_backward_compat_and_zero_secret_tools` | Default/`--toolset full` (`26,437 B`), `--toolset core` (`5,019 B`), `--packs core` (`4,426 B`, `5.97×`), `--packs core --dynamic-packs` (`5,033 B`, `5.25×`, live `enable extract` + `list_changed`), 9-pack union == 27 | **PASS** | Exact disjoint 9-pack union = `27/27` tools, `list_changed` emitted (`10 -> 14` tools), `0` secret-export tools across all packs |
 
 ---
 
@@ -125,6 +138,9 @@ We explicitly log real bugs discovered while building and running these harnesse
 3. **Concurrent multi-process `state.json` lost updates (Previously caught & fixed):**
    - *Finding:* Stress testing 8–16 parallel agents exposed `35.9%–57.5%` silent lost updates during unsynchronized read-modify-write cycles.
    - *Remediation:* Added `0600` `O_NOFOLLOW` cross-process advisory locks (`fcntl.flock` / platform locks), reducing lost updates to `0.0%` (see [`docs/benchmarks.md`](benchmarks.md)).
+4. **Phase 0 Capability Packs & Provider Audit Defects (Caught & fixed prior to release):**
+   - *Findings:* Independent verification caught (a) `--toolset core --dynamic-packs` no-op `browser_load_pack(action="disable")` erroneously clearing `legacy_core_manifest` and emitting a spurious `notifications/tools/list_changed`, (b) `sessfork-mcp setup` failing to reject `--packs triage --no-guard-destructive` upfront, (c) Python `_probe_native_host_message` passing `--storage-state=` instead of Rust `native-host`'s `--state-path=`, and (d) Python `upsert_session_state` / `clear_state` checking symlinked `provenance.json` after writing `state.json`.
+   - *Remediation:* All four were fixed with regression tests in [`rust/sessfork-mcp/src/packs.rs`](../rust/sessfork-mcp/src/packs.rs), [`rust/sessfork-mcp/src/native_host.rs`](../rust/sessfork-mcp/src/native_host.rs), [`src/sessfork/providers.py`](../src/sessfork/providers.py), and [`src/sessfork/state.py`](../src/sessfork/state.py), and verified under `D17` (`51/51 PASS`).
 
 ---
 

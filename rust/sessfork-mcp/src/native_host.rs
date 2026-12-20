@@ -5,25 +5,31 @@
 //! `chrome.cookies` + `chrome.scripting` APIs), as well as an optional zero-Keychain-prompt
 //! workflow on macOS and Linux.
 
-use crate::storage::{
-    load_storage_state_file, load_ttl_sidecar, normalize_origin, now_unix_secs,
-    prune_expired_state_with_ttls, ttl_sidecar_path, LocalStorageItem, OriginState,
-    PlaywrightCookie, StorageState,
+#[cfg(test)]
+use crate::primitives::next_tmp_seq;
+use crate::primitives::{
+    default_home_dir, host_matches_domain, normalize_origin, normalize_parent_dir,
+    normalize_same_site, origin_host, sanitize_cookie_domain, strip_windows_verbatim_prefix,
+    validate_domain, write_file_atomic, StateLockGuard,
 };
+use crate::storage::{
+    load_storage_state_file, load_ttl_sidecar, now_unix_secs, prune_expired_state_with_ttls,
+    ttl_sidecar_path, LocalStorageItem, OriginState, PlaywrightCookie, StorageState,
+};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+#[cfg(all(unix, test))]
+use std::os::unix::fs::PermissionsExt;
 
 pub(crate) const NATIVE_HOST_NAME: &str = "com.wasabihu.sessfork";
 /// Deterministic Chrome/Edge extension ID derived from the public RSA key in `extension/manifest.json`.
@@ -36,157 +42,9 @@ const MAX_COOKIES_PER_SYNC: usize = 2_000;
 const MAX_LS_ITEMS_PER_ORIGIN: usize = 500;
 const MAX_ORIGINS_PER_SYNC: usize = 32;
 const MAX_TTL_SECS: u64 = 7 * 24 * 3600;
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-const UNSAFE_PUBLIC_SUFFIXES: &[&str] = &[
-    // Multi-label country/registry eTLDs (aligned with src/sessfork/chrome.py & extension/popup.js)
-    "co.uk",
-    "org.uk",
-    "ac.uk",
-    "gov.uk",
-    "com.cn",
-    "net.cn",
-    "org.cn",
-    "gov.cn",
-    "edu.cn",
-    "com.au",
-    "net.au",
-    "org.au",
-    "edu.au",
-    "gov.au",
-    "co.jp",
-    "ne.jp",
-    "or.jp",
-    "ac.jp",
-    "go.jp",
-    "co.kr",
-    "com.br",
-    "com.hk",
-    "com.tw",
-    "com.sg",
-    "gov.sg",
-    "co.in",
-    "co.nz",
-    "co.za",
-    "co.id",
-    "co.il",
-    "com.mx",
-    "com.ar",
-    "com.my",
-    "com.tr",
-    "com.vn",
-    // Multi-tenant shared hosting & cloud public suffixes
-    "github.io",
-    "gitlab.io",
-    "vercel.app",
-    "netlify.app",
-    "pages.dev",
-    "workers.dev",
-    "web.app",
-    "firebaseapp.com",
-    "herokuapp.com",
-    "onrender.com",
-    "fly.dev",
-    "railway.app",
-    "appspot.com",
-    "run.app",
-    "azurewebsites.net",
-    "cloudfront.net",
-    "amazonaws.com",
-    "s3.amazonaws.com",
-    "googleusercontent.com",
-    "myshopify.com",
-    "notion.site",
-    "hf.space",
-    "streamlit.app",
-    "supabase.co",
-    "ngrok.io",
-    "ngrok-free.app",
-    "trycloudflare.com",
-    "deno.dev",
-    "replit.app",
-    "replit.dev",
-    "glitch.me",
-    "surge.sh",
-    "bitbucket.io",
-    "azurestaticapps.net",
-];
-
-const GENERIC_SECOND_LEVEL_PREFIXES: &[&str] = &[
-    "co", "com", "net", "org", "gov", "edu", "ac", "go", "or", "ne", "mil", "sch", "ltd", "plc",
-    "me",
-];
-
-fn is_generic_second_level_cctld(host: &str) -> bool {
-    let Some((first, second)) = host.split_once('.') else {
-        return false;
-    };
-    !second.contains('.')
-        && second.len() == 2
-        && second.bytes().all(|b| b.is_ascii_lowercase())
-        && GENERIC_SECOND_LEVEL_PREFIXES.contains(&first)
-}
-
-pub(crate) fn is_unsafe_public_suffix(host: &str) -> bool {
-    UNSAFE_PUBLIC_SUFFIXES.contains(&host) || is_generic_second_level_cctld(host)
-}
-
-pub(crate) fn default_home_dir() -> PathBuf {
-    if let Ok(override_home) = env::var("SESSFORK_HOME") {
-        let trimmed = override_home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(h) = env::var("USERPROFILE") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        if let Ok(h) = env::var("HOME") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(h) = env::var("HOME") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-        if let Ok(h) = env::var("USERPROFILE") {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-    }
-    PathBuf::from(".")
-}
-
-/// Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`) produced by
-/// `fs::canonicalize`, which break Chrome Native Messaging manifests and Node/Electron MCP configs.
-pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
-        }
-        if let Some(stripped) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(stripped);
-        }
-    }
-    path.to_path_buf()
-}
+const MAX_PROVENANCE_BYTES: u64 = 1024 * 1024;
+const PROVENANCE_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_NATIVE_SOURCE_LABEL: &str = "chrome-mv3-extension";
 
 fn canonicalize_clean(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -198,363 +56,6 @@ pub(crate) fn default_state_paths() -> (PathBuf, PathBuf) {
     let state_path = base.join("state.json");
     let hot_reload_path = base.join("playwright-output").join(".sessfork-state.json");
     (state_path, hot_reload_path)
-}
-
-fn is_valid_rfc1123_hostname(host: &str) -> bool {
-    if host.is_empty() || host.len() > 253 {
-        return false;
-    }
-    if host == "localhost" || host.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    if !host.contains('.') {
-        return false;
-    }
-    host.split('.').all(|lbl| {
-        !lbl.is_empty()
-            && lbl.len() <= 63
-            && !lbl.starts_with('-')
-            && !lbl.ends_with('-')
-            && lbl
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
-}
-
-pub(crate) fn validate_domain(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return Err("Domain must be non-empty without whitespace or control chars".to_string());
-    }
-    let mut host = trimmed.to_ascii_lowercase();
-    if let Some((scheme, rest)) = host.split_once("://") {
-        if scheme != "http" && scheme != "https" {
-            return Err(format!("Unsupported URL scheme '{scheme}'"));
-        }
-        host = rest.to_string();
-    }
-    let authority = host.split(&['/', '?', '#'][..]).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err("Refusing domain/URL containing userinfo '@'".to_string());
-    }
-    let clean = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((inner, after)) = bracketed.split_once(']') else {
-            return Err(format!("Invalid bracketed IPv6 domain '{authority}'"));
-        };
-        if !(after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
-        {
-            return Err(format!("Invalid domain format '{authority}'"));
-        }
-        inner.to_string()
-    } else if authority.parse::<IpAddr>().is_ok() {
-        authority.to_string()
-    } else {
-        authority
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .trim_start_matches('.')
-            .trim_end_matches('.')
-            .to_string()
-    };
-
-    if !is_valid_rfc1123_hostname(&clean) {
-        return Err(format!("Invalid domain format '{clean}'"));
-    }
-    if clean != "localhost" && clean.parse::<IpAddr>().is_err() && is_unsafe_public_suffix(&clean) {
-        return Err(format!(
-            "Refusing overly broad public suffix '{clean}'; specify a concrete site domain"
-        ));
-    }
-    Ok(clean)
-}
-
-pub(crate) fn sanitize_cookie_domain(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F)
-        || trimmed.contains('/')
-        || trimmed.contains('@')
-        || trimmed.contains("..")
-        || trimmed.ends_with('.')
-    {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let (leading_dot, bare) = if let Some(rest) = lower.strip_prefix('.') {
-        (true, rest)
-    } else {
-        (false, lower.as_str())
-    };
-    if !is_valid_rfc1123_hostname(bare) {
-        return None;
-    }
-    if leading_dot && (bare == "localhost" || bare.parse::<IpAddr>().is_ok()) {
-        return None;
-    }
-    Some(if leading_dot {
-        format!(".{bare}")
-    } else {
-        bare.to_string()
-    })
-}
-
-pub(crate) fn host_matches_domain(host: &str, domain: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    let d = domain
-        .trim()
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if h.is_empty() || d.is_empty() {
-        return false;
-    }
-    // Never allow suffix matching on IP literals or localhost (e.g. `evil.127.0.0.1`).
-    if d == "localhost" || d.parse::<IpAddr>().is_ok() {
-        return h == d;
-    }
-    h == d || h.ends_with(&format!(".{d}"))
-}
-
-pub(crate) fn origin_host(origin: &str) -> Option<String> {
-    let trimmed = origin.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-        return None;
-    }
-    let norm = normalize_origin(trimmed);
-    let rest = norm
-        .strip_prefix("https://")
-        .or_else(|| norm.strip_prefix("http://"))?;
-    let authority = rest.split(&['/', '?', '#'][..]).next()?;
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (inner, after) = bracketed.split_once(']')?;
-        if !(after.is_empty()
-            || after
-                .strip_prefix(':')
-                .is_some_and(|p| p.parse::<u16>().is_ok_and(|n| n > 0)))
-        {
-            return None;
-        }
-        inner
-    } else if authority.parse::<IpAddr>().is_ok() {
-        authority
-    } else if let Some((h, p)) = authority.split_once(':') {
-        if !p.parse::<u16>().is_ok_and(|n| n > 0) {
-            return None;
-        }
-        h
-    } else {
-        authority
-    };
-    let lower = host.to_ascii_lowercase();
-    if is_valid_rfc1123_hostname(&lower) {
-        Some(lower)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn normalize_same_site(raw: Option<&str>) -> Option<String> {
-    match raw?.trim().to_ascii_lowercase().as_str() {
-        "strict" => Some("Strict".to_string()),
-        "lax" => Some("Lax".to_string()),
-        "none" | "no_restriction" => Some("None".to_string()),
-        _ => None,
-    }
-}
-
-fn normalize_parent_dir(target: &Path) -> &Path {
-    match target.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
-}
-
-pub(crate) fn ensure_dir_no_symlink(dir: &Path, enforce_private: bool) -> Result<(), String> {
-    if fs::symlink_metadata(dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(format!("Refusing symlinked directory '{}'", dir.display()));
-    }
-    #[cfg(unix)]
-    {
-        if !dir.exists() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            if enforce_private {
-                builder.mode(0o700);
-            }
-            builder
-                .create(dir)
-                .map_err(|e| format!("Failed to create '{}': {e}", dir.display()))?;
-        }
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|e| format!("Failed to stat '{}': {e}", dir.display()))?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "Path '{}' is not a regular directory",
-                dir.display()
-            ));
-        }
-        if enforce_private {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("Failed to enforce 0700 on '{}': {e}", dir.display()))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = enforce_private;
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("Failed to create '{}': {e}", dir.display()))?;
-    }
-    Ok(())
-}
-
-/// Atomically write `target` using an unpredictable `create_new(true)` sibling temp file.
-/// When `enforce_private` is true (session credential files), locks directory to `0700` and
-/// file to `0600` on Unix; when false (public config files like `mcp.json` or Native Messaging
-/// manifests), preserves existing target permissions without mutating parent directory modes.
-pub(crate) fn write_file_atomic(
-    target: &Path,
-    content: &[u8],
-    enforce_private: bool,
-) -> Result<(), String> {
-    let parent = normalize_parent_dir(target);
-    ensure_dir_no_symlink(parent, enforce_private)?;
-
-    if fs::symlink_metadata(target)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(format!(
-            "Refusing to overwrite symlink '{}'",
-            target.display()
-        ));
-    }
-    let existing_perms = if enforce_private {
-        None
-    } else {
-        fs::metadata(target).ok().map(|m| m.permissions())
-    };
-
-    let file_name = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp.{}.{nanos}.{seq}",
-        std::process::id()
-    ));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        if enforce_private {
-            opts.mode(0o600);
-        }
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(&tmp_path)
-        .map_err(|e| format!("Failed to create temp file '{}': {e}", tmp_path.display()))?;
-    #[cfg(unix)]
-    if enforce_private {
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("Failed to enforce 0600 on '{}': {e}", tmp_path.display()))?;
-    }
-    if let Some(perms) = existing_perms {
-        let _ = file.set_permissions(perms);
-    }
-    if let Err(e) = file.write_all(content).and_then(|()| file.flush()) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("Failed to write '{}': {e}", tmp_path.display()));
-    }
-    drop(file);
-
-    if let Err(e) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Failed to atomically replace '{}': {e}",
-            target.display()
-        ));
-    }
-    Ok(())
-}
-
-pub(crate) struct StateLockGuard {
-    #[cfg(unix)]
-    file: fs::File,
-}
-
-impl StateLockGuard {
-    pub(crate) fn acquire(state_path: &Path) -> Result<Self, String> {
-        let parent = normalize_parent_dir(state_path);
-        ensure_dir_no_symlink(parent, true)?;
-        #[cfg(unix)]
-        {
-            let fname = state_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("state.json");
-            let lock_path = parent.join(format!(".{fname}.lock"));
-            if fs::symlink_metadata(&lock_path)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                return Err(format!(
-                    "Refusing symlinked lock file '{}'",
-                    lock_path.display()
-                ));
-            }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&lock_path)
-                .map_err(|e| format!("Failed to open state lock '{}': {e}", lock_path.display()))?;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(format!(
-                    "Failed to acquire state lock: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-            Ok(Self { file })
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(Self {})
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for StateLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: Unlocking the open file descriptor owned by `self.file` before closing.
-        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
-    }
 }
 
 /// Strictly load existing `state.json`: returns empty state ONLY when the file does not exist
@@ -630,6 +131,170 @@ pub(crate) fn save_ttl_and_mirror(
             write_file_atomic(&mirror_ttl, &encoded, true)?;
         }
     }
+    Ok(())
+}
+
+/// Path to the vault-local `provenance.json` sidecar (sibling of `state.json` / `ttl.json`).
+pub(crate) fn provenance_sidecar_path(state_path: &Path) -> PathBuf {
+    normalize_parent_dir(state_path).join("provenance.json")
+}
+
+/// Zero-secret domain provenance metadata entry aligned with RFC-001 §2.2.5.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeProvenanceEntry {
+    pub provider: String,
+    pub provider_version: String,
+    pub method: String,
+    pub source_label: String,
+    pub synced_at: u64,
+    pub ttl_expires_at: Option<u64>,
+    pub cookies: usize,
+    pub http_only_cookies: usize,
+    pub origins: usize,
+    pub local_storage_keys: usize,
+    pub dropped_foreign_cookies: usize,
+    pub dropped_foreign_origins: usize,
+}
+
+fn sanitize_source_label(raw: Option<&str>) -> String {
+    let Some(val) = raw else {
+        return DEFAULT_NATIVE_SOURCE_LABEL.to_string();
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with("eyJ")
+        || !trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'/' | b'.')
+        })
+    {
+        return DEFAULT_NATIVE_SOURCE_LABEL.to_string();
+    }
+    trimmed.to_string()
+}
+
+/// Strictly load `provenance.json` with `O_NOFOLLOW`, rejecting symlinks and oversized/corrupt files
+/// while preserving unknown sibling-domain fields written by other providers.
+pub(crate) fn load_provenance_sidecar(path: &Path) -> Result<BTreeMap<String, Value>, String> {
+    let parent = normalize_parent_dir(path);
+    if let Ok(pmeta) = fs::symlink_metadata(parent) {
+        if pmeta.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to read provenance under symlinked directory '{}'",
+                parent.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(e) => return Err(format!("Cannot inspect provenance file '{}': {e}", path.display())),
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to read symlinked provenance file '{}'",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return Err(format!(
+                    "Refusing to read symlinked provenance file '{}'",
+                    path.display()
+                ));
+            }
+            return Err(format!(
+                "Failed to read provenance file '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat provenance file '{}': {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "Provenance path '{}' is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_PROVENANCE_BYTES {
+        return Err(format!(
+            "Provenance file '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_PROVENANCE_BYTES
+        ));
+    }
+
+    let mut raw = Vec::new();
+    file.take(MAX_PROVENANCE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed to read provenance file '{}': {e}", path.display()))?;
+    if raw.len() as u64 > MAX_PROVENANCE_BYTES {
+        return Err(format!(
+            "Provenance file '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_PROVENANCE_BYTES
+        ));
+    }
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(BTreeMap::new());
+    }
+
+    let doc: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid JSON in provenance file '{}': {e}", path.display()))?;
+    let Some(obj) = doc.as_object() else {
+        return Err(format!(
+            "Invalid provenance file '{}': top-level JSON must be an object",
+            path.display()
+        ));
+    };
+    let mut domains = BTreeMap::new();
+    if let Some(domains_val) = obj.get("domains") {
+        let Some(map) = domains_val.as_object() else {
+            return Err(format!(
+                "Invalid provenance file '{}': 'domains' must be an object",
+                path.display()
+            ));
+        };
+        for (k, v) in map {
+            domains.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(domains)
+}
+
+pub(crate) fn save_provenance_sidecar(
+    domains: &BTreeMap<String, Value>,
+    state_path: &Path,
+) -> Result<(), String> {
+    let prov_path = provenance_sidecar_path(state_path);
+    if domains.is_empty() {
+        remove_non_symlink_if_exists(&prov_path)?;
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec_pretty(&json!({
+        "schemaVersion": PROVENANCE_SCHEMA_VERSION,
+        "domains": domains,
+    }))
+    .map_err(|e| format!("Failed to serialize provenance sidecar: {e}"))?;
+    write_file_atomic(&prov_path, &encoded, true)?;
     Ok(())
 }
 
@@ -728,13 +393,31 @@ pub(crate) fn handle_native_message(
                     Ok(t) => t,
                     Err(e) => return json!({ "ok": false, "error": e }),
                 };
+                let expired_domains: Vec<String> = ttls
+                    .iter()
+                    .filter(|&(_, &exp)| exp <= now_epoch)
+                    .map(|(d, _)| d.clone())
+                    .collect();
                 if prune_expired_state_with_ttls(&mut disk_state, &mut ttls, now_epoch) {
+                    let prov_path = provenance_sidecar_path(state_path);
+                    let mut provenance = match load_provenance_sidecar(&prov_path) {
+                        Ok(p) => p,
+                        Err(e) => return json!({ "ok": false, "error": e }),
+                    };
                     if let Err(e) = save_state_and_mirror(&disk_state, state_path, hot_reload_path)
                     {
                         return json!({ "ok": false, "error": e });
                     }
                     if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
                         return json!({ "ok": false, "error": e });
+                    }
+                    if !expired_domains.is_empty() && !provenance.is_empty() {
+                        provenance.retain(|d, _| {
+                            !expired_domains.iter().any(|ex| host_matches_domain(d, ex))
+                        });
+                        if let Err(e) = save_provenance_sidecar(&provenance, state_path) {
+                            return json!({ "ok": false, "error": e });
+                        }
                     }
                 }
                 disk_state
@@ -777,6 +460,7 @@ pub(crate) fn handle_native_message(
             };
 
             let mut incoming_cookies: Vec<PlaywrightCookie> = Vec::new();
+            let mut dropped_foreign_cookies: usize = 0;
             if let Some(arr) = msg.get("cookies").and_then(Value::as_array) {
                 for item in arr.iter().take(MAX_COOKIES_PER_SYNC) {
                     let name = item
@@ -790,9 +474,14 @@ pub(crate) fn handle_native_message(
                         .and_then(Value::as_str)
                         .and_then(sanitize_cookie_domain)
                     else {
+                        dropped_foreign_cookies += 1;
                         continue;
                     };
-                    if name.is_empty() || !host_matches_domain(&clean_cookie_domain, &domain) {
+                    if !host_matches_domain(&clean_cookie_domain, &domain) {
+                        dropped_foreign_cookies += 1;
+                        continue;
+                    }
+                    if name.is_empty() {
                         continue;
                     }
                     let path = item
@@ -829,13 +518,16 @@ pub(crate) fn handle_native_message(
 
             let mut incoming_origins: Vec<OriginState> = Vec::new();
             let mut incoming_origin_set: HashSet<String> = HashSet::new();
+            let mut dropped_foreign_origins: usize = 0;
             if let Some(arr) = msg.get("origins").and_then(Value::as_array) {
                 for item in arr.iter().take(MAX_ORIGINS_PER_SYNC) {
                     let raw_origin = item.get("origin").and_then(Value::as_str).unwrap_or("");
                     let Some(host) = origin_host(raw_origin) else {
+                        dropped_foreign_origins += 1;
                         continue;
                     };
                     if !host_matches_domain(&host, &domain) {
+                        dropped_foreign_origins += 1;
                         continue;
                     }
                     let norm_origin = normalize_origin(raw_origin);
@@ -867,9 +559,12 @@ pub(crate) fn handle_native_message(
             }
 
             let cookies_synced = incoming_cookies.len();
+            let http_only_cookies = incoming_cookies.iter().filter(|c| c.http_only).count();
             let origins_synced = incoming_origins.len();
             let ls_keys_synced: usize =
                 incoming_origins.iter().map(|o| o.local_storage.len()).sum();
+            let source_label =
+                sanitize_source_label(msg.get("sourceLabel").and_then(Value::as_str));
 
             let _lock = match StateLockGuard::acquire(state_path) {
                 Ok(g) => g,
@@ -884,8 +579,24 @@ pub(crate) fn handle_native_message(
                 Ok(t) => t,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
+            let prov_path = provenance_sidecar_path(state_path);
+            let mut provenance = match load_provenance_sidecar(&prov_path) {
+                Ok(p) => p,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
             let now_epoch = now_unix_secs();
-            let _ = prune_expired_state_with_ttls(&mut merged, &mut ttls, now_epoch);
+            let expired_domains: Vec<String> = ttls
+                .iter()
+                .filter(|&(_, &exp)| exp <= now_epoch)
+                .map(|(d, _)| d.clone())
+                .collect();
+            if prune_expired_state_with_ttls(&mut merged, &mut ttls, now_epoch)
+                && !expired_domains.is_empty()
+            {
+                provenance.retain(|d, _| {
+                    !expired_domains.iter().any(|ex| host_matches_domain(d, ex))
+                });
+            }
 
             if ttl_secs > 0 {
                 let deadline = now_epoch.saturating_add(ttl_secs);
@@ -916,10 +627,38 @@ pub(crate) fn handle_native_message(
                 merged.origins.extend(incoming_origins);
             }
 
+            let prov_entry = NativeProvenanceEntry {
+                provider: "native-host".to_string(),
+                provider_version: env!("CARGO_PKG_VERSION").to_string(),
+                method: "chrome-mv3-extension".to_string(),
+                source_label,
+                synced_at: now_epoch,
+                ttl_expires_at: ttls.get(&domain).copied(),
+                cookies: cookies_synced,
+                http_only_cookies,
+                origins: origins_synced,
+                local_storage_keys: ls_keys_synced,
+                dropped_foreign_cookies,
+                dropped_foreign_origins,
+            };
+            let prov_entry_val = match serde_json::to_value(&prov_entry) {
+                Ok(v) => v,
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "error": format!("Failed to encode provenance entry: {e}")
+                    });
+                }
+            };
+            provenance.insert(domain.clone(), prov_entry_val);
+
             if let Err(e) = save_state_and_mirror(&merged, state_path, hot_reload_path) {
                 return json!({ "ok": false, "error": e });
             }
             if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
+                return json!({ "ok": false, "error": e });
+            }
+            if let Err(e) = save_provenance_sidecar(&provenance, state_path) {
                 return json!({ "ok": false, "error": e });
             }
 
@@ -960,7 +699,24 @@ pub(crate) fn handle_native_message(
                 Ok(t) => t,
                 Err(e) => return json!({ "ok": false, "error": e }),
             };
-            let _ = prune_expired_state_with_ttls(&mut state, &mut ttls, now_unix_secs());
+            let prov_path = provenance_sidecar_path(state_path);
+            let mut provenance = match load_provenance_sidecar(&prov_path) {
+                Ok(p) => p,
+                Err(e) => return json!({ "ok": false, "error": e }),
+            };
+            let now_epoch = now_unix_secs();
+            let expired_domains: Vec<String> = ttls
+                .iter()
+                .filter(|&(_, &exp)| exp <= now_epoch)
+                .map(|(d, _)| d.clone())
+                .collect();
+            if prune_expired_state_with_ttls(&mut state, &mut ttls, now_epoch)
+                && !expired_domains.is_empty()
+            {
+                provenance.retain(|d, _| {
+                    !expired_domains.iter().any(|ex| host_matches_domain(d, ex))
+                });
+            }
 
             if let Some(domain) = target_domain {
                 state
@@ -972,15 +728,20 @@ pub(crate) fn handle_native_message(
                         .unwrap_or(true)
                 });
                 ttls.retain(|d, _| !host_matches_domain(d, &domain));
+                provenance.retain(|d, _| !host_matches_domain(d, &domain));
             } else {
                 state.cookies.clear();
                 state.origins.clear();
                 ttls.clear();
+                provenance.clear();
             }
             if let Err(e) = save_state_and_mirror(&state, state_path, hot_reload_path) {
                 return json!({ "ok": false, "error": e });
             }
             if let Err(e) = save_ttl_and_mirror(&ttls, state_path, hot_reload_path) {
+                return json!({ "ok": false, "error": e });
+            }
+            if let Err(e) = save_provenance_sidecar(&provenance, state_path) {
                 return json!({ "ok": false, "error": e });
             }
             json!({
@@ -1533,6 +1294,9 @@ fn extract_existing_mcp_customizations(
                 | "--profiles-dir"
                 | "--cdp-url"
                 | "--toolset"
+                | "--packs"
+                | "--deny-packs"
+                | "--schema-style"
         ) && i + 1 < raw_args.len()
         {
             out.extra_args.push(raw_args[i].clone());
@@ -1545,6 +1309,54 @@ fn extract_existing_mcp_customizations(
     }
 
     out
+}
+
+fn strip_cli_value_flag(args: &mut Vec<String>, flag: &str) {
+    let prefix = format!("{flag}=");
+    let mut idx = 0;
+    while idx < args.len() {
+        if args[idx] == flag {
+            args.remove(idx);
+            if idx < args.len() {
+                args.remove(idx);
+            }
+        } else if args[idx].starts_with(&prefix) {
+            args.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn strip_cli_bool_flag(args: &mut Vec<String>, pos_flag: &str, neg_flag: &str) {
+    let prefix = format!("{pos_flag}=");
+    args.retain(|a| a != pos_flag && a != neg_flag && !a.starts_with(&prefix));
+}
+
+fn existing_packs_include_guard(
+    extra_args: &[String],
+    env_map: &serde_json::Map<String, Value>,
+) -> bool {
+    let mut i = 0;
+    while i < extra_args.len() {
+        let a = extra_args[i].as_str();
+        if let Some(val) = a.strip_prefix("--packs=") {
+            if crate::packs::parse_packs_spec(val).is_ok_and(|p| p.guard_policy) {
+                return true;
+            }
+        } else if a == "--packs" && i + 1 < extra_args.len() {
+            if crate::packs::parse_packs_spec(&extra_args[i + 1]).is_ok_and(|p| p.guard_policy) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    env_map
+        .get("SESSFORK_MCP_PACKS")
+        .and_then(Value::as_str)
+        .is_some_and(|raw| crate::packs::parse_packs_spec(raw).is_ok_and(|p| p.guard_policy))
 }
 
 /// Zero-Python MCP client wiring helper (`sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode]`).
@@ -1561,13 +1373,17 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     let mut max_upload_mb: Option<u64> = None;
     let mut guard_cli: Option<bool> = None;
     let mut toolset_cli: Option<String> = None;
+    let mut packs_cli: Option<String> = None;
+    let mut packs_cli_guard = false;
+    let mut deny_packs_cli: Option<String> = None;
+    let mut dynamic_packs_cli: Option<bool> = None;
 
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "-h" || a == "--help" {
             println!(
-                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>] [--guard-destructive] [--toolset core|full]"
+                "USAGE:\n  sessfork-mcp setup --mcp-file <PATH> [--name sessfork-moli] [--format auto|standard|opencode] [--moli <PATH>] [--storage-state <PATH>] [--output-dir <PATH>] [--upload-root <PATH>] [--max-upload-mb <MB>] [--guard-destructive] [--toolset core|full | --packs <CSV|PRESET>] [--deny-packs <CSV>] [--dynamic-packs]"
             );
             return 0;
         } else if let Some(val) = a.strip_prefix("--toolset=") {
@@ -1577,7 +1393,11 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
                 return 2;
             }
             toolset_cli = Some(low);
-        } else if a == "--toolset" && i + 1 < args.len() {
+        } else if a == "--toolset" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp setup: --toolset requires a value ('core' or 'full')");
+                return 2;
+            }
             i += 1;
             let low = args[i].trim().to_ascii_lowercase();
             if low != "core" && low != "full" {
@@ -1588,6 +1408,62 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
                 return 2;
             }
             toolset_cli = Some(low);
+        } else if let Some(val) = a.strip_prefix("--packs=") {
+            match crate::packs::parse_packs_spec(val) {
+                Ok(parsed) => {
+                    packs_cli_guard = parsed.guard_policy;
+                    packs_cli = Some(val.trim().to_string());
+                }
+                Err(e) => {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+            }
+        } else if a == "--packs" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp setup: --packs requires a value");
+                return 2;
+            }
+            i += 1;
+            match crate::packs::parse_packs_spec(&args[i]) {
+                Ok(parsed) => {
+                    packs_cli_guard = parsed.guard_policy;
+                    packs_cli = Some(args[i].trim().to_string());
+                }
+                Err(e) => {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+            }
+        } else if let Some(val) = a.strip_prefix("--deny-packs=") {
+            if let Err(e) = crate::packs::parse_deny_packs_spec(val) {
+                eprintln!("sessfork-mcp setup: {e}");
+                return 2;
+            }
+            deny_packs_cli = Some(val.trim().to_string());
+        } else if a == "--deny-packs" {
+            if i + 1 >= args.len() {
+                eprintln!("sessfork-mcp setup: --deny-packs requires a value");
+                return 2;
+            }
+            i += 1;
+            if let Err(e) = crate::packs::parse_deny_packs_spec(&args[i]) {
+                eprintln!("sessfork-mcp setup: {e}");
+                return 2;
+            }
+            deny_packs_cli = Some(args[i].trim().to_string());
+        } else if a == "--dynamic-packs" {
+            dynamic_packs_cli = Some(true);
+        } else if a == "--no-dynamic-packs" {
+            dynamic_packs_cli = Some(false);
+        } else if let Some(val) = a.strip_prefix("--dynamic-packs=") {
+            dynamic_packs_cli = match crate::packs::parse_bool_flag(val, "--dynamic-packs") {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!("sessfork-mcp setup: {e}");
+                    return 2;
+                }
+            };
         } else if a == "--guard-destructive" {
             guard_cli = Some(true);
         } else if a == "--no-guard-destructive" {
@@ -1669,6 +1545,17 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
         i += 1;
     }
 
+    if packs_cli.is_some() && toolset_cli.is_some() {
+        eprintln!("sessfork-mcp setup: --packs and --toolset cannot be combined");
+        return 2;
+    }
+    if packs_cli_guard && guard_cli == Some(false) {
+        eprintln!(
+            "sessfork-mcp setup: cannot combine --packs containing 'guard' with --no-guard-destructive"
+        );
+        return 2;
+    }
+
     let Some(target_file) = mcp_file else {
         eprintln!("sessfork-mcp setup: missing required --mcp-file <PATH>");
         return 2;
@@ -1715,11 +1602,24 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
             merged_roots.push(canon);
         }
     }
+    if packs_cli.is_none()
+        && toolset_cli.is_none()
+        && guard_cli == Some(false)
+        && existing_packs_include_guard(&existing.extra_args, &existing.env_map)
+    {
+        eprintln!(
+            "sessfork-mcp setup: existing config enables 'guard' via --packs; pass --packs without 'guard' or --toolset alongside --no-guard-destructive"
+        );
+        return 2;
+    }
     let eff_max_upload_mb = max_upload_mb.or(existing.max_upload_mb);
     let eff_guard = guard_cli.unwrap_or_else(|| existing.guard_destructive.unwrap_or(false));
-    let eff_no_guard =
-        guard_cli == Some(false) || (guard_cli.is_none() && existing.explicit_no_guard);
-    if eff_no_guard {
+    let eff_no_guard = if packs_cli_guard {
+        false
+    } else {
+        guard_cli == Some(false) || (guard_cli.is_none() && existing.explicit_no_guard)
+    };
+    if eff_no_guard || packs_cli_guard {
         existing.env_map.remove("SESSFORK_GUARD_DESTRUCTIVE");
     }
 
@@ -1740,27 +1640,40 @@ pub(crate) fn run_setup_mcp(args: &[String]) -> i32 {
     } else if eff_no_guard {
         srv_args.push("--no-guard-destructive".to_string());
     }
-    if let Some(ref ts) = toolset_cli {
+    if toolset_cli.is_some() || packs_cli.is_some() {
         existing.env_map.remove("SESSFORK_MCP_TOOLSET");
-        let mut idx = 0;
-        while idx < existing.extra_args.len() {
-            if existing.extra_args[idx] == "--toolset" {
-                existing.extra_args.remove(idx);
-                if idx < existing.extra_args.len() {
-                    existing.extra_args.remove(idx);
-                }
-            } else if existing.extra_args[idx].starts_with("--toolset=") {
-                existing.extra_args.remove(idx);
-            } else {
-                idx += 1;
-            }
-        }
-        srv_args.extend(existing.extra_args);
+        existing.env_map.remove("SESSFORK_MCP_PACKS");
+        strip_cli_value_flag(&mut existing.extra_args, "--toolset");
+        strip_cli_value_flag(&mut existing.extra_args, "--packs");
+    }
+    if deny_packs_cli.is_some() {
+        existing.env_map.remove("SESSFORK_MCP_DENY_PACKS");
+        strip_cli_value_flag(&mut existing.extra_args, "--deny-packs");
+    }
+    if dynamic_packs_cli.is_some() {
+        existing.env_map.remove("SESSFORK_MCP_DYNAMIC_PACKS");
+        strip_cli_bool_flag(
+            &mut existing.extra_args,
+            "--dynamic-packs",
+            "--no-dynamic-packs",
+        );
+    }
+
+    srv_args.extend(existing.extra_args);
+
+    if let Some(ref ts) = toolset_cli {
         if ts == "core" {
             srv_args.push("--toolset=core".to_string());
         }
-    } else {
-        srv_args.extend(existing.extra_args);
+    }
+    if let Some(ref p) = packs_cli {
+        srv_args.push(format!("--packs={p}"));
+    }
+    if let Some(ref d) = deny_packs_cli {
+        srv_args.push(format!("--deny-packs={d}"));
+    }
+    if dynamic_packs_cli == Some(true) {
+        srv_args.push("--dynamic-packs".to_string());
     }
     if let Some(moli) = moli_arg {
         srv_args.insert(0, format!("--moli={}", canonicalize_clean(&moli).display()));
@@ -2277,7 +2190,7 @@ mod tests {
         let dir = env::temp_dir().join(format!(
             "sessfork_nh_ttl_{}_{}",
             std::process::id(),
-            TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+            next_tmp_seq()
         ));
         fs::create_dir_all(&dir).expect("mkdir");
         let state_path = dir.join("state.json");
@@ -2330,6 +2243,319 @@ mod tests {
         assert_eq!(status_resp["originCount"], 0);
         assert!(!ttl_sidecar_path(&state_path).exists());
         assert!(!ttl_sidecar_path(&mirror_path).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_passes_through_packs_deny_dynamic_and_rejects_toolset_conflict() {
+        let dir = tmp_dir("setup_packs");
+        let cfg_path = dir.join("mcp.json");
+
+        // 1. Write --packs, --deny-packs, --dynamic-packs cleanly.
+        let rc = run_setup_mcp(&[
+            "--mcp-file".into(),
+            cfg_path.display().to_string(),
+            "--packs".into(),
+            "triage".into(),
+            "--deny-packs=eval".into(),
+            "--dynamic-packs".into(),
+        ]);
+        assert_eq!(rc, 0);
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let args = doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("args array");
+        assert!(args.iter().any(|v| v.as_str() == Some("--packs=triage")));
+        assert!(args.iter().any(|v| v.as_str() == Some("--deny-packs=eval")));
+        assert!(args.iter().any(|v| v.as_str() == Some("--dynamic-packs")));
+
+        // 2. Re-running without pack flags preserves them.
+        assert_eq!(
+            run_setup_mcp(&["--mcp-file".into(), cfg_path.display().to_string()]),
+            0
+        );
+        let doc2: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let args2 = doc2["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("args2");
+        assert!(args2.iter().any(|v| v.as_str() == Some("--packs=triage")));
+        assert!(args2.iter().any(|v| v.as_str() == Some("--deny-packs=eval")));
+        assert!(args2.iter().any(|v| v.as_str() == Some("--dynamic-packs")));
+
+        // 3. Switching to --toolset core strips --packs so resulting config never conflicts!
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--toolset=core".into(),
+                "--no-dynamic-packs".into(),
+            ]),
+            0
+        );
+        let doc3: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        let args3 = doc3["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .expect("args3");
+        assert!(args3.iter().any(|v| v.as_str() == Some("--toolset=core")));
+        assert!(!args3
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("--packs"))));
+        assert!(!args3
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.starts_with("--dynamic-packs"))));
+
+        // 4. Fail-closed exit 2 on --packs + --toolset conflict, --deny-packs core, unknown pack.
+        for bad_args in [
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--packs=core".into(),
+                "--toolset=core".into(),
+            ],
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--deny-packs=core".into(),
+            ],
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--packs=unknown_pack".into(),
+            ],
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--dynamic-packs=invalid".into(),
+            ],
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--packs=triage".into(),
+                "--no-guard-destructive".into(),
+            ],
+            vec![
+                "--mcp-file".into(),
+                cfg_path.display().to_string(),
+                "--packs=core,guard".into(),
+                "--guard-destructive=false".into(),
+            ],
+        ] {
+            assert_eq!(run_setup_mcp(&bad_args), 2, "expected exit 2 for {:?}", bad_args);
+        }
+
+        // 5. Upgrading a config with inherited `--no-guard-destructive` to `--packs triage`
+        //    clears `--no-guard-destructive` so the generated config boots cleanly; and running
+        //    `--no-guard-destructive` against an existing `--packs=triage` config fails closed (exit 2).
+        let upgrade_cfg = dir.join("upgrade_guard.json");
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                upgrade_cfg.display().to_string(),
+                "--no-guard-destructive".into(),
+            ]),
+            0
+        );
+        let before_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&upgrade_cfg).unwrap()).unwrap();
+        assert!(before_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some("--no-guard-destructive")));
+
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                upgrade_cfg.display().to_string(),
+                "--packs=triage".into(),
+            ]),
+            0
+        );
+        let upgraded_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&upgrade_cfg).unwrap()).unwrap();
+        let upgraded_args = upgraded_doc["mcpServers"]["sessfork-moli"]["args"]
+            .as_array()
+            .unwrap();
+        assert!(upgraded_args
+            .iter()
+            .any(|v| v.as_str() == Some("--packs=triage")));
+        assert!(
+            !upgraded_args
+                .iter()
+                .any(|v| v.as_str() == Some("--no-guard-destructive")),
+            "upgrading to --packs=triage must clear inherited --no-guard-destructive: {:?}",
+            upgraded_args
+        );
+
+        assert_eq!(
+            run_setup_mcp(&[
+                "--mcp-file".into(),
+                upgrade_cfg.display().to_string(),
+                "--no-guard-destructive".into(),
+            ]),
+            2,
+            "adding --no-guard-destructive onto existing --packs=triage must fail closed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provenance_sidecar_writes_0600_clears_preserves_siblings_and_rejects_symlinks() {
+        let dir = tmp_dir("provenance");
+        let state_path = dir.join("state.json");
+        let mirror_path = dir.join("playwright-output").join(".sessfork-state.json");
+        let prov_path = provenance_sidecar_path(&state_path);
+
+        // Pre-seed provenance with a sibling domain written by Python chrome-local provider.
+        write_file_atomic(
+            &prov_path,
+            br#"{
+              "schemaVersion": 1,
+              "domains": {
+                "linear.app": {
+                  "provider": "chrome-local",
+                  "providerVersion": "0.8.0",
+                  "method": "sqlite-keychain",
+                  "sourceLabel": "Chrome/Profile 1",
+                  "syncedAt": 1700000000,
+                  "ttlExpiresAt": null,
+                  "cookies": 5,
+                  "httpOnlyCookies": 2,
+                  "origins": 1,
+                  "localStorageKeys": 3,
+                  "droppedForeignCookies": 0,
+                  "droppedForeignOrigins": 0,
+                  "customExtra": "preserved"
+                }
+              }
+            }"#,
+            true,
+        )
+        .expect("seed sibling provenance");
+
+        // 1. Sync github.com with 1 valid HttpOnly cookie, 2 foreign cookies, 1 valid origin, 1 foreign origin.
+        let sync_resp = handle_native_message(
+            &json!({
+                "action": "sync",
+                "domain": "github.com",
+                "ttlSecs": 300,
+                "sourceLabel": "Chrome/Default",
+                "cookies": [
+                    { "name": "user_session", "value": "TOP_SECRET_COOKIE_123456", "domain": ".github.com", "httpOnly": true, "secure": true },
+                    { "name": "foreign1", "value": "bad", "domain": ".evil.com" },
+                    { "name": "foreign2", "value": "bad", "domain": "evil.com/.github.com" }
+                ],
+                "origins": [
+                    { "origin": "https://github.com", "localStorage": [{ "name": "jwt", "value": "eyJhbGciOiJIUzI1NiJ9.secret.sig" }] },
+                    { "origin": "https://evil.com", "localStorage": [{ "name": "x", "value": "y" }] }
+                ]
+            }),
+            &state_path,
+            Some(&mirror_path),
+        );
+        assert_eq!(sync_resp["ok"], true);
+        assert!(prov_path.is_file());
+
+        #[cfg(unix)]
+        {
+            let mode = fs::symlink_metadata(&prov_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "provenance.json must be 0600, got {:o}", mode);
+        }
+
+        let raw_prov = fs::read_to_string(&prov_path).expect("read provenance.json");
+        assert!(
+            !raw_prov.contains("TOP_SECRET_COOKIE_123456"),
+            "cookie secret leaked into provenance.json"
+        );
+        assert!(
+            !raw_prov.contains("eyJhbGciOiJIUzI1NiJ9"),
+            "localStorage JWT leaked into provenance.json"
+        );
+
+        let prov_doc: Value = serde_json::from_str(&raw_prov).expect("parse provenance.json");
+        assert_eq!(prov_doc["schemaVersion"], 1);
+        assert_eq!(prov_doc["domains"]["linear.app"]["provider"], "chrome-local");
+        assert_eq!(prov_doc["domains"]["linear.app"]["customExtra"], "preserved");
+
+        let gh = &prov_doc["domains"]["github.com"];
+        assert_eq!(gh["provider"], "native-host");
+        assert_eq!(gh["providerVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(gh["method"], "chrome-mv3-extension");
+        assert_eq!(gh["sourceLabel"], "Chrome/Default");
+        assert!(gh["syncedAt"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(gh["ttlExpiresAt"], sync_resp["ttlExpiresAt"]);
+        assert_eq!(gh["cookies"], 1);
+        assert_eq!(gh["httpOnlyCookies"], 1);
+        assert_eq!(gh["origins"], 1);
+        assert_eq!(gh["localStorageKeys"], 1);
+        assert_eq!(gh["droppedForeignCookies"], 2);
+        assert_eq!(gh["droppedForeignOrigins"], 1);
+
+        // 2. Clear github.com removes ONLY github.com from provenance.json and preserves linear.app.
+        let clr_gh = handle_native_message(
+            &json!({ "action": "clear", "domain": "github.com" }),
+            &state_path,
+            Some(&mirror_path),
+        );
+        assert_eq!(clr_gh["ok"], true);
+        let prov_after_gh: Value =
+            serde_json::from_str(&fs::read_to_string(&prov_path).unwrap()).unwrap();
+        assert!(prov_after_gh["domains"].get("github.com").is_none());
+        assert!(prov_after_gh["domains"].get("linear.app").is_some());
+
+        // 3. Clear all removes provenance.json completely.
+        let clr_all = handle_native_message(
+            &json!({ "action": "clear", "all": true }),
+            &state_path,
+            Some(&mirror_path),
+        );
+        assert_eq!(clr_all["ok"], true);
+        assert!(!prov_path.exists());
+
+        // 4. Symlinked provenance.json must be rejected fail-closed on sync & clear!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let decoy = dir.join("decoy.txt");
+            fs::write(&decoy, "DO_NOT_OVERWRITE").unwrap();
+            symlink(&decoy, &prov_path).expect("create provenance symlink");
+
+            let sym_sync = handle_native_message(
+                &json!({
+                    "action": "sync",
+                    "domain": "example.com",
+                    "cookies": [{ "name": "s", "value": "v", "domain": ".example.com" }],
+                    "origins": []
+                }),
+                &state_path,
+                Some(&mirror_path),
+            );
+            assert_eq!(sym_sync["ok"], false);
+            assert!(
+                sym_sync["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("symlink"),
+                "expected symlink error, got: {}",
+                sym_sync
+            );
+            assert_eq!(fs::read_to_string(&decoy).unwrap(), "DO_NOT_OVERWRITE");
+
+            let sym_clear = handle_native_message(
+                &json!({ "action": "clear", "all": true }),
+                &state_path,
+                Some(&mirror_path),
+            );
+            assert_eq!(sym_clear["ok"], false);
+            assert_eq!(fs::read_to_string(&decoy).unwrap(), "DO_NOT_OVERWRITE");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

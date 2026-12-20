@@ -1,3 +1,7 @@
+pub use crate::primitives::normalize_origin;
+use crate::primitives::{
+    host_matches_domain, normalize_same_site, origin_host, sanitize_cookie_domain,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -413,15 +417,11 @@ pub fn prune_expired_state_with_ttls(
     state.cookies.retain(|c| {
         !expired
             .iter()
-            .any(|d| crate::native_host::host_matches_domain(&c.domain, d))
+            .any(|d| host_matches_domain(&c.domain, d))
     });
     state.origins.retain(|o| {
-        crate::native_host::origin_host(&o.origin)
-            .map(|h| {
-                !expired
-                    .iter()
-                    .any(|d| crate::native_host::host_matches_domain(&h, d))
-            })
+        origin_host(&o.origin)
+            .map(|h| !expired.iter().any(|d| host_matches_domain(&h, d)))
             .unwrap_or(true)
     });
     for dom in &expired {
@@ -610,25 +610,46 @@ pub fn cookies_to_cdp_params_with_stats(cookies: &[PlaywrightCookie]) -> CdpCook
     }
 }
 
-pub fn normalize_origin(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
-        let scheme_l = scheme.to_ascii_lowercase();
-        let authority = rest
-            .split(&['/', '?', '#'][..])
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !authority.is_empty() {
-            let clean_auth = match scheme_l.as_str() {
-                "http" => authority.strip_suffix(":80").unwrap_or(&authority),
-                "https" => authority.strip_suffix(":443").unwrap_or(&authority),
-                _ => &authority,
-            };
-            return format!("{}://{}", scheme_l, clean_auth);
-        }
+pub(crate) fn cdp_cookie_to_playwright(
+    raw: &Value,
+    allowed_domains: &[String],
+) -> Option<PlaywrightCookie> {
+    let name = raw.get("name").and_then(|v| v.as_str())?.trim();
+    let value = raw.get("value").and_then(|v| v.as_str())?;
+    let dom_raw = raw.get("domain").and_then(|v| v.as_str())?;
+    let domain = sanitize_cookie_domain(dom_raw)?;
+    if !allowed_domains
+        .iter()
+        .any(|d| host_matches_domain(&domain, d))
+    {
+        return None;
     }
-    trimmed.to_ascii_lowercase()
+    let path = raw
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    let expires = raw
+        .get("expires")
+        .and_then(|v| v.as_f64())
+        .filter(|e| e.is_finite() && *e > 0.0);
+    let http_only = raw
+        .get("httpOnly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let secure = raw.get("secure").and_then(|v| v.as_bool()).unwrap_or(false);
+    let same_site = normalize_same_site(raw.get("sameSite").and_then(|v| v.as_str()));
+    Some(PlaywrightCookie {
+        name: name.to_string(),
+        value: value.to_string(),
+        domain,
+        path,
+        expires,
+        http_only,
+        secure,
+        same_site,
+    })
 }
 
 /// Build an init script injected via `Page.addScriptToEvaluateOnNewDocument` inside an isolated
@@ -822,10 +843,10 @@ pub fn filter_origins_for_domains(
     origins
         .iter()
         .filter(|o| {
-            crate::native_host::origin_host(&o.origin).is_some_and(|h| {
+            origin_host(&o.origin).is_some_and(|h| {
                 allowed_domains
                     .iter()
-                    .any(|d| crate::native_host::host_matches_domain(&h, d))
+                    .any(|d| host_matches_domain(&h, d))
             })
         })
         .cloned()

@@ -1,8 +1,10 @@
 //! Named Profile Vault loader & strict path/slug/symlink guards shared across
 //! `sessfork` (Python CLI) and `sessfork-mcp` (native Rust CDP MCP).
 
-use crate::launcher::{validate_loopback_attach_url, validate_loopback_http_url};
-use crate::native_host::{ensure_dir_no_symlink, validate_domain, write_file_atomic};
+use crate::primitives::{
+    ensure_dir_no_symlink, validate_domain, validate_loopback_attach_url,
+    validate_loopback_http_url, write_file_atomic,
+};
 use crate::proxy::{
     validate_country_code, validate_preflight_url, validate_proxy_bypass_list, ProxySpec,
 };

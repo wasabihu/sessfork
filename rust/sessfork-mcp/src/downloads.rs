@@ -1,4 +1,4 @@
-use crate::native_host::ensure_dir_no_symlink;
+use crate::primitives::ensure_dir_no_symlink;
 use crate::storage::is_sensitive_secret_path;
 use std::fs::{self, OpenOptions};
 use std::io::Write;

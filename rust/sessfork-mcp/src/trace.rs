@@ -1,6 +1,6 @@
 //! Two-Tier Same-Origin Memory & Flight Recorder Spine (Plan A+ V1).
 
-use crate::native_host::{
+use crate::primitives::{
     ensure_dir_no_symlink, origin_host, validate_domain, write_file_atomic, StateLockGuard,
 };
 use crate::network::{redact_text, redact_url, sanitize_inline};

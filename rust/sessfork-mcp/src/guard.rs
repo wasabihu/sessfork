@@ -38,7 +38,7 @@ pub fn parse_guard_destructive_env(raw: &str) -> Result<bool, String> {
 
 pub fn generate_guard_token() -> String {
     let mut raw = [0u8; 16];
-    if crate::api_server::fill_csprng_bytes(&mut raw).is_err() {
+    if crate::primitives::fill_csprng_bytes(&mut raw).is_err() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
