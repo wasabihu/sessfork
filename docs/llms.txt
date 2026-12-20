@@ -1,23 +1,25 @@
 # sessfork
 
-> Open-source CLI and MCP browser suite that forks live Chrome authentication sessions (SQLite HttpOnly Cookies and LevelDB LocalStorage JWT/SPA state) into a background headless browser for AI agents with zero foreground window focus theft.
+> Open-source CLI and pure-Rust MCP browser suite (`v0.8.0`, ~2.67 MiB binary, zero runtime dependencies) that forks domain-scoped authentication sessions into an isolated background headless browser (`sessfork-moli` / `sessfork-browser`) or zero-browser API replay (`sessfork api`) with zero foreground window focus theft.
 
 Canonical site: https://sessfork.tidyuse.com/
 Sitemap: https://sessfork.tidyuse.com/sitemap.xml
 Source repository: https://github.com/wasabihu/sessfork
+Releases: https://github.com/wasabihu/sessfork/releases/tag/v0.8.0
 License: MIT (free, $0 open source)
 
 ## What sessfork Solves
 
-- AI coding agents (Claude Code, Codex, Antigravity, Cursor) normally have to attach to your foreground Chrome via CDP or log in from scratch, stealing window focus or hitting 2FA/bot walls.
-- `sessfork` snapshots only the target domain's Cookies and LocalStorage read-only from your active Chrome profile and injects them into an isolated background headless browser (`sessfork-moli` Rust MCP or `sessfork-browser` Playwright MCP) or replays authenticated JSON API calls directly via `sessfork api` with zero browser overhead.
+- AI coding agents (Claude Code, Codex, Antigravity, Cursor, OpenClaw) normally have to attach to your foreground Chrome via CDP (stealing window focus and sharing your entire browser profile) or dump 25–30 MCP tool schemas (~26 KB / ~6.6K tokens) into context on turn 0.
+- `sessfork` snapshots only target-domain Cookies and LocalStorage into a `0600` atomic Playwright `storageState` vault via pluggable providers (`sessfork.provider.v1`), and exposes orthogonal MCP Capability Packs (`--packs core` / `--packs core --dynamic-packs`) that cut turn-0 schema tax by up to 83.3%.
 
-## Core Capabilities
+## Core Capabilities (v0.8.0)
 
-- **Zero Focus Theft**: Foreground Chrome stays untouched while agents browse authenticated sites in the background.
-- **Layer 1 Direct API Replay (`sessfork api`)**: Replays authenticated GET/JSON endpoints directly with domain-scoped cookies and zero browser startup cost.
-- **Layer 2 Native Rust MCP (`sessfork-moli`)**: Compact accessibility snapshots, form inspection, table extraction, and batch actions over Chrome DevTools Protocol.
-- **Domain-Scoped Security**: Never exports `--all-domains` by default; keeps cookie/token raw values out of agent prompts and supports clean human handoff for 2FA/CAPTCHA.
+- **Zero Focus Theft**: Foreground Chrome stays untouched while agents browse authenticated sites in an isolated background headless browser over anonymous CDP pipes (`--remote-debugging-pipe`, zero TCP ports).
+- **MCP Capability Packs & On-Demand Loading**: Splits all 27 tools into 9 orthogonal packs + 1 startup-immutable `guard` policy pack. `--packs core` drops startup schema from `26,437 B` to `4,426 B` (`-83.3%` / `5.97x`); `--packs core --dynamic-packs` starts at `5,033 B` (`-81.0%` / `5.25x`) and expands on demand via `browser_load_pack` + `notifications/tools/list_changed` (with inline 1-line parameter cards for older clients).
+- **Pluggable Session Providers (`sessfork.provider.v1`)**: Single-writer `0600` staging vault (`state.json` stays 100% pure Playwright `{cookies, origins}`) decoupling local Chrome decryption (`chrome-local`), Chrome/Edge MV3 Companion Extension (`native-host` for Windows Chrome 127+ `v20` ABE / zero macOS Keychain prompts), `file-import`, and external `sessfork-provider-*` binaries.
+- **Layer 1 Direct API Replay (`sessfork api`)**: Replays authenticated GET/JSON endpoints directly with domain-scoped cookies and zero browser startup overhead.
+- **Hard Security Boundaries (`51/51` Live Adversarial Probes `D1..D17`)**: Never exports `--all-domains` by default, never echoes cookie/token raw values into prompts, physically blocks JS execution with `--deny-packs eval`, locks `--guard-destructive` at startup, and supports non-blocking two-phase `browser_handoff` for 2FA/CAPTCHA.
 
 ## Pages
 
