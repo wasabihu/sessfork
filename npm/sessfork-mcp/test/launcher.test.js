@@ -146,5 +146,5 @@ test("end-to-end download, SHA-256 verification, cache hit, and clean stdout", a
       }),
     /SHA-256 mismatch/
   );
-  assert.equal(fs.existsSync(path.join(badCacheDir, "v0.7.0")), false);
+  assert.equal(fs.existsSync(path.join(badCacheDir, "v0.8.0")), false);
 });

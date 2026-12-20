@@ -47,7 +47,7 @@ sessfork --refresh                                            # Refresh all save
 
 If `sessfork` is not yet on global `$PATH`, run via `uvx` or from a local source checkout:
 ```bash
-uvx --from git+https://github.com/wasabihu/sessfork.git@v0.7.0 sessfork <domain>
+uvx --from git+https://github.com/wasabihu/sessfork.git@v0.8.0 sessfork <domain>
 # Or from a local repo root: PYTHONPATH=src python3 -m sessfork <domain>
 ```
 

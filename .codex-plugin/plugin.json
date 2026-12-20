@@ -1,7 +1,7 @@
 {
   "name": "sessfork",
-  "version": "0.7.0",
-  "description": "Fork live Chrome auth sessions into isolated profile vaults and drive pages via a ~2.25 MiB zero-Tokio Rust CDP MCP server (-85.4% tokens, 40/40 adversarial security probes).",
+  "version": "0.8.0",
+  "description": "Fork live Chrome auth sessions into isolated profile vaults and drive pages via a ~2.67 MiB zero-Tokio Rust CDP MCP server with on-demand packs (-83.3% schema tokens, 51/51 adversarial security probes).",
   "author": {
     "name": "Wasabi",
     "url": "https://github.com/wasabihu"

@@ -2,9 +2,9 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] — v0.8.0 (Phase 0 + Phase 1)
+## [0.8.0] - 2026-12-20
 
-Surgical two-cut pluginization and on-demand MCP loading (RFC-001 Phase 0) plus `browser.rs` modularization and synchronous `ActionHook` architecture (Phase 1) — **zero new Rust crates**, **zero Python runtime dependencies**, **`~2.67 MiB` (`2,804,128 B`)** single Rust binary, **`226/226`** active Rust unit tests (`0` clippy warnings), and **`51/51 PASS` (`D1..D17`)** live adversarial security verification.
+Surgical two-cut pluginization and on-demand MCP loading (RFC-001 Phase 0), `browser.rs` modularization + synchronous `ActionHook` architecture (Phase 1), and tab/download/write-receipt reliability hardening — **zero new Rust crates**, **zero Python runtime dependencies**, **`~2.67 MiB` (`2,804,128 B`)** single Rust binary, **`226/226`** active Rust unit tests (`0` clippy warnings), and **`51/51 PASS` (`D1..D17`)** live adversarial security verification.
 
 ### Changed / Architecture (Phase 1)
 - **Dependency-Graph Acyclicity (`rust/sessfork-mcp/src/primitives.rs`, `packs.rs`, `storage.rs`, `cdp.rs`)**:
@@ -28,6 +28,12 @@ Surgical two-cut pluginization and on-demand MCP loading (RFC-001 Phase 0) plus 
   - Added `D17_provider_and_capability_packs` (4 live adversarial probes covering provider foreign-domain drop, 100%-foreign rejection, stdout/stderr Zero-Secret-Echo, bad slugs, symlink/oversize staging, world-writable binary rejection, `--deny-packs` dispatch/dynamic enforcement, `guard` immutability, 9-pack 27-tool disjoint coverage, `>5×` schema savings, `list_changed` notifications, and `0` secret-export tools).
 - **Maintenance Boundaries & Upstream Recipes Sync (`README.md`, `rust/sessfork-mcp/README.md`, `docs/openclaw.md`, `examples/crawl4ai_auth_crawl.py`, `skills/sessfork/SKILL.md`, `src/sessfork/data/SKILL.md`)**:
   - Marked 4 peripheral modules as explicitly **FROZEN** (`src/sessfork/ui_server.py`, `src/sessfork/vendors.py`, `src/sessfork/moli_bridge.py`, `extension/idor_engine.js`) with comment-only banners and updated OpenClaw (`--packs triage --deny-packs eval`), Crawl4AI (`--provider native-host` / `--packs core,extract`), and Agent Skill guides.
+
+### Fixed / Reliability & Isolation Hardening (since v0.7.0)
+- **Write Receipts, Concurrent Downloads & Tab Isolation (`rust/sessfork-mcp`)**:
+  - Hardened write-aware `NO_OP` receipts and cross-origin write attribution, isolated concurrent CDP downloads and per-tab state, guarded expired/closed tabs against stale dispatch, bounded `navigate`/`scout` phases under a shared deadline, added tiered network ring eviction, and added wait-timeout page previews + pointer event chains.
+- **Audit Hardening**:
+  - Tightened `SESSFORK_HOME` host-isolation guards across skill/Codex/target auto-detection, derived `--all-domains --ttl` expiry keys for both cookies and LocalStorage origins, hardened external provider metadata/policy fail-closed checks, and added `--deny-packs=none` clearing in `sessfork-mcp setup`.
 
 ## [0.7.0] - 2026-12-10
 
