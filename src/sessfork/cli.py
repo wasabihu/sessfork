@@ -72,6 +72,13 @@ from sessfork.providers import (
     validate_timeout_secs,
     validate_ttl_secs,
 )
+from sessfork.rules import (
+    VALID_RULE_TARGETS,
+    inspect_global_rules,
+    install_global_rules,
+    remove_global_rules,
+    render_rule_block,
+)
 from sessfork.profiles import (
     VALID_EMULATION_MODES,
     VALID_PROFILE_ENGINES,
@@ -123,6 +130,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  sessfork api get https://api.example.com/v1/items --pick id,title --format tsv\n"
             "  sessfork --refresh              # Re-fork all domains already saved in state.json\n"
             "  sessfork --setup                # One-click wire MCP config + install Agent SKILL.md\n"
+            "  sessfork rules print            # Print concise global routing rule snippet\n"
+            "  sessfork rules install          # Opt-in install global routing rule (with conflict check)\n"
             "  sessfork --status               # Show forked Cookie domains & LocalStorage origins\n"
             "  sessfork --clear linear.app     # Remove forked Cookies & LocalStorage for linear.app"
         ),
@@ -255,6 +264,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--setup",
         action="store_true",
         help="Install headless MCP config and global SKILL.md for one-sentence agent usage",
+    )
+    rule_group = parser.add_mutually_exclusive_group()
+    rule_group.add_argument(
+        "--install-rule",
+        action="store_true",
+        help="Opt-in: install concise global routing rule for --target (skips existing custom rules unless --force-rule)",
+    )
+    rule_group.add_argument(
+        "--remove-rule",
+        action="store_true",
+        help="Remove sessfork-managed global routing rule for --target (preserves surrounding user content)",
+    )
+    parser.add_argument(
+        "--force-rule",
+        action="store_true",
+        help="Bypass custom-rule conflict skip when used with --install-rule",
     )
     parser.add_argument(
         "--upload-root",
@@ -1288,6 +1313,74 @@ def _run_providers_cli(prov_argv: List[str]) -> int:
     return 0
 
 
+def _emit_rules_results(action: str, results: List[dict], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps({"ok": True, "action": f"rules-{action}", "results": results}, indent=2, ensure_ascii=False))
+        return
+    if not results:
+        print("No matching targets for global routing rules.")
+        return
+    for item in results:
+        path_part = f" ({item['path']})" if item.get("path") else ""
+        detail_part = f" — {item['detail']}" if item.get("detail") else ""
+        print(f"[{item['target']}] {item['status']}{path_part}{detail_part}")
+
+
+def _run_rules_cli(rules_argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sessfork rules",
+        description="Print, inspect, install, or remove concise opt-in global routing rules for AI IDEs.",
+    )
+    sub = parser.add_subparsers(dest="rules_action", required=True)
+
+    p_print = sub.add_parser("print", help="Print the canonical global routing rule snippet (no files written)")
+    p_print.add_argument("--with-markers", action="store_true", help="Include <!-- sessfork:start/end --> markers")
+    p_print.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON")
+
+    p_install = sub.add_parser("install", help="Opt-in install/update managed global routing rule")
+    p_install.add_argument("-t", "--target", choices=VALID_RULE_TARGETS, default="auto")
+    p_install.add_argument("--force", action="store_true", help="Write managed rule even if a custom rule is detected")
+    p_install.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON")
+
+    p_remove = sub.add_parser("remove", help="Remove only sessfork-managed rule files/blocks")
+    p_remove.add_argument("-t", "--target", choices=VALID_RULE_TARGETS, default="auto")
+    p_remove.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON")
+
+    p_status = sub.add_parser("status", help="Read-only check for managed and custom sessfork routing rules")
+    p_status.add_argument("-t", "--target", choices=VALID_RULE_TARGETS, default="auto")
+    p_status.add_argument("--json", action="store_true", dest="as_json", help="Print machine-readable JSON")
+
+    args = parser.parse_args(rules_argv)
+    as_json = bool(getattr(args, "as_json", False))
+    try:
+        if args.rules_action == "print":
+            snippet = render_rule_block(include_markers=bool(args.with_markers))
+            if as_json:
+                print(json.dumps({"ok": True, "action": "rules-print", "rule": snippet}, indent=2, ensure_ascii=False))
+            else:
+                sys.stdout.write(snippet)
+            return 0
+        if args.rules_action == "install":
+            results = install_global_rules(target=args.target, force=bool(args.force))
+            _emit_rules_results("install", results, as_json)
+            return 0
+        if args.rules_action == "remove":
+            results = remove_global_rules(target=args.target)
+            _emit_rules_results("remove", results, as_json)
+            return 0
+        if args.rules_action == "status":
+            results = inspect_global_rules(target=args.target)
+            _emit_rules_results("status", results, as_json)
+            return 0
+    except (BrowserProfileError, ValueError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "profile":
@@ -1296,6 +1389,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_api_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "providers":
         return _run_providers_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "rules":
+        return _run_rules_cli(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
@@ -1558,6 +1653,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     did_work = False
     updated_mcp: List[Path] = []
     installed_skills: List[Path] = []
+    rule_results: Optional[List[dict]] = None
     sync_results: List[ProviderSyncResult] = []
 
     try:
@@ -1594,6 +1690,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             installed_skills = install_agent_skills()
             did_work = True
+
+        if args.install_rule:
+            rule_results = install_global_rules(target=args.target, force=bool(args.force_rule))
+            if not did_work and not has_fork_request:
+                _emit_rules_results("install", rule_results, args.as_json)
+                return 0
+        elif args.remove_rule:
+            rule_results = remove_global_rules(target=args.target)
+            if not did_work and not has_fork_request:
+                _emit_rules_results("remove", rule_results, args.as_json)
+                return 0
 
         if has_fork_request:
             if vault_cfg is not None and vault_cfg.get("ephemeral"):
@@ -1823,6 +1930,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             payload["deny_packs"] = normalize_deny_packs_spec(args.deny_packs)
         if args.dynamic_packs is not None:
             payload["dynamic_packs"] = args.dynamic_packs
+        if rule_results is not None:
+            payload["rules"] = rule_results
         if vault_name is not None:
             payload["profile"] = vault_name
             if vault_profiles_dir is not None:
@@ -1855,6 +1964,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"  + Updated MCP config: {cfg}")
             for sk in installed_skills:
                 print(f"  + Installed SKILL.md: {sk}")
+            if rule_results is not None:
+                for item in rule_results:
+                    path_part = f" ({item['path']})" if item.get("path") else ""
+                    detail_part = f" — {item['detail']}" if item.get("detail") else ""
+                    print(f"  + Rule [{item['target']}]: {item['status']}{path_part}{detail_part}")
             if shell_info["engine_modes"]:
                 modes_str = ", ".join(sorted(set(shell_info["engine_modes"].values())))
                 print(f"  + Active engine mode(s): {modes_str}")

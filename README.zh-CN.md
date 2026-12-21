@@ -219,7 +219,7 @@ asyncio.run(main())
 - **双层完整登录态（`Cookies` + `LocalStorage`）**：
   - **SQLite Cookies**：完整兼容 [Chrome 130+ (`meta.version >= 24`)](https://gist.github.com/creachadair/937179894a24571ce9860e2475a2d2ec) 密文前 32 字节 `SHA-256(host_key)` 剥离、实时 `-wal`/`-shm` 侧车快照，以及 `SameSite` / `HttpOnly` 属性还原。
   - **LevelDB LocalStorage (`origins`)**：跨 `.ldb` 与 `.log` 解析 Chromium `_<origin>\x00` 编码前缀（`0x00` UTF-16LE / `0x01` Latin-1），按 MVCC 序列号合并并严格遵循 `kTypeDeletion` 删除墓碑，防止已退出的旧 JWT 死灰复燃。
-- **一次调用闭环**：自动检测 Antigravity / Claude Code / Cursor（`--target auto`），自动解析 `npx` 绝对路径（规避 [macOS GUI 启动 Agent 找不到 PATH](https://discuss.ai.google.dev/t/bug-mcp-servers-crash-with-executable-file-not-found-in-path-when-antigravity-is-launched-via-macos-gui/138495) 的常见故障），并在单次命令中同时完成 MCP 与 `SKILL.md` 装配。
+- **一次调用闭环**：自动检测 Antigravity / Claude Code / Cursor（`--target auto`），自动解析 `npx` 绝对路径（规避 [macOS GUI 启动 Agent 找不到 PATH](https://discuss.ai.google.dev/t/bug-mcp-servers-crash-with-executable-file-not-found-in-path-when-antigravity-is-launched-via-macos-gui/138495) 的常见故障），并在单次命令中同时完成 MCP 与 `SKILL.md` 装配；`sessfork-mcp` 在 MCP `initialize` 握手中原生下发零侵入 `instructions`，需要全局强路由规则的用户也可显式执行 `sessfork rules print` / `sessfork rules install`（或 `sessfork --setup --install-rule`，自动检测已有自定义规则防重复冲突）。
 - **可选全 Rust 极速栈（`moli` + 原生 `sessfork-mcp`，`--engine dual` / `moli`）与本地可视化台（`--ui`）**：默认保持 `chrome-headless-shell` 保证 99.9% 兼容；可选接入 [`lexmount/moli`](https://github.com/lexmount/moli) 与内置的 **605 KB 纯 Rust 原生 CDP MCP 服务**（[`rust/sessfork-mcp`](rust/sessfork-mcp)），通过 `moli serve --remote-debugging-pipe` 零端口直连，**彻底告别 Node.js / `npx`**（`4.6 ms` 初始化、空载 `1.7 MB`、退出由内核 EOF 自动回收零孤儿进程）。
 
 ---

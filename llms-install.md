@@ -69,6 +69,18 @@ Then hot-reload the forked `0600` storage state inside the MCP session without r
 - Call `browser_set_storage_state` with `filename: "~/.sessfork/playwright-output/.sessfork-state.json"` (or switch directly to a vault via `browser_tabs(action="new", profile="work")`).
 - If a headless tab hits 2FA or human verification, call `browser_handoff(action="start")`, ask the user to complete verification in the temporary isolated window, and call `browser_handoff(action="complete", handoffId=...)` (use `--no-handoff` on headless CI servers).
 
+## Discovery & Optional Global Routing Rule
+
+- **L0 (MCP-native, zero dotfiles)**: `sessfork-mcp` returns concise `result.instructions` in its `initialize` response covering L1 `sessfork api` -> L2 MCP -> L3 `browser_handoff`, CLI-blocked web fallback (e.g. when `gh` lacks an endpoint or write access), and secret guardrails.
+- **L1 (Lazy Skills)**: `sessfork --setup` updates `SKILL.md` across `~/.gemini/skills`, `~/.agents/skills`, and detected `~/.claude`, `~/.codex`, `~/.cursor` skill directories.
+- **L2 (Explicit opt-in only)**: Plain `sessfork --setup` never edits your global rule files. For clients that ignore `instructions` and Skills, inspect or opt into a concise marker-fenced routing rule:
+  ```bash
+  sessfork rules print             # Copy-pasteable Markdown snippet (zero writes)
+  sessfork rules status            # Check managed & existing custom rules
+  sessfork rules install           # Opt-in install (skips custom rules unless --force)
+  sessfork rules remove            # Remove only sessfork-managed rule files/blocks
+  ```
+
 ## Security Guarantees
 
 - Exposes **27** browser/CDP tools partitioned into **9** orthogonal Capability Packs (`--packs core` at `4,426 B` / `--packs core --dynamic-packs` at `5,265 B` with `action="call"` proxy + startup-immutable `guard`) with full MCP `annotations` (`10` read-only, `9` destructive/open-world, plus `destructiveHint: true` on `browser_load_pack` when enabled) and **0** raw cookie or `localStorage` export tools (`tools/list` never leaks raw credentials into LLM context, and `serve-api` exposes zero secret-read endpoints).

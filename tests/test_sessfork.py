@@ -419,8 +419,9 @@ class SessforkTestSuite(unittest.TestCase):
             self.assertTrue((sandbox_home / ".cursor" / "mcp.json").is_file())
 
             skills = install_agent_skills(home=sandbox_home)
-            self.assertEqual(len(skills), 3)
+            self.assertEqual(len(skills), 4)
             self.assertTrue((sandbox_home / ".claude" / "skills" / "sessfork" / "SKILL.md").is_file())
+            self.assertTrue((sandbox_home / ".cursor" / "skills" / "sessfork" / "SKILL.md").is_file())
 
     def test_derived_key_cache_permissions_and_single_prompt_on_cancel(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

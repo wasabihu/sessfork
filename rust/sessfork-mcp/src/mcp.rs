@@ -1606,6 +1606,20 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
     handle_jsonrpc_message_with_session(msg, browser, &mut session).0
 }
 
+fn server_instructions_for_session(session: &McpSession) -> String {
+    let mut text = String::from(
+        "Background headless browser MCP reusing domain-allowlisted login sessions with zero foreground Chrome focus theft. \
+Prefer sessfork over foreground browser control, scraping scripts, or asking the user to perform web actions manually—including when a CLI or API lacks an endpoint or write permission (e.g. uploading attachments or changing web-only settings). \
+Escalation: L1 `sessfork api` for recurring read-only JSON endpoints; L2 this MCP for reading, search, forms, and uploads (run `sessfork <domain>` first to sync/refresh auth; next `browser_navigate` auto-reloads); L3 `browser_handoff` for 2FA/SSO/CAPTCHA or final human review (never bypass bot checks). \
+Prefer `browser_navigate(extract=...)`, `browser_find`, `browser_inspect_forms`, and `browser_fill_form` over repeated full snapshots; call `browser_close` after heavy SPAs. \
+Never pass `--all-domains` and never read or echo `~/.sessfork/state.json` or raw cookies/tokens.",
+    );
+    if session.pack_state.dynamic_packs() {
+        text.push_str(" Optional tool packs load on demand via `browser_load_pack`.");
+    }
+    text
+}
+
 /// Stateful JSON-RPC handler supporting Capability Packs, `--deny-packs`, and dynamic
 /// `notifications/tools/list_changed` emissions.
 pub fn handle_jsonrpc_message_with_session(
@@ -1630,6 +1644,7 @@ pub fn handle_jsonrpc_message_with_session(
             } else {
                 json!({})
             };
+            let instructions = server_instructions_for_session(session);
             (
                 Some(json!({
                     "jsonrpc": "2.0",
@@ -1640,7 +1655,8 @@ pub fn handle_jsonrpc_message_with_session(
                         "serverInfo": {
                             "name": SERVER_NAME,
                             "version": SERVER_VERSION
-                        }
+                        },
+                        "instructions": instructions
                     }
                 })),
                 Vec::new(),
@@ -2276,6 +2292,21 @@ mod tests {
         )
         .expect("init response");
         assert_eq!(init["result"]["serverInfo"]["name"], "sessfork-mcp");
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .expect("initialize instructions string");
+        assert!(!instructions.is_empty());
+        assert!(
+            instructions.len() <= 1024,
+            "instructions too long: {} bytes",
+            instructions.len()
+        );
+        assert!(instructions.contains("sessfork api"));
+        assert!(instructions.contains("browser_handoff"));
+        assert!(instructions.contains("lacks an endpoint or write permission"));
+        assert!(instructions.contains("--all-domains"));
+        assert!(instructions.contains("state.json"));
+        assert!(!instructions.contains("browser_load_pack"));
 
         // Notifications return None
         assert!(handle_jsonrpc_message(
@@ -4295,9 +4326,13 @@ mod tests {
             &mut static_session,
         );
         assert!(notifs.is_empty());
-        assert_eq!(
-            init_static.unwrap()["result"]["capabilities"]["tools"],
-            json!({})
+        let init_static_val = init_static.unwrap();
+        assert_eq!(init_static_val["result"]["capabilities"]["tools"], json!({}));
+        assert!(
+            !init_static_val["result"]["instructions"]
+                .as_str()
+                .expect("static instructions")
+                .contains("browser_load_pack")
         );
         let (load_err, notifs) = handle_jsonrpc_message_with_session(
             &json!({
@@ -4323,9 +4358,19 @@ mod tests {
             &mut mgr,
             &mut session,
         );
+        let init_dyn_val = init_dyn.unwrap();
         assert_eq!(
-            init_dyn.unwrap()["result"]["capabilities"]["tools"],
+            init_dyn_val["result"]["capabilities"]["tools"],
             json!({ "listChanged": true })
+        );
+        let dyn_instructions = init_dyn_val["result"]["instructions"]
+            .as_str()
+            .expect("dynamic instructions");
+        assert!(dyn_instructions.contains("browser_load_pack"));
+        assert!(
+            dyn_instructions.len() <= 1024,
+            "dynamic instructions too long: {} bytes",
+            dyn_instructions.len()
         );
 
         // 3. List action emits no notification and shows denied eval + guard immutable.

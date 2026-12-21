@@ -1,17 +1,20 @@
 ---
 name: sessfork
-description: Fork live Chrome login sessions (both SQLite HttpOnly Cookies and LevelDB LocalStorage JWT/SPA state) into a background headless Playwright MCP browser (`sessfork-browser`) so you can browse authenticated sites without stealing or interrupting the user's foreground Chrome window focus.
+description: Use for authenticated or public web tasks, forms, file uploads, and recurring dashboard JSON (`sessfork api` -> `sessfork-moli` -> `sessfork-browser` -> `browser_handoff`) without stealing Chrome focus—especially when a CLI/API lacks an endpoint or write permission (e.g. external PR image uploads or web-only settings) so you complete the task silently instead of asking the user to click or drag manually.
 ---
 
 # sessfork — Zero-Focus-Theft Browser Session Forking
 
-Use this skill whenever a task requires reading, testing, or interacting with a website where the user is already signed in on their local browser (Chrome, Brave, Edge, Arc, or Canary), **without hijacking or stealing focus from their active browser window**.
+Use this skill whenever a task requires reading, testing, uploading files, or interacting with a website where the user is already signed in on their local browser (Chrome, Brave, Edge, Arc, or Canary)—including when a CLI or API lacks an endpoint or write permission—**without hijacking or stealing focus from their active browser window**.
 
 ## Core Principle
 
-Never attach to or take over the user's foreground Chrome window just to reuse auth state. Instead:
-1. Fork the target domain's live **Cookies + LocalStorage (`origins`)** into `~/.sessfork/state.json` (`0600`).
-2. Drive the background headless `sessfork-browser` MCP server (`@playwright/mcp --headless`).
+Never attach to or take over the user's foreground Chrome window just to reuse auth state, and do not punt a web-capable task back to the user solely because a CLI (such as `gh`) lacks an API endpoint or write access. Instead, escalate cleanly:
+1. **L1 (`sessfork api`)**: Reuse forked `~/.sessfork/state.json` (`0600`) for recurring read-only JSON endpoints with zero browser processes.
+2. **L2 (`sessfork-moli`, fallback `sessfork-browser`)**: Fork only the target domain's live **Cookies + LocalStorage (`origins`)** and execute reading, search, form fills, or uploads silently in the background headless browser (fall back to `sessfork-browser` after closing Moli if needed).
+3. **L3 (`browser_handoff`)**: Hand off to an isolated desktop window only for 2FA/SSO/CAPTCHA or explicit human submit review (never bypass bot checks).
+
+For clients that ignore MCP `initialize.instructions` or Skills, users can optionally inspect or install a concise global routing rule via `sessfork rules print` or `sessfork rules install`.
 
 ## One-Step Workflow
 

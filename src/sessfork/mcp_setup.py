@@ -1801,7 +1801,7 @@ def _write_text_atomic_no_symlink(dest: Path, content: str, mode: int = 0o644) -
 
 
 def install_agent_skills(home: Optional[Path] = None) -> List[Path]:
-    """Install SKILL.md into Antigravity (~/.gemini/skills), Claude Code, and universal (~/.agents/skills)."""
+    """Install SKILL.md into Antigravity, universal (~/.agents/skills), and detected harness skill dirs."""
     root = (home or real_user_home()).expanduser()
     content = bundled_skill_markdown()
     destinations = [
@@ -1810,6 +1810,15 @@ def install_agent_skills(home: Optional[Path] = None) -> List[Path]:
     ]
     if (root / ".claude").is_dir():
         destinations.append(root / ".claude" / "skills" / "sessfork" / "SKILL.md")
+    if (root / ".cursor").is_dir():
+        destinations.append(root / ".cursor" / "skills" / "sessfork" / "SKILL.md")
+    codex_env = os.environ.get("CODEX_HOME", "").strip()
+    if home is None and codex_env and not os.environ.get("SESSFORK_HOME"):
+        codex_dir = Path(codex_env).expanduser()
+        if codex_dir.is_dir():
+            destinations.append(codex_dir / "skills" / "sessfork" / "SKILL.md")
+    elif (root / ".codex").is_dir():
+        destinations.append(root / ".codex" / "skills" / "sessfork" / "SKILL.md")
     if home is None and not os.environ.get("SESSFORK_HOME"):
         env_home = Path.home().expanduser()
         if env_home.resolve() != root.resolve() and (env_home / ".gemini" / "config" / "skills").is_dir():
@@ -1830,20 +1839,24 @@ def install_agent_skills(home: Optional[Path] = None) -> List[Path]:
 
 _FALLBACK_SKILL_MD = """---
 name: sessfork
-description: Fork live Chrome login sessions (Cookies + LocalStorage) into a background headless Playwright MCP browser (`sessfork-browser`) so you can browse authenticated sites without stealing or interrupting the user's Chrome window focus.
+description: Use for authenticated or public web tasks, forms, file uploads, and recurring dashboard JSON (`sessfork api` -> `sessfork-moli` -> `sessfork-browser` -> `browser_handoff`) without stealing Chrome focus—especially when a CLI/API lacks an endpoint or write permission (e.g. external PR image uploads or web-only settings) so you complete the task silently instead of asking the user to click or drag manually.
 ---
 # sessfork — Zero-Focus-Theft Authenticated Browser Skill
 
-Use `sessfork` whenever a task requires reading or interacting with a website where the user is already signed in on their local Chrome, WITHOUT hijacking their active Chrome window.
+Use `sessfork` whenever a task requires reading, uploading files, or interacting with a website where the user is already signed in on their local browser—including when a CLI or API lacks an endpoint or write permission—WITHOUT hijacking their active Chrome window.
 
 ## Workflow
-1. Fork or refresh the needed domain(s) from live Chrome into `~/.sessfork/state.json`:
+1. Fork or refresh only the needed domain(s) into `~/.sessfork/state.json`:
    ```bash
    sessfork <domain1> [domain2 ...]
    sessfork --refresh   # Re-fork all currently saved domains
    ```
-2. Hot-reload into a running `sessfork-browser` without restarting MCP by calling `browser_set_storage_state` with `filename` set to `~/.sessfork/playwright-output/.sessfork-state.json` (the exact `Hot-reload path` printed by `sessfork --status`), then run `browser_navigate`, `browser_snapshot`, etc.
+2. Escalate cleanly:
+   - **L1 (`sessfork api`)**: Recurring read-only JSON queries directly from `state.json` (zero browser).
+   - **L2 (`sessfork-moli`, fallback `sessfork-browser`)**: Next `browser_navigate` auto-reloads on `sessfork-moli`; on `sessfork-browser`, call `browser_set_storage_state` with `filename` set to `~/.sessfork/playwright-output/.sessfork-state.json` (exact `Hot-reload path` printed by `sessfork --status`).
+   - **L3 (`browser_handoff`)**: 2FA/SSO/CAPTCHA or explicit human submit review in an isolated window (never bypass bot checks).
 3. On macOS, `sessfork --setup` automatically pins Playwright's `chrome-headless-shell` via `--executable-path` to avoid system Chrome headless multi-origin crashes (`Target page, context or browser has been closed` / `Mach rendezvous failed`). If that error occurs, run `npx -y playwright-core install chromium-headless-shell && sessfork --setup` and reload MCP once.
+4. Optional global routing rule for clients that ignore MCP `instructions` or Skills: `sessfork rules print` / `sessfork rules install`.
 
 ## Security Guardrails
 1. **Least Privilege**: Always pass explicit `<domain>` names (never pass `--all-domains` unless the user explicitly asks for it).
