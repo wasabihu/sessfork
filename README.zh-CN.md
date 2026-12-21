@@ -24,7 +24,7 @@
 
 让 AI 编程助手操作网页通常踩三个坑：**官方 Playwright MCP 动辄烧掉 10 万+ Token 和几 GB 内存**、**空白无头浏览器每次进站都撞登录/2FA 墙**、**直连前台 Chrome 又会疯狂抢焦点乱切标签页**。
 
-| 核心痛点 | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.1`)** |
+| 核心痛点 | `@playwright/mcp` | `chrome-devtools-mcp` | **`sessfork` (`v0.8.2`)** |
 | :--- | :---: | :---: | :--- |
 | **直接带登录态（免重登 / 免 2FA）？** | 空白环境（撞登录墙） | 暴露整个 Chrome | **按域名白名单最小权限分叉** |
 | **会抢占你正在看的 Chrome 窗口？** | 独立窗口 | 会（打断前台操作） | **绝不抢焦点** — 纯后台静默无头 |
@@ -40,9 +40,9 @@
 > 2. **+ Chrome 登录态无感分叉 *（可选，域名白名单最小权限）*：** 只提取你显式指定的域名（如 `sessfork github.com linear.app`）写入 `0600` 隔离 `storageState`，绝不把网银、邮箱、公司 SSO 和整个 Chrome 目录交给 AI。不想弹钥匙串授权？SPA 站加 `--no-cookies`，或直接用开源可审的 Chrome/Edge 伴生扩展手动点一下授权。
 
 <details>
-<summary><strong>查看 <code>v0.8.1</code> 完整更新亮点</strong> — 按需能力包（Schema 直降 <code>83.3%</code> + 静态客户端代理）、可插拔会话来源协议、22 模块 Rust 引擎与 <code>53/53</code> 安全验证</summary>
+<summary><strong>查看 <code>v0.8.2</code> 完整更新亮点</strong> — 按需能力包（Schema 直降 <code>83.3%</code> + 静态客户端代理）、可插拔会话来源协议、22 模块 Rust 引擎与 <code>53/53</code> 安全验证</summary>
 
-- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,426 B`（`~1,107` tk，`-83.3%` / `5.97×`）**；`--packs core --dynamic-packs` 首屏仅 **`5,266 B`（`~1,317` tk，`-80.1%` / `5.02×`）**，通过 `browser_load_pack` 发出 `notifications/tools/list_changed` 并内置 `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录 MCP 客户端）；`--deny-packs eval` 在列表、直调、动态加载与代理调用四处物理封死。
+- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,426 B`（`~1,107` tk，`-83.3%` / `5.97×`）**；`--packs core --dynamic-packs` 首屏仅 **`5,265 B`（`~1,317` tk，`-80.1%` / `5.02×`）**，通过 `browser_load_pack`（声明 `destructiveHint: true`）发出 `notifications/tools/list_changed` 并内置 `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录 MCP 客户端）；`--deny-packs eval` 在列表、直调、动态加载与代理调用四处物理封死。
 - **L1 可插拔会话来源协议（`sessfork.provider.v1`）：** 把 Chrome 本地解密降格为内置 Provider 之一（与 `native-host`、`fingerprint-vendor`、`file-import` 并列），开放 fail-closed 外部 `sessfork-provider-<name>` 插件协议、单写者 `0600` `O_NOFOLLOW` 暂存、零凭据回显扫描、越权域名二次剥离、TTL 夹紧与 `provenance.json` 来源台账（`sessfork providers list|health`）。
 - **Phase 1 模块化 Rust 引擎与零开销 `ActionHook`：** 将 1.72 万行单体 `browser.rs` 拆解为 22 个高内聚 `src/browser/*.rs` 子模块与零循环依赖 `primitives.rs`，引入静态分发 `ActionHook`（`GuardHook`/`TraceHook`）与 4 字段解耦 `BrowserManager`，安全验证扩充至 **`53/53 PASS`（D1–D18）** —— 仍保持 **`~2.67 MiB`** 单二进制与**零新增依赖**。
 - **延续 `v0.7.0` 核心底座：** 同源站点记忆与改版自愈（`~/.sessfork/sites/{host}.json`）、三层底层加速（`296×` `--refresh` 短路、`80.2×` 增量 AX、`7.2×` 融合批处理）、三原语指纹浏览器接管、128 步飞行黑匣子（`browser_trace`）、`carryDomState` 人工复核交接与 L1 `sessfork api`。完整细节见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/rfc-pluginization-on-demand.md](docs/rfc-pluginization-on-demand.md) 与 [CHANGELOG.md](CHANGELOG.md)。
@@ -59,7 +59,7 @@
 
 ```bash
 # Claude Code（npx 一行接入，自动下载并校验 SHA-256 预编译 Rust 二进制）
-# --packs core --dynamic-packs 首屏仅 5,266 B（~1,317 tk，较 full 缩减 5.02×），兼容动态与静态目录客户端
+# --packs core --dynamic-packs 首屏仅 5,265 B（~1,317 tk，较 full 缩减 5.02×），兼容动态与静态目录客户端
 claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 
 # 或通过 Homebrew 安装 ~2.67 MiB 原生二进制（macOS & Linux）
@@ -80,7 +80,7 @@ claude mcp add sessfork-mcp -- sessfork-mcp --packs core --dynamic-packs
 }
 ```
 
-> **静态预设 vs 动态按需选型建议**：若你使用**静态目录 MCP 客户端**（如 Codex CLI）且任务边界明确，推荐直接固定轻量静态预设（如 `--packs automation` 仅 `8,236 B` / `-68.8%` 或 `--packs triage --deny-packs eval` 仅 `7,599 B` / `-71.3%`），零代理中转、总调用与 Token 均最低；若上下文同时挂载多个 MCP 服务或需自由探索，使用 `--packs core --dynamic-packs`（`5,266 B` / `-80.1%`），借助 `list_changed` + `action="call"` 代理在所有客户端均可免重启解锁全部 27 工具（实测见 [docs/benchmarks.md](docs/benchmarks.md)）。
+> **静态预设 vs 动态按需选型建议**：若你使用**静态目录 MCP 客户端**（如 Codex CLI）且任务边界明确，推荐直接固定轻量静态预设（如 `--packs automation` 仅 `8,236 B` / `-68.8%` 或 `--packs triage --deny-packs eval` 仅 `7,599 B` / `-71.3%`），零代理中转、总调用与 Token 均最低；若上下文同时挂载多个 MCP 服务或需自由探索，使用 `--packs core --dynamic-packs`（`5,265 B` / `-80.1%`），借助 `list_changed` + `action="call"` 代理在所有客户端均可免重启解锁全部 27 工具（实测见 [docs/benchmarks.md](docs/benchmarks.md)）。
 
 *（默认自动接入 [`moli`](https://github.com/lexmount/moli)，也可通过 `--cdp-url http://127.0.0.1:9222` 直连任意本地 Chromium/Chrome —— 详见 [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)。）*
 
@@ -112,13 +112,13 @@ uv tool install -e .
 自动检测本机已安装的 **Antigravity / Claude Code / Cursor / OpenCode / Gemini CLI / WorkBuddy / Windsurf / Codex CLI**，注册后台 MCP 服务并安装全局 `SKILL.md`（可先查阅 [`install.sh`](install.sh)）：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --with-rust-mcp
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.sh | bash -s -- --with-rust-mcp
 ```
 
 想顺手同步常用网站登录态，直接把域名接在后面：
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- github.com linear.app
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.sh | bash -s -- github.com linear.app
 ```
 
 *（提示：提取 Cookie 时 macOS 会弹窗请求读取钥匙串 `"Chrome Safe Storage"`，点击 **允许** 即可；纯 SPA/JWT 站点加 `--no-cookies` 全程零弹窗。装完在编辑器重载一次 MCP 或终端输入 `/mcp` 生效。）*
@@ -253,7 +253,7 @@ asyncio.run(main())
 brew install wasabihu/tap/sessfork-mcp
 
 # 或通过带 SHA-256 校验的安装脚本下载（免装 Cargo）
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.sh | bash -s -- --rust-mcp-only
 
 # 或从源码安装（Rust >=1.88；装完后 --engine moli / dual 自动直连）
 cargo install --git https://github.com/wasabihu/sessfork sessfork-mcp
@@ -266,9 +266,9 @@ python3 scripts/stress_test.py --heavy-compare
 
 ---
 
-## 隔离 Profile Vault、指纹浏览器接管、`serve-api`、站点记忆与人工接管（`v0.8.1`）
+## 隔离 Profile Vault、指纹浏览器接管、`serve-api`、站点记忆与人工接管（`v0.8.2`）
 
-除了单人日常无抢焦点分叉之外，`v0.8.1` 在 `v0.7.0` 之上新增了可插拔 `sessfork.provider.v1` 会话来源协议与 9 个正交按需 MCP 能力包（`--packs` / `--deny-packs` / `--dynamic-packs` + 静态目录客户端通用 `action="call"` 代理），并与同源站点记忆（`~/.sessfork/sites/{host}.json`）、三层底层加速、指纹浏览器三原语接管、全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
+除了单人日常无抢焦点分叉之外，`v0.8.2` 在 `v0.7.0` 之上新增了可插拔 `sessfork.provider.v1` 会话来源协议与 9 个正交按需 MCP 能力包（`--packs` / `--deny-packs` / `--dynamic-packs` + 静态目录客户端通用 `action="call"` 代理），并与同源站点记忆（`~/.sessfork/sites/{host}.json`）、三层底层加速、指纹浏览器三原语接管、全页语义检索（`browser_find`/`browser_extract_table`）、零回显级联填表、128 步内存飞行黑匣子（`browser_trace`）、`--guard-destructive` 护栏、原生下载捕获与多环境金库、`serve-api` 及自动带入脏表单的人工复核窗口整合为一站式后台工作台：
 
 ### 1. 命名 Profile Vault、指纹浏览器接管与启动前防漏熔断
 
@@ -326,7 +326,7 @@ sessfork-mcp --trace-steps 128 --guard-destructive --compact --diff
 ```
 
 - **`browser_trace`**：默认 0 磁盘写入，只保留脱敏参数、结构化回执与同源 `~/.sessfork/sites/{host}.json` 站点提示；按需传 `action="save"` 或 `"start"`/`"stop"` 写入 `0600` `.jsonl` 文件（`--ephemeral` 全程零落盘且关闭/空闲自动清零）。
-- **`--guard-destructive`**：拦截高危点击、`submit=true` 表单提交、`browser_evaluate` `<script>`/跳转逃逸与未确认的 `browser_webmcp_call` 变更，需明确传 `confirmDestructive=true` 方可执行。
+- **`--guard-destructive`**：拦截高危点击（含 `trusted=true`）、`submit=true` 表单提交、Enter 提交及隔离世界内 `browser_evaluate` 写操作（返回 `BLOCKED: GUARDED_DESTRUCTIVE`），保留脏表单状态并引导至 `browser_handoff` 人工确认（`browser_webmcp_call` 变更需显式传 `confirm=true`）。
 
 ### 5. L1 零浏览器直调 JSON 接口与配方复用（`sessfork api`）
 
@@ -384,8 +384,8 @@ sessfork api run items.list --param page=1
 
 `citrolabs/ego-lite` 这类 AI 专属浏览器（将 MIT 开源的 Node.js/TypeScript 驱动层与独立的闭源 Chromium 桌面应用打包在一起）在第二个浏览器里内置了可视化工作区（Spaces），并提供整份 Chrome Profile 迁移，方便你与 Agent 同屏协作。`sessfork` 走的是更轻量、100% 开源、最小权限的另一条路线：
 
-- **保留你原本的日常浏览器（100% MIT 开源，零遥测）**：不用额外安装、升级或迁移到第二个桌面浏览器，继续按习惯使用 Chrome / Arc / Brave / Edge。Python CLI 与约 `2.49 MiB` 的纯 Rust `sessfork-mcp` 服务端均采用 MIT 开源协议、零云端依赖、零遥测，并已全量支持 **macOS、Linux 和 Windows**。
-- **按域名白名单最小权限隔离（无整份 Profile 共享爆炸半径）**：不必把整份 Chrome 数据迁入共享 Cookie 池（`ego-lite` 自身 `clearing-state.md` 提到，默认 Profile 下的单个 TaskSpace 即可共享上千个域名、数千条 Cookie，且开放了原始 `page.cdp()` 通道）；`sessfork` **只分叉你显式列出的域名**（如 `sessfork github.com linear.app`）到 `0600` 权限单向快照或命名 Profile Vault，MCP 层不暴露原始凭据导出工具，并用 `40/40` 可复现对抗安全测试守住边界。
+- **保留你原本的日常浏览器（100% MIT 开源，零遥测）**：不用额外安装、升级或迁移到第二个桌面浏览器，继续按习惯使用 Chrome / Arc / Brave / Edge。Python CLI 与约 `2.67 MiB` 的纯 Rust `sessfork-mcp` 服务端均采用 MIT 开源协议、零云端依赖、零遥测，并已全量支持 **macOS、Linux 和 Windows**。
+- **按域名白名单最小权限隔离（无整份 Profile 共享爆炸半径）**：不必把整份 Chrome 数据迁入共享 Cookie 池（`ego-lite` 自身 `clearing-state.md` 提到，默认 Profile 下的单个 TaskSpace 即可共享上千个域名、数千条 Cookie，且开放了原始 `page.cdp()` 通道）；`sessfork` **只分叉你显式列出的域名**（如 `sessfork github.com linear.app`）到 `0600` 权限单向快照或命名 Profile Vault，MCP 层不暴露原始凭据导出工具，并用 `53/53` 可复现对抗安全测试守住边界。
 - **标准 CDP / Playwright 生态 + 三层执行路由**：输出标准 Playwright `storageState` JSON，底层经标准 CDP（`moli` 或 Chromium）无头运行，配合零 LLM 消耗的同源站点记忆（`~/.sessfork/sites/{host}.json`），高频只读接口查询更可直接走 **L1 `sessfork api`** 彻底跳过浏览器进程。
 - **不膨胀工具数、不牺牲安全边界的工程体验**：洁净室纯 Rust 借鉴了 `ego-lite` MIT 驱动层中的多项工程思路，在不增加任何 MCP 工具的前提下（严格保持 **27 全量 / 9 `--toolset core`**），`sessfork-mcp` 已内置：
   - **原生 JS 弹窗毫秒级快速失败**：经 CDP 追踪 `alert` / `confirm` / `prompt` / `beforeunload`，阻断被挂起的渲染命令并毫秒级返回脱敏的 `PAGE_DIALOG_OPENED` 错误，直接复用 `browser_press_key`（`Escape` / `Enter`，受 `--guard-destructive` 护栏约束）解除弹窗。

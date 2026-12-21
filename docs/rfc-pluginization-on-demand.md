@@ -11,7 +11,7 @@
   - Rust 内核长期模块化蓝图：[`docs/architecture-browser-modularization.md`](./architecture-browser-modularization.md)
   - 内部战略参考（独立归档）：`portfolio-longevity-2026.md`、`primary-axis-90d-plan-2026.md`、`upstream-ecosystem.md`
 
-> **一句话总览（80/20 手术刀切法）**：不做数周大重写，不引入动态库/WASM/子进程工具 RPC；用 3–5 天在两个正交切口下刀——**L1（抗老化切口）**以 `sessfork.provider.v1` 协议把易随 Chrome/OS 演进老化的凭据获取层降级为可替换 Provider，**L2（Token 与市场切口）**将 27 个 MCP 工具零遗漏切分为 9 个 Tool Pack + 1 个 `guard` Policy Pack 并提供静态/动态双轨按需加载（启动 schema 压至 **`4,426 B / ~1,107 tk`，降幅 `-83.3% / 5.97×`**，含动态元工具与静态客户端代理仅 **`5,266 B / ~1,317 tk`，降幅 `-80.1% / 5.02×`**），且在 Phase 0 对 `browser.rs` 保持 **`0` 行结构改动**。
+> **一句话总览（80/20 手术刀切法）**：不做数周大重写，不引入动态库/WASM/子进程工具 RPC；用 3–5 天在两个正交切口下刀——**L1（抗老化切口）**以 `sessfork.provider.v1` 协议把易随 Chrome/OS 演进老化的凭据获取层降级为可替换 Provider，**L2（Token 与市场切口）**将 27 个 MCP 工具零遗漏切分为 9 个 Tool Pack + 1 个 `guard` Policy Pack 并提供静态/动态双轨按需加载（启动 schema 压至 **`4,426 B / ~1,107 tk`，降幅 `-83.3% / 5.97×`**，含动态元工具与静态客户端代理仅 **`5,265 B / ~1,317 tk`，降幅 `-80.1% / 5.02×`**），且在 Phase 0 对 `browser.rs` 保持 **`0` 行结构改动**。
 
 ---
 
@@ -25,7 +25,7 @@
 2. **消除 MCP 工具膨胀税（L2 Token 效率与市场切口）**：
    - 在完全向后兼容 `--toolset <full|core>` 的前提下，将 `rust/sessfork-mcp/src/mcp.rs` 的全部 **27 个工具**无遗漏切分为正交的 **Capability Packs**，支持：
      - **Track A（100% 客户端兼容）**：静态启动参数 `--packs core,extract,handoff`、`--deny-packs eval`、`--schema-style <auto|compact|full>`。
-     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`839 B / ~210 tk`，自带紧凑 `pack -> tools` 映射）+ MCP `notifications/tools/list_changed` + `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录客户端）。
+     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`838 B / ~210 tk`，自带紧凑 `pack -> tools` 映射）+ MCP `notifications/tools/list_changed` + `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录客户端）。
 3. **冻结低杠杆外围模块，防止仓库继续膨胀**：
    - 明确划定 `Core Kernel` / `Swappable Provider` / `Optional Pack` / `Freeze / Archive / Isolate` 四象限维护红线，对 `ui_server.py`、`vendors.py`、`extension/idor_engine.js`、`moli_bridge.py` 执行功能冻结。
 4. **放大上游生态默认依赖优势**：
@@ -357,7 +357,7 @@
 - **握手能力声明**（`mcp.rs:802`）：
   - 当 `dynamic_packs == true`：`initialize` 返回 `"capabilities": { "tools": { "listChanged": true } }`；
   - 当 `dynamic_packs == false`：维持 `"capabilities": { "tools": {} }`。
-- **轻量元工具 `browser_load_pack`（实测 `839 B / ~210 tk`）**：
+- **轻量元工具 `browser_load_pack`（实测 `838 B / ~210 tk`）**：
   ```json
   {
     "name": "browser_load_pack",
@@ -365,7 +365,7 @@
     "annotations": {
       "title": "Capability Packs",
       "readOnlyHint": false,
-      "destructiveHint": false,
+      "destructiveHint": true,
       "idempotentHint": false,
       "openWorldHint": true
     },
@@ -412,14 +412,14 @@
 | 当前 `--toolset core`（11 armed，含 state+handoff） | `11` | **`6,225 B`** | **`1,557 tk`** | **`-76.5%` (`4.25×`)** | `23,355 tk` |
 | 当前 `--toolset core`（9 base，`--no-handoff`） | `9` | **`5,019 B`** | **`1,255 tk`** | **`-81.0%` (`5.27×`)** | `18,825 tk` |
 | **新 Track A：`--packs core`**（compact） | `9` | **`4,426 B`** | **`1,107 tk`** | **`-83.3%` (`5.97×`)** | **`16,605 tk`**（省 `82,545 tk`） |
-| **新 Track B：`--packs core --dynamic-packs`**（9 + 元工具） | `10` | **`5,266 B`** | **`1,317 tk`** | **`-80.1%` (`5.02×`)** | **`19,755 tk`**（省 `79,395 tk`） |
+| **新 Track B：`--packs core --dynamic-packs`**（9 + 元工具） | `10` | **`5,265 B`** | **`1,317 tk`** | **`-80.1%` (`5.02×`)** | **`19,755 tk`**（省 `79,395 tk`） |
 | **新 Track A：`--packs core,extract`**（`research` 预设） | `13` | **`6,409 B`** | **`1,603 tk`** | **`-75.8%` (`4.12×`)** | `24,045 tk` |
 | **新 Track A：`--packs core,extract,handoff`**（`triage` 预设） | `15` | **`7,615 B`** | **`1,904 tk`** | **`-71.2%` (`3.47×`)** | `28,560 tk` |
 | **新 Track A：`--packs core,forms,batch,handoff`**（`automation`） | `16` | **`8,278 B`** | **`2,070 tk`** | **`-68.7%` (`3.19×`)** | `31,050 tk` |
 | 新 Track A：`--packs core --schema-style full`（verbose） | `9` | **`8,296 B`** | **`2,074 tk`** | `-68.6%` (`3.19×`) | `31,110 tk` |
 | 新 Track A：`--packs all --schema-style compact` | `27` | **`13,664 B`** | **`3,416 tk`** | `-48.3%` (`1.93×`) | `51,240 tk` |
 
-> **口径坦诚说明**：`README.md:31` 中记录的 `1,096 tk` / `-83.1%` 系 `v0.7.0` 早期实测值；后续提交向 `core_tools_manifest()` 追加了 `browser_snapshot.ref`、`browser_click.extract` 与 `browser_fill_form.uploads` 后，`--toolset core`（9 base）实测为 `5,019 B`（`~1,255 tk`，`-81.0%`）。采用新正交 `--packs core` 后，启动 schema 进一步压降至 **`4,426 B`（`~1,107 tk`，`-83.3%` / `5.97×`）**，对比 `@playwright/mcp`（`7,242 tk`）更是降低 **`-84.7%`（`6.54×`）**；开启 `--dynamic-packs` 解锁全部 27 工具（含紧凑工具映射与静态客户端 `action="call"` 代理）后，启动税仍稳守 **`5,266 B`（`~1,317 tk`，`-80.1%` / `5.02×` 低于 `full` / `5.50×` 低于 Playwright MCP）**。
+> **口径坦诚说明**：`README.md:31` 中记录的 `1,096 tk` / `-83.1%` 系 `v0.7.0` 早期实测值；后续提交向 `core_tools_manifest()` 追加了 `browser_snapshot.ref`、`browser_click.extract` 与 `browser_fill_form.uploads` 后，`--toolset core`（9 base）实测为 `5,019 B`（`~1,255 tk`，`-81.0%`）。采用新正交 `--packs core` 后，启动 schema 进一步压降至 **`4,426 B`（`~1,107 tk`，`-83.3%` / `5.97×`）**，对比 `@playwright/mcp`（`7,242 tk`）更是降低 **`-84.7%`（`6.54×`）**；开启 `--dynamic-packs` 解锁全部 27 工具（含紧凑工具映射与静态客户端 `action="call"` 代理）后，启动税仍稳守 **`5,265 B`（`~1,317 tk`，`-80.1%` / `5.02×` 低于 `full` / `5.50×` 低于 Playwright MCP）**。
 
 ---
 

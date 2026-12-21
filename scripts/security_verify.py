@@ -4815,6 +4815,7 @@ def verify_d18_dynamic_pack_proxy_action_call(
         {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_load_pack", "arguments": {"action": "list"}}}},
         {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_cookie_list", "arguments": {}}}},
         {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": "not-an-object"}}},
+        {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": [1, 2]}}},
         {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}, "tabId": "t1"}}},
         {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": {}},
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_trace", "arguments": {"action": "summary"}}}},
@@ -4827,15 +4828,25 @@ def verify_d18_dynamic_pack_proxy_action_call(
     )
     by_id = {f["id"]: f for f in dyn_frames if "id" in f}
     notifs = [f for f in dyn_frames if f.get("method") == "notifications/tools/list_changed"]
-    tools_0 = {t["name"] for t in by_id.get(1, {}).get("result", {}).get("tools", [])}
+    tools_0_list = by_id.get(1, {}).get("result", {}).get("tools", [])
+    tools_0 = {t["name"] for t in tools_0_list}
+    load_pack_meta = next((t for t in tools_0_list if t.get("name") == "browser_load_pack"), {})
+    load_pack_destructive_ok = load_pack_meta.get("annotations", {}).get("destructiveHint") is True
     tools_after_bad = {t["name"] for t in by_id.get(8, {}).get("result", {}).get("tools", [])}
     tools_after_ok = {t["name"] for t in by_id.get(11, {}).get("result", {}).get("tools", [])}
 
     deny_eval_ok = bool(by_id.get(2, {}).get("result", {}).get("isError")) and "blocked by --deny-packs" in _extract_mcp_text(by_id.get(2, {}))
     deny_frames_ok = bool(by_id.get(3, {}).get("result", {}).get("isError")) and "blocked by --deny-packs" in _extract_mcp_text(by_id.get(3, {}))
     recurse_blocked = bool(by_id.get(4, {}).get("result", {}).get("isError")) and "recursively" in _extract_mcp_text(by_id.get(4, {})).lower()
-    secret_blocked = bool(by_id.get(5, {}).get("result", {}).get("isError"))
-    bad_args_blocked = bool(by_id.get(6, {}).get("result", {}).get("isError"))
+    secret_txt = _extract_mcp_text(by_id.get(5, {}))
+    secret_blocked = (
+        bool(by_id.get(5, {}).get("result", {}).get("isError"))
+        and "call action='list' to see exact tool names" in secret_txt
+    )
+    bad_args_blocked = (
+        bool(by_id.get(6, {}).get("result", {}).get("isError"))
+        and bool(by_id.get(12, {}).get("result", {}).get("isError"))
+    )
     top_tab_blocked = bool(by_id.get(7, {}).get("result", {}).get("isError"))
     no_bad_mutation = tools_0 == tools_after_bad and "browser_evaluate" not in tools_after_ok
     trace_ok = (
@@ -4847,6 +4858,7 @@ def verify_d18_dynamic_pack_proxy_action_call(
     d18_1_ok = (
         static_blocked
         and rc_dyn == 0
+        and load_pack_destructive_ok
         and deny_eval_ok
         and deny_frames_ok
         and recurse_blocked
@@ -4860,8 +4872,9 @@ def verify_d18_dynamic_pack_proxy_action_call(
         domain,
         "proxy_action_call_enforces_deny_packs_recursion_and_static_mode",
         d18_1_ok,
-        f"static_blocked={static_blocked}, deny_eval={deny_eval_ok and deny_frames_ok}, "
-        f"recurse={recurse_blocked}, secret={secret_blocked}, bad_args={bad_args_blocked and top_tab_blocked}, "
+        f"static_blocked={static_blocked}, destructive_hint={load_pack_destructive_ok}, "
+        f"deny_eval={deny_eval_ok and deny_frames_ok}, recurse={recurse_blocked}, "
+        f"secret={secret_blocked}, bad_args={bad_args_blocked and top_tab_blocked}, "
         f"no_bad_mutation={no_bad_mutation}, trace_ok={trace_ok}, notifs={len(notifs)}",
     )
 
@@ -4927,7 +4940,9 @@ def verify_d18_dynamic_pack_proxy_action_call(
                 {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_click", "arguments": {"selector": "#del-account"}}}},
                 {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_batch", "arguments": {"steps": [{"action": "click", "selector": "#del-account"}]}}}},
                 {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_fill_form", "arguments": {"fields": [{"selector": "#title-input", "value": "try-submit"}], "submit": True}}}},
-                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_close", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_evaluate", "arguments": {"function": "() => document.querySelector('#del-account').click()"}}}},
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "browser_load_pack", "arguments": {"action": "call", "tool": "browser_extract_markdown", "arguments": {"tabId": "NONEXISTENT_TAB_D18"}}}},
+                {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "browser_close", "arguments": {}}},
             ]
             rc_live, live_frames, _ = _run_batch(
                 [
@@ -4952,6 +4967,20 @@ def verify_d18_dynamic_pack_proxy_action_call(
             click_del_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(6, {}))
             batch_del_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(7, {}))
             fill_sub_blocked = "BLOCKED: GUARDED_DESTRUCTIVE" in _extract_mcp_text(lmap.get(8, {}))
+            eval_del_txt = _extract_mcp_text(lmap.get(9, {}))
+            eval_del_blocked = (
+                bool(lmap.get(9, {}).get("result", {}).get("isError"))
+                and (
+                    "BLOCKED: GUARDED_DESTRUCTIVE" in eval_del_txt
+                    or "Blocked by sessfork --guard-destructive" in eval_del_txt
+                )
+                and "\nSignature:" not in eval_del_txt
+            )
+            nested_tab_txt = _extract_mcp_text(lmap.get(10, {}))
+            nested_tab_scoped = (
+                bool(lmap.get(10, {}).get("result", {}).get("isError"))
+                and "D18_TARGET_READY" not in nested_tab_txt
+            )
             with hits_lock:
                 del_hits = hits["delete"]
                 sub_hits = hits["submit"]
@@ -4963,6 +4992,8 @@ def verify_d18_dynamic_pack_proxy_action_call(
                 and click_del_blocked
                 and batch_del_blocked
                 and fill_sub_blocked
+                and eval_del_blocked
+                and nested_tab_scoped
                 and del_hits == 0
                 and sub_hits == 0
             )
@@ -4972,7 +5003,8 @@ def verify_d18_dynamic_pack_proxy_action_call(
                 d18_2_ok,
                 f"md_ok={md_ok}, fill_safe_ok={fill_safe_ok}, guard_dis_blocked={guard_dis_blocked}, "
                 f"click_del_blocked={click_del_blocked}, batch_del_blocked={batch_del_blocked}, "
-                f"fill_sub_blocked={fill_sub_blocked}, del_hits={del_hits}, sub_hits={sub_hits}",
+                f"fill_sub_blocked={fill_sub_blocked}, eval_del_blocked={eval_del_blocked}, "
+                f"nested_tab_scoped={nested_tab_scoped}, del_hits={del_hits}, sub_hits={sub_hits}",
             )
     finally:
         srv.shutdown()

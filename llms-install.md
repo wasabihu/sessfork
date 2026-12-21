@@ -2,7 +2,7 @@
 
 *For AI agents and developers connecting `sessfork` / `sessfork-mcp` to an MCP client.*
 
-`sessfork` forks live Chrome/Edge authentication state (Cookies + LocalStorage) into isolated headless AI agent browsers (and named per-proxy Profile Vaults) with zero foreground window focus theft, and ships **`sessfork-mcp`** — a single `~1.9 MiB` zero-Tokio / zero-Node.js Rust CDP MCP server + loopback `serve-api` (`-85.4%` cumulative input tokens with `--compact --diff`, `66.6 MB` peak RAM on Moli, `34/34` adversarial security checks).
+`sessfork` forks live Chrome/Edge authentication state (Cookies + LocalStorage) into isolated headless AI agent browsers (and named per-proxy Profile Vaults) with zero foreground window focus theft, and ships **`sessfork-mcp`** — a single `~2.67 MiB` zero-Tokio / zero-Node.js Rust CDP MCP server + loopback `serve-api` (`-83.3%` startup schema with `--packs core` / `-80.1%` with `--packs core --dynamic-packs`, `-85.4%` cumulative input tokens with `--compact --diff`, `66.6 MB` peak RAM on Moli, `53/53` adversarial security checks).
 
 ## Option 1 · Zero-Install via `uvx` (Python CLI + Moli / Chrome bridge)
 
@@ -24,15 +24,19 @@ claude mcp add sessfork -- uvx sessfork --mcp-bridge moli
 codex mcp add sessfork -- uvx sessfork --mcp-bridge moli
 ```
 
-## Option 2 · Standalone Pure-Rust `sessfork-mcp` (~1.9 MiB, zero Python / Node.js)
+## Option 2 · Standalone Pure-Rust `sessfork-mcp` (~2.67 MiB, zero Python / Node.js)
 
-Install the prebuilt binary via Homebrew (macOS / Linux) or verified release script:
+Install the prebuilt binary via `npx`, Homebrew (macOS / Linux), or verified release script:
 
 ```bash
+# Quickstart via npx (downloads SHA-256 verified prebuilt Rust binary)
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
+
+# Or via Homebrew:
 brew install wasabihu/tap/sessfork-mcp
 
 # Or via SHA-256 verified release script:
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --rust-mcp-only
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.sh | bash -s -- --rust-mcp-only
 ```
 
 For Windows Chrome/Edge `v20` App-Bound Encryption, install the 1-click official Companion Extension from **[Microsoft Edge Add-ons Store](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)** (Store ID `0RDCKDW6WFH7`) and run `sessfork-mcp register-host`.
@@ -67,8 +71,8 @@ Then hot-reload the forked `0600` storage state inside the MCP session without r
 
 ## Security Guarantees
 
-- Exposes **27** browser/CDP tools with full MCP `annotations` (`6` read-only, `8` destructive/open-world, including `browser_trace` 128-step RAM flight recorder) and **0** raw cookie or `localStorage` export tools (`tools/list` never leaks raw credentials into LLM context, and `serve-api` exposes zero secret-read endpoints).
+- Exposes **27** browser/CDP tools partitioned into **9** orthogonal Capability Packs (`--packs core` at `4,426 B` / `--packs core --dynamic-packs` at `5,265 B` with `action="call"` proxy + startup-immutable `guard`) with full MCP `annotations` (`10` read-only, `9` destructive/open-world, plus `destructiveHint: true` on `browser_load_pack` when enabled) and **0** raw cookie or `localStorage` export tools (`tools/list` never leaks raw credentials into LLM context, and `serve-api` exposes zero secret-read endpoints).
 - `browser_file_upload` is disabled by default unless explicit `--upload-root <DIR>` allowlists are passed, enforcing `--max-upload-mb` limits and unconditionally blocking symlinks, `.sessfork`, `--output-dir`, and `--storage-state`.
 - Cross-origin iframe evaluation is rejected by default unless explicitly bound with `(frameId, allowCrossOrigin: true, expectedOrigin)` inside an isolated CDP world — CSP headers are never stripped.
 - `browser_batch` redacts password inputs and aborts immediately (`STOPPED_NAVIGATED`) if an earlier step navigates to a new page.
-- Verify locally offline: `python3 scripts/security_verify.py` (`34/34 PASS` across `D1..D14`).
+- Verify locally offline: `python3 scripts/security_verify.py` (`53/53 PASS` across `D1..D18`).

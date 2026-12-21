@@ -1,6 +1,6 @@
 {
   "name": "sessfork-mcp",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Drop-in Rust browser MCP server for Claude Code, Cursor, and AI agents — 85% fewer tokens & 90% less RAM than Playwright MCP, with optional zero-focus-theft Chrome session forking.",
   "license": "MIT",
   "author": "wasabihu",

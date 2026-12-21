@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.8.2] - 2026-12-21
+
+Cold-eyes security audit follow-up hardening `browser_load_pack` MCP host annotations, expanding `D18` live adversarial coverage, and eliminating stale documentation drift — **`227/227`** active Rust unit tests (`0` clippy warnings) and **`53/53 PASS` (`D1..D18`)** live adversarial security verification.
+
+### Fixed
+- **MCP Host Policy Annotation on `browser_load_pack` (`rust/sessfork-mcp/src/mcp.rs`)**:
+  - Updated `load_pack_tool_schema()` to declare `"destructiveHint": true` (previously `false`), accurately reflecting that `browser_load_pack(action="call")` can proxy all 9 destructive browser tools (`browser_click`, `browser_evaluate`, `browser_fill_form`, etc.) so MCP hosts gating confirmation dialogs on `destructiveHint` do not auto-approve proxied writes when `--guard-destructive` is off. Also trims `browser_load_pack` by 1 byte (`838 B`; `--packs core --dynamic-packs` now `5,265 B` / `-80.1%` / `5.02×`).
+- **Unknown-Tool Recovery Hint (`rust/sessfork-mcp/src/mcp.rs`)**:
+  - Appended `; call action='list' to see exact tool names` to unknown-tool errors on `browser_load_pack(action="call")` (`0 B` startup schema cost) so models self-heal in 1 turn if they guess an abbreviated optional tool name.
+- **Expanded Unit Tests & `D18` Adversarial Probes (`rust/sessfork-mcp/src/mcp.rs`, `scripts/security_verify.py`)**:
+  - Added Rust assertions for `browser_load_pack` annotations (`destructiveHint=true`, `readOnlyHint=false`, `openWorldHint=true`), array/number/boolean `arguments` rejection, and unknown-tool `action='list'` guidance.
+  - Expanded `D18` live probes to assert `browser_load_pack`'s `destructiveHint=true`, array `arguments` rejection, guarded `browser_evaluate` over `action="call"` (`isError=true`, `BLOCKED: GUARDED_DESTRUCTIVE`, zero `\nSignature:` appendage, `0` server hits), and nested `arguments.tabId` fail-closed scoping.
+- **Documentation Parity (`llms-install.md`, `docs/index.html`, `README*.md`, `rust/sessfork-mcp/README.md`, `SKILL.md`, `docs/security-report.md`, `docs/rfc-pluginization-on-demand.md`, `examples/openclaw-triage-desk/SKILL.md`)**:
+  - Updated `llms-install.md` and `docs/index.html` from stale `v0.6.1`/`40/40 (D1..D15)` metadata to `v0.8.2` / `~2.67 MiB` / `53/53 (D1..D18)`, aligned `docs/rfc-pluginization-on-demand.md` (`destructiveHint: true`, `838 B` / `5,265 B`), and replaced pre-existing stale `confirmDestructive=true` references with accurate `BLOCKED: GUARDED_DESTRUCTIVE` → `browser_handoff` (and `browser_webmcp_call(confirm=true)`) behavior.
+
 ## [0.8.1] - 2026-12-20
 
 Universal static-catalog MCP host compatibility for `--dynamic-packs`, fail-closed `browser_load_pack(action="call")` tool proxy, controlled same-model Core-16 A/B validation, and **`53/53 PASS` (`D1..D18`)** adversarial security verification — **`0 B` binary size growth** (`2,804,128 B` / `~2.67 MiB`) and **`227/227`** active Rust unit tests (`0` clippy warnings).

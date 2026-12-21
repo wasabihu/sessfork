@@ -1123,7 +1123,7 @@ pub fn load_pack_tool_schema() -> Value {
     json!({
         "name": "browser_load_pack",
         "description": "Load/call optional packs (use action=call,tool,arguments if new tools stay hidden): extract(markdown/table/scout/screenshot), forms(inspect_forms/fill_form/file_upload), batch(batch/wait_for), network(network/console), eval(frames/evaluate), handoff(handoff/storage_state), trace(trace), webmcp(list/call).",
-        "annotations": tool_annotations("Capability Packs", false, false, false, true),
+        "annotations": tool_annotations("Capability Packs", false, true, false, true),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1478,7 +1478,9 @@ fn handle_browser_load_pack(
         }
         let Some(target_pack) = tool_pack(target_tool) else {
             return (
-                format!("Unknown tool '{target_tool}' (not in any sessfork-mcp capability pack)"),
+                format!(
+                    "Unknown tool '{target_tool}' (not in any sessfork-mcp capability pack); call action='list' to see exact tool names"
+                ),
                 true,
                 Vec::new(),
             );
@@ -1517,6 +1519,7 @@ fn handle_browser_load_pack(
         if is_error
             && !text.contains("blocked by --deny-packs")
             && !text.contains("GUARDED_DESTRUCTIVE")
+            && !text.contains("--guard-destructive")
             && !text.contains("WRITE_FAILED")
             && !text.contains("Signature:")
         {
@@ -4191,6 +4194,13 @@ mod tests {
             load_pack.pointer("/inputSchema/properties/tabId").is_none(),
             "browser_load_pack must not expose tabId"
         );
+        assert_eq!(
+            load_pack["annotations"]["destructiveHint"],
+            json!(true),
+            "browser_load_pack proxies destructive tools via action=call and must declare destructiveHint=true"
+        );
+        assert_eq!(load_pack["annotations"]["readOnlyHint"], json!(false));
+        assert_eq!(load_pack["annotations"]["openWorldHint"], json!(true));
         assert!(
             load_pack["description"]
                 .as_str()
@@ -4621,7 +4631,10 @@ mod tests {
             (4, json!({"action":"call","tool":"browser_cookie_list","arguments":{}})),
             (5, json!({"action":"call","tool":"","arguments":{}})),
             (6, json!({"action":"call","tool":"browser_trace","arguments":"not-an-object"})),
-            (7, json!({"action":"call","tool":"browser_trace","arguments":{"action":"summary"},"tabId":"t1"})),
+            (7, json!({"action":"call","tool":"browser_trace","arguments":[1,2,3]})),
+            (12, json!({"action":"call","tool":"browser_trace","arguments":42})),
+            (13, json!({"action":"call","tool":"browser_trace","arguments":true})),
+            (14, json!({"action":"call","tool":"browser_trace","arguments":{"action":"summary"},"tabId":"t1"})),
         ] {
             let (resp, notifs) = handle_jsonrpc_message_with_session(
                 &json!({
@@ -4632,7 +4645,15 @@ mod tests {
                 &mut session,
             );
             assert!(notifs.is_empty(), "id={id} must emit 0 notifications");
-            assert_eq!(resp.unwrap()["result"]["isError"], true, "id={id} must fail closed");
+            let resp = resp.unwrap();
+            assert_eq!(resp["result"]["isError"], true, "id={id} must fail closed");
+            if id == 4 {
+                let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+                assert!(
+                    txt.contains("call action='list' to see exact tool names"),
+                    "unknown tool error must guide model to action='list', got: {txt}"
+                );
+            }
         }
         assert!(
             !session.pack_state.active_packs().contains(PackId::Trace),
