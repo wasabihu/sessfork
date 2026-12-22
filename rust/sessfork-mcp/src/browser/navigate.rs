@@ -40,10 +40,9 @@ pub(super) fn navigation_error(message: &str) -> String {
 pub(super) fn url_looks_like_auth_wall(url: &str) -> bool {
     let low = url.trim().to_ascii_lowercase();
     let host = origin_host(&low).unwrap_or_default();
-    if matches!(
-        host.as_str(),
-        "login.microsoftonline.com" | "accounts.google.com" | "login.live.com"
-    ) {
+    if crate::handoff::is_cdp_blocked_google_signin_host(&host)
+        || matches!(host.as_str(), "login.microsoftonline.com" | "login.live.com")
+    {
         return true;
     }
     let after_scheme = low
@@ -65,6 +64,16 @@ pub(super) fn url_looks_like_auth_wall(url: &str) -> bool {
             || path.starts_with(&format!("{}.", p))
             || (*p != "/session" && path.ends_with(p))
     })
+}
+
+pub(super) fn auth_wall_redirect_hint(landed_url: &str) -> &'static str {
+    if origin_host(landed_url)
+        .is_some_and(|h| crate::handoff::is_cdp_blocked_google_signin_host(&h))
+    {
+        "redirected to Google Account sign-in (Google blocks CDP-attached browser_handoff windows; sign in via regular desktop Chrome and run `sessfork <domain>` instead)"
+    } else {
+        "redirected to login/auth page (run `sessfork <domain>` or `browser_handoff`)"
+    }
 }
 
 impl BrowserManager {
@@ -491,10 +500,7 @@ impl BrowserManager {
                 ));
             }
             if !req_is_auth && landed_is_auth {
-                hint_parts.push(
-                    "redirected to login/auth page (run `sessfork <domain> -p \"Profile 4\"` or `browser_handoff`)"
-                        .to_string(),
-                );
+                hint_parts.push(auth_wall_redirect_hint(&landed_url).to_string());
             }
             if subresource_timeout_note {
                 hint_parts.push("DOMContentLoaded ready (slow subresources skipped)".to_string());

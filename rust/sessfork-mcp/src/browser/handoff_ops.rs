@@ -2,7 +2,7 @@ use super::BrowserManager;
 use super::config::{DEFAULT_CDP_TIMEOUT, DEFAULT_MAX_SNAPSHOT_CHARS};
 use crate::forms::{FormFieldMode, MAX_FORM_FILL_FIELDS, ResolvedFormField, build_post_fill_check_expression, contains_dangerous_html, format_fill_receipt, parse_form_fill_fields, parse_handoff_uploads};
 use crate::guard::build_dirty_dom_collect_js_for_origin;
-use crate::handoff::{ActiveHandoff, HANDOFF_START_COOLDOWN, HandoffLaunchRequest, collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains, raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt, validate_http_handoff_url};
+use crate::handoff::{ActiveHandoff, HANDOFF_START_COOLDOWN, HandoffLaunchRequest, check_handoff_start_host_allowed, collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains, raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt, validate_http_handoff_url};
 use crate::native_host::{load_existing_state_strict, save_state_and_mirror};
 use crate::primitives::{StateLockGuard, default_home_dir, host_matches_domain, origin_host};
 use crate::profile::{load_named_profile, profile_hot_reload_mirror_path};
@@ -375,6 +375,7 @@ impl BrowserManager {
 
                 let (top_frame, _) = self.query_frame_tree(&sid)?;
                 let start_url = validate_http_handoff_url(&top_frame.url)?;
+                check_handoff_start_host_allowed(&start_url)?;
                 let start_host = origin_host(&start_url)
                     .ok_or_else(|| "Unable to determine active tab host".to_string())?;
                 let live_origin = crate::storage::normalize_origin(&start_url);

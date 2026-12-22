@@ -64,6 +64,49 @@ pub fn parse_handoff_timeout_secs(raw: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(secs))
 }
 
+fn is_ascii_two_letter_code(s: &str) -> bool {
+    s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Returns `true` when `host` is a Google Account sign-in host (`accounts.google.*` or
+/// `accounts.youtube.com`) that rejects interactive sign-in inside CDP-attached temporary
+/// `--user-data-dir` Chrome windows with "This browser or app may not be secure".
+pub fn is_cdp_blocked_google_signin_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.');
+    if h.eq_ignore_ascii_case("accounts.youtube.com") {
+        return true;
+    }
+    let prefix = "accounts.google.";
+    if h.len() <= prefix.len() || !h.is_char_boundary(prefix.len()) {
+        return false;
+    }
+    let (head, suffix) = h.split_at(prefix.len());
+    if !head.eq_ignore_ascii_case(prefix) {
+        return false;
+    }
+    if suffix.eq_ignore_ascii_case("com") || is_ascii_two_letter_code(suffix) {
+        return true;
+    }
+    if let Some((mid, tail)) = suffix.split_once('.') {
+        return (mid.eq_ignore_ascii_case("co") || mid.eq_ignore_ascii_case("com"))
+            && is_ascii_two_letter_code(tail);
+    }
+    false
+}
+
+pub fn check_handoff_start_host_allowed(start_url: &str) -> Result<(), String> {
+    let Some(host) = origin_host(start_url) else {
+        return Ok(());
+    };
+    if is_cdp_blocked_google_signin_host(&host) {
+        return Err(format!(
+            "Refusing browser_handoff on '{}' because Google Account sign-in blocks CDP-attached temporary Chrome windows ('This browser or app may not be secure'). Sign in via your regular desktop Chrome browser first, then sync the target site's cookies with `sessfork <target-domain>` and retry browser_navigate.",
+            host
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_http_handoff_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7F) {
@@ -396,8 +439,52 @@ fn bind_handoff_job(_child: &Child) -> Result<Option<HandoffJobGuard>, String> {
     Ok(None)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn build_macos_focus_jxa(pid: u32) -> String {
+    format!(
+        "ObjC.import(\"AppKit\"); var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({}); if (app && !app.isNil()) {{ app.activateWithOptions($.NSApplicationActivateAllWindows | $.NSApplicationActivateIgnoringOtherApps); }}",
+        pid
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn bring_handoff_window_to_front_os(pid: u32) {
+    if pid == 0 || env::var("SESSFORK_HANDOFF_NO_FOCUS").as_deref() == Ok("1") {
+        return;
+    }
+    let script = build_macos_focus_jxa(pid);
+    thread::spawn(move || {
+        let mut child = match Command::new("/usr/bin/osascript")
+            .arg("-l")
+            .arg("JavaScript")
+            .arg("-e")
+            .arg(&script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bring_handoff_window_to_front_os(_pid: u32) {}
+
 pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHandoff, String> {
     let validated_url = validate_http_handoff_url(req.start_url)?;
+    check_handoff_start_host_allowed(&validated_url)?;
     let proxy_ref = req.profile.and_then(|p| p.proxy.as_ref());
     if proxy_ref.is_some_and(|p| p.has_auth()) {
         return Err(
@@ -664,6 +751,16 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         }
     };
 
+    if !headless_test_mode {
+        let _ = cdp.call(
+            "Page.bringToFront",
+            json!({}),
+            Some(&cdp_session_id),
+            Duration::from_secs(2),
+        );
+        bring_handoff_window_to_front_os(child.id());
+    }
+
     let now = Instant::now();
     Ok(ActiveHandoff {
         handoff_id,
@@ -912,5 +1009,103 @@ mod tests {
         );
         assert_eq!(validated_handoff_end_host("https://github.io/"), None);
         assert_eq!(validated_handoff_end_host("https://co.uk/login"), None);
+    }
+
+    #[test]
+    fn is_cdp_blocked_google_signin_host_matches_only_google_signin_hosts() {
+        for blocked in [
+            "accounts.google.com",
+            "ACCOUNTS.GOOGLE.COM.",
+            "accounts.google.co.jp",
+            "accounts.google.co.uk",
+            "accounts.google.com.hk",
+            "accounts.google.de",
+            "accounts.youtube.com",
+        ] {
+            assert!(
+                is_cdp_blocked_google_signin_host(blocked),
+                "expected '{blocked}' to be flagged as CDP-blocked Google sign-in host"
+            );
+        }
+        for allowed in [
+            "",
+            "search.google.com",
+            "mail.google.com",
+            "myaccount.google.com",
+            "console.cloud.google.com",
+            "accounts.google.evil.com",
+            "accounts.google.com.evil.com",
+            "evil-accounts.google.com",
+            "accounts.google.",
+            "accounts.google.123",
+            "login.microsoftonline.com",
+            "github.com",
+        ] {
+            assert!(
+                !is_cdp_blocked_google_signin_host(allowed),
+                "expected '{allowed}' NOT to be flagged as CDP-blocked Google sign-in host"
+            );
+        }
+    }
+
+    #[test]
+    fn check_handoff_start_host_allowed_guards_google_and_allows_others() {
+        let err = check_handoff_start_host_allowed(
+            "https://accounts.google.com/ServiceLogin?continue=https://search.google.com/",
+        )
+        .expect_err("expected accounts.google.com to be rejected");
+        assert!(err.contains("sessfork <target-domain>"), "unexpected err: {err}");
+
+        assert!(check_handoff_start_host_allowed("https://search.google.com/search-console").is_ok());
+        assert!(check_handoff_start_host_allowed("https://github.com/login").is_ok());
+    }
+
+    #[test]
+    fn launch_handoff_window_refuses_google_signin_before_spawning_browser() {
+        let tmp_root = env::temp_dir().join(format!(
+            "sessfork_google_handoff_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_root);
+        let initial_state = StorageState {
+            cookies: Vec::new(),
+            origins: Vec::new(),
+        };
+        let res = launch_handoff_window(HandoffLaunchRequest {
+            headed_bin: Path::new("/nonexistent/chrome-for-guard-test"),
+            handoff_root: &tmp_root,
+            tab_target_id: "tab-1",
+            source_context_name: "default",
+            start_url: "https://accounts.google.com/v3/signin/accountchooser",
+            initial_state: &initial_state,
+            profile: None,
+            timeout: Duration::from_secs(60),
+            wait_for_load: false,
+        });
+        let err = match res {
+            Ok(mut ho) => {
+                ho.cleanup();
+                panic!("expected Google sign-in handoff launch to be refused");
+            }
+            Err(e) => e,
+        };
+        let existed = tmp_root.exists();
+        let _ = fs::remove_dir_all(&tmp_root);
+        assert!(
+            err.contains("Google Account sign-in blocks CDP-attached"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !existed,
+            "handoff root directory should not be created when start host is refused"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn build_macos_focus_jxa_embeds_numeric_pid_cleanly() {
+        let jxa = build_macos_focus_jxa(42195);
+        assert!(jxa.contains("runningApplicationWithProcessIdentifier(42195)"));
+        assert!(jxa.contains("NSApplicationActivateIgnoringOtherApps"));
     }
 }

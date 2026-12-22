@@ -134,6 +134,14 @@ def profile_dir_from_cookie_db(cookie_db: Path) -> Path:
     return resolved.parent
 
 
+def resolve_effective_profile(profile: Optional[str] = None) -> Optional[str]:
+    """Resolve the browser profile name: explicit argument wins over SESSFORK_DEFAULT_PROFILE."""
+    if profile is not None:
+        return profile
+    env_val = os.environ.get("SESSFORK_DEFAULT_PROFILE", "").strip()
+    return env_val if env_val else None
+
+
 def resolve_cookie_db(
     browser: str = "chrome",
     profile: Optional[str] = None,
@@ -155,8 +163,9 @@ def resolve_cookie_db(
             f"Could not find user data directory for browser '{browser}'."
         )
 
-    if profile is not None:
-        safe_profile = validate_profile_name(profile)
+    effective_profile = resolve_effective_profile(profile)
+    if effective_profile is not None:
+        safe_profile = validate_profile_name(effective_profile)
         for base in base_dirs:
             pdir = _reject_symlink_chain(base, safe_profile)
             for cand in _candidate_cookie_files(pdir):
@@ -222,8 +231,9 @@ def resolve_localstorage_dir(
     if not base_dirs:
         return None
 
-    if profile is not None:
-        safe_profile = validate_profile_name(profile)
+    effective_profile = resolve_effective_profile(profile)
+    if effective_profile is not None:
+        safe_profile = validate_profile_name(effective_profile)
         for base in base_dirs:
             candidate = _reject_symlink_chain(base, safe_profile, "Local Storage", "leveldb")
             if candidate.is_dir():
@@ -931,10 +941,11 @@ def compute_browser_source_fingerprint(
     )
 
     source_cookie_db: Optional[Path] = None
-    profile_label = profile or "Default"
+    effective_profile = resolve_effective_profile(profile)
+    profile_label = effective_profile or "Default"
 
     if include_cookies:
-        source_cookie_db = resolve_cookie_db(browser=browser, profile=profile, db_path=db_path)
+        source_cookie_db = resolve_cookie_db(browser=browser, profile=effective_profile, db_path=db_path)
         _probe_cookie_db_safety(source_cookie_db)
         profile_label = profile_dir_from_cookie_db(source_cookie_db).name
         # SQLite 100-byte header includes the 4-byte file change counter (bytes 24..28);
@@ -961,7 +972,7 @@ def compute_browser_source_fingerprint(
     if include_local_storage:
         ls_dir = resolve_localstorage_dir(
             browser=browser,
-            profile=profile,
+            profile=effective_profile,
             leveldb_path=leveldb_path,
             cookie_db=source_cookie_db,
         )
@@ -1035,13 +1046,14 @@ def extract_browser_session(
 
     cookies: List[CookieDict] = []
     source_cookie_db: Optional[Path] = None
-    profile_label = profile or "Default"
+    effective_profile = resolve_effective_profile(profile)
+    profile_label = effective_profile or "Default"
 
     if include_cookies:
         cookies, source_cookie_db = extract_cookies(
             domains=domain_list,
             browser=browser,
-            profile=profile,
+            profile=effective_profile,
             db_path=db_path,
             aes_key=aes_key,
             refresh_key=refresh_key,
@@ -1054,7 +1066,7 @@ def extract_browser_session(
     if include_local_storage:
         ls_dir = resolve_localstorage_dir(
             browser=browser,
-            profile=profile,
+            profile=effective_profile,
             leveldb_path=leveldb_path,
             cookie_db=source_cookie_db,
         )

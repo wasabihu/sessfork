@@ -79,6 +79,7 @@ from sessfork.rules import (
     remove_global_rules,
     render_rule_block,
 )
+from sessfork.seed import SeedError, seed_chrome_user_data_dir, validate_seed_target_dir
 from sessfork.profiles import (
     VALID_EMULATION_MODES,
     VALID_PROFILE_ENGINES,
@@ -127,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  sessfork github.com linear.app  # Fork Cookies + LocalStorage & auto-wire MCP\n"
             "  sessfork app.spa.io --no-cookies # Fork pure JWT/SPA LocalStorage without Keychain prompt\n"
+            "  sessfork seed x.com dev.to --user-data-dir ~/.cache/chrome-ai-headless\n"
             "  sessfork api get https://api.example.com/v1/items --pick id,title --format tsv\n"
             "  sessfork --refresh              # Re-fork all domains already saved in state.json\n"
             "  sessfork --setup                # One-click wire MCP config + install Agent SKILL.md\n"
@@ -153,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-p",
         "--profile",
         default=None,
-        help="Browser profile folder name (e.g. 'Default', 'Profile 1'; auto-detected if omitted)",
+        help="Browser profile folder name (e.g. 'Default', 'Profile 4'; falls back to SESSFORK_DEFAULT_PROFILE, or auto-detected by mtime)",
     )
     parser.add_argument(
         "--db-path",
@@ -1381,6 +1383,156 @@ def _run_rules_cli(rules_argv: List[str]) -> int:
     return 0
 
 
+def _run_seed_cli(seed_argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sessfork seed",
+        description=(
+            "Seed domain-scoped Cookies + LocalStorage from sessfork state (or live Chrome via --refresh) "
+            "into an isolated persistent Chrome --user-data-dir without manual re-login."
+        ),
+    )
+    parser.add_argument(
+        "domains",
+        nargs="+",
+        help="Explicit domain(s) to seed (e.g. x.com cloud.tencent.com dev.to)",
+    )
+    parser.add_argument(
+        "--user-data-dir",
+        type=Path,
+        required=True,
+        help="Isolated persistent Chrome --user-data-dir (e.g. ~/.cache/chrome-ai-headless)",
+    )
+    parser.add_argument(
+        "-r",
+        "--refresh",
+        action="store_true",
+        help="Re-fork the specified domains from your live Chrome profile into state.json before seeding",
+    )
+    parser.add_argument(
+        "--no-auto-fork",
+        action="store_true",
+        help="Do not auto-fork from live Chrome if a requested domain is missing from state.json",
+    )
+    parser.add_argument(
+        "-b",
+        "--browser",
+        choices=sorted(BROWSER_KEYRING_MAP.keys()),
+        default="chrome",
+        help="Source Chromium browser when refreshing/auto-forking (default: chrome)",
+    )
+    parser.add_argument(
+        "-p",
+        "--profile",
+        default=None,
+        help="Source browser profile (falls back to SESSFORK_DEFAULT_PROFILE)",
+    )
+    parser.add_argument(
+        "-s",
+        "--state-file",
+        type=Path,
+        default=DEFAULT_STATE_PATH,
+        help=f"Source Playwright storageState path (default: {DEFAULT_STATE_PATH})",
+    )
+    parser.add_argument(
+        "--chrome-path",
+        type=Path,
+        default=None,
+        help="Optional explicit desktop Chrome/Chromium binary path",
+    )
+    parser.add_argument(
+        "--no-local-storage",
+        action="store_true",
+        help="Seed Cookies only (skip offline LocalStorage injection)",
+    )
+    parser.add_argument(
+        "--system-keychain",
+        action="store_true",
+        help="Encrypt seeded cookies with the OS keychain instead of --use-mock-keychain (for manually launched Chrome)",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output machine-readable JSON receipt (zero credential values)",
+    )
+    args = parser.parse_args(seed_argv)
+    state_path: Path = args.state_file.expanduser()
+    as_json = bool(args.as_json)
+
+    try:
+        normalized_domains = [normalize_domain_filter(d) for d in args.domains]
+        # Fail fast on primary browser dir, symlink, or live SingletonLock before touching Keychain/state.json.
+        validate_seed_target_dir(args.user_data_dir)
+        need_fork = bool(args.refresh)
+        if not need_fork and not args.no_auto_fork:
+            if not state_path.is_file():
+                need_fork = True
+            else:
+                from sessfork.seed import filter_state_for_domains
+                from sessfork.state import load_storage_state
+
+                st = load_storage_state(state_path)
+                for dom in normalized_domains:
+                    c_hit, o_hit, _ = filter_state_for_domains(
+                        st,
+                        [dom],
+                        include_local_storage=not args.no_local_storage,
+                    )
+                    if not c_hit and not o_hit:
+                        need_fork = True
+                        break
+
+        if need_fork:
+            sync_with_provider(
+                "chrome-local",
+                domains=normalized_domains,
+                state_path=state_path,
+                mirror_path=None,
+                external_only=False,
+                include_cookies=True,
+                include_local_storage=not args.no_local_storage,
+                ttl_secs=None,
+                vault=None,
+                timeout_secs=DEFAULT_PROVIDER_TIMEOUT_SECS,
+                options={},
+                replace_all=False,
+                all_domains=False,
+                browser=args.browser,
+                profile=args.profile,
+                db_path=None,
+                leveldb_path=None,
+                cache_key=False,
+                refresh_key=False,
+                extract_fn=extract_browser_session,
+                can_probe_fp=False,
+            )
+
+        receipt = seed_chrome_user_data_dir(
+            normalized_domains,
+            args.user_data_dir,
+            state_path=state_path,
+            include_local_storage=not args.no_local_storage,
+            chrome_path=args.chrome_path,
+            use_mock_keychain=not args.system_keychain,
+        )
+        if as_json:
+            print(json.dumps(receipt, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Seeded {receipt['seeded_cookies']} cookie(s) + "
+                f"{receipt['seeded_local_storage_keys']} LocalStorage key(s) across "
+                f"{receipt['seeded_origins']} origin(s) for {', '.join(receipt['domains'])} "
+                f"-> {receipt['user_data_dir']} ({receipt['elapsed_ms']} ms)."
+            )
+        return 0
+    except (SeedError, BrowserProfileError, CryptoError, LevelDBFormatError, ProviderError, ValueError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "action": "seed", "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"sessfork seed error: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "profile":
@@ -1391,6 +1543,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _run_providers_cli(raw_argv[1:])
     if raw_argv and raw_argv[0] == "rules":
         return _run_rules_cli(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "seed":
+        return _run_seed_cli(raw_argv[1:])
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)

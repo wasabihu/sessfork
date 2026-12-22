@@ -8,7 +8,7 @@ use super::frames::{
     iframe_describe_is_sandboxed_opaque, is_same_origin_http_iframe,
     sanitize_frame_url_for_display,
 };
-use super::navigate::{navigation_error, url_looks_like_auth_wall};
+use super::navigate::{auth_wall_redirect_hint, navigation_error, url_looks_like_auth_wall};
 use super::params::{
     parse_batch_steps, parse_scout_options, parse_upload_paths, BatchStep, BatchTarget,
     NavigateCallOptions, NavigationWaitUntil,
@@ -55,6 +55,37 @@ fn auth_wall_url_detection_handles_nested_login_paths() {
     assert!(!url_looks_like_auth_wall(
         "http://127.0.0.1:8080/api/session"
     ));
+    assert!(url_looks_like_auth_wall(
+        "https://accounts.google.co.jp/v3/signin/accountchooser"
+    ));
+    assert!(url_looks_like_auth_wall(
+        "https://accounts.youtube.com/accounts/CheckConnection"
+    ));
+}
+
+#[test]
+fn auth_wall_redirect_hint_warns_against_handoff_on_google_signin() {
+    let google_hint = auth_wall_redirect_hint(
+        "https://accounts.google.com/v3/signin/accountchooser?continue=https://search.google.com/",
+    );
+    assert!(
+        google_hint.contains("Google blocks CDP-attached browser_handoff"),
+        "unexpected google hint: {google_hint}"
+    );
+    assert!(
+        google_hint.contains("sessfork <domain>"),
+        "expected sessfork sync guidance: {google_hint}"
+    );
+
+    let generic_hint = auth_wall_redirect_hint("https://github.com/login");
+    assert!(
+        generic_hint.contains("browser_handoff"),
+        "expected non-Google login to still allow browser_handoff: {generic_hint}"
+    );
+    assert!(
+        !generic_hint.contains("Google blocks"),
+        "unexpected Google warning on non-Google host: {generic_hint}"
+    );
 }
 
 #[test]

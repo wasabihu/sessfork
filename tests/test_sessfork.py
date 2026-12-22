@@ -2811,6 +2811,48 @@ class SessforkTestSuite(unittest.TestCase):
                     toolset="invalid",
                 )
 
+    def test_default_profile_env_override_and_validation(self) -> None:
+        from sessfork.chrome import resolve_cookie_db, resolve_effective_profile, resolve_localstorage_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chrome_base = Path(tmp) / "Chrome"
+            default_db = chrome_base / "Default" / "Network" / "Cookies"
+            prof4_db = chrome_base / "Profile 4" / "Network" / "Cookies"
+            default_ls = chrome_base / "Default" / "Local Storage" / "leveldb"
+            prof4_ls = chrome_base / "Profile 4" / "Local Storage" / "leveldb"
+            default_db.parent.mkdir(parents=True)
+            prof4_db.parent.mkdir(parents=True)
+            default_ls.mkdir(parents=True)
+            prof4_ls.mkdir(parents=True)
+            default_db.write_bytes(b"default")
+            prof4_db.write_bytes(b"profile4")
+            # Make Default newer than Profile 4 so auto-detect would pick Default.
+            old_ts = time.time() - 3600
+            os.utime(prof4_db, (old_ts, old_ts))
+            os.utime(prof4_ls, (old_ts, old_ts))
+
+            with mock.patch("sessfork.chrome._browser_base_dirs", return_value=[chrome_base]):
+                # 1. SESSFORK_DEFAULT_PROFILE wins over newer Default mtime
+                with mock.patch.dict(os.environ, {"SESSFORK_DEFAULT_PROFILE": "Profile 4"}, clear=False):
+                    self.assertEqual(resolve_effective_profile(None), "Profile 4")
+                    self.assertEqual(resolve_cookie_db("chrome", None), prof4_db)
+                    self.assertEqual(resolve_localstorage_dir("chrome", None), prof4_ls)
+                    # 2. Explicit profile arg overrides env var
+                    self.assertEqual(resolve_effective_profile("Default"), "Default")
+                    self.assertEqual(resolve_cookie_db("chrome", "Default"), default_db)
+
+                # 3. Path traversal in SESSFORK_DEFAULT_PROFILE fails closed
+                with mock.patch.dict(os.environ, {"SESSFORK_DEFAULT_PROFILE": "../evil"}, clear=False):
+                    with self.assertRaises(BrowserProfileError):
+                        resolve_cookie_db("chrome", None)
+                    with self.assertRaises(BrowserProfileError):
+                        resolve_localstorage_dir("chrome", None)
+
+                # 4. Whitespace-only env var falls back to mtime auto-detection
+                with mock.patch.dict(os.environ, {"SESSFORK_DEFAULT_PROFILE": "   "}, clear=False):
+                    self.assertIsNone(resolve_effective_profile(None))
+                    self.assertEqual(resolve_cookie_db("chrome", None), default_db)
+
 
 if __name__ == "__main__":
     unittest.main()
