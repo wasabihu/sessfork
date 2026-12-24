@@ -8,15 +8,22 @@ use crate::primitives::{StateLockGuard, default_home_dir, host_matches_domain, o
 use crate::profile::{load_named_profile, profile_hot_reload_mirror_path};
 use crate::storage::{OriginState, StorageState, normalize_origin};
 use serde_json::{Value, json};
-use std::thread;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
+
+/// Maximum number of concurrent isolated `browser_handoff` windows per MCP server instance.
+pub const MAX_CONCURRENT_HANDOFFS: usize = 4;
 
 /// Disjoint optional controller owning non-blocking 2-phase human handoff window state
 /// and start-cooldown enforcement (mutually exclusive with idle browser reaping).
+///
+/// Supports up to `MAX_CONCURRENT_HANDOFFS` independent isolated windows so concurrent
+/// conversations sharing one MCP server never kill each other's temporary popup windows.
 #[derive(Default)]
 pub struct HandoffController {
-    pub(super) active_handoff: Option<ActiveHandoff>,
+    pub(super) active_handoffs: BTreeMap<String, ActiveHandoff>,
     pub(super) last_handoff_started: Option<Instant>,
 }
 
@@ -26,30 +33,106 @@ impl HandoffController {
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.active_handoff.is_some()
+        !self.active_handoffs.is_empty()
+    }
+
+    pub(super) fn active_count(&self) -> usize {
+        self.active_handoffs.len()
     }
 
     pub(super) fn active_expires_at(&self) -> Option<Instant> {
-        self.active_handoff.as_ref().map(|ho| ho.expires_at)
+        self.active_handoffs.values().map(|ho| ho.expires_at).min()
     }
 
     pub(super) fn take_if_expired(&mut self, now: Instant) -> bool {
-        if self
-            .active_handoff
-            .as_ref()
-            .is_some_and(|ho| ho.is_expired(now))
-        {
-            if let Some(mut ho) = self.active_handoff.take() {
+        let expired_ids: Vec<String> = self
+            .active_handoffs
+            .iter()
+            .filter(|(_, ho)| ho.is_expired(now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if expired_ids.is_empty() {
+            return false;
+        }
+        for id in expired_ids {
+            if let Some(mut ho) = self.active_handoffs.remove(&id) {
                 ho.cleanup();
             }
-            return true;
         }
-        false
+        true
+    }
+
+    pub(super) fn prune_dead(&mut self) -> usize {
+        let dead_ids: Vec<String> = self
+            .active_handoffs
+            .iter_mut()
+            .filter_map(|(id, ho)| (!ho.is_window_alive()).then(|| id.clone()))
+            .collect();
+        let count = dead_ids.len();
+        for id in dead_ids {
+            if let Some(mut ho) = self.active_handoffs.remove(&id) {
+                ho.cleanup();
+            }
+        }
+        count
+    }
+
+    pub(super) fn cleanup_by_id(&mut self, id: &str) -> bool {
+        if let Some(mut ho) = self.active_handoffs.remove(id) {
+            ho.cleanup();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn cleanup_for_tab(&mut self, tab_target_id: &str) -> usize {
+        let ids: Vec<String> = self
+            .active_handoffs
+            .iter()
+            .filter(|(_, ho)| ho.tab_target_id == tab_target_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            if let Some(mut ho) = self.active_handoffs.remove(&id) {
+                ho.cleanup();
+            }
+        }
+        count
+    }
+
+    pub(super) fn active_ids_csv(&self) -> String {
+        self.active_handoffs
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(super) fn active_summaries(&self, now: Instant) -> Vec<String> {
+        self.active_handoffs
+            .values()
+            .map(|ho| {
+                let cur_url = ho
+                    .query_current_url()
+                    .unwrap_or_else(|| ho.start_url.clone());
+                format!(
+                    "id={} url={} expiresInSecs={}",
+                    ho.handoff_id,
+                    sanitize_url_for_receipt(&cur_url),
+                    ho.remaining_secs(now)
+                )
+            })
+            .collect()
     }
 
     pub(super) fn cleanup_active(&mut self) {
-        if let Some(mut ho) = self.active_handoff.take() {
-            ho.cleanup();
+        let ids: Vec<String> = self.active_handoffs.keys().cloned().collect();
+        for id in ids {
+            if let Some(mut ho) = self.active_handoffs.remove(&id) {
+                ho.cleanup();
+            }
         }
     }
 }
@@ -273,15 +356,7 @@ impl BrowserManager {
         self.clear_current_tab_fresh_meta();
         self.mark_current_tab_action_dispatched();
         let now = Instant::now();
-        if self
-            .handoff.active_handoff
-            .as_ref()
-            .is_some_and(|ho| ho.is_expired(now))
-        {
-            if let Some(mut ho) = self.handoff.active_handoff.take() {
-                ho.cleanup();
-            }
-        }
+        self.handoff.take_if_expired(now);
         if !self.core.cfg.handoff_enabled {
             return Err("browser_handoff is disabled by --no-handoff configuration".to_string());
         }
@@ -322,29 +397,12 @@ impl BrowserManager {
                     });
                 }
 
-                if self
-                    .handoff.active_handoff
-                    .as_mut()
-                    .is_some_and(|ho| !ho.is_window_alive())
-                {
-                    if let Some(mut dead_ho) = self.handoff.active_handoff.take() {
-                        dead_ho.cleanup();
-                    }
-                }
+                self.handoff.prune_dead();
+                let explicit_replace_id = handoff_id.map(str::trim).filter(|s| !s.is_empty());
                 if replace_existing {
-                    if let Some(mut old_ho) = self.handoff.active_handoff.take() {
-                        old_ho.cleanup();
+                    if let Some(target_id) = explicit_replace_id {
+                        self.handoff.cleanup_by_id(target_id);
                     }
-                }
-                if let Some(ref existing) = self.handoff.active_handoff {
-                    let existing_url = existing
-                        .query_current_url()
-                        .unwrap_or_else(|| existing.start_url.clone());
-                    return Err(format!(
-                        "A human handoff session is already active (id={}, url={}); pass replaceExisting=true on start to close and replace it, or call status/fill/complete/cancel",
-                        existing.handoff_id,
-                        sanitize_url_for_receipt(&existing_url)
-                    ));
                 }
                 if let Some(last) = self.handoff.last_handoff_started {
                     let elapsed = now.saturating_duration_since(last);
@@ -372,6 +430,19 @@ impl BrowserManager {
                 let tab_target_id = tab.target_id.clone();
                 let sid = tab.session_id.clone();
                 let src_context_name = tab.context_name.clone();
+
+                // When replaceExisting=true without an explicit handoffId, close only handoffs
+                // bound to the same tab so other conversations' temporary windows stay alive.
+                if replace_existing && explicit_replace_id.is_none() {
+                    self.handoff.cleanup_for_tab(&tab_target_id);
+                }
+                if self.handoff.active_count() >= MAX_CONCURRENT_HANDOFFS {
+                    let active_list = self.handoff.active_summaries(now).join("; ");
+                    return Err(format!(
+                        "Maximum concurrent human handoff windows ({}) reached (active: {}); these windows may belong to other conversations, so wait and retry later, or complete/cancel only a handoffId that you started yourself (never cancel or replace another conversation's window)",
+                        MAX_CONCURRENT_HANDOFFS, active_list
+                    ));
+                }
 
                 let (top_frame, _) = self.query_frame_tree(&sid)?;
                 let start_url = validate_http_handoff_url(&top_frame.url)?;
@@ -647,13 +718,20 @@ impl BrowserManager {
                 };
 
                 self.handoff.last_handoff_started = Some(Instant::now());
-                self.handoff.active_handoff = Some(ho);
+                self.handoff.active_handoffs.insert(id.clone(), ho);
 
                 let sanitized_url = sanitize_url_for_receipt(&start_url);
                 let mut msg = format!(
                     "HANDOFF_STARTED id={} url={} expiresInSecs={}",
                     id, sanitized_url, expires_secs
                 );
+                let active_total = self.handoff.active_count();
+                if active_total > 1 {
+                    msg.push_str(&format!(
+                        " activeWindows={}/{}",
+                        active_total, MAX_CONCURRENT_HANDOFFS
+                    ));
+                }
                 if carried_fields_count > 0 || carried_uploads_count > 0 {
                     msg.push_str(&format!(
                         " carriedFields={} carriedUploads={}",
@@ -710,16 +788,18 @@ impl BrowserManager {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
-                let Some(ho) = self.handoff.active_handoff.as_mut() else {
+                let Some(ho) = self.handoff.active_handoffs.get_mut(req_id) else {
+                    if self.handoff.is_active() {
+                        return Err(format!(
+                            "Handoff '{}' not found (active: {})",
+                            req_id,
+                            self.handoff.active_ids_csv()
+                        ));
+                    }
                     return Err("No active browser_handoff session".to_string());
                 };
-                if ho.handoff_id != req_id {
-                    return Err(format!(
-                        "Handoff '{}' does not match active handoff '{}'",
-                        req_id, ho.handoff_id
-                    ));
-                }
                 if !ho.is_window_alive() {
+                    self.handoff.cleanup_by_id(req_id);
                     return Err(format!("Handoff '{}' window is already closed", req_id));
                 }
 
@@ -740,44 +820,56 @@ impl BrowserManager {
                 ))
             }
             "status" => {
-                let req_id = handoff_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
-                let Some(ho) = self.handoff.active_handoff.as_mut() else {
-                    return Err("No active browser_handoff session".to_string());
-                };
-                if ho.handoff_id != req_id {
-                    return Err(format!(
-                        "Handoff '{}' does not match active handoff '{}'",
-                        req_id, ho.handoff_id
-                    ));
+                if let Some(req_id) = handoff_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let Some(ho) = self.handoff.active_handoffs.get_mut(req_id) else {
+                        if self.handoff.is_active() {
+                            return Err(format!(
+                                "Handoff '{}' not found (active: {})",
+                                req_id,
+                                self.handoff.active_ids_csv()
+                            ));
+                        }
+                        return Err("No active browser_handoff session".to_string());
+                    };
+                    let alive = ho.is_window_alive();
+                    let cur_url = ho
+                        .query_current_url()
+                        .unwrap_or_else(|| ho.start_url.clone());
+                    let sanitized = sanitize_url_for_receipt(&cur_url);
+                    let rem = ho.remaining_secs(Instant::now());
+                    Ok(format!(
+                        "HANDOFF_STATUS id={} windowOpen={} url={} expiresInSecs={}",
+                        ho.handoff_id, alive, sanitized, rem
+                    ))
+                } else {
+                    self.handoff.prune_dead();
+                    let count = self.handoff.active_count();
+                    if count == 0 {
+                        return Ok("HANDOFF_ACTIVE count=0".to_string());
+                    }
+                    let lines = self.handoff.active_summaries(Instant::now());
+                    Ok(format!(
+                        "HANDOFF_ACTIVE count={}/{}\n- {}",
+                        count,
+                        MAX_CONCURRENT_HANDOFFS,
+                        lines.join("\n- ")
+                    ))
                 }
-                let alive = ho.is_window_alive();
-                let cur_url = ho
-                    .query_current_url()
-                    .unwrap_or_else(|| ho.start_url.clone());
-                let sanitized = sanitize_url_for_receipt(&cur_url);
-                let rem = ho.remaining_secs(Instant::now());
-                Ok(format!(
-                    "HANDOFF_STATUS id={} windowOpen={} url={} expiresInSecs={}",
-                    ho.handoff_id, alive, sanitized, rem
-                ))
             }
             "cancel" => {
                 let req_id = handoff_id
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
-                let matches = self
-                    .handoff.active_handoff
-                    .as_ref()
-                    .is_some_and(|ho| ho.handoff_id == req_id);
-                if !matches {
+                if !self.handoff.cleanup_by_id(req_id) {
+                    if self.handoff.is_active() {
+                        return Err(format!(
+                            "No active handoff matching '{}' (active: {})",
+                            req_id,
+                            self.handoff.active_ids_csv()
+                        ));
+                    }
                     return Err(format!("No active handoff matching '{}'", req_id));
-                }
-                if let Some(mut ho) = self.handoff.active_handoff.take() {
-                    ho.cleanup();
                 }
                 Ok(format!(
                     "HANDOFF_CANCELLED id={} — temporary handoff window closed cleanly and state discarded.",
@@ -792,15 +884,16 @@ impl BrowserManager {
                 let extra_allow = parse_allow_domains(allow_domains_val)?;
 
                 let (src_context_name, tab_target_id) = {
-                    let Some(ho) = self.handoff.active_handoff.as_ref() else {
+                    let Some(ho) = self.handoff.active_handoffs.get(req_id) else {
+                        if self.handoff.is_active() {
+                            return Err(format!(
+                                "Handoff '{}' not found (active: {})",
+                                req_id,
+                                self.handoff.active_ids_csv()
+                            ));
+                        }
                         return Err("No active browser_handoff session".to_string());
                     };
-                    if ho.handoff_id != req_id {
-                        return Err(format!(
-                            "Handoff '{}' does not match active handoff '{}'",
-                            req_id, ho.handoff_id
-                        ));
-                    }
                     (ho.source_context_name.clone(), ho.tab_target_id.clone())
                 };
 
@@ -845,8 +938,9 @@ impl BrowserManager {
 
                 let collected = {
                     let ho = self
-                        .handoff.active_handoff
-                        .as_ref()
+                        .handoff
+                        .active_handoffs
+                        .get(req_id)
                         .ok_or_else(|| "Handoff disappeared unexpectedly".to_string())?;
                     collect_handoff_state(ho, &extra_allow)?
                 };
@@ -924,9 +1018,7 @@ impl BrowserManager {
                     }
                 }
 
-                if let Some(mut ho) = self.handoff.active_handoff.take() {
-                    ho.cleanup();
-                }
+                self.handoff.cleanup_by_id(req_id);
 
                 if let Some(idx) = self.core.tabs.iter().position(|t| t.target_id == tab_target_id) {
                     self.core.current_tab = idx;
@@ -965,5 +1057,134 @@ impl BrowserManager {
                 other
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::config::BrowserConfig;
+
+    fn test_browser_manager() -> BrowserManager {
+        BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("/nonexistent/moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: PathBuf::from("/tmp/sessfork-test-out"),
+            profiles_dir: PathBuf::from("/tmp/sessfork-test-profiles"),
+            default_profile: None,
+            block_private_networks: true,
+            upload_roots: Vec::new(),
+            max_upload_bytes: 1024 * 1024,
+            enable_layout: false,
+            default_compact: true,
+            default_diff: true,
+            guard_destructive: false,
+            idle_timeout: Some(Duration::from_secs(300)),
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: Duration::from_secs(600),
+            trace_ring_steps: 16,
+        })
+    }
+
+    #[test]
+    fn concurrent_handoffs_expire_and_cleanup_independently() {
+        let now = Instant::now();
+        let soon = now + Duration::from_secs(30);
+        let later = now + Duration::from_secs(300);
+
+        let mut ctrl = HandoffController::new();
+        ctrl.active_handoffs.insert(
+            "ho_a".to_string(),
+            ActiveHandoff::new_for_test("ho_a", "tab-1", "https://a.example.com/1", soon, true),
+        );
+        ctrl.active_handoffs.insert(
+            "ho_b".to_string(),
+            ActiveHandoff::new_for_test("ho_b", "tab-2", "https://b.example.com/2", later, true),
+        );
+
+        assert!(ctrl.is_active());
+        assert_eq!(ctrl.active_count(), 2);
+        assert_eq!(ctrl.active_expires_at(), Some(soon));
+
+        // Expiring ho_a must NOT close ho_b.
+        assert!(ctrl.take_if_expired(soon + Duration::from_secs(1)));
+        assert_eq!(ctrl.active_count(), 1);
+        assert!(ctrl.active_handoffs.contains_key("ho_b"));
+        assert_eq!(ctrl.active_expires_at(), Some(later));
+
+        // Cleanup for an unrelated tab must leave ho_b untouched.
+        assert_eq!(ctrl.cleanup_for_tab("tab-1"), 0);
+        assert_eq!(ctrl.active_count(), 1);
+
+        // Cleanup for ho_b's tab closes it cleanly.
+        assert_eq!(ctrl.cleanup_for_tab("tab-2"), 1);
+        assert!(!ctrl.is_active());
+    }
+
+    #[test]
+    fn prune_dead_reaps_only_closed_windows_and_preserves_live_ones() {
+        let later = Instant::now() + Duration::from_secs(300);
+        let mut ctrl = HandoffController::new();
+        ctrl.active_handoffs.insert(
+            "ho_dead".to_string(),
+            ActiveHandoff::new_for_test("ho_dead", "tab-1", "https://dead.example.com", later, false),
+        );
+        ctrl.active_handoffs.insert(
+            "ho_live".to_string(),
+            ActiveHandoff::new_for_test("ho_live", "tab-2", "https://live.example.com", later, true),
+        );
+
+        assert_eq!(ctrl.prune_dead(), 1);
+        assert_eq!(ctrl.active_count(), 1);
+        assert!(ctrl.active_handoffs.contains_key("ho_live"));
+        ctrl.cleanup_active();
+    }
+
+    #[test]
+    fn status_list_cancel_and_tool_close_protect_sibling_handoff_windows() {
+        let later = Instant::now() + Duration::from_secs(300);
+        let mut mgr = test_browser_manager();
+        mgr.handoff.active_handoffs.insert(
+            "ho_1".to_string(),
+            ActiveHandoff::new_for_test("ho_1", "tab-1", "https://one.example.com/step1?token=secret", later, true),
+        );
+        mgr.handoff.active_handoffs.insert(
+            "ho_2".to_string(),
+            ActiveHandoff::new_for_test("ho_2", "tab-2", "https://two.example.com/step2", later, true),
+        );
+
+        // Status with no handoffId lists all active windows without leaking query params.
+        let list_out = mgr
+            .tool_handoff("status", None, None, false, None, None, None, true, false, None, (None, None))
+            .expect("list active handoffs");
+        assert!(list_out.contains("HANDOFF_ACTIVE count=2/4"), "got: {list_out}");
+        assert!(list_out.contains("ho_1") && list_out.contains("ho_2"), "got: {list_out}");
+        assert!(!list_out.contains("secret"), "query secret leaked: {list_out}");
+
+        // browser_close must refuse to tear down while another conversation's handoff is open.
+        let close_err = mgr
+            .tool_close()
+            .expect_err("tool_close should refuse while handoffs are active");
+        assert!(close_err.contains("Refusing browser_close"), "got: {close_err}");
+        assert_eq!(mgr.handoff.active_count(), 2);
+
+        // Cancelling ho_1 leaves ho_2 open and intact.
+        let cancel_out = mgr
+            .tool_handoff("cancel", Some("ho_1"), None, false, None, None, None, true, false, None, (None, None))
+            .expect("cancel ho_1");
+        assert!(cancel_out.contains("HANDOFF_CANCELLED id=ho_1"), "got: {cancel_out}");
+        assert_eq!(mgr.handoff.active_count(), 1);
+        assert!(mgr.handoff.active_handoffs.contains_key("ho_2"));
+
+        // Cancelling ho_2 unblocks tool_close.
+        mgr.tool_handoff("cancel", Some("ho_2"), None, false, None, None, None, true, false, None, (None, None))
+            .expect("cancel ho_2");
+        let empty_list = mgr
+            .tool_handoff("status", None, None, false, None, None, None, true, false, None, (None, None))
+            .expect("empty status");
+        assert_eq!(empty_list, "HANDOFF_ACTIVE count=0");
+        mgr.tool_close().expect("tool_close succeeds once no handoff is active");
     }
 }

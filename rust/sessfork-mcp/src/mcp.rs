@@ -415,7 +415,7 @@ pub fn tools_manifest() -> Value {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["start", "fill", "status", "complete", "cancel"] },
-                    "handoffId": { "type": "string", "description": "Required for fill, status, complete, and cancel" },
+                    "handoffId": { "type": "string", "description": "Required for fill, complete, and cancel; optional for status (lists all active handoffs when omitted) and start (paired with replaceExisting=true to replace one specific window)" },
                     "reason": { "type": "string", "description": "Short prompt explaining what manual step the user needs to perform" },
                     "persist": { "type": "boolean", "description": "On complete: persist updated domain-scoped state to disk Profile/state.json (default: false)" },
                     "allowDomains": {
@@ -442,7 +442,7 @@ pub fn tools_manifest() -> Value {
                         }
                     },
                     "scrollToSubmit": { "type": "boolean", "description": "Scroll target form Submit button into view after prefill (default: true; never clicks Submit)" },
-                    "replaceExisting": { "type": "boolean", "description": "On start: cleanly close and replace any existing active handoff window instead of returning an error (default: false; closed windows are reaped automatically)" },
+                    "replaceExisting": { "type": "boolean", "description": "On start: optional; when handoffId is provided, cleanly close and replace only that handoff window (otherwise closes only handoffs bound to the same tab). Up to 4 concurrent handoff windows are supported without replaceExisting (default: false; closed windows are reaped automatically)" },
                     "carryDomState": { "type": "boolean", "description": "On start: automatically carry visible non-secret dirty form fields and staged uploads from the headless tab into the headed window in memory (default: true when 'fields' is omitted or empty; never copies passwords or echoes values)" },
                     "compact": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" }

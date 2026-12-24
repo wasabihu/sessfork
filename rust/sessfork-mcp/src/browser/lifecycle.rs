@@ -1433,6 +1433,16 @@ impl BrowserManager {
     }
 
     pub fn tool_close(&mut self) -> Result<String, String> {
+        let now = Instant::now();
+        self.handoff.take_if_expired(now);
+        self.handoff.prune_dead();
+        if self.handoff.is_active() {
+            return Err(format!(
+                "Refusing browser_close while {} browser_handoff window(s) are still open (active: {}); they may belong to other conversations, so leave the browser running and retry later, or complete/cancel only a handoffId that you started yourself (never cancel another conversation's window)",
+                self.handoff.active_count(),
+                self.handoff.active_ids_csv()
+            ));
+        }
         self.core.isolated_tab_expired = false;
         self.guard.on_teardown(&self.core);
         self.trace.on_teardown(&self.core);

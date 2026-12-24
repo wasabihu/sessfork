@@ -339,6 +339,75 @@ pub struct HandoffLaunchRequest<'a> {
 }
 
 impl ActiveHandoff {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        handoff_id: &str,
+        tab_target_id: &str,
+        start_url: &str,
+        expires_at: Instant,
+        alive: bool,
+    ) -> Self {
+        let mut cmd = if alive {
+            #[cfg(unix)]
+            {
+                let mut c = Command::new("/bin/sleep");
+                c.arg("60");
+                // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test dummy
+                // child into its own process group so `cleanup()`'s `killpg` only hits it.
+                unsafe {
+                    c.pre_exec(|| {
+                        libc::setpgid(0, 0);
+                        Ok(())
+                    });
+                }
+                c
+            }
+            #[cfg(windows)]
+            {
+                // `timeout.exe` exits immediately when stdin is redirected, so use `ping`
+                // as a stdin-independent ~60s sleeper for the "alive" dummy window.
+                let mut c = Command::new("ping");
+                c.args(["-n", "61", "127.0.0.1"]);
+                c
+            }
+        } else {
+            #[cfg(unix)]
+            {
+                Command::new("/usr/bin/true")
+            }
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd");
+                c.args(["/C", "exit", "0"]);
+                c
+            }
+        };
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dummy test child");
+        if !alive {
+            let _ = child.wait();
+        }
+        Self {
+            handoff_id: handoff_id.to_string(),
+            tab_target_id: tab_target_id.to_string(),
+            source_context_name: "default".to_string(),
+            start_url: start_url.to_string(),
+            cdp: None,
+            cdp_session_id: String::new(),
+            temp_dir: PathBuf::new(),
+            child,
+            reaped: !alive,
+            terminated: false,
+            #[cfg(windows)]
+            _job: None,
+            expires_at,
+        }
+    }
+
     pub fn is_expired(&self, now: Instant) -> bool {
         now >= self.expires_at
     }

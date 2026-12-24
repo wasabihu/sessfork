@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- **Concurrent `browser_handoff` windows (`rust/sessfork-mcp/src/browser/handoff_ops.rs`, `handoff.rs`, `mcp.rs`)**:
+  - Replaced the single active handoff slot with up to `4` concurrent isolated handoff windows per MCP server, so concurrent conversations sharing one server no longer close each other's temporary popup windows.
+  - `replaceExisting=true` now closes only the explicit `handoffId` passed on `start`, or (when omitted) only handoffs bound to the same tab; `status` without `handoffId` lists all active windows (`HANDOFF_ACTIVE count=N/4`) with sanitized URLs.
+  - Expiry and dead-window reaping are per window and never touch sibling windows.
+
+### Fixed
+- **`browser_close` no longer kills open handoff windows (`rust/sessfork-mcp/src/browser/lifecycle.rs`)**: refuses teardown while any live handoff window remains; server shutdown (`Drop`) still cleans up all windows.
+- **Agent-facing error hints**: max-windows and `browser_close` refusal errors now tell agents to wait and retry, and to cancel only their own `handoffId`, instead of nudging them to cancel or replace other conversations' windows.
+
 ## [0.8.2] - 2026-12-21
 
 Cold-eyes security audit follow-up hardening `browser_load_pack` MCP host annotations, expanding `D18` live adversarial coverage, and eliminating stale documentation drift — **`227/227`** active Rust unit tests (`0` clippy warnings) and **`53/53 PASS` (`D1..D18`)** live adversarial security verification.
