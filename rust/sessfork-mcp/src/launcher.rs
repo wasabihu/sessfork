@@ -478,20 +478,51 @@ impl LaunchedSession {
 }
 
 #[cfg(unix)]
-fn reap_remaining_pgid_helpers(pgid: libc::pid_t, wait_grace: Duration) {
-    let helper_deadline = Instant::now() + wait_grace;
-    let mut group_alive = true;
-    while Instant::now() < helper_deadline {
-        // SAFETY: `pgid` was created via `setpgid(0, 0)` on `child`; signal `0` probes group liveness.
-        if unsafe { libc::killpg(pgid, 0) } != 0 {
-            group_alive = false;
-            break;
-        }
-        thread::sleep(Duration::from_millis(15));
+const POST_SIGKILL_REAP_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+fn pgid_is_gone(pgid: libc::pid_t) -> bool {
+    // SAFETY: `pgid` belongs to a child process group created with `setpgid(0, 0)`.
+    // Signal `0` performs a read-only liveness probe without delivering a signal.
+    if unsafe { libc::killpg(pgid, 0) } == 0 {
+        return false;
     }
-    if group_alive {
-        // SAFETY: `pgid` still has live helper processes from this child tree; force-reap stragglers.
-        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    // On macOS/XNU, `killpg(pgid, 0)` returns `EPERM` (not `ESRCH`) while a process group still
+    // exists with only exiting/zombie members awaiting PID 1 (`launchd`) reap. Only `ESRCH`
+    // proves every process has left the group.
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+fn wait_for_pgid_exit(pgid: libc::pid_t, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pgid_is_gone(pgid) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn reap_remaining_pgid_helpers(pgid: libc::pid_t, wait_grace: Duration) {
+    if wait_grace.is_zero() {
+        if pgid_is_gone(pgid) {
+            return;
+        }
+    } else if wait_for_pgid_exit(pgid, wait_grace) {
+        return;
+    }
+    // SAFETY: `pgid` still has live helper processes from this child tree; force-reap stragglers.
+    let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    let gone = rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if !gone {
+        // Wait briefly for the kernel / PID 1 to finish tearing down killed helpers so callers
+        // deleting `temp_user_data_dir` or probing PIDs do not race async process exit.
+        let _ = wait_for_pgid_exit(pgid, POST_SIGKILL_REAP_WAIT);
     }
 }
 
@@ -524,17 +555,21 @@ pub(crate) fn terminate_process_group(child: &mut Child, grace: Duration) {
                     thread::sleep(Duration::from_millis(15));
                 }
             }
-            reap_remaining_pgid_helpers(
-                pgid,
-                if grace.is_zero() {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(200)
-                },
-            );
             if leader_exited {
+                reap_remaining_pgid_helpers(pgid, Duration::from_millis(200));
                 return;
             }
+            // SAFETY: `child` is still unreaped, so `pgid` is pinned by the kernel and cannot be
+            // recycled; escalate to `SIGKILL` across the whole group before reaping `child`.
+            let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let group_missing =
+                rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            let _ = child.kill();
+            let _ = child.wait();
+            if !group_missing {
+                let _ = wait_for_pgid_exit(pgid, POST_SIGKILL_REAP_WAIT);
+            }
+            return;
         }
     }
     #[cfg(not(unix))]
@@ -1445,5 +1480,125 @@ mod tests {
             gpid
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_group_waits_for_sigkilled_grandchild_helpers() {
+        use std::io::BufRead;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        // Ensure panicking assertions never leak `sleep 30` leaders or grandchildren.
+        struct TestGroupGuard {
+            child: Child,
+            pgid: libc::pid_t,
+            gpid: Option<libc::pid_t>,
+            disarmed: bool,
+        }
+        impl Drop for TestGroupGuard {
+            fn drop(&mut self) {
+                if self.disarmed {
+                    return;
+                }
+                if self.pgid > 0 {
+                    // SAFETY: Test-owned process group created with `setpgid(0, 0)`.
+                    let _ = unsafe { libc::killpg(self.pgid, libc::SIGKILL) };
+                }
+                if let Some(gpid) = self.gpid.filter(|&p| p > 0) {
+                    // SAFETY: Test-owned grandchild PID.
+                    let _ = unsafe { libc::kill(gpid, libc::SIGKILL) };
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        // Cover all three SIGKILL escalation paths:
+        // 1. Leader exits on SIGTERM while grandchild ignores SIGTERM (`reap_remaining_pgid_helpers`).
+        // 2. Both leader and grandchild ignore SIGTERM (`grace` timeout -> `SIGKILL` + reap + wait).
+        // 3. Zero grace (`api_server` fast teardown -> immediate `SIGKILL` + reap + wait).
+        let cases = [
+            (
+                "leader-exits-helper-ignores-term",
+                "(/bin/sh -c 'trap \"\" TERM; echo $$; exec sleep 30') & wait",
+                Duration::from_millis(500),
+                libc::SIGTERM,
+            ),
+            (
+                "leader-and-helper-ignore-term",
+                "trap \"\" TERM; (/bin/sh -c 'trap \"\" TERM; echo $$; exec sleep 30') & sleep 30",
+                Duration::from_millis(80),
+                libc::SIGKILL,
+            ),
+            (
+                "zero-grace-immediate-sigkill",
+                "(/bin/sh -c 'trap \"\" TERM; echo $$; exec sleep 30') & wait",
+                Duration::ZERO,
+                libc::SIGKILL,
+            ),
+        ];
+
+        for (label, script, grace, expected_leader_sig) in cases {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c")
+                .arg(script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe per POSIX.1-2008.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd
+                .spawn()
+                .expect("spawn leader with SIGTERM-ignoring helper");
+            let pgid = child.id() as libc::pid_t;
+            let mut guard = TestGroupGuard {
+                child,
+                pgid,
+                gpid: None,
+                disarmed: false,
+            };
+            let stdout = guard.child.stdout.take().expect("capture stdout");
+            let mut line = String::new();
+            std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .expect("read grandchild pid");
+            let gpid: libc::pid_t = line.trim().parse().expect("parse grandchild pid");
+            guard.gpid = Some(gpid);
+            assert!(gpid > 0, "[{label}] grandchild pid must be positive");
+            // SAFETY: read-only liveness probe before teardown.
+            assert_eq!(
+                unsafe { libc::kill(gpid, 0) },
+                0,
+                "[{label}] grandchild helper PID {gpid} should be alive before teardown"
+            );
+
+            terminate_process_group(&mut guard.child, grace);
+
+            let status = guard
+                .child
+                .try_wait()
+                .expect("query cached leader exit status")
+                .expect("leader must already be reaped");
+            assert_eq!(
+                status.signal(),
+                Some(expected_leader_sig),
+                "[{label}] unexpected leader termination signal (did teardown take a fallback path?)"
+            );
+
+            // SAFETY: read-only liveness probe immediately after `terminate_process_group` returns.
+            let helper_alive = unsafe { libc::kill(gpid, 0) == 0 };
+            assert!(
+                !helper_alive,
+                "[{label}] grandchild helper PID {gpid} was still alive immediately after terminate_process_group(grace={grace:?})"
+            );
+            guard.disarmed = true;
+        }
     }
 }
