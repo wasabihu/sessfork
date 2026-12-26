@@ -21,7 +21,9 @@ from unittest import mock
 
 from sessfork.cli import main
 from sessfork.direct_api import (
+    ACTION_PROOF_SCHEMA,
     EXIT_AUTH_EXPIRED,
+    EXIT_EXPECTATION_FAILED,
     EXIT_OK,
     EXIT_WAF_FALLBACK,
     DirectApiError,
@@ -30,9 +32,11 @@ from sessfork.direct_api import (
     execute_direct_request,
     extract_ls_value,
     match_cookies_for_url,
+    parse_expect_expression,
     render_recipe_url,
     save_recipe,
     validate_url_and_resolve,
+    write_action_proof_0600,
 )
 from sessfork.profiles import create_or_update_profile, default_profiles_dir, profile_state_path
 from sessfork.state import save_storage_state_atomic
@@ -229,6 +233,48 @@ class _MockApiHandler(BaseHTTPRequestHandler):
             raw = b'<html><body><form><input type="password" name="pw"></form>Sign in</body></html>'
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path.startswith("/proof-sample"):
+            payload = {
+                "ok": True,
+                "error": None,
+                "count": 0,
+                "flag": False,
+                "empty": "",
+                "state": "saved",
+                "data": {
+                    "id": 123,
+                    "score": 9.5,
+                    "meta": {"workspace": "demo", "revision": 8},
+                },
+                "user": {
+                    "name": "alice",
+                    "secret_token": "SECRET_BODY_TOKEN_999",
+                },
+                "items": [
+                    {"id": 101, "title": "Alpha"},
+                    {"id": 102, "title": "Beta Row"},
+                ],
+            }
+            raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path.startswith("/plain-text"):
+            raw = b"status=READY workspace=demo"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path.startswith("/root-list"):
+            raw = json.dumps([{"id": 1, "tag": "first"}, {"id": 2, "tag": "second"}]).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -1310,6 +1356,542 @@ class DirectApiTests(unittest.TestCase):
             )
         self.assertTrue(res_get["ok"])
         self.assertEqual([item[0] for item in dispatched], ["93.184.216.34", "93.184.216.35"])
+
+
+class ActionProofTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state_file = self.root / "state.json"
+        _MockApiHandler.received.clear()
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockApiHandler)
+        self.port = int(self.srv.server_address[1])
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "SECRET_SID_PROOF_VAL",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    },
+                ],
+                "origins": [
+                    {
+                        "origin": self.base_url,
+                        "localStorage": [
+                            {"name": "jwt", "value": "SECRET_JWT_PROOF_VAL"},
+                        ],
+                    }
+                ],
+            },
+            self.state_file,
+        )
+
+    def tearDown(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(timeout=3)
+        self._tmp.cleanup()
+
+    def test_expect_parser_accepts_valid_and_rejects_invalid_expressions_fail_closed(self) -> None:
+        valid = [
+            "status=200",
+            "status==200",
+            "status!=404",
+            "status>=200",
+            "status<=299",
+            "status>199",
+            "status<300",
+            "status=2xx",
+            "status!=5xx",
+            "json:ok=true",
+            "json:flag=false",
+            "json:data.id=123",
+            "json:data.score>=9.5",
+            "json:items.length>=1",
+            "json:items.0.id=101",
+            "json:error=null",
+            "json:user.name!=null",
+            "json:state=saved",
+            'json:items.1.title="Beta Row"',
+            'json:empty=""',
+            'json:formula="=false"',
+            "contains:Alpha",
+            "not-contains:FATAL",
+        ]
+        for expr in valid:
+            with self.subTest(valid=expr):
+                spec = parse_expect_expression(expr)
+                self.assertEqual(spec.expr, expr)
+
+        invalid = [
+            "",
+            "   ",
+            "foo=bar",
+            "status",
+            "status:200",
+            "status=99",
+            "status=600",
+            "status=20x",
+            "status>=2xx",
+            "status=abc",
+            "json:",
+            "json:ok",
+            "json:=true",
+            "json:.ok=true",
+            "json:ok.=true",
+            "json:a..b=1",
+            "json:ok=",
+            "json:ok===true",
+            "json:ok!==false",
+            "json:ok=>true",
+            "json:ok=<true",
+            "json:ok=!true",
+            "json:ok!=<1",
+            "json:ok!=>1",
+            "json:ok>=true",
+            "json:error>=null",
+            "json:state>=saved",
+            'json:title="unterminated',
+            "json:obj={}",
+            "json:arr=[]",
+            "contains:",
+            "not-contains:",
+            "contains:line1\nline2",
+            "contains:" + ("a" * 600),
+        ]
+        for bad in invalid:
+            with self.subTest(invalid=bad):
+                with self.assertRaises(DirectApiError):
+                    parse_expect_expression(bad)
+
+        # CLI must fail closed BEFORE sending any network request on invalid --expect (including !==)
+        for bad_cli_expr in ("status>=2xx", "json:flag!==false"):
+            with self.subTest(bad_cli_expr=bad_cli_expr):
+                err = io.StringIO()
+                out = io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = main(
+                        [
+                            "api",
+                            "get",
+                            f"{self.base_url}/proof-sample",
+                            "-s",
+                            str(self.state_file),
+                            "--allow-private",
+                            "--expect",
+                            bad_cli_expr,
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(_MockApiHandler.received), 0)
+                self.assertIn("Invalid --expect", err.getvalue())
+
+    def test_expect_all_passing_and_proof_out_receipt_schema_and_zero_secrets(self) -> None:
+        import hashlib
+
+        proof_path = self.root / "receipts" / "proof.json"
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/proof-sample?page=1&token=QUERY_SECRET_123&api_key=KEY_SECRET_456",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--header-from-ls",
+                    "Authorization=Bearer:jwt",
+                    "--expect",
+                    "status=200",
+                    "--expect",
+                    "status!=404",
+                    "--expect",
+                    "status>=200",
+                    "--expect",
+                    "status=2xx",
+                    "--expect",
+                    "json:ok=true",
+                    "--expect",
+                    "json:data.id=123",
+                    "--expect",
+                    "json:data.score>=9.5",
+                    "--expect",
+                    "json:data.meta.length=2",
+                    "--expect",
+                    "json:items.length>=2",
+                    "--expect",
+                    "json:items.0.id=101",
+                    "--expect",
+                    "json:items.0.title.length=5",
+                    "--expect",
+                    "json:error=null",
+                    "--expect",
+                    "json:user.name!=null",
+                    "--expect",
+                    "json:state=saved",
+                    "--expect",
+                    'json:empty=""',
+                    "--expect",
+                    "contains:Alpha",
+                    "--expect",
+                    "not-contains:FATAL",
+                    "--pick",
+                    "state",
+                    "--proof-out",
+                    str(proof_path),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, EXIT_OK, err.getvalue())
+        self.assertEqual(stat.S_IMODE(os.lstat(proof_path).st_mode), 0o600)
+
+        cli_payload = json.loads(out.getvalue())
+        receipt = json.loads(proof_path.read_text(encoding="utf-8"))
+        self.assertEqual(cli_payload["action_proof"], receipt)
+        self.assertEqual(receipt["schema"], ACTION_PROOF_SCHEMA)
+        self.assertRegex(receipt["checked_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(receipt["method"], "GET")
+        self.assertEqual(receipt["status"], 200)
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(len(receipt["checks"]), 17)
+        self.assertTrue(all(c["passed"] for c in receipt["checks"]))
+        self.assertTrue(all(len(c["detail"]) <= 160 for c in receipt["checks"]))
+
+        # Verify exact body SHA-256 and byte length
+        expected_body = json.dumps(
+            {
+                "ok": True,
+                "error": None,
+                "count": 0,
+                "flag": False,
+                "empty": "",
+                "state": "saved",
+                "data": {"id": 123, "score": 9.5, "meta": {"workspace": "demo", "revision": 8}},
+                "user": {"name": "alice", "secret_token": "SECRET_BODY_TOKEN_999"},
+                "items": [{"id": 101, "title": "Alpha"}, {"id": 102, "title": "Beta Row"}],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.assertEqual(receipt["body_bytes"], len(expected_body))
+        self.assertEqual(receipt["body_sha256"], hashlib.sha256(expected_body).hexdigest())
+
+        # URL redaction + zero secrets anywhere in receipt, stdout, or stderr
+        self.assertIn("page=1", receipt["url"])
+        combined_safe = proof_path.read_text(encoding="utf-8") + out.getvalue() + err.getvalue()
+        for secret in (
+            "QUERY_SECRET_123",
+            "KEY_SECRET_456",
+            "SECRET_SID_PROOF_VAL",
+            "SECRET_JWT_PROOF_VAL",
+            "SECRET_BODY_TOKEN_999",
+        ):
+            self.assertNotIn(secret, combined_safe)
+
+    def test_expect_strict_types_missing_paths_and_zero_secret_on_failure(self) -> None:
+        proof_path = self.root / "fail_proof.json"
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/proof-sample",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "json:ok=1",
+                    "--expect",
+                    "json:count=false",
+                    "--expect",
+                    "json:ok>=0",
+                    "--expect",
+                    "json:missing=null",
+                    "--expect",
+                    "json:missing!=null",
+                    "--expect",
+                    "json:user.secret_token=wrong",
+                    "--expect",
+                    "json:items.99.id=1",
+                    "--expect",
+                    "contains:NOT_PRESENT",
+                    "--expect",
+                    "not-contains:Alpha",
+                    "--proof-out",
+                    str(proof_path),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, EXIT_EXPECTATION_FAILED)
+        cli_payload = json.loads(out.getvalue())
+        self.assertFalse(cli_payload["ok"])
+        self.assertEqual(cli_payload["exit_code"], EXIT_EXPECTATION_FAILED)
+        receipt = json.loads(proof_path.read_text(encoding="utf-8"))
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(len(receipt["checks"]), 9)
+        self.assertTrue(all(not c["passed"] for c in receipt["checks"]))
+        # Must NEVER echo actual response secret token on failure!
+        combined = proof_path.read_text(encoding="utf-8") + out.getvalue() + err.getvalue()
+        self.assertNotIn("SECRET_BODY_TOKEN_999", combined)
+        self.assertNotIn("SECRET_SID_PROOF_VAL", combined)
+
+    def test_expect_plain_text_body_and_non_json_fail_closed(self) -> None:
+        out_ok = io.StringIO()
+        with redirect_stdout(out_ok):
+            rc_ok = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/plain-text",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "status=200",
+                    "--expect",
+                    "contains:workspace=demo",
+                    "--expect",
+                    "not-contains:ERROR",
+                ]
+            )
+        self.assertEqual(rc_ok, EXIT_OK)
+        self.assertIn("workspace=demo", out_ok.getvalue())
+
+        err_nonjson = io.StringIO()
+        with redirect_stderr(err_nonjson):
+            rc_fail = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/plain-text",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "json:ok=true",
+                ]
+            )
+        self.assertEqual(rc_fail, EXIT_EXPECTATION_FAILED)
+        self.assertIn("not valid JSON", err_nonjson.getvalue())
+
+    def test_expect_http_404_auth_and_waf_fail_closed_semantics(self) -> None:
+        # Explicit status=404 succeeds on 404
+        out_404 = io.StringIO()
+        with redirect_stdout(out_404):
+            rc_404_ok = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/missing-endpoint",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "status=404",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_404_ok, EXIT_OK)
+        self.assertTrue(json.loads(out_404.getvalue())["action_proof"]["passed"])
+
+        # Without explicit status check, 404 MUST NOT pass vacuous not-contains
+        out_404_vac = io.StringIO()
+        with redirect_stdout(out_404_vac):
+            rc_404_fail = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/missing-endpoint",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "not-contains:BOOM",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_404_fail, EXIT_EXPECTATION_FAILED)
+        self.assertFalse(json.loads(out_404_vac.getvalue())["action_proof"]["passed"])
+
+        # 200 HTML login wall MUST preserve EXIT_AUTH_EXPIRED and fail closed even with status=200
+        proof_login = self.root / "login_proof.json"
+        out_login = io.StringIO()
+        with redirect_stdout(out_login):
+            rc_login = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/login-html",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "status=200",
+                    "--proof-out",
+                    str(proof_login),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_login, EXIT_AUTH_EXPIRED)
+        self.assertFalse(json.loads(proof_login.read_text(encoding="utf-8"))["passed"])
+
+        # WAF challenge MUST preserve EXIT_WAF_FALLBACK and fail closed
+        out_waf = io.StringIO()
+        with redirect_stdout(out_waf):
+            rc_waf = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/waf",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "not-contains:BOOM",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_waf, EXIT_WAF_FALLBACK)
+        self.assertFalse(json.loads(out_waf.getvalue())["action_proof"]["passed"])
+
+    def test_proof_out_rejects_symlinks_and_directories_before_dispatch(self) -> None:
+        victim = self.root / "victim.txt"
+        victim.write_text("KEEP_INTACT", encoding="utf-8")
+        sym_file = self.root / "proof_sym.json"
+        os.symlink(victim, sym_file)
+
+        dangling_sym = self.root / "dangling_sym.json"
+        os.symlink(self.root / "nonexistent_target.json", dangling_sym)
+
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir()
+        existing_sub = real_dir / "existing_sub"
+        existing_sub.mkdir()
+        sym_dir = self.root / "sym_dir"
+        os.symlink(real_dir, sym_dir)
+
+        for bad_target in (
+            sym_file,
+            dangling_sym,
+            sym_dir / "proof.json",
+            sym_dir / "existing_sub" / "proof.json",
+            sym_dir / "nested" / "proof.json",
+            real_dir,
+        ):
+            with self.subTest(bad_target=str(bad_target)):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = main(
+                        [
+                            "api",
+                            "get",
+                            f"{self.base_url}/proof-sample",
+                            "-s",
+                            str(self.state_file),
+                            "--allow-private",
+                            "--expect",
+                            "status=200",
+                            "--proof-out",
+                            str(bad_target),
+                        ]
+                    )
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(_MockApiHandler.received), 0)
+        with self.assertRaises(DirectApiError):
+            write_action_proof_0600(
+                {"schema": ACTION_PROOF_SCHEMA, "passed": True, "checks": []},
+                sym_dir / "existing_sub" / "proof.json",
+            )
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_INTACT")
+        self.assertFalse((self.root / "nonexistent_target.json").exists())
+        self.assertFalse((existing_sub / "proof.json").exists())
+        self.assertFalse((real_dir / "nested").exists())
+
+        # Overwriting an existing looser-permission file tightens mode to 0600 and truncates cleanly
+        existing = self.root / "existing_proof.json"
+        existing.write_text("X" * 4096, encoding="utf-8")
+        os.chmod(existing, 0o644)
+        out_ov = io.StringIO()
+        with redirect_stdout(out_ov):
+            rc_ov = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/root-list",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--expect",
+                    "json:length=2",
+                    "--expect",
+                    "json:0.id=1",
+                    "--expect",
+                    "json:1.tag=second",
+                    "--proof-out",
+                    str(existing),
+                ]
+            )
+        self.assertEqual(rc_ov, EXIT_OK)
+        self.assertEqual(stat.S_IMODE(os.lstat(existing).st_mode), 0o600)
+        ov_receipt = json.loads(existing.read_text(encoding="utf-8"))
+        self.assertTrue(ov_receipt["passed"])
+        self.assertEqual(len(ov_receipt["checks"]), 3)
+
+    def test_backward_compatibility_without_expect_or_proof_out(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/proof-sample",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--pick",
+                    "state",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, EXIT_OK)
+        payload = json.loads(out.getvalue())
+        self.assertNotIn("action_proof", payload)
+        self.assertNotIn("proof_out", payload)
+        self.assertEqual(payload["data"], {"state": "saved"})
+
+        # --proof-out without --expect writes receipt cleanly with checks=[]
+        solo_proof = self.root / "solo_proof.json"
+        out_solo = io.StringIO()
+        with redirect_stdout(out_solo):
+            rc_solo = main(
+                [
+                    "api",
+                    "get",
+                    f"{self.base_url}/proof-sample",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--proof-out",
+                    str(solo_proof),
+                ]
+            )
+        self.assertEqual(rc_solo, EXIT_OK)
+        receipt = json.loads(solo_proof.read_text(encoding="utf-8"))
+        self.assertEqual(receipt["schema"], ACTION_PROOF_SCHEMA)
+        self.assertTrue(receipt["passed"])
+        self.assertEqual(receipt["checks"], [])
+        self.assertEqual(stat.S_IMODE(os.lstat(solo_proof).st_mode), 0o600)
 
 
 if __name__ == "__main__":

@@ -19,17 +19,23 @@ from sessfork.chrome import (
 from sessfork.direct_api import (
     DEFAULT_MAX_CHARS,
     DEFAULT_TIMEOUT_SECS,
+    EXIT_AUTH_EXPIRED,
     EXIT_ERROR,
+    EXIT_EXPECTATION_FAILED,
     EXIT_OK,
+    EXIT_WAF_FALLBACK,
     READ_ONLY_METHODS,
     VALID_FORMATS,
     DirectApiError,
+    ExpectSpec,
     delete_recipe,
+    evaluate_action_proof,
     execute_direct_request,
     format_shape_output,
     infer_json_shape_py,
     list_recipes,
     load_recipe,
+    parse_expect_expressions,
     parse_param_assignments,
     render_recipe_json_body,
     render_recipe_url,
@@ -37,6 +43,8 @@ from sessfork.direct_api import (
     shape_output_text,
     suggest_projection_py,
     validate_output_options,
+    validate_proof_out_path,
+    write_action_proof_0600,
 )
 from sessfork.crypto import (
     BROWSER_KEYRING_MAP,
@@ -837,21 +845,65 @@ def _emit_api_execution_result(
     max_chars: int,
     include_meta: bool,
     shape_only: bool = False,
+    expect_specs: Sequence[ExpectSpec] = (),
+    proof_out: Optional[Path] = None,
 ) -> int:
-    exit_code = int(result.get("exit_code", EXIT_ERROR))
-    if not result.get("ok"):
-        if as_json:
-            safe_err = {
-                k: v
-                for k, v in result.items()
-                if k not in ("data", "raw_text")
-            }
-            print(json.dumps(safe_err, indent=2, ensure_ascii=False))
-        else:
-            diag = result.get("diagnosis") or "request_failed"
-            next_act = result.get("next_action") or f"HTTP {result.get('status')}"
-            print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
-        return exit_code
+    has_proof = bool(expect_specs) or proof_out is not None
+    proof: Optional[Dict[str, Any]] = None
+    saved_proof_path: Optional[Path] = None
+
+    if has_proof:
+        proof, exit_code = evaluate_action_proof(result, expect_specs)
+        if proof_out is not None:
+            saved_proof_path = write_action_proof_0600(proof, proof_out)
+        if not proof["passed"]:
+            if as_json:
+                safe_err = {
+                    k: v
+                    for k, v in result.items()
+                    if k not in ("data", "raw_text") and not k.startswith("_")
+                }
+                safe_err["ok"] = False
+                safe_err["exit_code"] = exit_code
+                if exit_code == EXIT_EXPECTATION_FAILED and safe_err.get("diagnosis") == "ok":
+                    safe_err["diagnosis"] = "expectation_failed"
+                safe_err["action_proof"] = proof
+                if saved_proof_path is not None:
+                    safe_err["proof_out"] = str(saved_proof_path)
+                print(json.dumps(safe_err, indent=2, ensure_ascii=False))
+            elif exit_code in (EXIT_AUTH_EXPIRED, EXIT_WAF_FALLBACK):
+                diag = result.get("diagnosis") or "request_failed"
+                next_act = result.get("next_action") or f"HTTP {result.get('status')}"
+                print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
+            else:
+                failed_checks = [c for c in proof["checks"] if not c["passed"]]
+                if failed_checks:
+                    print(
+                        f"sessfork api expect failed ({len(failed_checks)}/{len(proof['checks'])} checks failed):",
+                        file=sys.stderr,
+                    )
+                    for chk in failed_checks:
+                        print(f"  - FAIL {chk['expr']} ({chk['detail']})", file=sys.stderr)
+                else:
+                    diag = result.get("diagnosis") or "request_failed"
+                    next_act = result.get("next_action") or f"HTTP {result.get('status')}"
+                    print(f"sessfork api expect failed [{diag}]: {next_act}", file=sys.stderr)
+            return exit_code
+    else:
+        exit_code = int(result.get("exit_code", EXIT_ERROR))
+        if not result.get("ok"):
+            if as_json:
+                safe_err = {
+                    k: v
+                    for k, v in result.items()
+                    if k not in ("data", "raw_text") and not k.startswith("_")
+                }
+                print(json.dumps(safe_err, indent=2, ensure_ascii=False))
+            else:
+                diag = result.get("diagnosis") or "request_failed"
+                next_act = result.get("next_action") or f"HTTP {result.get('status')}"
+                print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
+            return exit_code
 
     if shape_only:
         if as_json:
@@ -883,6 +935,10 @@ def _emit_api_execution_result(
                     "url": result.get("url"),
                     "non_json": True,
                 }
+            if proof is not None:
+                shape_payload["action_proof"] = proof
+            if saved_proof_path is not None:
+                shape_payload["proof_out"] = str(saved_proof_path)
             print(json.dumps(shape_payload, indent=2, ensure_ascii=False))
         else:
             print(format_shape_output(result))
@@ -923,6 +979,10 @@ def _emit_api_execution_result(
                 "url": result.get("url"),
                 "raw_text": (result.get("raw_text") or "")[:max_chars],
             }
+        if proof is not None:
+            payload["action_proof"] = proof
+        if saved_proof_path is not None:
+            payload["proof_out"] = str(saved_proof_path)
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return EXIT_OK
 
@@ -1002,6 +1062,20 @@ def _run_api_cli(api_argv: List[str]) -> int:
 
     p_get = sub.add_parser("get", help="Execute a zero-browser read-only GET JSON request")
     p_get.add_argument("url", help="Target http(s) endpoint URL")
+    p_get.add_argument(
+        "--expect",
+        action="append",
+        default=[],
+        metavar="EXPR",
+        help="Repeatable ActionProof assertion (e.g. status=200, status=2xx, json:ok=true, json:items.length>=1, contains:text, not-contains:text)",
+    )
+    p_get.add_argument(
+        "--proof-out",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="Write redacted sessfork.action-proof.v1 JSON receipt to PATH (0600, rejects symlinks)",
+    )
     _add_exec_flags(p_get)
 
     p_req = sub.add_parser("request", help="Execute a direct HTTP request (read-only by default)")
@@ -1092,18 +1166,25 @@ def _run_api_cli(api_argv: List[str]) -> int:
             validate_output_options(args.fmt, args.limit, args.max_chars)
 
         if args.api_action == "get":
-            pick = _parse_pick_fields(args.pick)
-            res = execute_direct_request(
-                url=args.url,
-                method="GET",
-                vault=args.vault,
-                state_file=args.state_file,
-                extra_headers=args.header,
-                header_from_cookie=args.header_from_cookie,
-                header_from_ls=args.header_from_ls,
-                timeout_secs=args.timeout,
-                allow_private=args.allow_private,
+            expect_specs = parse_expect_expressions(args.expect) if args.expect else []
+            proof_out: Optional[Path] = (
+                validate_proof_out_path(args.proof_out) if args.proof_out is not None else None
             )
+            pick = _parse_pick_fields(args.pick)
+            req_kwargs: Dict[str, Any] = {
+                "url": args.url,
+                "method": "GET",
+                "vault": args.vault,
+                "state_file": args.state_file,
+                "extra_headers": args.header,
+                "header_from_cookie": args.header_from_cookie,
+                "header_from_ls": args.header_from_ls,
+                "timeout_secs": args.timeout,
+                "allow_private": args.allow_private,
+            }
+            if expect_specs or proof_out is not None:
+                req_kwargs["capture_proof"] = True
+            res = execute_direct_request(**req_kwargs)
             return _emit_api_execution_result(
                 res,
                 as_json=as_json,
@@ -1114,6 +1195,8 @@ def _run_api_cli(api_argv: List[str]) -> int:
                 max_chars=args.max_chars,
                 include_meta=args.meta,
                 shape_only=args.shape,
+                expect_specs=expect_specs,
+                proof_out=proof_out,
             )
 
         if args.api_action == "request":

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import errno
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -12,8 +14,11 @@ import re
 import socket
 import ssl
 import stat
+import sys
 import time
 import zlib
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import ParseResult, parse_qsl, urlencode, urljoin, urlparse, urlunparse
@@ -32,6 +37,13 @@ EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_AUTH_EXPIRED = 2
 EXIT_WAF_FALLBACK = 3
+EXIT_EXPECTATION_FAILED = 4
+
+ACTION_PROOF_SCHEMA = "sessfork.action-proof.v1"
+MAX_EXPECT_COUNT = 32
+MAX_EXPECT_EXPR_LEN = 512
+MAX_EXPECT_PATH_DEPTH = 32
+MAX_PROOF_DETAIL_LEN = 160
 
 DEFAULT_TIMEOUT_SECS = 15.0
 MAX_TIMEOUT_SECS = 120.0
@@ -55,6 +67,9 @@ _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]+$")
 _TEMPLATE_PARAM_RE = re.compile(r"\{([A-Za-z0-9_.-]+)\}")
 _BODY_PARAM_FULL_RE = re.compile(r"^\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))?\}$")
 _BODY_PARAM_INLINE_RE = re.compile(r"\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))?\}")
+_EXPECT_STATUS_RE = re.compile(r"^status\s*(!=|>=|<=|==|=|>|<)\s*([1-5][0-9]{2}|[1-5][xX]{2})$")
+_EXPECT_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9_$-]+$")
+_EXPECT_NUMBER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
 
 _SENSITIVE_HEADER_SUBSTRINGS = (
     "cookie",
@@ -749,6 +764,7 @@ def execute_direct_request(
     timeout_secs: float = DEFAULT_TIMEOUT_SECS,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
     allow_private: bool = False,
+    capture_proof: bool = False,
 ) -> Dict[str, Any]:
     """Execute one direct HTTP request using matched cookies/LocalStorage from `state_file`."""
     norm_method = method.strip().upper()
@@ -951,7 +967,7 @@ def execute_direct_request(
                         f"Stopped cross-host redirect to '{next_host}' without forwarding credentials. "
                         f"Retry directly against '{next_host}' if it is an API endpoint, or inspect in L2 `sessfork-mcp`."
                     )
-                return {
+                redirect_result: Dict[str, Any] = {
                     "ok": False,
                     "exit_code": EXIT_ERROR if diagnosis == "write_redirect_blocked" else EXIT_AUTH_EXPIRED,
                     "method": norm_method,
@@ -968,6 +984,13 @@ def execute_direct_request(
                     "raw_text": None,
                     "body_bytes": len(raw_body),
                 }
+                if capture_proof:
+                    redirect_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
+                    redirect_result["_raw_body_text"] = (
+                        raw_body.decode("utf-8", errors="replace") if raw_body else ""
+                    )
+                    redirect_result["_is_json"] = False
+                return redirect_result
             if hop >= MAX_REDIRECTS:
                 raise DirectApiError(f"Exceeded max same-host redirects ({MAX_REDIRECTS}){write_hint}")
             if to_get:
@@ -1007,7 +1030,7 @@ def execute_direct_request(
             exit_code, diag, next_act = classified
             if write_dispatched and exit_code == EXIT_WAF_FALLBACK:
                 next_act = f"Received HTTP {status}. Verify the original write before any further action. Do not resubmit."
-            return {
+            classified_result: Dict[str, Any] = {
                 "ok": False,
                 "exit_code": exit_code,
                 "method": norm_method,
@@ -1023,8 +1046,13 @@ def execute_direct_request(
                 "raw_text": None if is_json else text_body[:512],
                 "body_bytes": len(raw_body),
             }
+            if capture_proof:
+                classified_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
+                classified_result["_raw_body_text"] = text_body
+                classified_result["_is_json"] = is_json
+            return classified_result
 
-        return {
+        final_result: Dict[str, Any] = {
             "ok": ok,
             "exit_code": EXIT_OK if ok else EXIT_ERROR,
             "method": norm_method,
@@ -1040,6 +1068,11 @@ def execute_direct_request(
             "raw_text": None if is_json else text_body,
             "body_bytes": len(raw_body),
         }
+        if capture_proof:
+            final_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
+            final_result["_raw_body_text"] = text_body
+            final_result["_is_json"] = is_json
+        return final_result
 
     raise DirectApiError(
         f"Unexpected redirect termination (matched_cookies={last_cookie_count}, missing={last_missing_keys})"
@@ -1830,3 +1863,501 @@ def parse_param_assignments(raw_params: Sequence[str]) -> Dict[str, str]:
             raise DirectApiError(f"Empty key in --param {item!r}")
         out[key] = v
     return out
+
+
+@dataclass(frozen=True)
+class ExpectSpec:
+    """Parsed deterministic read-only ActionProof assertion."""
+
+    expr: str
+    kind: str  # "status" | "json" | "contains" | "not-contains"
+    op: str = ""
+    path: Tuple[str, ...] = ()
+    expected: Any = None
+    status_class: Optional[int] = None
+
+
+def _json_type_name(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, (int, float)):
+        return "number"
+    if isinstance(val, str):
+        return "string"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return type(val).__name__
+
+
+def _bound_proof_detail(detail: str) -> str:
+    clean = "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in detail).strip()
+    if len(clean) > MAX_PROOF_DETAIL_LEN:
+        return clean[: MAX_PROOF_DETAIL_LEN - 3] + "..."
+    return clean
+
+
+def _parse_json_expect_literal(raw_val: str, op: str, raw_expr: str) -> Any:
+    val = raw_val.strip()
+    if not val:
+        raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: missing expected value")
+    if val.startswith("{") or val.startswith("["):
+        raise DirectApiError(
+            f"Invalid --expect expression {raw_expr!r}: object/array literals are not supported; compare scalar fields or .length"
+        )
+    if val.startswith('"'):
+        try:
+            parsed = json.loads(val)
+        except json.JSONDecodeError as exc:
+            raise DirectApiError(
+                f"Invalid --expect expression {raw_expr!r}: malformed quoted string ({exc.msg})"
+            ) from exc
+        if not isinstance(parsed, str):
+            raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: expected JSON string literal")
+        expected: Any = parsed
+    elif val == "true":
+        expected = True
+    elif val == "false":
+        expected = False
+    elif val == "null":
+        expected = None
+    elif _EXPECT_NUMBER_RE.match(val):
+        num: Any = float(val) if "." in val else int(val)
+        if isinstance(num, float) and not math.isfinite(num):
+            raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: non-finite number")
+        expected = num
+    else:
+        if val[0] in ("=", "!", ">", "<"):
+            raise DirectApiError(
+                f"Invalid --expect expression {raw_expr!r}: malformed operator (quote string literals starting with '=','!','>','<')"
+            )
+        expected = val
+
+    if op in (">", ">=", "<", "<="):
+        if isinstance(expected, bool) or not isinstance(expected, (int, float)):
+            raise DirectApiError(
+                f"Invalid --expect expression {raw_expr!r}: operator '{op}' requires a numeric literal"
+            )
+    return expected
+
+
+def parse_expect_expression(raw: str) -> ExpectSpec:
+    """Parse one deterministic `--expect` assertion fail-closed (pure Python, linear time)."""
+    if not isinstance(raw, str) or not raw or not raw.strip():
+        raise DirectApiError("Invalid --expect expression: empty assertion")
+    if len(raw) > MAX_EXPECT_EXPR_LEN:
+        raise DirectApiError(
+            f"Invalid --expect expression: exceeds {MAX_EXPECT_EXPR_LEN} character limit"
+        )
+    if _has_ctl_chars(raw):
+        raise DirectApiError("Invalid --expect expression: control characters are not allowed")
+
+    if raw.startswith("contains:"):
+        needle = raw[len("contains:") :]
+        if not needle:
+            raise DirectApiError("Invalid --expect expression 'contains:': substring must not be empty")
+        return ExpectSpec(expr=raw, kind="contains", expected=needle)
+
+    if raw.startswith("not-contains:"):
+        needle = raw[len("not-contains:") :]
+        if not needle:
+            raise DirectApiError("Invalid --expect expression 'not-contains:': substring must not be empty")
+        return ExpectSpec(expr=raw, kind="not-contains", expected=needle)
+
+    trimmed = raw.strip()
+    if trimmed.startswith("json:"):
+        body = trimmed[len("json:") :]
+        if not body:
+            raise DirectApiError(f"Invalid --expect expression {raw!r}: missing json path and comparison")
+        op_idx = -1
+        for i, ch in enumerate(body):
+            if ch in ("!", "=", ">", "<"):
+                op_idx = i
+                break
+        if op_idx <= 0:
+            raise DirectApiError(
+                f"Invalid --expect expression {raw!r}: expected json:<path><op><value>"
+            )
+        two = body[op_idx : op_idx + 2]
+        if two in ("!=", ">=", "<=", "=="):
+            raw_op = two
+        elif body[op_idx] in ("=", ">", "<"):
+            raw_op = body[op_idx]
+        else:
+            raise DirectApiError(
+                f"Invalid --expect expression {raw!r}: unsupported operator near {body[op_idx : op_idx + 2]!r}"
+            )
+        op = "=" if raw_op == "==" else raw_op
+        raw_path = body[:op_idx].strip()
+        raw_val = body[op_idx + len(raw_op) :]
+        if not raw_path or raw_path.startswith(".") or raw_path.endswith(".") or ".." in raw_path:
+            raise DirectApiError(f"Invalid --expect expression {raw!r}: malformed JSON path {raw_path!r}")
+        segs = tuple(raw_path.split("."))
+        if len(segs) > MAX_EXPECT_PATH_DEPTH:
+            raise DirectApiError(
+                f"Invalid --expect expression {raw!r}: JSON path exceeds max depth {MAX_EXPECT_PATH_DEPTH}"
+            )
+        for seg in segs:
+            if not _EXPECT_PATH_SEG_RE.match(seg):
+                raise DirectApiError(
+                    f"Invalid --expect expression {raw!r}: invalid JSON path segment {seg!r}"
+                )
+        expected = _parse_json_expect_literal(raw_val, op, raw)
+        return ExpectSpec(expr=trimmed, kind="json", op=op, path=segs, expected=expected)
+
+    if trimmed.startswith("status"):
+        m_status = _EXPECT_STATUS_RE.match(trimmed)
+        if not m_status:
+            raise DirectApiError(
+                f"Invalid --expect expression {raw!r}: expected status<op><100..599|1xx..5xx>"
+            )
+        raw_op, val_str = m_status.group(1), m_status.group(2)
+        op = "=" if raw_op == "==" else raw_op
+        if val_str.lower().endswith("xx"):
+            if op not in ("=", "!="):
+                raise DirectApiError(
+                    f"Invalid --expect expression {raw!r}: status class '{val_str}' only supports '=' or '!='"
+                )
+            return ExpectSpec(expr=trimmed, kind="status", op=op, status_class=int(val_str[0]))
+        return ExpectSpec(expr=trimmed, kind="status", op=op, expected=int(val_str))
+
+    raise DirectApiError(
+        f"Invalid --expect expression {raw!r}: expected status<op><code|Nxx>, json:<path><op><value>, contains:<text>, or not-contains:<text>"
+    )
+
+
+def parse_expect_expressions(exprs: Sequence[str]) -> List[ExpectSpec]:
+    if len(exprs) > MAX_EXPECT_COUNT:
+        raise DirectApiError(f"Too many --expect assertions ({len(exprs)} > {MAX_EXPECT_COUNT})")
+    return [parse_expect_expression(expr) for expr in exprs]
+
+
+def _resolve_expect_json_path(obj: Any, path: Tuple[str, ...]) -> Tuple[bool, Any, Optional[str]]:
+    cur = obj
+    last_idx = len(path) - 1
+    for idx, seg in enumerate(path):
+        is_last = idx == last_idx
+        if isinstance(cur, dict):
+            if seg in cur:
+                cur = cur[seg]
+            elif is_last and seg == "length":
+                cur = len(cur)
+            else:
+                return False, None, "path not found"
+        elif isinstance(cur, list):
+            if is_last and seg == "length":
+                cur = len(cur)
+            elif seg.isascii() and seg.isdigit():
+                pos = int(seg)
+                if 0 <= pos < len(cur):
+                    cur = cur[pos]
+                else:
+                    return False, None, "path not found"
+            else:
+                return False, None, "path not found"
+        elif isinstance(cur, str):
+            if is_last and seg == "length":
+                cur = len(cur)
+            else:
+                return False, None, "path not found"
+        else:
+            if is_last and seg == "length":
+                return False, None, f"cannot read .length on {_json_type_name(cur)}"
+            return False, None, "path not found"
+    return True, cur, None
+
+
+def _compare_numeric(actual: Any, op: str, expected: Any) -> bool:
+    if op == ">":
+        return bool(actual > expected)
+    if op == ">=":
+        return bool(actual >= expected)
+    if op == "<":
+        return bool(actual < expected)
+    if op == "<=":
+        return bool(actual <= expected)
+    if op == "=":
+        return bool(actual == expected)
+    if op == "!=":
+        return bool(actual != expected)
+    return False
+
+
+def _json_scalar_equal(actual: Any, expected: Any) -> bool:
+    if expected is None:
+        return actual is None
+    if isinstance(expected, bool):
+        return isinstance(actual, bool) and actual is expected
+    if isinstance(expected, (int, float)):
+        return isinstance(actual, (int, float)) and not isinstance(actual, bool) and actual == expected
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual == expected
+    return False
+
+
+def _evaluate_expect_spec(
+    spec: ExpectSpec,
+    *,
+    status: int,
+    is_json: bool,
+    json_data: Any,
+    body_text: str,
+) -> Dict[str, Any]:
+    if spec.kind == "status":
+        if spec.status_class is not None:
+            in_class = (spec.status_class * 100) <= status <= (spec.status_class * 100 + 99)
+            ok = in_class if spec.op == "=" else not in_class
+            label = f"{spec.op}{spec.status_class}xx"
+        else:
+            ok = _compare_numeric(status, spec.op, spec.expected)
+            label = f"{spec.op}{spec.expected}"
+        detail = f"status {status} matched {label}" if ok else f"status {status} did not match {label}"
+        return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    if spec.kind == "contains":
+        ok = str(spec.expected) in body_text
+        detail = "matched in response body" if ok else "not found in response body"
+        return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    if spec.kind == "not-contains":
+        ok = str(spec.expected) not in body_text
+        detail = "absent from response body" if ok else "unexpectedly found in response body"
+        return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    # spec.kind == "json"
+    if not is_json:
+        return {
+            "expr": spec.expr,
+            "passed": False,
+            "detail": _bound_proof_detail("response body is not valid JSON"),
+        }
+    found, actual, err_detail = _resolve_expect_json_path(json_data, spec.path)
+    if not found:
+        return {
+            "expr": spec.expr,
+            "passed": False,
+            "detail": _bound_proof_detail(err_detail or "path not found"),
+        }
+
+    is_length_check = bool(spec.path and spec.path[-1] == "length" and isinstance(actual, int) and not isinstance(actual, bool))
+    actual_type = _json_type_name(actual)
+    expected_type = _json_type_name(spec.expected)
+
+    if spec.op in (">", ">=", "<", "<="):
+        if isinstance(actual, bool) or not isinstance(actual, (int, float)) or not math.isfinite(actual):
+            return {
+                "expr": spec.expr,
+                "passed": False,
+                "detail": _bound_proof_detail(f"expected number, got {actual_type}"),
+            }
+        ok = _compare_numeric(actual, spec.op, spec.expected)
+        if is_length_check:
+            detail = (
+                f"length {actual} matched {spec.op}{spec.expected}"
+                if ok
+                else f"length {actual} did not match {spec.op}{spec.expected}"
+            )
+        else:
+            detail = f"matched ({actual_type})" if ok else f"comparison failed ({actual_type})"
+        return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    if spec.op == "=":
+        ok = _json_scalar_equal(actual, spec.expected)
+        if ok:
+            detail = f"matched (length={actual})" if is_length_check else f"matched ({actual_type})"
+        elif is_length_check:
+            detail = f"length {actual} did not match ={spec.expected}"
+        elif actual_type != expected_type:
+            detail = f"type mismatch: expected {expected_type}, got {actual_type}"
+        else:
+            detail = f"value mismatch ({actual_type})"
+        return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    # spec.op == "!="
+    ok = not _json_scalar_equal(actual, spec.expected)
+    if ok:
+        detail = f"matched (length={actual})" if is_length_check else f"matched ({actual_type})"
+    elif is_length_check:
+        detail = f"length {actual} did not match !={spec.expected}"
+    else:
+        detail = f"value matched forbidden expectation ({actual_type})"
+    return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+
+def evaluate_action_proof(
+    result: Dict[str, Any],
+    specs: Sequence[ExpectSpec],
+    *,
+    checked_at: Optional[str] = None,
+) -> Tuple[Dict[str, Any], int]:
+    """Evaluate read-only ActionProof assertions and build a zero-secret v1 receipt."""
+    ts = checked_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    method = str(result.get("method", "GET")).upper()
+    safe_url = redact_url_for_display(str(result.get("url") or ""))
+    status = int(result.get("status", 0))
+    body_bytes = int(result.get("body_bytes", 0))
+
+    if isinstance(result.get("_body_sha256"), str):
+        body_sha256 = str(result["_body_sha256"])
+    else:
+        fallback_text = str(result.get("raw_text") or "")
+        if not fallback_text and result.get("data") is not None:
+            fallback_text = json.dumps(result["data"], ensure_ascii=False, separators=(",", ":"))
+        body_sha256 = hashlib.sha256(fallback_text.encode("utf-8")).hexdigest()
+
+    if isinstance(result.get("_raw_body_text"), str):
+        body_text = str(result["_raw_body_text"])
+    elif result.get("raw_text") is not None:
+        body_text = str(result["raw_text"])
+    elif result.get("data") is not None:
+        body_text = json.dumps(result["data"], ensure_ascii=False, separators=(",", ":"))
+    else:
+        body_text = ""
+
+    is_json = bool(result["_is_json"]) if "_is_json" in result else (result.get("data") is not None)
+    json_data = result.get("data")
+
+    checks = [
+        _evaluate_expect_spec(
+            spec,
+            status=status,
+            is_json=is_json,
+            json_data=json_data,
+            body_text=body_text,
+        )
+        for spec in specs
+    ]
+
+    base_exit = int(result.get("exit_code", EXIT_ERROR))
+    base_ok = bool(result.get("ok"))
+    has_status_check = any(s.kind == "status" for s in specs)
+    all_checks_passed = all(c["passed"] for c in checks)
+
+    if base_exit in (EXIT_AUTH_EXPIRED, EXIT_WAF_FALLBACK):
+        passed = False
+        final_exit = base_exit
+    elif specs:
+        if not all_checks_passed:
+            passed = False
+            final_exit = EXIT_EXPECTATION_FAILED
+        elif base_ok or has_status_check:
+            passed = True
+            final_exit = EXIT_OK
+        else:
+            passed = False
+            final_exit = EXIT_EXPECTATION_FAILED
+    else:
+        passed = base_ok
+        final_exit = EXIT_OK if base_ok else base_exit
+
+    proof: Dict[str, Any] = {
+        "schema": ACTION_PROOF_SCHEMA,
+        "checked_at": ts,
+        "method": method,
+        "url": safe_url,
+        "status": status,
+        "body_sha256": body_sha256,
+        "body_bytes": body_bytes,
+        "passed": passed,
+        "checks": checks,
+    }
+    if not passed and not base_ok and result.get("diagnosis"):
+        proof["diagnosis"] = _bound_proof_detail(str(result["diagnosis"]))
+    return proof, final_exit
+
+
+def _is_macos_system_alias(path: Path) -> bool:
+    if sys.platform != "darwin":
+        return False
+    raw_str = str(path)
+    if raw_str not in ("/tmp", "/var", "/etc"):
+        return False
+    try:
+        link_target = os.readlink(raw_str)
+    except OSError:
+        return False
+    expected = f"private{raw_str}"
+    return link_target in (expected, "/" + expected)
+
+
+def _reject_symlinked_ancestors(parent: Path) -> None:
+    cur = parent
+    while True:
+        if cur.is_symlink() and not _is_macos_system_alias(cur):
+            raise DirectApiError(f"Refusing symlinked --proof-out directory: {cur}")
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+
+
+def validate_proof_out_path(path: Path) -> Path:
+    """Validate `--proof-out` target before request dispatch (fail-closed on symlinks/dirs)."""
+    raw_str = str(path)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise DirectApiError("Invalid --proof-out path")
+    raw = path.expanduser()
+    if raw.is_symlink():
+        raise DirectApiError(f"Refusing symlinked --proof-out path: {raw}")
+    _reject_symlinked_ancestors(raw.parent)
+    try:
+        st = os.lstat(raw)
+    except FileNotFoundError:
+        st = None
+    except OSError as exc:
+        raise DirectApiError(f"Invalid --proof-out path {raw}: {exc}") from exc
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise DirectApiError(f"Refusing symlinked --proof-out path: {raw}")
+        if not stat.S_ISREG(st.st_mode):
+            raise DirectApiError(f"Refusing non-regular --proof-out path: {raw}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise DirectApiError(f"--proof-out file is not owned by current user: {raw}")
+    try:
+        parent_st = os.lstat(raw.parent)
+    except FileNotFoundError:
+        parent_st = None
+    except OSError as exc:
+        raise DirectApiError(f"Invalid --proof-out directory {raw.parent}: {exc}") from exc
+    if parent_st is not None:
+        if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+            raise DirectApiError(f"Refusing non-directory --proof-out parent: {raw.parent}")
+    return raw
+
+
+def write_action_proof_0600(proof: Dict[str, Any], path: Path) -> Path:
+    """Write a redacted ActionProof JSON receipt with 0600 permissions and O_NOFOLLOW."""
+    target = validate_proof_out_path(path)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    validate_proof_out_path(target)
+
+    payload_bytes = (json.dumps(proof, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(target), flags, 0o600)
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", -1):
+            raise DirectApiError(f"Refusing symlinked --proof-out path: {target}") from exc
+        raise DirectApiError(f"Failed to open --proof-out path {target}: {exc}") from exc
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DirectApiError(f"Refusing non-regular --proof-out path: {target}")
+        if hasattr(os, "getuid") and st.st_uid != os.getuid():
+            raise DirectApiError(f"--proof-out file is not owned by current user: {target}")
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.ftruncate(fd, 0)
+        view = memoryview(payload_bytes)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise DirectApiError(f"Short write to --proof-out path: {target}")
+            written += n
+    finally:
+        os.close(fd)
+    return target
