@@ -177,6 +177,7 @@ impl DownloadTracker {
         session_id: &str,
         after_seq: u64,
         allow_missing_path: bool,
+        started_since: Option<Instant>,
     ) -> Vec<DownloadEvent> {
         let mut events: Vec<_> = self
             .entries
@@ -185,6 +186,7 @@ impl DownloadTracker {
                 e.session_id == session_id
                     && !e.consumed
                     && e.completed_seq > after_seq
+                    && started_since.is_none_or(|start| e.first_seen >= start)
                     && e.state == "completed"
                     && (allow_missing_path || e.file_path.is_some())
                     && !self.entries.values().any(|other| {
@@ -758,6 +760,7 @@ impl SharedState {
         after_seq: u64,
         timeout: Duration,
         wait_for_start: bool,
+        started_since: Option<Instant>,
     ) -> Vec<DownloadEvent> {
         let deadline = Instant::now() + timeout;
         let Ok(mut dt) = self.downloads.lock() else {
@@ -770,7 +773,7 @@ impl SharedState {
         loop {
             let now = Instant::now();
             let expired = self.is_closed() || now >= path_deadline;
-            let ready = dt.ready(session_id, after_seq, expired);
+            let ready = dt.ready(session_id, after_seq, expired, started_since);
             if !ready.is_empty() || expired {
                 for event in &ready {
                     if let Some(entry) = dt.entries.get_mut(&event.guid) {
@@ -784,6 +787,7 @@ impl SharedState {
                 .entries
                 .values()
                 .filter(|e| e.session_id == session_id && !e.consumed)
+                .filter(|e| started_since.is_none_or(|start| e.first_seen >= start))
             {
                 if e.state == "inProgress" {
                     in_progress = true;
@@ -2809,6 +2813,17 @@ impl CdpPipeClient {
         self.shared.last_network_seq(session_id)
     }
 
+    // Avoid cloning every intervening GET (including its headers) at each batch step.
+    pub fn has_write_since(&self, session_id: &str, after_seq: u64) -> bool {
+        let Ok(logs) = self.shared.network_logs.lock() else {
+            return true;
+        };
+        logs.get(session_id).is_some_and(|log| {
+            log.next_seq > after_seq
+                && log.entries.values().any(|e| e.seq > after_seq && e.involves_write())
+        })
+    }
+
     pub fn network_entries(&self, session_id: &str) -> Vec<NetworkEntry> {
         self.shared.get_network_entries(session_id)
     }
@@ -2883,9 +2898,10 @@ impl CdpPipeClient {
         after_seq: u64,
         timeout: Duration,
         wait_for_start: bool,
+        started_since: Option<Instant>,
     ) -> Vec<DownloadEvent> {
         self.shared
-            .take_downloads(session_id, after_seq, timeout, wait_for_start)
+            .take_downloads(session_id, after_seq, timeout, wait_for_start, started_since)
     }
 
     pub fn active_dialog(&self, session_id: &str) -> Option<ActiveJsDialog> {
@@ -3662,12 +3678,12 @@ mod tests {
         emit(json!({"method":"Page.frameDetached","sessionId":"A","params":{"frameId":"child"}}));
         download("child", "detached");
         assert!(shared
-            .take_downloads("B", 0, Duration::ZERO, true)
+            .take_downloads("B", 0, Duration::ZERO, true, None)
             .is_empty());
         assert!(shared
-            .take_downloads("", 0, Duration::ZERO, true)
+            .take_downloads("", 0, Duration::ZERO, true, None)
             .is_empty());
-        let receipts = shared.take_downloads("A", 0, Duration::ZERO, true);
+        let receipts = shared.take_downloads("A", 0, Duration::ZERO, true, None);
         assert_eq!(
             receipts.iter().map(|e| e.guid.as_str()).collect::<Vec<_>>(),
             ["first", "second"]
@@ -3675,7 +3691,7 @@ mod tests {
         shared.clear_session("A");
         download("top", "closed");
         assert!(shared
-            .take_downloads("A", 0, Duration::ZERO, true)
+            .take_downloads("A", 0, Duration::ZERO, true, None)
             .is_empty());
     }
 
@@ -3705,21 +3721,21 @@ mod tests {
         finish("other");
         begin("A", "newer");
         finish("newer");
-        let click = shared.take_downloads("A", fence, Duration::ZERO, false);
+        let click = shared.take_downloads("A", fence, Duration::ZERO, false, None);
         assert_eq!(click.len(), 1);
         assert_eq!(click[0].guid, "newer");
-        let batch = shared.take_downloads("B", 0, Duration::ZERO, true);
+        let batch = shared.take_downloads("B", 0, Duration::ZERO, true, None);
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].guid, "other");
         finish("other");
         assert!(shared
-            .take_downloads("B", 0, Duration::ZERO, true)
+            .take_downloads("B", 0, Duration::ZERO, true, None)
             .is_empty());
-        let wait = shared.take_downloads("A", 0, Duration::ZERO, true);
+        let wait = shared.take_downloads("A", 0, Duration::ZERO, true, None);
         assert_eq!(wait.len(), 1);
         assert_eq!(wait[0].file_path.as_deref(), Some(Path::new("older")));
         assert!(shared
-            .take_downloads("A", 0, Duration::ZERO, true)
+            .take_downloads("A", 0, Duration::ZERO, true, None)
             .is_empty());
     }
 
@@ -3730,7 +3746,7 @@ mod tests {
             shared.record_download_begin(sid, "", sid.into(), String::new(), "report.csv".into());
             if sid == "B" {
                 assert!(shared
-                    .take_downloads("A", 0, Duration::ZERO, true)
+                    .take_downloads("A", 0, Duration::ZERO, true, None)
                     .is_empty());
             }
             shared.record_download_progress(
@@ -3743,11 +3759,11 @@ mod tests {
             );
         }
         assert!(shared
-            .take_downloads("A", 0, Duration::ZERO, true)
+            .take_downloads("A", 0, Duration::ZERO, true, None)
             .is_empty());
-        assert_eq!(shared.take_downloads("B", 0, Duration::ZERO, true).len(), 1);
+        assert_eq!(shared.take_downloads("B", 0, Duration::ZERO, true, None).len(), 1);
         assert!(shared
-            .take_downloads("A", 0, Duration::ZERO, true)
+            .take_downloads("A", 0, Duration::ZERO, true, None)
             .is_empty());
     }
 
@@ -3758,12 +3774,12 @@ mod tests {
             shared.record_download_begin(sid, "", sid.into(), String::new(), "export.csv".into());
         }
         shared.record_download_progress("", "b".into(), "completed".into(), 3, 3, Some("b".into()));
-        let fast = shared.take_downloads("b", 0, Duration::ZERO, true);
+        let fast = shared.take_downloads("b", 0, Duration::ZERO, true, None);
         assert_eq!(fast.len(), 1);
         assert_eq!(fast[0].guid, "b");
         shared.record_download_progress("", "a".into(), "completed".into(), 3, 3, Some("a".into()));
-        assert_eq!(shared.take_downloads("a", 0, Duration::ZERO, true).len(), 1);
-        assert!(shared.take_downloads("b", 0, Duration::ZERO, true).is_empty());
+        assert_eq!(shared.take_downloads("a", 0, Duration::ZERO, true, None).len(), 1);
+        assert!(shared.take_downloads("b", 0, Duration::ZERO, true, None).is_empty());
     }
 
     #[test]
@@ -3772,9 +3788,9 @@ mod tests {
         shared.record_download_begin("A", "", "g".into(), String::new(), "export.txt".into());
         shared.record_download_progress("", "g".into(), "completed".into(), 1, 1, None);
         assert!(shared
-            .take_downloads("B", 0, Duration::ZERO, false)
+            .take_downloads("B", 0, Duration::ZERO, false, None)
             .is_empty());
-        let events = shared.take_downloads("A", 0, Duration::ZERO, true);
+        let events = shared.take_downloads("A", 0, Duration::ZERO, true, None);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].suggested_filename, "export.txt");
     }

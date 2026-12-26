@@ -63,10 +63,15 @@ impl BrowserManager {
         selector: Option<&str>,
     ) -> Result<Option<ActionBlock>, String> {
         let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
-        self.execute_click_object(sid, &obj_id)
+        self.execute_click_object(sid, &obj_id, None).map(|(block, _)| block)
     }
 
-    pub(super) fn execute_click_object(&self, sid: &str, obj_id: &str) -> Result<Option<ActionBlock>, String> {
+    pub(super) fn execute_click_object(
+        &self,
+        sid: &str,
+        obj_id: &str,
+        wait_probe: Option<&str>,
+    ) -> Result<(Option<ActionBlock>, bool), String> {
         let decl = if self.core.cfg.guard_destructive {
             build_click_function_decl(self.guard.token(), GUARD_DEFAULT_WINDOW_MS)
         } else {
@@ -84,6 +89,10 @@ impl BrowserManager {
                 }"#
             .to_string()
         };
+        let decl = match wait_probe {
+            Some(probe) => format!("function() {{ const result = ({decl}).call(this); result.waitPending = {probe}; return result; }}"),
+            None => decl,
+        };
         let click_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
             json!({
@@ -99,13 +108,15 @@ impl BrowserManager {
         }
         if let Some(guard_val) = click_res.pointer("/result/value/guardBlocked") {
             if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate") {
-                return Ok(Some(ActionBlock::Guarded(intercept)));
+                return Ok((Some(ActionBlock::Guarded(intercept)), false));
             }
         }
-        Ok(click_res
+        let blocked = click_res
             .pointer("/result/value/blocked")
             .and_then(|v| v.as_str())
-            .map(|s| ActionBlock::DomState(s.to_string())))
+            .map(|s| ActionBlock::DomState(s.to_string()));
+        let pending = click_res.pointer("/result/value/waitPending").and_then(Value::as_bool) == Some(true);
+        Ok((blocked, pending))
     }
 
     pub(super) fn execute_trusted_click_once(
@@ -353,7 +364,7 @@ impl BrowserManager {
         let saved_downloads = if blocked.is_some() {
             Vec::new()
         } else {
-            self.harvest_downloads(&sid, prev_dl_seq, Duration::from_millis(2_500), false)
+            self.harvest_downloads(&sid, prev_dl_seq, Duration::from_millis(2_500), false, None)
         };
         evidence.download_saved = saved_downloads
             .iter()

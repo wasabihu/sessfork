@@ -326,6 +326,7 @@ impl BrowserManager {
         after_seq: u64,
         timeout: Duration,
         wait_for_start: bool,
+        started_since: Option<Instant>,
     ) -> Vec<SavedDownload> {
         let mut out = Vec::new();
         let Ok((dl_dir, incoming_dir)) = ensure_downloads_incoming_dir(&self.core.cfg.output_dir) else {
@@ -334,7 +335,7 @@ impl BrowserManager {
         let Ok(cdp) = self.cdp() else {
             return out;
         };
-        for ev in cdp.take_downloads(session_id, after_seq, timeout, wait_for_start) {
+        for ev in cdp.take_downloads(session_id, after_seq, timeout, wait_for_start, started_since) {
             if let Ok((saved_path, bytes)) = finalize_incoming_download(
                 &dl_dir,
                 &incoming_dir,
@@ -355,8 +356,15 @@ impl BrowserManager {
         &self,
         session_id: &str,
         timeout: Duration,
+        batch: Option<(u64, Instant)>,
     ) -> Result<Vec<SavedDownload>, String> {
-        let files = self.harvest_downloads(session_id, 0, timeout, true);
+        let (after_seq, started_since) = batch.map_or((0, None), |(seq, start)| (seq, Some(start)));
+        let mut files = self.harvest_downloads(session_id, after_seq, timeout, true, started_since);
+        if files.is_empty() && batch.is_some() {
+            // A previous download is still retrievable, but only after giving the
+            // current batch its requested time to produce a new one.
+            files = self.harvest_downloads(session_id, 0, Duration::ZERO, true, None);
+        }
         if files.is_empty() {
             return Err(format!(
                 "Timed out waiting for completed download after {:.1}s",
@@ -386,7 +394,7 @@ impl BrowserManager {
         let mut msg = if download {
             let wait_secs = seconds.unwrap_or(15.0).clamp(0.5, 30.0);
             let sid = self.current_session_id()?;
-            let files = self.wait_for_downloads_impl(&sid, Duration::from_secs_f64(wait_secs))?;
+            let files = self.wait_for_downloads_impl(&sid, Duration::from_secs_f64(wait_secs), None)?;
             let mut out = String::from("Waited for completed download:\n");
             for file in files {
                 out.push_str(&format!(

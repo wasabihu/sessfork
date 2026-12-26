@@ -1,5 +1,6 @@
 use super::BrowserManager;
 use super::config::{DEFAULT_CDP_TIMEOUT, DEFAULT_MAX_SNAPSHOT_CHARS};
+use super::state::TabState;
 use crate::forms::{FormFieldMode, MAX_FORM_FILL_FIELDS, ResolvedFormField, build_post_fill_check_expression, contains_dangerous_html, format_fill_receipt, parse_form_fill_fields, parse_handoff_uploads};
 use crate::guard::build_dirty_dom_collect_js_for_origin;
 use crate::handoff::{ActiveHandoff, HANDOFF_START_COOLDOWN, HandoffLaunchRequest, check_handoff_start_host_allowed, collect_handoff_state, find_headed_browser_binary, launch_handoff_window, parse_allow_domains, raw_cdp_cookie_unfiltered, sanitize_reason, sanitize_url_for_receipt, validate_http_handoff_url};
@@ -77,6 +78,22 @@ impl HandoffController {
         count
     }
 
+    fn launch_window(
+        &mut self,
+        request: HandoffLaunchRequest<'_>,
+        replace_existing: bool,
+        replace_id: Option<&str>,
+    ) -> Result<ActiveHandoff, String> {
+        let window = launch_handoff_window(request)?;
+        // Only a successfully launched window can retire a previous one.
+        if let Some(id) = replace_id {
+            self.cleanup_by_id(id);
+        } else if replace_existing {
+            self.cleanup_for_tab(&window.tab_target_id);
+        }
+        Ok(window)
+    }
+
     pub(super) fn cleanup_by_id(&mut self, id: &str) -> bool {
         if let Some(mut ho) = self.active_handoffs.remove(id) {
             ho.cleanup();
@@ -138,9 +155,25 @@ impl HandoffController {
 }
 
 impl BrowserManager {
+    fn handoff_source_index(&self, id: &str) -> Result<usize, String> {
+        let Some(ho) = self.handoff.active_handoffs.get(id) else {
+            if !self.handoff.is_active() {
+                return Err("No active browser_handoff session".to_string());
+            }
+            return Err(format!("Handoff '{}' not found (active: {})", id, self.handoff.active_ids_csv()));
+        };
+        let index = self.core.tabs.iter().position(|tab| {
+            tab.target_id == ho.tab_target_id && tab.context_name == ho.source_context_name
+        }).ok_or_else(|| format!("Handoff '{id}' source tab no longer exists; window kept open"))?;
+        if self.core.scoped_tab_active && self.core.current_tab != index {
+            return Err(format!("tabId does not match the source tab of handoff '{id}'"));
+        }
+        Ok(index)
+    }
+
     pub(super) fn resolve_handoff_upload_selector(
         &self,
-        sid: Option<&str>,
+        source: Option<&TabState>,
         explicit_selector: Option<&str>,
         ref_id: Option<&str>,
     ) -> Result<String, String> {
@@ -148,13 +181,11 @@ impl BrowserManager {
             return Ok(sel.to_string());
         }
         if let Some(r) = ref_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(tab) = self.core.tabs.get(self.core.current_tab) {
+            if let Some(tab) = source {
                 if let Some(mapped) = tab.ax.selector_ref_map.get(r) {
                     return Ok(mapped.clone());
                 }
-            }
-            if let Some(s) = sid {
-                if let Some(computed) = self.export_portable_selector_from_current_tab(s, r) {
+                if let Some(computed) = self.export_portable_selector_from_tab(tab, &tab.session_id, r) {
                     return Ok(computed);
                 }
             }
@@ -398,10 +429,10 @@ impl BrowserManager {
                 }
 
                 self.handoff.prune_dead();
-                let explicit_replace_id = handoff_id.map(str::trim).filter(|s| !s.is_empty());
-                if replace_existing {
-                    if let Some(target_id) = explicit_replace_id {
-                        self.handoff.cleanup_by_id(target_id);
+                let explicit_replace_id = handoff_id.map(str::trim).filter(|_| replace_existing);
+                if let Some(id) = explicit_replace_id {
+                    if !self.handoff.active_handoffs.contains_key(id) {
+                        return Err(format!("Handoff '{id}' not found; no window replaced"));
                     }
                 }
                 if let Some(last) = self.handoff.last_handoff_started {
@@ -431,12 +462,10 @@ impl BrowserManager {
                 let sid = tab.session_id.clone();
                 let src_context_name = tab.context_name.clone();
 
-                // When replaceExisting=true without an explicit handoffId, close only handoffs
-                // bound to the same tab so other conversations' temporary windows stay alive.
-                if replace_existing && explicit_replace_id.is_none() {
-                    self.handoff.cleanup_for_tab(&tab_target_id);
-                }
-                if self.handoff.active_count() >= MAX_CONCURRENT_HANDOFFS {
+                // Reserve the replacement slot without closing the original during preflight.
+                let replacing = explicit_replace_id.is_some() || (replace_existing
+                    && self.handoff.active_handoffs.values().any(|ho| ho.tab_target_id == tab_target_id));
+                if !replacing && self.handoff.active_count() >= MAX_CONCURRENT_HANDOFFS {
                     let active_list = self.handoff.active_summaries(now).join("; ");
                     return Err(format!(
                         "Maximum concurrent human handoff windows ({}) reached (active: {}); these windows may belong to other conversations, so wait and retry later, or complete/cancel only a handoffId that you started yourself (never cancel or replace another conversation's window)",
@@ -463,7 +492,7 @@ impl BrowserManager {
                     Vec::with_capacity(validated_uploads_raw.len());
                 for item in validated_uploads_raw {
                     let eff_sel = self.resolve_handoff_upload_selector(
-                        Some(&sid),
+                        Some(tab),
                         item.selector.as_deref(),
                         item.ref_id.as_deref(),
                     )?;
@@ -684,7 +713,7 @@ impl BrowserManager {
                     .join("handoff");
 
                 let has_prefill = !resolved_fields.is_empty() || !validated_uploads.is_empty();
-                let ho = launch_handoff_window(HandoffLaunchRequest {
+                let ho = self.handoff.launch_window(HandoffLaunchRequest {
                     headed_bin: &headed_bin,
                     handoff_root: &handoff_root,
                     tab_target_id: &tab_target_id,
@@ -694,7 +723,7 @@ impl BrowserManager {
                     profile: profile_loaded.as_ref(),
                     timeout: self.core.cfg.handoff_timeout,
                     wait_for_load: has_prefill,
-                })?;
+                }, replace_existing, explicit_replace_id)?;
 
                 let id = ho.handoff_id.clone();
                 let expires_secs = ho.remaining_secs(Instant::now());
@@ -759,6 +788,11 @@ impl BrowserManager {
                 Ok(msg)
             }
             "fill" => {
+                let req_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
+                let source_idx = self.handoff_source_index(req_id)?;
                 let parsed_fields = match fields_val {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => parse_form_fill_fields(v)?,
@@ -772,32 +806,20 @@ impl BrowserManager {
                 if resolved_fields.is_empty() && parsed_uploads.is_empty() {
                     return Err("browser_handoff action='fill' requires non-empty 'fields' or 'uploads'".to_string());
                 }
-                let active_sid = self.core.tabs.get(self.core.current_tab).map(|t| t.session_id.clone());
+                let source = &self.core.tabs[source_idx];
                 let mut validated_uploads = Vec::with_capacity(parsed_uploads.len());
                 for u in &parsed_uploads {
                     let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
                     let eff_sel = self.resolve_handoff_upload_selector(
-                        active_sid.as_deref(),
+                        Some(source),
                         u.selector.as_deref(),
                         u.ref_id.as_deref(),
                     )?;
                     validated_uploads.push((eff_sel, canon, names));
                 }
 
-                let req_id = handoff_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
-                let Some(ho) = self.handoff.active_handoffs.get_mut(req_id) else {
-                    if self.handoff.is_active() {
-                        return Err(format!(
-                            "Handoff '{}' not found (active: {})",
-                            req_id,
-                            self.handoff.active_ids_csv()
-                        ));
-                    }
-                    return Err("No active browser_handoff session".to_string());
-                };
+                let ho = self.handoff.active_handoffs.get_mut(req_id)
+                    .ok_or_else(|| "Handoff disappeared unexpectedly".to_string())?;
                 if !ho.is_window_alive() {
                     self.handoff.cleanup_by_id(req_id);
                     return Err(format!("Handoff '{}' window is already closed", req_id));
@@ -883,19 +905,9 @@ impl BrowserManager {
                     .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
                 let extra_allow = parse_allow_domains(allow_domains_val)?;
 
-                let (src_context_name, tab_target_id) = {
-                    let Some(ho) = self.handoff.active_handoffs.get(req_id) else {
-                        if self.handoff.is_active() {
-                            return Err(format!(
-                                "Handoff '{}' not found (active: {})",
-                                req_id,
-                                self.handoff.active_ids_csv()
-                            ));
-                        }
-                        return Err("No active browser_handoff session".to_string());
-                    };
-                    (ho.source_context_name.clone(), ho.tab_target_id.clone())
-                };
+                let source_idx = self.handoff_source_index(req_id)?;
+                self.require_tab_connection()?;
+                let src_context_name = self.core.tabs[source_idx].context_name.clone();
 
                 let (src_ctx_id, src_env, existing_origins) = self
                     .core.contexts
@@ -1018,11 +1030,8 @@ impl BrowserManager {
                     }
                 }
 
-                self.handoff.cleanup_by_id(req_id);
-
-                if let Some(idx) = self.core.tabs.iter().position(|t| t.target_id == tab_target_id) {
-                    self.core.current_tab = idx;
-                }
+                // Keep completion pinned to the originating tab, even with learned profile routing.
+                let restore = (!self.core.scoped_tab_active).then(|| self.activate_tab_scoped(source_idx));
                 let nav_out = self.tool_navigate(
                     &collected.end_url,
                     true,
@@ -1030,7 +1039,14 @@ impl BrowserManager {
                     compact,
                     scope_modal,
                     None,
-                )?;
+                );
+                if let Some(previous) = restore {
+                    // An implicit completion returns the source snapshot, so subsequent
+                    // unscoped actions must stay on that tab. Roll back only on error.
+                    self.restore_tab_after_scoped(if nav_out.is_ok() { None } else { previous });
+                }
+                let nav_out = nav_out?;
+                self.handoff.cleanup_by_id(req_id);
                 let sanitized_end = sanitize_url_for_receipt(&collected.end_url);
                 let invalid_suffix = if apply_summary.dropped_invalid_cookies > 0 {
                     format!(
@@ -1086,6 +1102,123 @@ mod tests {
             handoff_timeout: Duration::from_secs(600),
             trace_ring_steps: 16,
         })
+    }
+
+    fn manager_with_handoff() -> BrowserManager {
+        let mut mgr = test_browser_manager();
+        mgr.handoff.active_handoffs.insert(
+            "original".into(),
+            ActiveHandoff::new_for_test(
+                "original", "A", "https://a.example/", Instant::now() + Duration::from_secs(60), true,
+            ),
+        );
+        mgr
+    }
+
+    fn test_tab(id: &str) -> TabState {
+        TabState {
+            trace_tab: Default::default(),
+            target_id: id.into(),
+            session_id: format!("sid-{id}"),
+            context_name: "default".into(),
+            url: format!("https://{id}.example/"),
+            title: id.into(),
+            init_script_id: None,
+            installed_init_origin: None,
+            ax: Default::default(),
+            fresh_meta: None,
+            webmcp_error: None,
+            staged_uploads: Vec::new(),
+            last_hinted_host: None,
+            pending_combobox_mismatch: None,
+            consecutive_no_op: None,
+            last_observed_popup_seq: 0,
+            last_layout_blind_recorded_nav: None,
+        }
+    }
+
+    #[test]
+    fn rejected_replacement_keeps_original_window() {
+        let mut mgr = manager_with_handoff();
+        let replace = |mgr: &mut BrowserManager, id| {
+            mgr.tool_handoff("start", Some(id), None, false, None, None, None,
+                false, true, None, (None, None)).unwrap_err()
+        };
+        mgr.handoff.last_handoff_started = Some(Instant::now());
+        assert!(replace(&mut mgr, "original").contains("cooldown"));
+        assert!(mgr.handoff.active_handoffs.contains_key("original"));
+        mgr.handoff.last_handoff_started = None;
+        assert!(replace(&mut mgr, "missing").contains("not found"));
+        assert!(replace(&mut mgr, "original").contains("requires an active"));
+        assert!(mgr.handoff.active_handoffs.contains_key("original"));
+    }
+
+    #[test]
+    fn failed_launch_keeps_original_window() {
+        let mut mgr = manager_with_handoff();
+        let root = std::env::temp_dir().join(format!("sessfork-launch-fail-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let error = mgr.handoff.launch_window(HandoffLaunchRequest {
+            headed_bin: &root.join("nonexistent"),
+            handoff_root: &root,
+            tab_target_id: "A",
+            source_context_name: "default",
+            start_url: "https://a.example/",
+            initial_state: &StorageState { cookies: vec![], origins: vec![] },
+            profile: None,
+            timeout: Duration::from_secs(60),
+            wait_for_load: false,
+        }, true, Some("original")).err().unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert!(error.contains("Failed to launch handoff browser"), "{error}");
+        assert!(mgr.handoff.active_handoffs.contains_key("original"));
+    }
+
+    #[test]
+    fn complete_requires_the_original_tab_and_context() {
+        let mut mgr = manager_with_handoff();
+        mgr.core.tabs.push(test_tab("B"));
+        let complete = |mgr: &mut BrowserManager| {
+            mgr.tool_handoff("complete", Some("original"), None, false, None, None, None,
+                false, false, None, (None, None)).unwrap_err()
+        };
+        assert!(complete(&mut mgr).contains("source tab"));
+        mgr.core.tabs.push(test_tab("A"));
+        mgr.core.tabs[1].context_name = "other".into();
+        assert!(complete(&mut mgr).contains("source tab"));
+        mgr.core.tabs[1].context_name = "default".into();
+        mgr.core.scoped_tab_active = true;
+        assert!(complete(&mut mgr).contains("tabId"));
+        assert_eq!(mgr.core.current_tab, 0);
+        assert!(mgr.handoff.active_handoffs.contains_key("original"));
+    }
+
+    #[test]
+    fn handoff_upload_refs_do_not_fall_back_to_current_tab() {
+        let mut mgr = manager_with_handoff();
+        mgr.core.tabs.extend([test_tab("A"), test_tab("B")]);
+        mgr.core.current_tab = 1;
+        mgr.core.tabs[1].ax.selector_ref_map.insert("e7".into(), "#cover".into());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).canonicalize().unwrap();
+        mgr.core.cfg.upload_roots.push(root.clone());
+        let uploads = json!([{"ref": "e7", "paths": [root.join("Cargo.toml")]}]);
+        let fill = |mgr: &mut BrowserManager| {
+            mgr.tool_handoff("fill", Some("original"), None, false, None, None, Some(&uploads),
+                false, false, None, (None, None)).unwrap_err()
+        };
+        let err = fill(&mut mgr);
+        assert!(err.contains("could not be mapped"), "{err}");
+        mgr.core.tabs[0].ax.selector_ref_map.insert("e7".into(), "#attachment".into());
+        let source = mgr.handoff_source_index("original").unwrap();
+        assert_eq!(
+            mgr.resolve_handoff_upload_selector(Some(&mgr.core.tabs[source]), None, Some("e7")).unwrap(),
+            "#attachment"
+        );
+        // Only the correct map should get as far as the test window's absent CDP connection.
+        assert!(fill(&mut mgr).contains("CDP connection is closed"));
+        assert_eq!(mgr.core.current_tab, 1);
+        mgr.core.scoped_tab_active = true;
+        assert!(fill(&mut mgr).contains("tabId"));
     }
 
     #[test]

@@ -975,7 +975,10 @@ pub fn build_inspect_forms_expression(selector: Option<&str>) -> Result<String, 
     }}
   }}
 
-  const cfPageEl = document.querySelector('#challenge-form, #cf-challenge-running, #challenge-running, #challenge-stage, .cf-browser-verification, form[action*="__cf_chl_"]');
+  // Ordinary quiz forms also use challenge-* IDs. Require a second signal
+  // before recording a provider for the entire site.
+  const cfPageEl = document.querySelector('#cf-challenge-running, .cf-browser-verification, form[action*="__cf_chl_"]')
+    || (scriptProviders.has("cf_challenge") && document.querySelector('#challenge-form, #challenge-running, #challenge-stage'));
   if (cfPageEl && captchaSignals.length < MAX_CAPTCHA_SIGNALS) {{
     const rect = measureRect(cfPageEl);
     captchaSignals.push({{

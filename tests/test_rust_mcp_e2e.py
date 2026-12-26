@@ -144,6 +144,14 @@ setTimeout(() => {
   document.getElementById("app").innerHTML = "<h1>SPA Ready</h1><p>Hydrated body.</p>";
 }, 220);
 </script></body>"""
+        elif parsed.path == "/cross-start":
+            html = (f'<!doctype html><title>Start</title>'
+                    f'<a id="next" href="http://localhost:{self.server.server_port}/receipt-end">Next</a>')
+        elif parsed.path == "/receipt-end":
+            html = "<!doctype html><title>End</title><p>Complete</p>"
+        elif parsed.path == "/math-quiz":
+            html = """<!doctype html><title>Weekly math challenge</title>
+<form id="challenge-form"><input name="solution"><button>Check</button></form>"""
         elif parsed.path == "/action-receipts-ext":
             html = """<!doctype html><title>ReceiptsExt</title>
 <p>AlreadyHere</p>
@@ -2432,6 +2440,58 @@ class RustMcpE2ETestSuite(unittest.TestCase):
         client.initialize()
         return client
 
+    def test_private_baseline_keeps_only_issued_refs(self) -> None:
+        client = self._receipt_client(60, "--toolset=full")
+        url = self.origin + "/action-receipts"
+        error, page = client.call_tool("browser_navigate", {"url": url})
+        self.assertFalse(error, page)
+        old = re.search(r'button "Show"[^\n]*\[ref=(e\d+)\]', page)
+        self.assertIsNotNone(old, page)
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url, "snapshot": False})[0])
+        error, rejected = client.call_tool("browser_batch", {"steps": [
+            {"action": "click", "ref": old.group(1)},
+        ]})
+        self.assertTrue(error, rejected)
+        self.assertIn("not found", rejected)
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url, "snapshot": False})[0])
+        error, found = client.call_tool("browser_find", {"text": "Show", "role": "button"})
+        self.assertFalse(error, found)
+        current = re.search(r'\[ref=(e\d+)\]', found)
+        self.assertIsNotNone(current, found)
+        error, clicked = client.call_tool("browser_click", {"ref": current.group(1)})
+        self.assertFalse(error, clicked)
+        self.assertIn("Expanded", clicked)
+
+    def test_form_generic_challenge_id_needs_corroboration(self) -> None:
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        for layout in (False, True):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                client = _MCPClient(RUST_MCP_BIN, [
+                    f"--profiles-dir={root / 'profiles'}", f"--output-dir={root / 'out'}",
+                    f"--moli={MOLI_BIN}", "--no-handoff", *(["--layout"] if layout else []),
+                ])
+                try:
+                    site = root / "sites" / "127.0.0.1.json"
+                    error, text = client.call_tool("browser_navigate", {"url": self.origin + "/math-quiz"})
+                    self.assertFalse(error, text)
+                    error, text = client.call_tool("browser_inspect_forms")
+                    self.assertFalse(error, text)
+                    self.assertNotIn("CAPTCHA Hint:", text)
+                    if site.exists():
+                        self.assertEqual(json.loads(site.read_text()).get("knownCaptcha", "none"), "none")
+                    # A provider-specific form action is independent corroboration.
+                    error, text = client.call_tool("browser_evaluate", {
+                        "function": "()=>document.forms[0].setAttribute('action','/?__cf_chl_test=1')",
+                    })
+                    self.assertFalse(error, text)
+                    error, text = client.call_tool("browser_inspect_forms")
+                    self.assertFalse(error, text)
+                    self.assertIn("visible_challenge", text)
+                    self.assertEqual(json.loads(site.read_text())["knownCaptcha"], "turnstile")
+                finally:
+                    client.close()
+
     def test_14_file_selection_sends_one_change(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             file = Path(root) / "sample.txt"
@@ -2684,6 +2744,76 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                     self.assertIn("0fail, degraded=false", replay)
                     self.assertIn("(9 bytes)", replay)
 
+    def test_export_old_download_after_ui_change_does_not_save(self) -> None:
+        client = self._receipt_client()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+        self.assertFalse(client.call_tool("browser_evaluate", {
+            "function": "()=>document.getElementById('doc').click()",
+        })[0])
+        time.sleep(0.2)
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "click", "selector": "#show"},
+                      {"action": "wait_for", "download": True, "time": 1}],
+            "savePlaybook": {"id": "oldexport"},
+        })
+        self.assertFalse(error, text)
+        self.assertIn("(9 bytes)", text)
+        self.assertNotIn("Playbook Saved", text)
+        self.assertIn("INCOMPLETE", text)
+        error, replay = client.call_tool("browser_batch", {"playbook": "oldexport"})
+        self.assertTrue(error, replay)
+        self.assertIn("not found", replay)
+
+    def test_export_waits_for_new_file_even_when_old_file_is_ready(self) -> None:
+        client = self._receipt_client()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+        self.assertFalse(client.call_tool("browser_evaluate", {"function": """() => {
+            const doc = document.querySelector('#doc');
+            doc.click();
+            document.querySelector('#show').addEventListener('click', () => setTimeout(() => {
+                doc.href = '/unique-export';
+                doc.click();
+            }, 250));
+        }"""})[0])
+        time.sleep(0.2)
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "click", "selector": "#show"},
+                      {"action": "wait_for", "download": True, "time": 2}],
+            "savePlaybook": {"id": "newexport"},
+        })
+        self.assertFalse(error, text)
+        self.assertIn("(4 bytes)", text)
+        self.assertNotIn("(9 bytes)", text)
+        self.assertIn("Playbook Saved", text)
+        error, older = client.call_tool("browser_wait_for", {"download": True, "time": 1})
+        self.assertFalse(error, older)
+        self.assertIn("(9 bytes)", older)
+
+    def test_playbook_cross_host_is_saved_at_start(self) -> None:
+        client = self._receipt_client()
+        url = self.origin + "/cross-start"
+        # Arrive via a page-initiated redirect between calls. Neither the cached
+        # previous page nor the destination should own the new playbook.
+        self.assertFalse(client.call_tool("browser_navigate", {
+            "url": f"http://localhost:{self.port}/receipt-end",
+        })[0])
+        self.assertFalse(client.call_tool("browser_evaluate", {
+            "function": f"() => setTimeout(() => location.href = {json.dumps(url)}, 25)",
+        })[0])
+        time.sleep(0.3)
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "click", "selector": "#next"}],
+            "savePlaybook": {"id": "crosshost"},
+        })
+        self.assertFalse(error, text)
+        self.assertIn("Playbook Saved", text)
+        self.assertIn(f"http://localhost:{self.port}/receipt-end", text)
+        self.assertFalse(client.call_tool("browser_navigate", {"url": url})[0])
+        error, text = client.call_tool("browser_batch", {"playbook": "crosshost"})
+        self.assertFalse(error, text)
+        self.assertIn("0fail, degraded=false", text)
+        self.assertIn(f"http://localhost:{self.port}/receipt-end", text)
+
     def test_export_does_not_override_failure_block_or_preexisting_file(self) -> None:
         client = self._receipt_client()
         click = {"action": "click", "selector": "#doc"}
@@ -2760,6 +2890,80 @@ class RustMcpE2ETestSuite(unittest.TestCase):
             err, val = client.call_tool("browser_evaluate", {"function": "()=>40+2"})
             self.assertFalse(err, val)
             self.assertEqual(json.loads(val), 42)
+
+    def test_14_new_text_does_not_prove_which_write_failed(self) -> None:
+        client = self._receipt_client()
+        for selector, expected, endpoint in (
+            ("#local", "Stored", "/stats"), ("#view", "Details", "/previous-write"),
+        ):
+            with self.subTest(selector=selector):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+                if selector == "#view":
+                    self.assertFalse(client.call_tool("browser_click", {"selector": "#earlier"})[0])
+                error, text = client.call_tool("browser_batch", {"steps": [
+                    {"action": "click", "selector": selector},
+                    {"action": "wait_for", "text": expected, "time": 1},
+                ]})
+                self.assertEqual(_E2ETestHandler.writes, [endpoint])
+                self.assertIn(endpoint + " -> 500", text)
+                self.assertFalse(error, text)
+                self.assertIn("WRITE_UNCONFIRMED", text)
+                self.assertIn("Do not repeat", text)
+                if selector == "#local":
+                    error, value = client.call_tool("browser_evaluate", {
+                        "function": "()=>localStorage.getItem('draft')",
+                    })
+                    self.assertFalse(error, value)
+                    self.assertEqual(json.loads(value), "saved")
+
+    def test_14_wait_evidence_stays_with_its_action(self) -> None:
+        client = self._receipt_client()
+        pause = {"action": "wait_for", "time": 0.1}
+        for steps, expected, failed in (
+            ([{"action": "press_key", "key": "Enter"}], "Result", True),
+            ([{"action": "click", "selector": "#post"}, pause], "Result", True),
+            ([{"action": "click", "selector": "#local"}, pause], "Stored", False),
+            ([{"action": "click", "selector": "#local"}, pause,
+              {"action": "click", "selector": "#view"}], "Details", False),
+        ):
+            with self.subTest(steps=steps):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+                self.assertFalse(client.call_tool("browser_evaluate", {"function": """() => {
+                    document.body.onkeydown = e => {
+                        if (e.key === 'Enter') { e.preventDefault(); document.querySelector('#post').click(); }
+                    };
+                    document.body.tabIndex = 1;
+                    document.body.focus();
+                    const view = document.querySelector('#view');
+                    view.onclick = () => setTimeout(() => { view.textContent = 'Details'; }, 60);
+                }"""})[0])
+                error, text = client.call_tool("browser_batch", {"steps": [
+                    *steps, {"action": "wait_for", "text": expected, "time": 1},
+                ]})
+                self.assertEqual(_E2ETestHandler.writes, ["/save-error" if failed else "/stats"])
+                self.assertEqual(error, failed, text)
+                self.assertIn("WRITE_FAILED" if failed else "WRITE_UNCONFIRMED", text)
+
+    def test_14_get_does_not_mask_failed_write(self) -> None:
+        client = self._receipt_client()
+        for background_get in (False, True):
+            with self.subTest(background_get=background_get):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+                if background_get:
+                    self.assertFalse(client.call_tool("browser_evaluate", {
+                        "function": """()=>document.querySelector('#show').addEventListener(
+                            'click',()=>fetch('/checkout?links=3'))""",
+                    })[0])
+                error, text = client.call_tool("browser_batch", {"steps": [
+                    {"action": "click", "selector": "#show"}, {"action": "click", "selector": "#direct"},
+                ]})
+                self.assertEqual(_E2ETestHandler.writes, ["/save-error"])
+                self.assertTrue(error, text)
+                self.assertIn("WRITE_FAILED", text)
+                self.assertIn("/save-error -> 500", text)
 
     def test_14_write_attribution_regressions(self) -> None:
         client = self._receipt_client()

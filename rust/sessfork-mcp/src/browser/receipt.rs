@@ -1,6 +1,7 @@
 use super::BrowserManager;
 use super::config::{DEFAULT_CDP_TIMEOUT, NAV_START_PROBE_WINDOW, NO_OP_IDLE_RECHECK_DELAY, NO_OP_NETWORK_RECHECK_DELAY, NO_OP_RECHECK_DELAY};
 use super::navigate::url_looks_like_auth_wall;
+use super::params::BatchStep;
 use super::state::ActionEvidence;
 use crate::ax::{SnapshotOptions, compute_snapshot_diff, format_snapshot_diff};
 use crate::cdp::{CdpPipeClient, NavProbeOutcome};
@@ -84,22 +85,25 @@ impl BrowserManager {
             .map(ToString::to_string)
     }
 
-    pub(super) fn wait_condition_already_satisfied(
-        &self,
-        sid: &str,
-        text: Option<&str>,
-        text_gone: Option<&str>,
-        any_text: &[String],
-    ) -> bool {
-        let needle = text.map(str::trim).filter(|s| !s.is_empty());
-        let gone = text_gone.map(str::trim).filter(|s| !s.is_empty());
+    // Probe in the click's JS turn. Text already present or rendered synchronously
+    // cannot corroborate a later HTTP failure. An unavailable probe is inconclusive.
+    pub(super) fn pending_text_wait_js(following: &[BatchStep]) -> Option<String> {
+        let step = following.iter().find(|step| !matches!(step,
+            BatchStep::WaitFor { text: None, text_gone: None, any_text, download: false, .. }
+                if any_text.is_empty()
+        ));
+        let Some(BatchStep::WaitFor { text, text_gone, any_text, download: false, .. }) = step else {
+            return None;
+        };
+        let needle = text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let gone = text_gone.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let branches: Vec<String> = any_text
             .iter()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         if needle.is_none() && gone.is_none() && branches.is_empty() {
-            return false;
+            return None;
         }
         let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
         let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
@@ -199,18 +203,7 @@ impl BrowserManager {
   return false;
 }})()"#
         );
-        let Ok(c) = self.cdp() else {
-            return false;
-        };
-        c.call(
-            "Runtime.evaluate",
-            json!({ "expression": expr, "returnByValue": true }),
-            Some(sid),
-            DEFAULT_CDP_TIMEOUT,
-        )
-        .ok()
-        .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
-        .unwrap_or(false)
+        Some(format!("(() => {{ try {{ return window === window.top && !({expr}); }} catch (_) {{ return false; }} }})()"))
     }
 
     pub(super) fn format_page_response(

@@ -481,11 +481,6 @@ impl BrowserManager {
                         .to_string(),
                 );
             }
-            let start_url = self
-                .core.tabs
-                .get(self.core.current_tab)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
             let (pending_pb, pending_auto_pb) = if let Some(spec) = save_playbook {
                 if ctx_ephemeral {
                     return Err("Refused 'savePlaybook' in ephemeral (zero-disk) mode".to_string());
@@ -511,37 +506,35 @@ impl BrowserManager {
             } else {
                 (None, None)
             };
+            let start_url = if pending_pb.is_some() {
+                // A page can redirect itself between calls. Use the same source as replay.
+                self.sync_current_page_meta()?.0
+            } else {
+                self.core.tabs.get(self.core.current_tab).map(|t| t.url.clone()).unwrap_or_default()
+            };
             let (mut resp, outcome) = self.tool_batch(steps, compact, diff, scope_modal)?;
             let clean_batch = outcome == BatchOutcome::Complete;
             if let Some(mut pb) = pending_pb {
-                if clean_batch {
-                    let cur_url = self
-                        .core.tabs
-                        .get(self.core.current_tab)
-                        .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    if cur_url.starts_with("http://") || cur_url.starts_with("https://") {
-                        if start_url.starts_with("http://") || start_url.starts_with("https://") {
-                            pb.route = Some(sanitize_habit_path(&start_url));
-                        }
-                        let pb_id = pb.id.clone();
-                        let n_steps = pb.steps.len();
-                        let pb_params = pb.params.clone();
-                        upsert_site_playbook(
-                            self.trace.recorder.sessfork_root(),
-                            &cur_url,
-                            ctx_ephemeral,
-                            pb,
-                        )?;
-                        let note = format!(
-                            "\n- Playbook Saved: '{}' ({} steps, params={:?})\n",
-                            pb_id, n_steps, pb_params
-                        );
-                        if let Some(pos) = resp.find("\n### Receipt\n") {
-                            resp.insert_str(pos, &note);
-                        } else {
-                            resp.push_str(&note);
-                        }
+                // Replay looks up the playbook on the page where its steps start.
+                if clean_batch && (start_url.starts_with("http://") || start_url.starts_with("https://")) {
+                    pb.route = Some(sanitize_habit_path(&start_url));
+                    let pb_id = pb.id.clone();
+                    let n_steps = pb.steps.len();
+                    let pb_params = pb.params.clone();
+                    upsert_site_playbook(
+                        self.trace.recorder.sessfork_root(),
+                        &start_url,
+                        ctx_ephemeral,
+                        pb,
+                    )?;
+                    let note = format!(
+                        "\n- Playbook Saved: '{}' ({} steps, params={:?})\n",
+                        pb_id, n_steps, pb_params
+                    );
+                    if let Some(pos) = resp.find("\n### Receipt\n") {
+                        resp.insert_str(pos, &note);
+                    } else {
+                        resp.push_str(&note);
                     }
                 }
             } else if let Some(pb) = pending_auto_pb {
@@ -646,6 +639,8 @@ impl BrowserManager {
         should_settle: &mut bool,
         page_reloaded: &mut bool,
         stopped_early: &mut Option<String>,
+        wait_probe: Option<&str>,
+        wait_pending: &mut bool,
     ) -> Result<(usize, Option<String>), String> {
         if end.saturating_sub(start) < 2 {
             return Ok((0, None));
@@ -828,6 +823,7 @@ impl BrowserManager {
         let split_tail_click =
             seg_len >= 2 && matches!(steps.get(end - 1), Some(BatchStep::Click { .. }));
         let decl = if split_tail_click {
+            let probe = wait_probe.unwrap_or("false");
             format!(
                 r#"async function(plan) {{
   const __run = {base_decl};
@@ -841,9 +837,11 @@ impl BrowserManager {
     return {{ results: res1 }};
   }}
   const preClickSig = __sig();
-  const r2 = await __run.apply(this, [__tail, ...__rest]);
+  const tail = __run.apply(this, [__tail, ...__rest]);
+  const waitPending = {probe};
+  const r2 = await tail;
   const res2 = (r2 && Array.isArray(r2.results)) ? r2.results : [];
-  return {{ results: res1.concat(res2), preClickSig }};
+  return {{ results: res1.concat(res2), preClickSig, waitPending }};
 }}"#,
                 base_decl = base_decl,
                 sig_js = Self::dom_write_signature_js(),
@@ -990,6 +988,9 @@ impl BrowserManager {
             }
         };
 
+        if split_tail_click {
+            *wait_pending = ev.pointer("/result/value/waitPending").and_then(Value::as_bool) == Some(true);
+        }
         let pre_click_sig = ev
             .pointer("/result/value/preClickSig")
             .and_then(Value::as_str)
@@ -1384,29 +1385,7 @@ impl BrowserManager {
             .map(|t| t.url.clone())
             .unwrap_or_default();
 
-        let mut pre_satisfied_waits = vec![false; steps.len()];
-        if has_mutation_step {
-            for (i, st) in steps.iter().enumerate() {
-                if let BatchStep::WaitFor {
-                    text,
-                    text_gone,
-                    any_text,
-                    download: false,
-                    ..
-                } = st
-                {
-                    if text.is_some() || text_gone.is_some() || !any_text.is_empty() {
-                        pre_satisfied_waits[i] = self.wait_condition_already_satisfied(
-                            &sid,
-                            text.as_deref(),
-                            text_gone.as_deref(),
-                            any_text,
-                        );
-                    }
-                }
-            }
-        }
-
+        let mut wait_pending = false;
         let batch_start = Instant::now();
         let batch_dl_seq = self.cdp()?.current_download_seq();
         let batch_net_seq = self.cdp()?.last_network_seq(&sid);
@@ -1431,11 +1410,34 @@ impl BrowserManager {
             }
 
             let fusable_end = self.compute_fusable_batch_end(steps, next_idx);
+            let mut wait_probe = None;
+            let mut no_writes_yet = true;
+            if !matches!(steps[next_idx], BatchStep::WaitFor { .. }) {
+                // A later step's text must not promote an earlier, unrelated write.
+                wait_pending = false;
+                let end = fusable_end.max(next_idx + 1);
+                if next_idx > 0 {
+                    no_writes_yet = self.cdp().is_ok_and(|c| !c.has_write_since(&sid, batch_net_seq));
+                }
+                if no_writes_yet {
+                    wait_probe = Self::pending_text_wait_js(&steps[end..]);
+                    if !matches!(steps[end - 1], BatchStep::Click { .. }) {
+                        // Keyboard and form actions retain the pre-dispatch check.
+                        if let Some(expr) = wait_probe.take() {
+                            wait_pending = self.cdp()?.call(
+                                    "Runtime.evaluate",
+                                    json!({ "expression": expr, "returnByValue": true }),
+                                    Some(&sid),
+                                    DEFAULT_CDP_TIMEOUT,
+                                )
+                                .ok()
+                                .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
+                                .unwrap_or(false);
+                        }
+                    }
+                }
+            }
             if fusable_end.saturating_sub(next_idx) >= 2 {
-                let no_writes_yet = self
-                    .cdp()
-                    .ok()
-                    .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq);
                 let (consumed, seg_pre_sig) = self.try_execute_fused_batch_segment(
                     &sid,
                     steps,
@@ -1449,6 +1451,8 @@ impl BrowserManager {
                     &mut should_settle,
                     &mut page_reloaded,
                     &mut stopped_early,
+                    wait_probe.as_deref(),
+                    &mut wait_pending,
                 )?;
                 if consumed > 0 {
                     if no_writes_yet {
@@ -1488,12 +1492,7 @@ impl BrowserManager {
                     target,
                     allow_navigation,
                 } => {
-                    if mutated_dispatched > 0
-                        && self
-                            .cdp()
-                            .ok()
-                            .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq)
-                    {
+                    if mutated_dispatched > 0 && no_writes_yet {
                         evidence.pre_write_dom_sig = self.capture_dom_write_sig(&sid);
                     }
                     let target_lbl = target.display_label();
@@ -1502,7 +1501,10 @@ impl BrowserManager {
                         self.resolve_batch_target_object_id(&sid, target)
                             .and_then(|obj_id| {
                                 step_dispatched = true;
-                                self.execute_click_object(&sid, &obj_id)
+                                let (blocked, pending) =
+                                    self.execute_click_object(&sid, &obj_id, wait_probe.as_deref())?;
+                                wait_pending = pending;
+                                Ok(blocked)
                             });
                     match click_attempt {
                         Ok(Some(ActionBlock::Guarded(intercept))) => {
@@ -1832,12 +1834,7 @@ impl BrowserManager {
                     key,
                     allow_navigation,
                 } => {
-                    if mutated_dispatched > 0
-                        && self
-                            .cdp()
-                            .ok()
-                            .is_some_and(|c| c.last_network_seq(&sid) == batch_net_seq)
-                    {
+                    if mutated_dispatched > 0 && no_writes_yet {
                         evidence.pre_write_dom_sig = self.capture_dom_write_sig(&sid);
                     }
                     let cdp = self.cdp().map_err(|err| {
@@ -2047,16 +2044,24 @@ impl BrowserManager {
                         let remaining_wall =
                             MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
                         let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
-                        match self.wait_for_downloads_impl(&sid, wait_cap) {
+                        let batch = (mutated_dispatched > 0).then_some((batch_dl_seq, batch_start));
+                        match self.wait_for_downloads_impl(&sid, wait_cap, batch) {
                             Ok(files) => {
                                 // Waiting may legitimately return an older download. Only a
                                 // new one can corroborate actions dispatched by this batch.
-                                evidence.download_saved |= mutated_dispatched > 0
-                                    && files.iter().any(|file| file.first_seen >= batch_start);
+                                let fresh = files.iter().any(|file| file.first_seen >= batch_start);
+                                evidence.download_saved |= mutated_dispatched > 0 && fresh;
                                 let names: Vec<String> = files
                                     .iter()
                                     .map(|file| format!("{} ({} bytes)", file.path.display(), file.bytes))
                                     .collect();
+                                if mutated_dispatched > 0 && !fresh {
+                                    stopped_early = Some(format!(
+                                        "step {}: wait_for(download=true) -> INCOMPLETE (download predates this batch): {}",
+                                        step_no, names.join(", ")
+                                    ));
+                                    break;
+                                }
                                 logs.push(format!(
                                     "step {}: wait_for(download=true) -> OK ({})",
                                     step_no,
@@ -2085,12 +2090,8 @@ impl BrowserManager {
                             wait_cap,
                         ) {
                             Ok(msg) => {
-                                let after_wait = self.cdp()?.last_network_seq(&sid);
-                                let pre_satisfied = !page_reloaded
-                                    && last_step_url == initial_url
-                                    && pre_satisfied_waits.get(idx).copied().unwrap_or(false);
-                                if mutated_dispatched > 0 && !pre_satisfied {
-                                    evidence.waited_through = Some(after_wait);
+                                if std::mem::take(&mut wait_pending) {
+                                    evidence.waited_through = Some(self.cdp()?.last_network_seq(&sid));
                                 }
                                 logs.push(format!("step {}: wait_for -> {}", step_no, msg));
                             }
@@ -2125,7 +2126,7 @@ impl BrowserManager {
         }
 
         let saved_downloads =
-            self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false);
+            self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false, Some(batch_start));
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         evidence.download_saved = mutated_dispatched > 0

@@ -1420,6 +1420,8 @@ class ActionProofTests(unittest.TestCase):
             "json:error=null",
             "json:user.name!=null",
             "json:state=saved",
+            'json:code="+1000"',
+            "json:version=1.2.3",
             'json:items.1.title="Beta Row"',
             'json:empty=""',
             'json:formula="=false"',
@@ -1457,6 +1459,13 @@ class ActionProofTests(unittest.TestCase):
             "json:ok!=<1",
             "json:ok!=>1",
             "json:ok>=true",
+            "json:amount!=NaN",
+            "json:amount!=+1000",
+            "json:amount!=1000.",
+            "json:amount!=1e+",
+            "json:amount!=.125",
+            "json:amount=Infinity",
+            "json:amount!=-Infinity",
             "json:error>=null",
             "json:state>=saved",
             'json:title="unterminated',
@@ -1645,6 +1654,66 @@ class ActionProofTests(unittest.TestCase):
         combined = proof_path.read_text(encoding="utf-8") + out.getvalue() + err.getvalue()
         self.assertNotIn("SECRET_BODY_TOKEN_999", combined)
         self.assertNotIn("SECRET_SID_PROOF_VAL", combined)
+
+    def _check_body_proof(self, body, expr, passed, *, content_type="application/json", status=200):
+        class Reply(_MockApiHandler):
+            def do_GET(self):
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.srv.RequestHandlerClass = Reply
+        receipt = self.root / "body-proof.json"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = main([
+                "api", "get", self.base_url, "-s", str(self.state_file), "--allow-private",
+                "--expect", expr, "--proof-out", str(receipt), "--json",
+            ])
+        proof = json.loads(receipt.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(out.getvalue())["action_proof"], proof)
+        self.assertEqual(rc, EXIT_OK if passed else EXIT_EXPECTATION_FAILED)
+        self.assertIs(proof["passed"], passed)
+        self.assertIs(proof["checks"][0]["passed"], passed)
+
+    def test_expect_body_requires_available_decodable_content(self) -> None:
+        for charset in ("utf-8", "gbk"):
+            with self.subTest(charset=charset):
+                body = "提交失败".encode(charset)
+                ctype = f'text/plain; Charset="{charset}"'
+                self._check_body_proof(body, "not-contains:失败", False, content_type=ctype)
+                self._check_body_proof(body, "contains:失败", True, content_type=ctype)
+        for charset in ("utf-8", "no-such-encoding"):
+            with self.subTest(malformed=charset):
+                self._check_body_proof(b"bad\xff", "not-contains:ERR", False,
+                                       content_type="text/plain; charset=" + charset)
+        for status in (200, 204, 304):
+            with self.subTest(status=status):
+                self._check_body_proof(b"", "not-contains:ERR", False, status=status)
+                self._check_body_proof(b"", f"status={status}", True, status=status)
+
+    def test_expect_numbers_compare_exact_json_values(self) -> None:
+        for number, check, passed in (
+            ("1000", "!=1e3", False), ("1.0E+3", "=1000", True),
+            ('"1e3"', '="1e3"', True), ('"1e3"', "=1e3", False),
+            ("1000000000000000.01", "=1000000000000000.02", False),
+            ("1000000000000000.01", "<1000000000000000.02", True),
+            ("1.25e-4", "=0.000125", True), ("9" * 310, ">0", True),
+            ("1e309", ">0", False), ("-1e309", "!=0", False),
+            ("NaN", "!=0", False), ("Infinity", ">0", False), ("-Infinity", "!=0", False),
+        ):
+            with self.subTest(number=number, check=check):
+                self._check_body_proof(('{"amount":' + number + '}').encode(), "json:amount" + check, passed)
+
+    def test_expect_comparison_examples_are_shell_quoted(self) -> None:
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("--expect 'json:data.items.length>=1'", readme)
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            main(["api", "get", "--help"])
+        self.assertIn("'json:items.length>=1'", out.getvalue())
 
     def test_expect_plain_text_body_and_non_json_fail_closed(self) -> None:
         out_ok = io.StringIO()

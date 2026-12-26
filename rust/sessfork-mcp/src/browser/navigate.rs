@@ -92,6 +92,7 @@ impl BrowserManager {
             compact,
             scope_modal,
             include_chrome,
+            explicit_tab_id: self.core.scoped_tab_active,
             ..NavigateCallOptions::default()
         };
         self.tool_navigate_with_options(url, &opts)

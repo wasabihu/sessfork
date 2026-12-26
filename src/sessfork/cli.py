@@ -1067,7 +1067,7 @@ def _run_api_cli(api_argv: List[str]) -> int:
         action="append",
         default=[],
         metavar="EXPR",
-        help="Repeatable ActionProof assertion (e.g. status=200, status=2xx, json:ok=true, json:items.length>=1, contains:text, not-contains:text)",
+        help="Repeatable ActionProof assertion (e.g. status=200, status=2xx, json:ok=true, 'json:items.length>=1', contains:text, not-contains:text)",
     )
     p_get.add_argument(
         "--proof-out",

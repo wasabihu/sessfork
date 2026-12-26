@@ -769,42 +769,32 @@ impl BrowserManager {
     // Populate a diff baseline after navigate(snapshot=false) so the first action
     // still detects UI changes and in-flight no-op writes consistently.
     pub(super) fn ensure_baseline_snapshot(&mut self, opts: SnapshotOptions) {
-        if !self
-            .core.tabs
-            .get(self.core.current_tab)
-            .is_some_and(|t| t.ax.last_snapshot.is_none())
-        {
+        let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) else {
+            return;
+        };
+        if tab.ax.last_snapshot.is_some() {
             return;
         }
-        let (saved_refs, saved_scope_refs, saved_frame_refs) = self
-            .core.tabs
-            .get(self.core.current_tab)
-            .map(|t| {
-                (
-                    t.ax.ref_map.clone(),
-                    t.ax.scope_ref_map.clone(),
-                    t.ax.ref_frame_map.clone(),
-                )
-            })
-            .unwrap_or_default();
-        if let Ok((url, title, snap)) = self.capture_settled_snapshot(
+        // A private diff baseline must not publish new refs. Keep only the handles
+        // already issued to the caller (e.g. by browser_find after snapshot=false).
+        let refs = std::mem::take(&mut tab.ax.ref_map);
+        let scope_refs = std::mem::take(&mut tab.ax.scope_ref_map);
+        let frame_refs = std::mem::take(&mut tab.ax.ref_frame_map);
+        let nav_seq = tab.ax.ref_top_nav_seq;
+        let baseline = self.capture_settled_snapshot(
             DEFAULT_MAX_SNAPSHOT_CHARS,
             opts,
             false,
             false,
             None,
-        ) {
-            if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
-                for (k, v) in saved_refs {
-                    tab.ax.ref_map.entry(k).or_insert(v);
-                }
-                for (k, v) in saved_scope_refs {
-                    tab.ax.scope_ref_map.entry(k).or_insert(v);
-                }
-                for (k, v) in saved_frame_refs {
-                    tab.ax.ref_frame_map.entry(k).or_insert(v);
-                }
-            }
+        );
+        if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
+            tab.ax.ref_map = refs;
+            tab.ax.scope_ref_map = scope_refs;
+            tab.ax.ref_frame_map = frame_refs;
+            tab.ax.ref_top_nav_seq = nav_seq;
+        }
+        if let Ok((url, title, snap)) = baseline {
             self.record_last_snapshot(
                 url,
                 title,
@@ -1074,6 +1064,15 @@ impl BrowserManager {
 
     pub(super) fn export_portable_selector_from_current_tab(&self, sid: &str, ref_id: &str) -> Option<String> {
         let tab = self.core.tabs.get(self.core.current_tab)?;
+        self.export_portable_selector_from_tab(tab, sid, ref_id)
+    }
+
+    pub(super) fn export_portable_selector_from_tab(
+        &self,
+        tab: &super::state::TabState,
+        sid: &str,
+        ref_id: &str,
+    ) -> Option<String> {
         if tab.ax.ref_frame_map.contains_key(ref_id) {
             return None;
         }

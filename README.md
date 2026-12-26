@@ -355,7 +355,7 @@ sessfork api run items.list --param page=1
 
 # Read-only ActionProof verification (repeatable --expect + optional 0600 --proof-out receipt)
 sessfork api get "https://api.example.com/v1/items" \
-  --expect status=200 --expect json:ok=true --expect json:data.items.length>=1 \
+  --expect status=200 --expect json:ok=true --expect 'json:data.items.length>=1' \
   --proof-out ./proof.json
 ```
 

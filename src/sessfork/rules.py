@@ -161,12 +161,14 @@ def _write_text_atomic_no_symlink(dest: Path, content: str, mode: int = 0o644) -
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.parent.is_symlink():
         raise BrowserProfileError(f"Refusing to write rule file into symlinked directory: {dest.parent}")
+    if dest.is_file():
+        mode = dest.stat().st_mode & 0o777
     fd, tmp_name = tempfile.mkstemp(prefix=".sessfork_rule_", suffix=".tmp", dir=str(dest.parent))
     fd_owned = True
     try:
         os.fchmod(fd, mode)
         fd_owned = False
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
             handle.write(content)
         os.replace(tmp_name, dest)
     except BaseException:
@@ -284,15 +286,7 @@ def install_global_rules(
         dest = spec.path
         _ensure_no_symlink(dest)
 
-        if spec.mode == "standalone":
-            if dest.is_file():
-                current = dest.read_text(encoding="utf-8")
-                if current == block:
-                    results.append(_record(spec, "unchanged", detail="Already up to date."))
-                else:
-                    _write_text_atomic_no_symlink(dest, block)
-                    results.append(_record(spec, "updated", detail="Updated managed rule file."))
-                continue
+        if spec.mode == "standalone" and not dest.is_file():
             if not force:
                 sibling = _find_custom_sibling_rule(dest)
                 if sibling is not None:
@@ -312,9 +306,10 @@ def install_global_rules(
             results.append(_record(spec, "installed", detail="Created managed standalone rule file."))
             continue
 
-        # fenced mode
+        # Even a standalone filename may belong to the user. Only replace a
+        # marked block, keeping surrounding bytes (including CRLF) intact.
         if dest.is_file():
-            existing = dest.read_text(encoding="utf-8")
+            existing = dest.read_bytes().decode("utf-8")
             span = _locate_marker_span(existing, dest)
             if span is not None:
                 start, end = span
@@ -325,7 +320,7 @@ def install_global_rules(
                     _write_text_atomic_no_symlink(dest, updated)
                     results.append(_record(spec, "updated", detail="Updated managed rule block."))
                 continue
-            if not force and _has_custom_inline_rule(existing):
+            if not force and (spec.mode == "standalone" or _has_custom_inline_rule(existing)):
                 results.append(
                     _record(
                         spec,
@@ -338,8 +333,12 @@ def install_global_rules(
                     )
                 )
                 continue
-            prefix = existing.rstrip()
-            new_content = f"{prefix}\n\n{block}" if prefix else block
+            if spec.mode == "standalone":
+                separator = "" if not existing or existing.endswith("\n") else "\n"
+                new_content = existing + separator + block
+            else:
+                prefix = existing.rstrip()
+                new_content = f"{prefix}\n\n{block}" if prefix else block
             _write_text_atomic_no_symlink(dest, new_content)
             results.append(_record(spec, "installed", detail="Appended managed rule block."))
         else:
@@ -367,17 +366,15 @@ def remove_global_rules(
             results.append(_record(spec, "not_installed", detail="No managed rule present."))
             continue
 
-        if spec.mode == "standalone":
-            dest.unlink()
-            results.append(_record(spec, "removed", detail="Removed managed standalone rule file."))
-            continue
-
-        existing = dest.read_text(encoding="utf-8")
+        existing = dest.read_bytes().decode("utf-8")
         span = _locate_marker_span(existing, dest)
         if span is None:
             results.append(_record(spec, "not_installed", detail="No managed rule markers present."))
             continue
-        remaining = _remove_span_cleanly(existing, span[0], span[1])
+        if spec.mode == "standalone":
+            remaining = existing[:span[0]] + existing[span[1]:]
+        else:
+            remaining = _remove_span_cleanly(existing, span[0], span[1])
         if remaining:
             _write_text_atomic_no_symlink(dest, remaining)
             results.append(
@@ -407,10 +404,7 @@ def inspect_global_rules(
             results.append(_record(spec, "symlink_blocked", detail=f"Symlink detected at {dest}."))
             continue
 
-        if spec.mode == "standalone":
-            if dest.is_file():
-                results.append(_record(spec, "installed", detail="Managed standalone rule file present."))
-                continue
+        if spec.mode == "standalone" and not dest.is_file():
             sibling = _find_custom_sibling_rule(dest)
             if sibling is not None:
                 results.append(
@@ -437,7 +431,7 @@ def inspect_global_rules(
             continue
         if span is not None:
             results.append(_record(spec, "installed", detail="Managed rule block present."))
-        elif _has_custom_inline_rule(existing):
+        elif spec.mode == "standalone" or _has_custom_inline_rule(existing):
             results.append(
                 _record(
                     spec,

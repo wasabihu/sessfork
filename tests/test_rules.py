@@ -143,6 +143,43 @@ class TestSkillAndRules(unittest.TestCase):
             self.assertFalse((home / ".gemini" / "GEMINI.md").exists())
             self.assertEqual(remove_global_rules(target="gemini", home=home)[0]["status"], "not_installed")
 
+    def test_antigravity_preserves_same_name_and_surrounding_user_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            dest = home / ".gemini" / "config" / "rules" / STANDALONE_RULE_FILENAME
+            dest.parent.mkdir(parents=True)
+            prefix = b"# Personal rules\r\n  Keep this indentation.\r\n"
+            suffix = b"  Keep this too.\r\n"
+            dest.write_bytes(prefix)
+            dest.chmod(0o600)
+            self.assertEqual(inspect_global_rules("antigravity", home)[0]["status"], "custom_rule_detected")
+            self.assertEqual(install_global_rules("antigravity", home)[0]["status"], "skipped_custom_rule")
+            self.assertEqual(remove_global_rules("antigravity", home)[0]["status"], "not_installed")
+            self.assertEqual(dest.read_bytes(), prefix)
+
+            install_global_rules("antigravity", home, force=True)
+            self.assertTrue(dest.read_bytes().startswith(prefix))
+            if os.name == "posix":
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+            self.assertIn(RULE_START_MARKER.encode(), dest.read_bytes())
+            older = f"{RULE_START_MARKER}\nold rule\n{RULE_END_MARKER}\n".encode()
+            dest.write_bytes(prefix + older + suffix)
+            self.assertEqual(install_global_rules("antigravity", home)[0]["status"], "updated")
+            self.assertEqual(install_global_rules("antigravity", home)[0]["status"], "unchanged")
+            self.assertEqual(dest.read_bytes(), prefix + render_rule_block().encode() + suffix)
+            remove_global_rules("antigravity", home)
+            self.assertEqual(dest.read_bytes(), prefix + suffix)
+            if os.name == "posix":
+                self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+
+            malformed = prefix + RULE_START_MARKER.encode()
+            dest.write_bytes(malformed)
+            self.assertEqual(inspect_global_rules("antigravity", home)[0]["status"], "malformed_markers")
+            for action in (install_global_rules, remove_global_rules):
+                with self.assertRaises(BrowserProfileError):
+                    action("antigravity", home)
+                self.assertEqual(dest.read_bytes(), malformed)
+
     def test_custom_rule_conflict_detection_and_force_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

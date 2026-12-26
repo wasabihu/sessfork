@@ -19,6 +19,8 @@ import time
 import zlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from email.message import Message
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import ParseResult, parse_qsl, urlencode, urljoin, urlparse, urlunparse
@@ -69,7 +71,7 @@ _BODY_PARAM_FULL_RE = re.compile(r"^\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))
 _BODY_PARAM_INLINE_RE = re.compile(r"\{([A-Za-z0-9_.-]+)(?::(int|float|bool|str))?\}")
 _EXPECT_STATUS_RE = re.compile(r"^status\s*(!=|>=|<=|==|=|>|<)\s*([1-5][0-9]{2}|[1-5][xX]{2})$")
 _EXPECT_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9_$-]+$")
-_EXPECT_NUMBER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$")
+_EXPECT_NUMBER_RE = re.compile(r"^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
 
 _SENSITIVE_HEADER_SUBSTRINGS = (
     "cookie",
@@ -750,6 +752,26 @@ def _build_vault_headers_and_cookies(
     return req_headers, len(cookie_pairs), missing_keys
 
 
+def _decode_proof_body(raw: bytes, content_type: str) -> Optional[str]:
+    """A replacement character could make a negative text assertion pass."""
+    charset = "utf-8"
+    params = content_type.lower().partition(";")[2].strip()
+    if "charset" in params and params != "charset=utf-8":
+        headers = Message()
+        headers["Content-Type"] = content_type
+        charset = headers.get_content_charset()
+        if not charset:
+            return None
+    try:
+        return raw.decode(charset)
+    except (LookupError, ValueError):
+        return None
+
+
+def _reject_json_constant(_literal: str) -> None:
+    raise ValueError("Non-finite JSON number")
+
+
 def execute_direct_request(
     *,
     url: str,
@@ -986,9 +1008,7 @@ def execute_direct_request(
                 }
                 if capture_proof:
                     redirect_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
-                    redirect_result["_raw_body_text"] = (
-                        raw_body.decode("utf-8", errors="replace") if raw_body else ""
-                    )
+                    redirect_result["_raw_body_text"] = _decode_proof_body(raw_body, redirect_result["content_type"]) or ""
                     redirect_result["_is_json"] = False
                 return redirect_result
             if hop >= MAX_REDIRECTS:
@@ -1001,16 +1021,20 @@ def execute_direct_request(
 
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         ctype = resp_headers_low.get("content-type", "")
-        text_body = raw_body.decode("utf-8", errors="replace") if raw_body else ""
+        proof_body = _decode_proof_body(raw_body, ctype) if capture_proof else None
+        text_body = proof_body if proof_body is not None else raw_body.decode("utf-8", errors="replace")
         parsed_json: Any = None
         is_json = False
         if text_body.strip():
             stripped = text_body.lstrip()
             if "json" in ctype.lower() or stripped.startswith("{") or stripped.startswith("["):
                 try:
-                    parsed_json = json.loads(text_body)
+                    if capture_proof:
+                        parsed_json = json.loads(text_body, parse_constant=_reject_json_constant)
+                    else:
+                        parsed_json = json.loads(text_body)
                     is_json = True
-                except json.JSONDecodeError:
+                except ValueError:
                     is_json = False
 
         classified = _classify_response(
@@ -1048,7 +1072,7 @@ def execute_direct_request(
             }
             if capture_proof:
                 classified_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
-                classified_result["_raw_body_text"] = text_body
+                classified_result["_raw_body_text"] = proof_body or ""
                 classified_result["_is_json"] = is_json
             return classified_result
 
@@ -1070,7 +1094,7 @@ def execute_direct_request(
         }
         if capture_proof:
             final_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
-            final_result["_raw_body_text"] = text_body
+            final_result["_raw_body_text"] = proof_body or ""
             final_result["_is_json"] = is_json
         return final_result
 
@@ -1882,7 +1906,7 @@ def _json_type_name(val: Any) -> str:
         return "null"
     if isinstance(val, bool):
         return "boolean"
-    if isinstance(val, (int, float)):
+    if isinstance(val, (int, float, Decimal)):
         return "number"
     if isinstance(val, str):
         return "string"
@@ -1924,11 +1948,15 @@ def _parse_json_expect_literal(raw_val: str, op: str, raw_expr: str) -> Any:
         expected = False
     elif val == "null":
         expected = None
+    elif val in ("NaN", "Infinity", "-Infinity"):
+        raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: non-finite number (quote strings)")
     elif _EXPECT_NUMBER_RE.match(val):
-        num: Any = float(val) if "." in val else int(val)
-        if isinstance(num, float) and not math.isfinite(num):
-            raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: non-finite number")
-        expected = num
+        try:
+            expected = Decimal(val)
+        except InvalidOperation as exc:
+            raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: number out of range") from exc
+    elif re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]*)?", val):
+        raise DirectApiError(f"Invalid --expect expression {raw_expr!r}: invalid JSON number (quote strings)")
     else:
         if val[0] in ("=", "!", ">", "<"):
             raise DirectApiError(
@@ -1937,7 +1965,7 @@ def _parse_json_expect_literal(raw_val: str, op: str, raw_expr: str) -> Any:
         expected = val
 
     if op in (">", ">=", "<", "<="):
-        if isinstance(expected, bool) or not isinstance(expected, (int, float)):
+        if isinstance(expected, bool) or not isinstance(expected, (int, float, Decimal)):
             raise DirectApiError(
                 f"Invalid --expect expression {raw_expr!r}: operator '{op}' requires a numeric literal"
             )
@@ -2091,8 +2119,8 @@ def _json_scalar_equal(actual: Any, expected: Any) -> bool:
         return actual is None
     if isinstance(expected, bool):
         return isinstance(actual, bool) and actual is expected
-    if isinstance(expected, (int, float)):
-        return isinstance(actual, (int, float)) and not isinstance(actual, bool) and actual == expected
+    if isinstance(expected, (int, float, Decimal)):
+        return isinstance(actual, (int, float, Decimal)) and not isinstance(actual, bool) and actual == expected
     if isinstance(expected, str):
         return isinstance(actual, str) and actual == expected
     return False
@@ -2104,6 +2132,7 @@ def _evaluate_expect_spec(
     status: int,
     is_json: bool,
     json_data: Any,
+    number_literals: Any,
     body_text: str,
 ) -> Dict[str, Any]:
     if spec.kind == "status":
@@ -2116,6 +2145,9 @@ def _evaluate_expect_spec(
             label = f"{spec.op}{spec.expected}"
         detail = f"status {status} matched {label}" if ok else f"status {status} did not match {label}"
         return {"expr": spec.expr, "passed": ok, "detail": _bound_proof_detail(detail)}
+
+    if not body_text or status in (204, 205, 304):
+        return {"expr": spec.expr, "passed": False, "detail": "response body missing or undecodable"}
 
     if spec.kind == "contains":
         ok = str(spec.expected) in body_text
@@ -2142,12 +2174,21 @@ def _evaluate_expect_spec(
             "detail": _bound_proof_detail(err_detail or "path not found"),
         }
 
+    if isinstance(actual, float) and isinstance(spec.expected, Decimal):
+        _, literal, _ = _resolve_expect_json_path(number_literals, spec.path)
+        if not math.isfinite(actual) or not isinstance(literal, str):
+            return {"expr": spec.expr, "passed": False, "detail": "number out of range"}
+        try:
+            actual = Decimal(literal)
+        except InvalidOperation:
+            return {"expr": spec.expr, "passed": False, "detail": "number out of range"}
+
     is_length_check = bool(spec.path and spec.path[-1] == "length" and isinstance(actual, int) and not isinstance(actual, bool))
     actual_type = _json_type_name(actual)
     expected_type = _json_type_name(spec.expected)
 
     if spec.op in (">", ">=", "<", "<="):
-        if isinstance(actual, bool) or not isinstance(actual, (int, float)) or not math.isfinite(actual):
+        if isinstance(actual, bool) or not isinstance(actual, (int, Decimal)):
             return {
                 "expr": spec.expr,
                 "passed": False,
@@ -2219,6 +2260,18 @@ def evaluate_action_proof(
 
     is_json = bool(result["_is_json"]) if "_is_json" in result else (result.get("data") is not None)
     json_data = result.get("data")
+    # Only a numeric assertion on a float needs its original literal. Parse once
+    # across checks and convert just the selected fields to Decimal, not entire arrays.
+    number_literals = None
+    if is_json and any(
+        s.kind == "json" and isinstance(s.expected, Decimal)
+        and isinstance(_resolve_expect_json_path(json_data, s.path)[1], float)
+        for s in specs
+    ):
+        try:
+            number_literals = json.loads(body_text, parse_float=str, parse_constant=_reject_json_constant)
+        except ValueError:
+            is_json = False
 
     checks = [
         _evaluate_expect_spec(
@@ -2226,6 +2279,7 @@ def evaluate_action_proof(
             status=status,
             is_json=is_json,
             json_data=json_data,
+            number_literals=number_literals,
             body_text=body_text,
         )
         for spec in specs
