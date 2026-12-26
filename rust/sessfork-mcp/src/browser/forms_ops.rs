@@ -3,7 +3,7 @@ use super::hooks::{ActionHook, ActionKind, ActionMeta};
 use super::state::{FormBatchOutcome, StagedUpload, TabState};
 use super::BrowserManager;
 use crate::cdp::CdpPipeClient;
-use crate::forms::{FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField, batch_fill_form_function_decl, build_batch_fill_evaluate_expression, build_find_control_by_label_expression, build_inspect_forms_expression, build_post_fill_check_expression, build_submit_form_expression, contains_dangerous_html, extract_json_pointer, extract_markdown_section, format_fill_receipt_with_uploads, format_inspect_forms_response, single_field_fill_function_decl, unique_selector_for_object_js};
+use crate::forms::{FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField, batch_fill_form_function_decl, build_batch_fill_evaluate_expression, build_find_control_by_label_expression, build_inspect_forms_expression, build_post_fill_check_expression, build_submit_form_expression, contains_dangerous_html, extract_json_pointer, extract_markdown_section, format_fill_receipt_with_uploads, format_inspect_forms_response, has_pending_script_only_captcha, single_field_fill_function_decl, site_memory_captcha_providers, unique_selector_for_object_js};
 use crate::guard::{GuardIntercept, build_form_submit_guard_check_js, format_guard_receipt, sanitize_guard_text};
 use crate::storage::{normalize_origin, read_form_value_file};
 use crate::trace::{
@@ -145,7 +145,8 @@ impl BrowserManager {
         let (url, _, _) = self.sync_current_page_meta()?;
         let sid = self.current_session_id()?;
         let expr = build_inspect_forms_expression(selector)?;
-        let ev = self.cdp()?.call(
+        let seq_before = self.cdp()?.current_mutation_seq(&sid);
+        let mut ev = self.cdp()?.call(
             "Runtime.evaluate",
             json!({ "expression": expr, "returnByValue": true }),
             Some(&sid),
@@ -154,25 +155,49 @@ impl BrowserManager {
         if let Some(exc) = ev.get("exceptionDetails") {
             return Err(format!("Form inspector JavaScript exception: {}", exc));
         }
+        let initial_val = ev
+            .pointer("/result/value")
+            .ok_or_else(|| "Form inspector returned no object payload".to_string())?;
+        // Event-driven SPA hydration check: only when the document is still loading AND already
+        // carries an unmounted `script_only` CAPTCHA signal. Zero delay on normal or loaded pages.
+        let loading = matches!(
+            initial_val.get("readyState").and_then(Value::as_str),
+            Some("loading" | "interactive")
+        );
+        if loading
+            && has_pending_script_only_captcha(initial_val)
+            && self.cdp()?.wait_for_mutation_advance(
+                &sid,
+                seq_before,
+                Duration::from_millis(200),
+            )
+        {
+            if let Ok(re_ev) = self.cdp()?.call(
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+                Some(&sid),
+                DEFAULT_CDP_TIMEOUT,
+            ) {
+                if re_ev.get("exceptionDetails").is_none()
+                    && re_ev.pointer("/result/value").is_some()
+                {
+                    ev = re_ev;
+                }
+            }
+        }
         let val = ev
             .pointer("/result/value")
             .ok_or_else(|| "Form inspector returned no object payload".to_string())?;
         let (_, ctx_ephemeral, _) = self.current_context_trace_meta();
         if !ctx_ephemeral {
-            if let Some(arr) = val.get("captchaProviders").and_then(|v| v.as_array()) {
-                let providers: Vec<String> = arr
-                    .iter()
-                    .filter_map(|x| x.as_str())
-                    .map(ToString::to_string)
-                    .collect();
-                if !providers.is_empty() {
-                    record_site_captcha(
-                        self.trace.recorder.sessfork_root(),
-                        &url,
-                        ctx_ephemeral,
-                        &providers,
-                    );
-                }
+            let providers = site_memory_captcha_providers(val);
+            if !providers.is_empty() {
+                record_site_captcha(
+                    self.trace.recorder.sessfork_root(),
+                    &url,
+                    ctx_ephemeral,
+                    &providers,
+                );
             }
         }
         if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {

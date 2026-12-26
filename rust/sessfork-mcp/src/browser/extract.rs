@@ -3,7 +3,10 @@ use super::config::{DEFAULT_CDP_TIMEOUT, ISOLATED_WORLD_NAME, SPA_HYDRATION_SETT
 use super::navigate::{navigation_error, url_looks_like_auth_wall};
 use super::params::{NavigationWaitUntil, ScoutCallOptions, ScoutExtractMode};
 use crate::cdp::CdpPipeClient;
-use crate::forms::{build_inspect_forms_expression, format_inspect_forms_response};
+use crate::forms::{
+    build_inspect_forms_expression, format_captcha_hint_line, format_inspect_forms_response,
+    has_pending_script_only_captcha, site_memory_captcha_providers,
+};
 use crate::handoff::{sanitize_reason, sanitize_url_for_receipt};
 use crate::markdown::{MarkdownPage, ReadStatus, build_markdown_extract_expression, build_site_markdown_expression, format_markdown_response, pending_markdown, truncate_chars};
 use crate::primitives::decode_base64;
@@ -559,15 +562,34 @@ impl BrowserManager {
                         let eval_res = if extract_mode == ScoutExtractMode::Markdown {
                             settle_markdown(cdp_ref, sid, item_start + timeout, "/result/value/extract", evaluate)
                         } else {
+                            let seq_before = cdp_ref.current_mutation_seq(sid);
                             let initial = evaluate();
-                            if initial.as_ref().is_ok_and(|ev| {
-                                ev.pointer("/result/value/bodyLen") == Some(&json!(0))
-                                    && ev.pointer("/result/value/readyState").and_then(Value::as_str) != Some("complete")
-                            }) {
-                                let cap = timeout.saturating_sub(item_start.elapsed()).min(Duration::from_millis(120));
-                                if !cap.is_zero() {
-                                    cdp_ref.wait_for_mutation_advance(sid, cdp_ref.current_mutation_seq(sid), cap);
-                                    evaluate()
+                            if let Ok(ref ev) = initial {
+                                let loading = matches!(
+                                    ev.pointer("/result/value/readyState").and_then(Value::as_str),
+                                    Some("loading" | "interactive")
+                                );
+                                let empty_body = ev.pointer("/result/value/bodyLen") == Some(&json!(0));
+                                let pending_captcha = ev
+                                    .pointer("/result/value/extract")
+                                    .is_some_and(has_pending_script_only_captcha);
+                                if loading && (empty_body || pending_captcha) {
+                                    let max_wait = if empty_body {
+                                        Duration::from_millis(120)
+                                    } else {
+                                        Duration::from_millis(200)
+                                    };
+                                    let cap = timeout.saturating_sub(item_start.elapsed()).min(max_wait);
+                                    if !cap.is_zero() {
+                                        let advanced = cdp_ref.wait_for_mutation_advance(sid, seq_before, cap);
+                                        if advanced || empty_body {
+                                            evaluate()
+                                        } else {
+                                            initial
+                                        }
+                                    } else {
+                                        initial
+                                    }
                                 } else {
                                     initial
                                 }
@@ -627,15 +649,7 @@ impl BrowserManager {
                                 } else if let Some(val) =
                                     ev.pointer("/result/value/extract").filter(|v| !v.is_null())
                                 {
-                                    if let Some(arr) =
-                                        val.get("captchaProviders").and_then(|v| v.as_array())
-                                    {
-                                        for item in arr {
-                                            if let Some(s) = item.as_str() {
-                                                observed_captchas.push(s.to_string());
-                                            }
-                                        }
-                                    }
+                                    observed_captchas = site_memory_captcha_providers(val);
                                     match extract_mode {
                                         ScoutExtractMode::Forms => {
                                             let mut dummy_refs = HashMap::new();
@@ -676,13 +690,6 @@ impl BrowserManager {
                                                     a.iter().filter_map(|x| x.as_str()).collect()
                                                 })
                                                 .unwrap_or_default();
-                                            let captchas: Vec<&str> = val
-                                                .get("captchaProviders")
-                                                .and_then(|v| v.as_array())
-                                                .map(|a| {
-                                                    a.iter().filter_map(|x| x.as_str()).collect()
-                                                })
-                                                .unwrap_or_default();
                                             sec.push_str(&format!(
                                                 "- Forms Summary: {} group(s), {} control(s)\n",
                                                 groups.len(),
@@ -694,11 +701,8 @@ impl BrowserManager {
                                                     emails.join(", ")
                                                 ));
                                             }
-                                            if !captchas.is_empty() {
-                                                sec.push_str(&format!(
-                                                    "- CAPTCHA Hint: detected {}\n",
-                                                    captchas.join(", ")
-                                                ));
+                                            if let Some(hint_line) = format_captcha_hint_line(val) {
+                                                sec.push_str(&hint_line);
                                             }
                                         }
                                         ScoutExtractMode::Markdown => {

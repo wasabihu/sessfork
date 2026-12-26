@@ -883,27 +883,611 @@ pub fn build_inspect_forms_expression(selector: Option<&str>) -> Result<String, 
     }}
   }}
 
-  const captchaProviders = [];
-  const rcFrames = Array.from(root.querySelectorAll('iframe[src*="recaptcha"], .g-recaptcha'));
-  const hasInteractiveRecaptcha = rcFrames.some((el) => {{
-    if (isHiddenEl(el) || (el.closest && el.closest(".grecaptcha-badge"))) return false;
-    const src = String((el.getAttribute && el.getAttribute("src")) || "");
-    const size = String((el.getAttribute && el.getAttribute("data-size")) || "");
-    return !src.includes("size=invisible") && size !== "invisible";
-  }});
-  if (hasInteractiveRecaptcha) {{
-    captchaProviders.push("reCAPTCHA");
-  }}
-  if (root.querySelector('iframe[src*="hcaptcha"], .h-captcha')) {{
-    captchaProviders.push("hCaptcha");
-  }}
-  if (root.querySelector('iframe[src*="challenges.cloudflare.com"], .cf-turnstile')) {{
-    captchaProviders.push("Cloudflare Turnstile");
+  function isCssHidden(el) {{
+    if (!el || el.nodeType !== 1) return true;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {{
+      if (cur.hidden) return true;
+      const ariaHidden = cur.getAttribute && cur.getAttribute("aria-hidden");
+      if (ariaHidden === "true") return true;
+      const st = cur.style;
+      if (st && (st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse" || st.opacity === "0")) return true;
+      if (typeof window.getComputedStyle === "function") {{
+        try {{
+          const cs = window.getComputedStyle(cur);
+          if (cs && (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse" || parseFloat(cs.opacity) === 0)) return true;
+        }} catch (_) {{}}
+      }}
+      if (cur === document.body) break;
+      cur = cur.parentElement;
+    }}
+    return false;
   }}
 
-  return {{ ok: true, groups, directEmails, captchaProviders }};
+  function measureRect(el) {{
+    let width = 0, height = 0;
+    if (el && typeof el.getBoundingClientRect === "function") {{
+      try {{
+        const r = el.getBoundingClientRect();
+        if (r) {{
+          width = Number.isFinite(r.width) ? Math.max(0, Math.round(r.width)) : 0;
+          height = Number.isFinite(r.height) ? Math.max(0, Math.round(r.height)) : 0;
+        }}
+      }} catch (_) {{}}
+    }}
+    if (width === 0 && height === 0 && el) {{
+      const ow = Number(el.offsetWidth) || 0;
+      const oh = Number(el.offsetHeight) || 0;
+      if (ow > 0 || oh > 0) {{
+        width = Math.max(0, Math.round(ow));
+        height = Math.max(0, Math.round(oh));
+      }}
+    }}
+    return {{ width, height }};
+  }}
+
+  function classifyUrlProvider(src, el) {{
+    const low = String(src || "").toLowerCase();
+    if (!low) return "";
+    if (low.includes("challenges.cloudflare.com")) {{
+      if (low.includes("turnstile") || (el && el.closest && el.closest(".cf-turnstile"))) return "turnstile";
+      if (low.includes("/cdn-cgi/challenge-platform/")) return "cf_challenge";
+      return "turnstile";
+    }}
+    if (low.includes("turnstile/v0/api.js")) return "turnstile";
+    if (low.includes("/cdn-cgi/challenge-platform/")) return "cf_challenge";
+    if (low.includes("recaptcha")) return "recaptcha";
+    if (low.includes("hcaptcha")) return "hcaptcha";
+    return "";
+  }}
+
+  function isChallengeFrameUrl(src) {{
+    const low = String(src || "").toLowerCase();
+    if (!low) return false;
+    if (/(?:^|[/?#&])bframe(?:[/?#&]|$)/.test(low)) return true;
+    if (/[?#&]frame=challenge(?:&|$)/.test(low)) return true;
+    const withoutCfPlatform = low.replace(/\/cdn-cgi\/challenge-platform\//g, "/");
+    if (/\/challenge(?:[/?#]|$)/.test(withoutCfPlatform)) return true;
+    if (/\/orchestrate\/chl_page(?:[/?#]|$)/.test(low)) return true;
+    return false;
+  }}
+
+  const MAX_CAPTCHA_SIGNALS = 32;
+  const captchaSignals = [];
+  const scriptProviders = new Set();
+
+  for (const s of Array.from(document.querySelectorAll("script[src]"))) {{
+    if (captchaSignals.length >= MAX_CAPTCHA_SIGNALS) break;
+    const src = String((s.getAttribute && s.getAttribute("src")) || "");
+    const p = classifyUrlProvider(src, null);
+    if (p && !scriptProviders.has(p)) {{
+      scriptProviders.add(p);
+      captchaSignals.push({{
+        provider: p,
+        kind: "script",
+        width: 0,
+        height: 0,
+        hidden: true,
+        dataSize: "",
+        isChallengeFrame: false,
+        isBadge: false
+      }});
+    }}
+  }}
+
+  const cfPageEl = document.querySelector('#challenge-form, #cf-challenge-running, #challenge-running, #challenge-stage, .cf-browser-verification, form[action*="__cf_chl_"]');
+  if (cfPageEl && captchaSignals.length < MAX_CAPTCHA_SIGNALS) {{
+    const rect = measureRect(cfPageEl);
+    captchaSignals.push({{
+      provider: "cf_challenge",
+      kind: "challenge_page",
+      width: rect.width,
+      height: rect.height,
+      hidden: isCssHidden(cfPageEl),
+      dataSize: "",
+      isChallengeFrame: true,
+      isBadge: false
+    }});
+  }} else if (captchaSignals.length < MAX_CAPTCHA_SIGNALS) {{
+    const hasCfRefresh = Array.from(document.querySelectorAll("meta[http-equiv][content]")).some((m) => {{
+      const eq = String((m.getAttribute && m.getAttribute("http-equiv")) || "").toLowerCase();
+      const ct = String((m.getAttribute && m.getAttribute("content")) || "").toLowerCase();
+      return eq === "refresh" && ct.includes("__cf_chl");
+    }});
+    const cfTitleHit = /(?:just a moment|attention required.*cloudflare|checking your browser)/i.test(String(document.title || ""))
+      && (scriptProviders.has("cf_challenge") || Boolean(document.querySelector('[id*="cf-chl"], [id*="challenge-"], .cf-turnstile')));
+    if (hasCfRefresh || cfTitleHit) {{
+      captchaSignals.push({{
+        provider: "cf_challenge",
+        kind: "challenge_page",
+        width: 0,
+        height: 0,
+        hidden: false,
+        dataSize: "",
+        isChallengeFrame: true,
+        isBadge: false
+      }});
+    }}
+  }}
+
+  const seenIframes = new Set();
+  const iframeList = Array.from(root.querySelectorAll("iframe[src]"));
+  if (scopeSel) {{
+    for (const f of Array.from(document.querySelectorAll("iframe[src]"))) {{
+      const src = String((f.getAttribute && f.getAttribute("src")) || "");
+      if (isChallengeFrameUrl(src) && !isCssHidden(f)) {{
+        iframeList.push(f);
+      }}
+    }}
+  }}
+  for (const el of iframeList) {{
+    if (captchaSignals.length >= MAX_CAPTCHA_SIGNALS) break;
+    if (seenIframes.has(el)) continue;
+    seenIframes.add(el);
+    const src = String((el.getAttribute && el.getAttribute("src")) || "");
+    const p = classifyUrlProvider(src, el);
+    if (!p) continue;
+    const rect = measureRect(el);
+    const hidden = isCssHidden(el);
+    const isBadge = Boolean(el.closest && el.closest(".grecaptcha-badge"));
+    const lowSrc = src.toLowerCase();
+    const isChallengeFrame = isChallengeFrameUrl(src);
+    const rawSize = String((el.getAttribute && el.getAttribute("data-size")) || "").trim().toLowerCase();
+    const sizeHost = (!rawSize && !isChallengeFrame && el.closest) ? el.closest("[data-size]") : null;
+    const inheritedSize = sizeHost ? String(sizeHost.getAttribute("data-size") || "").trim().toLowerCase() : "";
+    const dataSize = rawSize || (lowSrc.includes("size=invisible") ? "invisible" : "") || inheritedSize;
+    captchaSignals.push({{
+      provider: p,
+      kind: "iframe",
+      width: rect.width,
+      height: rect.height,
+      hidden,
+      dataSize,
+      isChallengeFrame,
+      isBadge
+    }});
+  }}
+
+  function inferContainerProvider(el) {{
+    const clsId = (
+      String((el.getAttribute && el.getAttribute("class")) || "")
+      + " "
+      + String(el.id || "")
+    ).toLowerCase();
+    if (clsId.includes("cf-turnstile") || clsId.includes("turnstile")) return "turnstile";
+    if (clsId.includes("h-captcha") || clsId.includes("hcaptcha")) return "hcaptcha";
+    if (clsId.includes("g-recaptcha") || clsId.includes("grecaptcha") || clsId.includes("recaptcha")) return "recaptcha";
+    const innerIframe = el.querySelector && el.querySelector("iframe[src]");
+    if (innerIframe) {{
+      const ip = classifyUrlProvider(innerIframe.getAttribute("src"), innerIframe);
+      if (ip) return ip;
+    }}
+    if (el.querySelector && el.querySelector('[name="cf-turnstile-response"]')) return "turnstile";
+    if (el.querySelector && el.querySelector('[name="h-captcha-response"]')) return "hcaptcha";
+    if (el.querySelector && el.querySelector('[name="g-recaptcha-response"]')) return "recaptcha";
+    const sk = String((el.getAttribute && el.getAttribute("data-sitekey")) || "").trim();
+    if (/^(?:0x4|[123]x0{{10,}})/i.test(sk)) return "turnstile";
+    if (/^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$/i.test(sk)) return "hcaptcha";
+    if (/^6L[A-Za-z0-9_-]{{20,}}$/.test(sk)) return "recaptcha";
+    const widgetScripts = Array.from(scriptProviders).filter((p) => p !== "cf_challenge");
+    if (widgetScripts.length === 1) return widgetScripts[0];
+    return "";
+  }}
+
+  for (const el of Array.from(root.querySelectorAll('[data-sitekey], .cf-turnstile, .g-recaptcha, .h-captcha, .grecaptcha-badge'))) {{
+    if (captchaSignals.length >= MAX_CAPTCHA_SIGNALS) break;
+    const p = inferContainerProvider(el);
+    if (!p) continue;
+    const rect = measureRect(el);
+    const hidden = isCssHidden(el);
+    const isBadge = Boolean(
+      (el.classList && el.classList.contains("grecaptcha-badge"))
+      || (el.closest && el.closest(".grecaptcha-badge"))
+    );
+    const tag = String(el.tagName || "").toUpperCase();
+    const rawSize = String((el.getAttribute && el.getAttribute("data-size")) || "").trim().toLowerCase();
+    const isButtonBound = (
+      tag === "BUTTON"
+      || (tag === "INPUT" && /^(?:submit|button)$/i.test(String(el.type || "")))
+    ) && !(el.querySelector && el.querySelector("iframe"));
+    const dataSize = rawSize || (isButtonBound ? "invisible" : "");
+    captchaSignals.push({{
+      provider: p,
+      kind: "container",
+      width: rect.width,
+      height: rect.height,
+      hidden,
+      dataSize,
+      isChallengeFrame: false,
+      isBadge
+    }});
+  }}
+
+  const PROVIDER_DISPLAY = {{
+    cf_challenge: "Cloudflare Challenge (cf_challenge)",
+    turnstile: "Cloudflare Turnstile",
+    recaptcha: "reCAPTCHA",
+    hcaptcha: "hCaptcha"
+  }};
+  const visibleProviderSet = new Set();
+  for (const sig of captchaSignals) {{
+    const isVis = sig.kind === "challenge_page"
+      ? !sig.hidden
+      : ((sig.kind === "iframe" || sig.kind === "container")
+          && !sig.hidden
+          && !sig.isBadge
+          && sig.dataSize !== "invisible"
+          && sig.width > 0
+          && sig.height > 0);
+    if (isVis && PROVIDER_DISPLAY[sig.provider]) {{
+      visibleProviderSet.add(PROVIDER_DISPLAY[sig.provider]);
+    }}
+  }}
+  const captchaProviders = Array.from(visibleProviderSet);
+
+  return {{
+    ok: true,
+    readyState: String(document.readyState || ""),
+    groups,
+    directEmails,
+    captchaProviders,
+    captchaSignals
+  }};
 }})()"##,
         sel_json = sel_json
+    ))
+}
+
+pub const CHALLENGE_CONTAINER_MIN_PX: u32 = 120;
+const MAX_CAPTCHA_SIGNALS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaptchaProvider {
+    CfChallenge,
+    Turnstile,
+    Recaptcha,
+    Hcaptcha,
+}
+
+impl CaptchaProvider {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cf_challenge" | "cloudflare challenge" | "cloudflare challenge (cf_challenge)" => {
+                Some(Self::CfChallenge)
+            }
+            "turnstile" | "cloudflare turnstile" => Some(Self::Turnstile),
+            "recaptcha" | "g-recaptcha" => Some(Self::Recaptcha),
+            "hcaptcha" | "h-captcha" => Some(Self::Hcaptcha),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::CfChallenge => "Cloudflare Challenge (cf_challenge)",
+            Self::Turnstile => "Cloudflare Turnstile",
+            Self::Recaptcha => "reCAPTCHA",
+            Self::Hcaptcha => "hCaptcha",
+        }
+    }
+
+    pub fn site_memory_key(self) -> &'static str {
+        match self {
+            Self::CfChallenge | Self::Turnstile => "turnstile",
+            Self::Recaptcha => "recaptcha",
+            Self::Hcaptcha => "hcaptcha",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaptchaVisibility {
+    ScriptOnly,
+    Invisible,
+    VisibleWidget,
+    VisibleChallenge,
+}
+
+impl CaptchaVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScriptOnly => "script_only",
+            Self::Invisible => "invisible",
+            Self::VisibleWidget => "visible_widget",
+            Self::VisibleChallenge => "visible_challenge",
+        }
+    }
+
+    pub fn is_visible(self) -> bool {
+        matches!(self, Self::VisibleWidget | Self::VisibleChallenge)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptchaSignalKind {
+    ChallengePage,
+    Iframe,
+    Container,
+    Script,
+}
+
+impl CaptchaSignalKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "challenge_page" => Some(Self::ChallengePage),
+            "iframe" => Some(Self::Iframe),
+            "container" => Some(Self::Container),
+            "script" => Some(Self::Script),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptchaSignal {
+    pub provider: CaptchaProvider,
+    pub kind: CaptchaSignalKind,
+    pub width: u32,
+    pub height: u32,
+    pub hidden: bool,
+    pub data_size: Option<String>,
+    pub is_challenge_frame: bool,
+    pub is_badge: bool,
+}
+
+fn parse_signal_px(val: Option<&Value>) -> u32 {
+    let Some(v) = val else {
+        return 0;
+    };
+    if let Some(u) = v.as_u64() {
+        return u32::try_from(u.min(100_000)).unwrap_or(100_000);
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            return f.round().clamp(0.0, 100_000.0) as u32;
+        }
+    }
+    0
+}
+
+impl CaptchaSignal {
+    pub fn parse_from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let provider = CaptchaProvider::parse(obj.get("provider")?.as_str()?)?;
+        let kind = CaptchaSignalKind::parse(obj.get("kind")?.as_str()?)?;
+        let width = parse_signal_px(obj.get("width"));
+        let height = parse_signal_px(obj.get("height"));
+        let hidden = obj.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let data_size = obj
+            .get("dataSize")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let is_challenge_frame = obj
+            .get("isChallengeFrame")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_badge = obj.get("isBadge").and_then(Value::as_bool).unwrap_or(false);
+        Some(Self {
+            provider,
+            kind,
+            width,
+            height,
+            hidden,
+            data_size,
+            is_challenge_frame,
+            is_badge,
+        })
+    }
+
+    pub fn classify(&self) -> CaptchaVisibility {
+        classify_captcha_signal(self)
+    }
+}
+
+pub fn classify_captcha_signal(sig: &CaptchaSignal) -> CaptchaVisibility {
+    let is_invisible_attr = sig
+        .data_size
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("invisible"));
+    let has_rendered_box = sig.width > 0 && sig.height > 0;
+    let is_large_box =
+        sig.width > CHALLENGE_CONTAINER_MIN_PX && sig.height > CHALLENGE_CONTAINER_MIN_PX;
+
+    match sig.kind {
+        CaptchaSignalKind::ChallengePage => {
+            if sig.hidden {
+                CaptchaVisibility::Invisible
+            } else {
+                CaptchaVisibility::VisibleChallenge
+            }
+        }
+        CaptchaSignalKind::Script => CaptchaVisibility::ScriptOnly,
+        CaptchaSignalKind::Iframe => {
+            if sig.is_badge || is_invisible_attr || sig.hidden || !has_rendered_box {
+                CaptchaVisibility::Invisible
+            } else if sig.is_challenge_frame || is_large_box {
+                CaptchaVisibility::VisibleChallenge
+            } else {
+                CaptchaVisibility::VisibleWidget
+            }
+        }
+        CaptchaSignalKind::Container => {
+            if sig.is_badge || is_invisible_attr {
+                CaptchaVisibility::Invisible
+            } else if sig.hidden || !has_rendered_box {
+                CaptchaVisibility::ScriptOnly
+            } else if is_large_box {
+                CaptchaVisibility::VisibleChallenge
+            } else {
+                CaptchaVisibility::VisibleWidget
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptchaFinding {
+    pub provider: CaptchaProvider,
+    pub visibility: CaptchaVisibility,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Parse structured `captchaSignals` emitted by `build_inspect_forms_expression`,
+/// classify each signal into the 4-state visibility lattice, and merge per provider
+/// keeping the highest visibility tier (ties prefer larger rendered area).
+pub fn extract_captcha_findings(parsed: &Value) -> Vec<CaptchaFinding> {
+    let Some(arr) = parsed.get("captchaSignals").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut by_provider = std::collections::BTreeMap::<CaptchaProvider, CaptchaFinding>::new();
+    for raw in arr.iter().take(MAX_CAPTCHA_SIGNALS) {
+        let Some(sig) = CaptchaSignal::parse_from_value(raw) else {
+            continue;
+        };
+        let visibility = sig.classify();
+        let candidate = CaptchaFinding {
+            provider: sig.provider,
+            visibility,
+            width: sig.width,
+            height: sig.height,
+        };
+        match by_provider.get_mut(&sig.provider) {
+            Some(existing) => {
+                if candidate.visibility > existing.visibility {
+                    *existing = candidate;
+                } else if candidate.visibility == existing.visibility {
+                    let cand_area = u64::from(candidate.width) * u64::from(candidate.height);
+                    let cur_area = u64::from(existing.width) * u64::from(existing.height);
+                    if cand_area > cur_area {
+                        *existing = candidate;
+                    }
+                }
+            }
+            None => {
+                by_provider.insert(sig.provider, candidate);
+            }
+        }
+    }
+    let mut findings: Vec<CaptchaFinding> = by_provider.into_values().collect();
+    findings.sort_by(|a, b| {
+        b.visibility
+            .cmp(&a.visibility)
+            .then_with(|| a.provider.cmp(&b.provider))
+    });
+    findings
+}
+
+/// True when the page has only `script_only` CAPTCHA signals (no visible/invisible mounted widget yet).
+/// Used as a zero-overhead guard so SPA re-checks trigger only while a page is still loading
+/// and already carries an unmounted CAPTCHA script or sitekey.
+pub fn has_pending_script_only_captcha(parsed: &Value) -> bool {
+    let findings = extract_captcha_findings(parsed);
+    !findings.is_empty()
+        && findings
+            .iter()
+            .all(|f| f.visibility == CaptchaVisibility::ScriptOnly)
+}
+
+/// Extract provider keys eligible for Site Memory `knownCaptcha` persistence.
+/// When structured `captchaSignals` are present, only visible gates (`visible_widget` /
+/// `visible_challenge`) are recorded so passive `invisible` or `script_only` integrations do not
+/// prematurely mark a host as CAPTCHA-blocked. Falls back to legacy `captchaProviders` arrays.
+pub fn site_memory_captcha_providers(parsed: &Value) -> Vec<String> {
+    if parsed
+        .get("captchaSignals")
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        let mut out = Vec::new();
+        for finding in extract_captcha_findings(parsed) {
+            if !finding.visibility.is_visible() {
+                continue;
+            }
+            let key = finding.provider.site_memory_key();
+            if !out.iter().any(|existing| existing == key) {
+                out.push(key.to_string());
+            }
+        }
+        return out;
+    }
+    parsed
+        .get("captchaProviders")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Format the `- CAPTCHA Hint:` metadata line shared by `browser_inspect_forms` and `browser_scout`.
+/// Preserves the `- CAPTCHA Hint: detected ...` prefix and backward compatibility with legacy payloads.
+pub fn format_captcha_hint_line(parsed: &Value) -> Option<String> {
+    if parsed
+        .get("captchaSignals")
+        .and_then(Value::as_array)
+        .is_some()
+    {
+        let findings = extract_captcha_findings(parsed);
+        let first = findings.first()?;
+        let items: Vec<String> = findings
+            .iter()
+            .map(|f| {
+                if f.visibility.is_visible() && f.width > 0 && f.height > 0 {
+                    format!(
+                        "{} [{} {}x{}]",
+                        f.provider.display_name(),
+                        f.visibility.as_str(),
+                        f.width,
+                        f.height
+                    )
+                } else {
+                    format!("{} [{}]", f.provider.display_name(), f.visibility.as_str())
+                }
+            })
+            .collect();
+        let guidance = match first.visibility {
+            CaptchaVisibility::VisibleChallenge => {
+                "(visible challenge — do NOT bypass; prefer Direct Emails or browser_handoff)"
+            }
+            CaptchaVisibility::VisibleWidget => {
+                "(visible widget — do NOT bypass; prefer Direct Emails or browser_handoff)"
+            }
+            CaptchaVisibility::Invisible | CaptchaVisibility::ScriptOnly => {
+                "(invisible/script-only — do NOT bypass; proceed normally and watch for a challenge on submit, use browser_handoff if triggered)"
+            }
+        };
+        return Some(format!(
+            "- CAPTCHA Hint: detected {} {}\n",
+            items.join(", "),
+            guidance
+        ));
+    }
+
+    let captcha_providers: Vec<String> = parsed
+        .get("captchaProviders")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(escape_inline_quoted)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if captcha_providers.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "- CAPTCHA Hint: detected {} (do NOT bypass; prefer Direct Emails or browser_handoff)\n",
+        captcha_providers.join(", ")
     ))
 }
 
@@ -953,27 +1537,12 @@ pub fn format_inspect_forms_response(
                 .collect()
         })
         .unwrap_or_default();
-    let captcha_providers: Vec<String> = parsed
-        .get("captchaProviders")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .map(escape_inline_quoted)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut meta_lines = String::new();
     if !direct_emails.is_empty() {
         meta_lines.push_str(&format!("- Direct Emails: {}\n", direct_emails.join(", ")));
     }
-    if !captcha_providers.is_empty() {
-        meta_lines.push_str(&format!(
-            "- CAPTCHA Hint: detected {} (do NOT bypass; prefer Direct Emails or browser_handoff)\n",
-            captcha_providers.join(", ")
-        ));
+    if let Some(captcha_line) = format_captcha_hint_line(parsed) {
+        meta_lines.push_str(&captcha_line);
     }
 
     // Always clear stale f* refs on fresh inspection (even when groups is empty), keeping table t* refs intact.
@@ -2527,5 +3096,354 @@ mod tests {
         let inspect_js = build_inspect_forms_expression(None).expect("inspect expr");
         assert!(inspect_js.contains(r#"tag === "SELECT""#));
         assert!(inspect_js.contains("hasVisLbl"));
+    }
+
+    #[test]
+    fn classifies_all_four_captcha_providers_across_four_visibility_states() {
+        let cases: &[(&str, Value, CaptchaProvider, CaptchaVisibility)] = &[
+            // --- Turnstile ---
+            (
+                "turnstile large challenge container > 120x120",
+                json!({"provider": "turnstile", "kind": "container", "width": 320, "height": 260, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "turnstile challenge iframe",
+                json!({"provider": "turnstile", "kind": "iframe", "width": 200, "height": 100, "hidden": false, "isChallengeFrame": true}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "turnstile visible widget 300x65",
+                json!({"provider": "turnstile", "kind": "iframe", "width": 300, "height": 65, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::VisibleWidget,
+            ),
+            (
+                "turnstile boundary 120x120 stays visible_widget",
+                json!({"provider": "turnstile", "kind": "container", "width": 120, "height": 120, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::VisibleWidget,
+            ),
+            (
+                "turnstile boundary 121x121 upgrades to visible_challenge",
+                json!({"provider": "turnstile", "kind": "container", "width": 121, "height": 121, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "turnstile data-size invisible",
+                json!({"provider": "turnstile", "kind": "container", "width": 300, "height": 65, "hidden": false, "dataSize": "invisible"}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "turnstile mounted 0x0 iframe is invisible",
+                json!({"provider": "turnstile", "kind": "iframe", "width": 0, "height": 0, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "turnstile script only",
+                json!({"provider": "turnstile", "kind": "script", "width": 0, "height": 0, "hidden": true}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::ScriptOnly,
+            ),
+            (
+                "turnstile unmounted 300x0 sitekey container is script_only",
+                json!({"provider": "turnstile", "kind": "container", "width": 300, "height": 0, "hidden": false}),
+                CaptchaProvider::Turnstile,
+                CaptchaVisibility::ScriptOnly,
+            ),
+            // --- reCAPTCHA ---
+            (
+                "recaptcha visible bframe challenge",
+                json!({"provider": "recaptcha", "kind": "iframe", "width": 400, "height": 580, "hidden": false, "isChallengeFrame": true}),
+                CaptchaProvider::Recaptcha,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "recaptcha visible checkbox widget 304x78",
+                json!({"provider": "recaptcha", "kind": "iframe", "width": 304, "height": 78, "hidden": false, "isChallengeFrame": false}),
+                CaptchaProvider::Recaptcha,
+                CaptchaVisibility::VisibleWidget,
+            ),
+            (
+                "recaptcha grecaptcha-badge stays invisible despite non-zero box",
+                json!({"provider": "recaptcha", "kind": "iframe", "width": 256, "height": 60, "hidden": false, "isBadge": true, "dataSize": "invisible"}),
+                CaptchaProvider::Recaptcha,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "recaptcha pre-mounted hidden bframe stays invisible",
+                json!({"provider": "recaptcha", "kind": "iframe", "width": 400, "height": 580, "hidden": true, "isChallengeFrame": true}),
+                CaptchaProvider::Recaptcha,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "recaptcha script only",
+                json!({"provider": "recaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true}),
+                CaptchaProvider::Recaptcha,
+                CaptchaVisibility::ScriptOnly,
+            ),
+            // --- hCaptcha ---
+            (
+                "hcaptcha visible frame=challenge",
+                json!({"provider": "hcaptcha", "kind": "iframe", "width": 400, "height": 600, "hidden": false, "isChallengeFrame": true}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "hcaptcha visible checkbox 303x78",
+                json!({"provider": "hcaptcha", "kind": "iframe", "width": 303, "height": 78, "hidden": false, "isChallengeFrame": false}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::VisibleWidget,
+            ),
+            (
+                "hcaptcha data-size invisible",
+                json!({"provider": "hcaptcha", "kind": "container", "width": 120, "height": 40, "hidden": false, "dataSize": "invisible"}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "hcaptcha 0x0 mounted iframe is invisible",
+                json!({"provider": "hcaptcha", "kind": "iframe", "width": 0, "height": 0, "hidden": false}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "hcaptcha script only",
+                json!({"provider": "hcaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::ScriptOnly,
+            ),
+            (
+                "hcaptcha hidden unmounted sitekey container is script_only",
+                json!({"provider": "hcaptcha", "kind": "container", "width": 0, "height": 0, "hidden": true}),
+                CaptchaProvider::Hcaptcha,
+                CaptchaVisibility::ScriptOnly,
+            ),
+            // --- Cloudflare 5s Challenge (cf_challenge) ---
+            (
+                "cf_challenge 5s interstitial page",
+                json!({"provider": "cf_challenge", "kind": "challenge_page", "width": 0, "height": 0, "hidden": false, "isChallengeFrame": true}),
+                CaptchaProvider::CfChallenge,
+                CaptchaVisibility::VisibleChallenge,
+            ),
+            (
+                "cf_challenge visible widget iframe",
+                json!({"provider": "cf_challenge", "kind": "iframe", "width": 300, "height": 65, "hidden": false, "isChallengeFrame": false}),
+                CaptchaProvider::CfChallenge,
+                CaptchaVisibility::VisibleWidget,
+            ),
+            (
+                "cf_challenge hidden interstitial or 0x0 iframe is invisible",
+                json!({"provider": "cf_challenge", "kind": "iframe", "width": 0, "height": 0, "hidden": false}),
+                CaptchaProvider::CfChallenge,
+                CaptchaVisibility::Invisible,
+            ),
+            (
+                "cf_challenge jsd script only",
+                json!({"provider": "cf_challenge", "kind": "script", "width": 0, "height": 0, "hidden": true}),
+                CaptchaProvider::CfChallenge,
+                CaptchaVisibility::ScriptOnly,
+            ),
+        ];
+
+        for (case_name, raw_sig, want_provider, want_vis) in cases {
+            let sig = CaptchaSignal::parse_from_value(raw_sig)
+                .unwrap_or_else(|| panic!("case '{}' should parse", case_name));
+            assert_eq!(sig.provider, *want_provider, "provider mismatch in '{}'", case_name);
+            assert_eq!(
+                sig.classify(),
+                *want_vis,
+                "visibility mismatch in '{}'",
+                case_name
+            );
+        }
+    }
+
+    #[test]
+    fn formats_captcha_hints_for_visible_invisible_script_only_mixed_and_none() {
+        // 1. No CAPTCHA detected: no hint line emitted.
+        let empty_payload = json!({
+            "ok": true,
+            "groups": [],
+            "directEmails": [],
+            "captchaProviders": [],
+            "captchaSignals": []
+        });
+        assert_eq!(format_captcha_hint_line(&empty_payload), None);
+        let mut refs = HashMap::new();
+        let out_empty =
+            format_inspect_forms_response("https://clean.example/contact", &empty_payload, &mut refs)
+                .expect("format clean page");
+        assert!(!out_empty.contains("- CAPTCHA Hint:"));
+
+        // 2. Invisible only: tells caller not to bypass, proceed and watch on submit.
+        let inv_payload = json!({
+            "ok": true,
+            "groups": [],
+            "captchaSignals": [
+                {"provider": "recaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true},
+                {"provider": "recaptcha", "kind": "iframe", "width": 256, "height": 60, "hidden": false, "isBadge": true, "dataSize": "invisible"}
+            ]
+        });
+        let inv_line = format_captcha_hint_line(&inv_payload).expect("invisible hint");
+        assert!(inv_line.starts_with("- CAPTCHA Hint: detected reCAPTCHA [invisible]"));
+        assert!(inv_line.contains("invisible/script-only"));
+        assert!(inv_line.contains("do NOT bypass"));
+        assert!(inv_line.contains("watch for a challenge on submit"));
+        assert!(inv_line.contains("browser_handoff"));
+
+        // 3. Script only: tells caller script_only and observe on submit.
+        let script_payload = json!({
+            "ok": true,
+            "groups": [],
+            "captchaSignals": [
+                {"provider": "hcaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true},
+                {"provider": "hcaptcha", "kind": "container", "width": 320, "height": 0, "hidden": false}
+            ]
+        });
+        let script_line = format_captcha_hint_line(&script_payload).expect("script_only hint");
+        assert!(script_line.starts_with("- CAPTCHA Hint: detected hCaptcha [script_only]"));
+        assert!(script_line.contains("invisible/script-only"));
+
+        // 4. reCAPTCHA visible checkbox + hidden pre-mounted bframe merges to visible_widget (not false challenge).
+        let rc_widget_payload = json!({
+            "ok": true,
+            "groups": [],
+            "captchaSignals": [
+                {"provider": "recaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true},
+                {"provider": "recaptcha", "kind": "iframe", "width": 304, "height": 78, "hidden": false, "isChallengeFrame": false},
+                {"provider": "recaptcha", "kind": "iframe", "width": 400, "height": 580, "hidden": true, "isChallengeFrame": true}
+            ]
+        });
+        let rc_line = format_captcha_hint_line(&rc_widget_payload).expect("widget hint");
+        assert!(rc_line.starts_with("- CAPTCHA Hint: detected reCAPTCHA [visible_widget 304x78]"));
+        assert!(rc_line.contains("visible widget"));
+        assert!(rc_line.contains("browser_handoff"));
+
+        // 5. Mixed 4-provider scene: ordered by severity descending, malformed/float entries handled safely.
+        let mixed_payload = json!({
+            "ok": true,
+            "groups": [],
+            "captchaSignals": [
+                {"provider": "turnstile", "kind": "script", "width": 0, "height": 0, "hidden": true},
+                {"provider": "recaptcha", "kind": "container", "width": 120, "height": 40, "hidden": false, "dataSize": "invisible"},
+                {"provider": "hcaptcha", "kind": "iframe", "width": 302.6, "height": 78.2, "hidden": false, "isChallengeFrame": false},
+                {"provider": "cf_challenge", "kind": "challenge_page", "width": 0, "height": 0, "hidden": false, "isChallengeFrame": true},
+                {"provider": "unknown_vendor", "kind": "iframe", "width": 200, "height": 200, "hidden": false},
+                {"provider": "turnstile", "kind": "invalid_kind", "width": -5, "height": null}
+            ]
+        });
+        let mixed_out =
+            format_inspect_forms_response("https://mixed.example/form", &mixed_payload, &mut refs)
+                .expect("format mixed page");
+        assert!(
+            mixed_out.contains(
+                "- CAPTCHA Hint: detected Cloudflare Challenge (cf_challenge) [visible_challenge], hCaptcha [visible_widget 303x78], reCAPTCHA [invisible], Cloudflare Turnstile [script_only] (visible challenge — do NOT bypass; prefer Direct Emails or browser_handoff)"
+            ),
+            "unexpected mixed formatting:\n{}",
+            mixed_out
+        );
+    }
+
+    #[test]
+    fn site_memory_captcha_providers_and_pending_script_only_guard() {
+        // Passive invisible/script_only must NOT poison Site Memory knownCaptcha.
+        let passive = json!({
+            "captchaSignals": [
+                {"provider": "recaptcha", "kind": "iframe", "width": 256, "height": 60, "hidden": false, "isBadge": true, "dataSize": "invisible"},
+                {"provider": "turnstile", "kind": "script", "width": 0, "height": 0, "hidden": true}
+            ]
+        });
+        assert!(site_memory_captcha_providers(&passive).is_empty());
+        assert!(
+            !has_pending_script_only_captcha(&passive),
+            "already mounted invisible widget should not trigger SPA wait"
+        );
+
+        // Pure script_only triggers lightweight loading-only SPA recheck guard.
+        let script_only = json!({
+            "captchaSignals": [
+                {"provider": "turnstile", "kind": "script", "width": 0, "height": 0, "hidden": true}
+            ]
+        });
+        assert!(has_pending_script_only_captcha(&script_only));
+        assert!(site_memory_captcha_providers(&script_only).is_empty());
+
+        // No CAPTCHA never triggers SPA recheck guard.
+        assert!(!has_pending_script_only_captcha(&json!({"captchaSignals": []})));
+
+        // Visible cf_challenge + visible turnstile deduplicates to KnownCaptcha-compatible "turnstile",
+        // and visible hCaptcha also maps cleanly.
+        let visible_mixed = json!({
+            "captchaSignals": [
+                {"provider": "cf_challenge", "kind": "challenge_page", "width": 0, "height": 0, "hidden": false, "isChallengeFrame": true},
+                {"provider": "turnstile", "kind": "iframe", "width": 300, "height": 65, "hidden": false},
+                {"provider": "hcaptcha", "kind": "iframe", "width": 303, "height": 78, "hidden": false},
+                {"provider": "recaptcha", "kind": "script", "width": 0, "height": 0, "hidden": true}
+            ]
+        });
+        let recorded = site_memory_captcha_providers(&visible_mixed);
+        assert_eq!(recorded, vec!["turnstile", "hcaptcha"]);
+        for key in &recorded {
+            assert!(
+                crate::trace::KnownCaptcha::parse(key).is_some(),
+                "site memory key '{}' must remain compatible with KnownCaptcha",
+                key
+            );
+        }
+        assert!(!has_pending_script_only_captcha(&visible_mixed));
+
+        // Legacy payload without captchaSignals falls back cleanly to captchaProviders.
+        let legacy = json!({
+            "captchaProviders": ["Cloudflare Turnstile", "reCAPTCHA"]
+        });
+        assert_eq!(
+            site_memory_captcha_providers(&legacy),
+            vec!["Cloudflare Turnstile", "reCAPTCHA"]
+        );
+    }
+
+    #[test]
+    fn inspect_forms_js_emits_four_state_captcha_signal_collectors_read_only() {
+        let js = build_inspect_forms_expression(None).expect("unscoped inspect js");
+        for needle in [
+            "captchaSignals",
+            "captchaProviders",
+            "readyState",
+            "script[src]",
+            "iframe[src]",
+            "[data-sitekey]",
+            "getBoundingClientRect",
+            "getComputedStyle",
+            "data-size",
+            "closest(\"[data-size]\")",
+            "bframe",
+            "frame=challenge",
+            "cf_challenge",
+            "turnstile",
+            "recaptcha",
+            "hcaptcha",
+            "#challenge-form",
+            "#cf-challenge-running",
+            "grecaptcha-badge",
+        ] {
+            assert!(
+                js.contains(needle),
+                "inspect forms JS missing expected detector token '{}'",
+                needle
+            );
+        }
+        // Strictly read-only reconnaissance: inspect expression must never invoke click/submit.
+        assert!(!js.contains(".click("), "inspect forms JS must be strictly read-only");
+        assert!(!js.contains(".submit("), "inspect forms JS must be strictly read-only");
+
+        let scoped_js =
+            build_inspect_forms_expression(Some("#contact-form")).expect("scoped inspect js");
+        assert!(scoped_js.contains(r##"const scopeSel = "#contact-form";"##));
     }
 }
