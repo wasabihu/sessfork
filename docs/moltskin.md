@@ -10,7 +10,7 @@
 
 ## 1. Driving Moltskin Chromium 159 Standalone Kernel via `sessfork-mcp` (`~1,107` tk)
 
-Moltskin's Layer 1 standalone kernel ships **10 orthogonal Chromium C++ patches + V8 `Runtime.enable` stealth** (`40` native `--moltskin-*` switches on macOS `arm64`), signed with Apple Developer ID and Apple-notarized, under the MIT License. Unlike commercial antidetect bridges, `sessfork` launches it purely with the generic `spawn` 3-primitive in `profile.json` (no vendor HTTP daemon, no API keys).
+Moltskin's Layer 1 standalone kernel ships **10 orthogonal Chromium C++ patches + V8 `Runtime.enable` stealth** (`40` native capability probes on macOS `arm64`), signed with Apple Developer ID and Apple-notarized, under the MIT License. Unlike commercial antidetect bridges, `sessfork` launches it purely with the generic `spawn` 3-primitive in `profile.json` (no vendor HTTP daemon, no API keys).
 
 ### Step 1 — Download & Fail-Closed SHA-256 Verification (macOS `arm64`)
 
@@ -32,8 +32,8 @@ rm -f /tmp/moltskin-kernel-159.tar.gz
 "$DEST/Moltskin Browser.app/Contents/MacOS/Chromium" --version --moltskin-capabilities
 ```
 
-> **Windows (`x64`)**: Official release asset `moltskin-kernel-159.0.8154.113-windows-x64-v118.zip` (`SHA-256`: `9981ae0aace7f164733ae67280623c90839e2412ecb2b3ecac5a1cf2020368af`) extracted under `%LOCALAPPDATA%\Moltskin\kernels\159.0.8154.113\` is also auto-discovered.  
-> **Custom path**: Pass `--executable <path-or-.app>` or set `SESSFORK_MOLTSKIN_CHROMIUM_PATH` (or `MOLTSKIN_CHROMIUM_BINARY`). Discovered symlinks are rejected fail-closed.
+> **Windows (`x64`)**: Official release asset `moltskin-kernel-159.0.8154.113-windows-x64-v118.zip` (`SHA-256`: `9981ae0aace7f164733ae67280623c90839e2412ecb2b3ecac5a1cf2020368af`) extracted under `%LOCALAPPDATA%\Moltskin\kernels\159.0.8154.113\` (flat or one wrapper folder down, including `Browser\chrome.exe`) is also auto-discovered.  
+> **Linux & custom data directories**: Discovery follows `SESSFORK_MOLTSKIN_CHROMIUM_PATH` > `MOLTSKIN_CHROMIUM_BINARY` > `MOLTSKIN_DATA_DIR/kernels` > OS defaults (`~/Library/Application Support/Moltskin/kernels` on macOS, `%LOCALAPPDATA%\Moltskin\kernels` on Windows, `$XDG_DATA_HOME/Moltskin/kernels` falling back to `~/.local/share/Moltskin/kernels` on Linux), or pass `--executable <path-or-.app>` explicitly. Symlinks along any walked segment (including inside `.app` bundles) are rejected fail-closed.
 
 ### Step 2 — Create an Isolated Vault with `--preset moltskin-chromium`
 

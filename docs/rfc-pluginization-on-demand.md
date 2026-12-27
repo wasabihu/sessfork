@@ -56,7 +56,7 @@
 | `src/sessfork/localstorage.py` | `929 LOC`（`snappy_decompress` L66、`extract_local_storage`） | 纯 Python LevelDB SSTable/WAL/Snappy 解析与 `kTypeDeletion` 墓碑回放 | **中**：依赖 Chromium LevelDB 内部编码前缀（`0x00` UTF-16LE / `0x01` Latin-1） |
 | `src/sessfork/state.py` | `1,110 LOC`（`_exclusive_state_lock` L578、`upsert_session_state` L636、`_write_bytes_0600` L315、`_ttl_sidecar_path` L138、`record_source_fingerprint_cache` L515） | **稳定 Vault 内核**：`0700`/`0600` + `O_NOFOLLOW` + `flock` 原子合并写盘、hot-reload 镜像、TTL 与源码指纹旁路 | **低**（10 年稳定资产） |
 | `src/sessfork/profiles.py` | `1,071 LOC`（`validate_profile_name` L62、`_parse_proxy_parts` L80） | 命名 Vault（`~/.sessfork/profiles/<name>/`）元数据与代理/时区隔离校验 | **低** |
-| `src/sessfork/vendors.py` | `974 LOC`（BitBrowser `54345` / AdsPower `50325` / ShardBrowser `40325` / `fingerprint-chromium`） | 配置期探测本地指纹浏览器 HTTP API 并生成 3-primitive launcher 配置 | **高**：商业指纹浏览器本地端口/API 频繁变动 |
+| `src/sessfork/vendors.py` | `974 LOC`（BitBrowser `54345` / AdsPower `50325` / ShardBrowser `40325` + 开源纯 `spawn` 预设 `fingerprint-chromium` / `moltskin-chromium`） | 配置期探测本地指纹浏览器 HTTP API 并生成 3-primitive launcher 配置 | **高**：商业指纹浏览器本地端口/API 频繁变动（开源纯 `spawn` 预设不含私有 HTTP 协议） |
 | `rust/sessfork-mcp/src/native_host.rs` + `extension/` | `2,336 LOC` + `3,004 LOC`（`handle_native_message` L696、`validate_domain` L224、`is_unsafe_public_suffix` L131、`StateLockGuard` L501、`save_state_and_mirror` L579、`save_ttl_and_mirror` L608） | Chrome/Edge MV3 扩展 4-byte 长度前缀 Native Messaging 桥接，零 Python 解决 Windows `v20` ABE | **低-中**（依托浏览器官方 `chrome.cookies` 公开 API） |
 
 **核心架构洞见**：真正 10 年不过时的是 **`state.py` + `native_host.rs` + `storage.rs` 共同维护的 `StorageState` Vault 契约**；而直接碰操作系统钥匙串、SQLite/LevelDB 内部格式与厂商私有 HTTP 接口的代码属于**易老化外设**。只需在 `cli.py:1389` 的硬编码调用 `extract_browser_session(...)` 处切开一道标准化协议缝隙，即可把所有现有和未来的认证来源变成可插拔 Provider。
@@ -256,7 +256,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Chrome/Edge/Arc/Brave 本地解密** | 内置 `chrome-local`（Python `chrome.py`+`crypto.py`+`localstorage.py`） | 实现内置 `StorageStateProvider` 接口；作为 `sessfork <domain>` 默认 Provider，保留 `--refresh` 296× source-fingerprint 短路 | 从主流程硬编码降级为可替换内置插件；未来 Chrome DBSC 淘汰本地解密时只需切默认 Provider |
 | **2. MV3 Companion Extension + Native Host** | 内置 `native-host`（Rust `native_host.rs` + `extension/`） | 浏览器点击触发推送同步，复用 Rust `StateLockGuard` + 域过滤 + `save_state_and_mirror`，新增写 `provenance.json`（`provider: "native-host"`） | Windows `v20` ABE 与 macOS 零 Keychain 弹窗的首选抗老化路径，零 Python 依赖 |
-| **3. 指纹浏览器厂商（BitBrowser / AdsPower / ShardBrowser / `fingerprint-chromium`）** | 内置 `fingerprint-vendor`（冻结）或外部 `sessfork-provider-<vendor>` | 通过 loopback CDP/HTTP 按域名白名单导出会话进 `--vault <name>`；运行时仍由纯 Rust `launcher.rs`（`attach`/`spawn`/`http`）拉起 | 彻底阻止 `vendors.py` 继续吸纳几十家商业反检测浏览器私有 API |
+| **3. 指纹浏览器厂商（商业 HTTP：BitBrowser / AdsPower / ShardBrowser；开源纯 `spawn`：`fingerprint-chromium` / `moltskin-chromium`）** | 内置 `fingerprint-vendor`（商业厂商冻结）或外部 `sessfork-provider-<vendor>` | 通过 loopback CDP/HTTP 按域名白名单导出会话进 `--vault <name>`；运行时仍由纯 Rust `launcher.rs`（`attach`/`spawn`/`http`）拉起 | 彻底阻止 `vendors.py` 继续吸纳几十家商业反检测浏览器私有 API |
 | **4. 未来 Passkey / 企业 SSO / 1Password / AWS SSO / Netscape 桥接** | 外部独立二进制 `sessfork-provider-<name>`（放在 `PATH` 或 `~/.sessfork/providers/`） | 只需实现 `describe` + `sync --staging-file` 两个命令即可零改动接入全部 `sessfork` Vault、热重载、`sessfork-mcp`、`agent-browser` 与 `Crawl4AI` | **0 行核心代码改动**；各自独立发版、独立承担厂商 SDK 维护成本 |
 
 ---
@@ -473,7 +473,7 @@
 | 路径 | 代码量 | 当前角色 | 处置分级 | 硬性维护规则 |
 | :--- | ---: | :--- | :---: | :--- |
 | `src/sessfork/ui_server.py` | `1,390` | `sessfork --ui` 本地 OLED Web 控制面板 | **Freeze -> Deprecate** | **立刻功能冻结**。不新增任何页面/开关/图表（新增 `--packs`/`--provider` 一律只进 CLI）；仅修安全漏洞（保持 `D7` 探针通过）；在 `v1.0` 评估移出核心或归档。 |
-| `src/sessfork/vendors.py` | `974` | BitBrowser / AdsPower / ShardBrowser 私有端口探测与预设生成 | **Freeze & Marginalize** | **冻结新增厂商硬编码**。现有 3 家 + `fingerprint-chromium` 仅做回归维护；任何新反检测浏览器必须改用通用 `profile.json` 3-primitive 模板或外部 `sessfork-provider-<vendor>` 插件，严禁继续往主仓塞私有 API。 |
+| `src/sessfork/vendors.py` | `974` | BitBrowser / AdsPower / ShardBrowser 私有端口探测与纯 `spawn` 预设生成 | **Freeze & Marginalize** | **冻结新增商业/闭源 HTTP 反检测厂商硬编码**。现有 3 家商业 HTTP 厂商仅做回归与 P0/P1 安全维护；任何新商业反检测浏览器必须改用通用 `profile.json` 3-primitive 模板或外部 `sessfork-provider-<vendor>` 插件，严禁继续往主仓塞私有 API。零运行时依赖的 MIT/BSD 开源纯 `spawn` 补丁 Chromium 预设（`fingerprint-chromium`、`moltskin-chromium`）仅输出标准 3-primitive `profile.json` 配置（见下方 §4 修订说明）。 |
 | `extension/idor_engine.js` + `popup.js` 中的 IDOR Tab | `707` + `~650` | 纯浏览器只读双身份 IDOR 越权快检（安全审计导流工具） | **Freeze & Isolate** | **立刻功能冻结并筹备解耦**。与 `sessfork` 会话桥接主航道无关，增加 Chrome Web Store / Edge 审核面；当前仅保 `test_idor_engine.py` 绿灯与零安全缺陷，下个扩展大版本（`0.9.x`/`1.0`）剥离为独立扩展仓或归档，使官方扩展回归纯粹的 Session Bridge。 |
 | `src/sessfork/moli_bridge.py` | `284` | 旧版 `--mcp-bridge moli`（Node `@playwright/mcp` + TCP loopback CDP 桥） | **Freeze (Legacy)** | 已被纯 Rust `sessfork-mcp` 匿名管道全面替代；保持现有兼容告警（L231-236），只修崩溃/安全 Bug，不加新参数。 |
 | `skills/xerj-auth-ingest/`、`examples/genericagent-sop/`、`scripts/arena/` | 周边目录 | 下游 XERJ 采集技能、旧 SOP 示例、内部评测基准 | **Isolate** | 与 `sessfork` 核心发布解耦；不在日常 PR 中为其引入运行时依赖或新工具。 |
@@ -485,7 +485,9 @@
 | `Core Kernel` | Bugfix、安全加固、性能优化、Phase 1 机械拆分（零回归） | 新外部依赖、产品硬编码、UI 代码、未立项的新 MCP 工具 |
 | `Swappable Provider` | `sessfork.provider.v1` 协议健壮性修复、Chromium/OS 既有兼容修补 | 绕过 staging/域白名单直写 `state.json`、新增商业厂商私有 SDK |
 | `Optional Pack` | 既有 Pack 内精度/可靠性改进、严格遵守单 Pack 归属 | 跨 Pack 隐式耦合、绕过 `--deny-packs`、默认开启额外磁盘写入 |
-| `Freeze / Archive / Isolate` | **仅限 P0/P1 安全修复或阻断性崩溃修复** | 一切新功能、UI 改版、新指纹浏览器厂商接入、新 IDOR 规则扩展 |
+| `Freeze / Archive / Isolate` | **仅限 P0/P1 安全修复、阻断性崩溃修复，及符合下方修订说明的零依赖开源纯 `spawn` 预设** | 一切新 UI 改版、新商业/闭源 HTTP 指纹浏览器厂商硬编码、新 IDOR 规则扩展 |
+
+> **§4 修订说明（Amendment — `vendors.py` 冻结边界对齐）**：`src/sessfork/vendors.py` 的 `Freeze & Marginalize` 红线严格禁止继续硬编码任何新的**商业或闭源 HTTP 反检测浏览器私有 API / 端口协议**（BitBrowser / AdsPower / ShardBrowser 之外的商业厂商一律走通用 `profile.json` 3-primitive 模板或外部 `sessfork-provider-<vendor>`）；同时允许在零外部运行时依赖、零随包二进制的前提下，维护少量 MIT/BSD 许可的开源纯 `spawn` 补丁 Chromium 预设（当前为 `fingerprint-chromium` 与 `moltskin-chromium`），且其只能产出标准 3-primitive `profile.json` 配置，不得向运行时 Rust 内核引入任何厂商逻辑。
 
 ---
 

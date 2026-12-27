@@ -69,7 +69,8 @@ SUPPORTED_CREATE_PRESETS = ("fingerprint-chromium", "moltskin-chromium")
 MAX_VENDOR_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
-_KERNEL_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}$")
+_KERNEL_VERSION_RE = re.compile(r"^v?([0-9]+(?:\.[0-9]+){1,3})(?:[-+._](.*))?$")
+_KERNEL_BUILD_SUFFIX_RE = re.compile(r"(?:^|[-+._])v([0-9]+)(?:$|[-+._])", re.IGNORECASE)
 
 
 def _validate_loopback_port(port: int, label: str = "port") -> int:
@@ -287,8 +288,8 @@ def build_fingerprint_chromium_launcher(
     return validate_launcher_config(launcher)
 
 
-def _is_safe_regular_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
-    """Walk `base / parts...`, rejecting any symlink along the walked segment."""
+def _walk_safe_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
+    """Walk `base / parts...`, rejecting `base` or any walked segment that is a symlink."""
     if base.is_symlink():
         return None
     cur = base
@@ -296,24 +297,90 @@ def _is_safe_regular_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
         cur = cur / part
         if cur.is_symlink():
             return None
-    if cur.is_file():
+    return cur
+
+
+def _is_safe_dir_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
+    """Walk `base / parts...`, rejecting symlinks and returning the path only if it is a directory."""
+    cur = _walk_safe_under(base, parts)
+    if cur is not None and cur.is_dir():
         return cur
     return None
 
 
-def _kernel_version_sort_key(entry: Path) -> Tuple[int, Tuple[int, ...], str]:
+def _is_safe_regular_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
+    """Walk `base / parts...`, rejecting symlinks and returning the path only if it is a regular file."""
+    cur = _walk_safe_under(base, parts)
+    if cur is not None and cur.is_file():
+        return cur
+    return None
+
+
+def _kernel_version_sort_key(entry: Path) -> Tuple[int, Tuple[int, ...], int, int, str]:
     name = entry.name
-    if _KERNEL_VERSION_RE.match(name):
-        return (1, tuple(int(p) for p in name.split(".")), name)
-    return (0, (), name)
+    match = _KERNEL_VERSION_RE.match(name)
+    if not match:
+        return (0, (), 0, 0, name)
+    ver_tuple = tuple(int(p) for p in match.group(1).split("."))
+    suffix = match.group(2) or ""
+    build_match = _KERNEL_BUILD_SUFFIX_RE.search(suffix) if suffix else None
+    if build_match:
+        return (1, ver_tuple, 1, int(build_match.group(1)), name)
+    return (1, ver_tuple, 0, 0, name)
 
 
-def _iter_moltskin_kernel_candidates(kernels_root: Path, *, platform_family: str) -> List[Path]:
+def _current_platform_family() -> str:
+    if sys.platform == "darwin":
+        return "darwin"
+    if os.name == "nt":
+        return "nt"
+    return "linux"
+
+
+def _system_moltskin_app_roots(platform_family: str) -> List[Tuple[Path, Tuple[str, ...]]]:
+    """Return system-wide `(trusted_anchor, relative_parts)` fallbacks for Moltskin binaries."""
+    if platform_family == "darwin":
+        return [
+            (
+                Path("/Applications"),
+                (
+                    "Moltskin.app",
+                    "Contents",
+                    "Resources",
+                    "Moltskin Browser.app",
+                    "Contents",
+                    "MacOS",
+                    "Chromium",
+                ),
+            ),
+            (
+                Path("/Applications"),
+                ("Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+            ),
+        ]
+    if platform_family == "linux":
+        return [
+            (Path("/opt"), ("moltskin", "browser", "chrome")),
+            (Path("/usr/local"), ("bin", "moltskin-chromium")),
+        ]
+    return []
+
+
+def _iter_moltskin_kernel_candidates(
+    kernels_root: Path,
+    *,
+    platform_family: str,
+    anchor: Optional[Path] = None,
+    rel_root: Sequence[str] = (),
+) -> List[Path]:
     """Return discovered non-symlink Moltskin Chromium binaries sorted newest-version first."""
-    if kernels_root.is_symlink() or not kernels_root.is_dir():
+    base_anchor = anchor if anchor is not None else kernels_root
+    prefix_parts = tuple(rel_root) if anchor is not None else ()
+    checked_root = _is_safe_dir_under(base_anchor, prefix_parts)
+    if checked_root is None:
         return []
     try:
-        entries = list(kernels_root.iterdir())
+        entries = list(checked_root.iterdir())
     except OSError:
         return []
 
@@ -321,21 +388,47 @@ def _iter_moltskin_kernel_candidates(kernels_root: Path, *, platform_family: str
     ver_dirs.sort(key=_kernel_version_sort_key, reverse=True)
 
     found: List[Path] = []
+    seen: set[Path] = set()
+
+    def _probe(ver_name: str, rel_from_ver: Tuple[str, ...]) -> None:
+        hit = _is_safe_regular_under(base_anchor, (*prefix_parts, ver_name, *rel_from_ver))
+        if hit is not None and hit not in seen:
+            seen.add(hit)
+            found.append(hit)
+
     for ver_dir in ver_dirs:
+        ver_name = ver_dir.name
         if platform_family == "darwin":
-            rel_candidates: List[Tuple[str, ...]] = [
+            for rel in (
                 ("Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
                 ("Moltskin Browser.app", "Contents", "MacOS", "Moltskin Browser"),
                 ("Chromium.app", "Contents", "MacOS", "Chromium"),
-            ]
-            for rel in rel_candidates:
-                hit = _is_safe_regular_under(ver_dir, rel)
-                if hit is not None:
-                    found.append(hit)
+            ):
+                _probe(ver_name, rel)
+            try:
+                sub_dirs = sorted(
+                    (
+                        c
+                        for c in ver_dir.iterdir()
+                        if not c.is_symlink() and c.is_dir() and not c.name.lower().endswith(".app")
+                    ),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                sub_dirs = []
+            for sub in sub_dirs:
+                for rel in (
+                    (sub.name, "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+                    (sub.name, "Moltskin Browser.app", "Contents", "MacOS", "Moltskin Browser"),
+                    (sub.name, "Chromium.app", "Contents", "MacOS", "Chromium"),
+                ):
+                    _probe(ver_name, rel)
         elif platform_family == "nt":
-            direct = _is_safe_regular_under(ver_dir, ("chrome.exe",))
-            if direct is not None:
-                found.append(direct)
+            for rel in (
+                ("Browser", "chrome.exe"),
+                ("chrome.exe",),
+            ):
+                _probe(ver_name, rel)
             try:
                 sub_dirs = sorted(
                     (c for c in ver_dir.iterdir() if not c.is_symlink() and c.is_dir()),
@@ -344,13 +437,18 @@ def _iter_moltskin_kernel_candidates(kernels_root: Path, *, platform_family: str
             except OSError:
                 sub_dirs = []
             for sub in sub_dirs:
-                hit = _is_safe_regular_under(sub, ("chrome.exe",))
-                if hit is not None:
-                    found.append(hit)
+                for rel in (
+                    (sub.name, "chrome.exe"),
+                    (sub.name, "Browser", "chrome.exe"),
+                ):
+                    _probe(ver_name, rel)
         else:
-            direct = _is_safe_regular_under(ver_dir, ("chrome",))
-            if direct is not None:
-                found.append(direct)
+            for rel in (
+                ("chrome",),
+                ("chrome", "chrome"),
+                ("browser", "chrome"),
+            ):
+                _probe(ver_name, rel)
             try:
                 sub_dirs = sorted(
                     (c for c in ver_dir.iterdir() if not c.is_symlink() and c.is_dir()),
@@ -359,10 +457,27 @@ def _iter_moltskin_kernel_candidates(kernels_root: Path, *, platform_family: str
             except OSError:
                 sub_dirs = []
             for sub in sub_dirs:
-                hit = _is_safe_regular_under(sub, ("chrome",))
-                if hit is not None:
-                    found.append(hit)
+                for rel in (
+                    (sub.name, "chrome"),
+                    (sub.name, "chrome", "chrome"),
+                ):
+                    _probe(ver_name, rel)
     return found
+
+
+def _assert_no_app_bundle_symlinks(path: Path, *, label: str) -> None:
+    """If `path` is or lies inside a `.app` bundle, reject any symlink from the outermost `.app` down."""
+    parts = path.parts
+    app_idx = next((idx for idx, part in enumerate(parts) if part.lower().endswith(".app")), None)
+    if app_idx is None:
+        return
+    cur = Path(*parts[: app_idx + 1])
+    if cur.is_symlink():
+        raise BrowserProfileError(f"Refusing symlinked {label}: {cur}")
+    for seg in parts[app_idx + 1 :]:
+        cur = cur / seg
+        if cur.is_symlink():
+            raise BrowserProfileError(f"Refusing symlinked {label}: {cur}")
 
 
 def _resolve_moltskin_bundle_or_binary(raw: str, *, label: str) -> Path:
@@ -373,6 +488,7 @@ def _resolve_moltskin_bundle_or_binary(raw: str, *, label: str) -> Path:
     path = Path(cleaned).expanduser()
     if path.is_symlink():
         raise BrowserProfileError(f"Refusing symlinked {label}: {path}")
+    _assert_no_app_bundle_symlinks(path, label=label)
     if path.suffix.lower() == ".app":
         rel_candidates: Tuple[Tuple[str, ...], ...] = (
             ("Contents", "MacOS", "Chromium"),
@@ -409,57 +525,90 @@ def detect_moltskin_chromium_executable(explicit: Optional[str] = None) -> str:
             if resolved.is_file() and not resolved.is_symlink():
                 return str(resolved)
 
+    platform_family = _current_platform_family()
+
+    data_dir_raw = os.environ.get("MOLTSKIN_DATA_DIR", "").strip()
+    if data_dir_raw:
+        if any(ch in data_dir_raw for ch in ("\x00", "\r", "\n")):
+            raise BrowserProfileError("MOLTSKIN_DATA_DIR must not contain NUL or CRLF bytes")
+        data_dir = Path(data_dir_raw).expanduser()
+        if data_dir.is_symlink():
+            raise BrowserProfileError(f"Refusing symlinked MOLTSKIN_DATA_DIR: {data_dir}")
+        data_kernels = data_dir / "kernels"
+        if data_kernels.is_symlink():
+            raise BrowserProfileError(f"Refusing symlinked MOLTSKIN_DATA_DIR kernels: {data_kernels}")
+        hits = _iter_moltskin_kernel_candidates(
+            data_kernels,
+            platform_family=platform_family,
+            anchor=data_dir,
+            rel_root=("kernels",),
+        )
+        if hits:
+            return str(hits[0])
+
     homes = _candidate_user_homes()
-    if sys.platform == "darwin":
+    if platform_family == "darwin":
         for home in homes:
             hits = _iter_moltskin_kernel_candidates(
                 home / "Library" / "Application Support" / "Moltskin" / "kernels",
                 platform_family="darwin",
+                anchor=home,
+                rel_root=("Library", "Application Support", "Moltskin", "kernels"),
             )
             if hits:
                 return str(hits[0])
 
-        bundle_checks: List[Tuple[Path, Tuple[str, ...]]] = [
-            (
-                Path("/Applications/Moltskin.app"),
-                ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
-            ),
-            (
-                Path("/Applications/Moltskin Browser.app"),
-                ("Contents", "MacOS", "Chromium"),
-            ),
-        ]
+        bundle_checks: List[Tuple[Path, Tuple[str, ...]]] = list(
+            _system_moltskin_app_roots("darwin")
+        )
         for home in homes:
             bundle_checks.extend(
                 [
                     (
-                        home / "Applications" / "Moltskin.app",
-                        ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+                        home,
+                        (
+                            "Applications",
+                            "Moltskin.app",
+                            "Contents",
+                            "Resources",
+                            "Moltskin Browser.app",
+                            "Contents",
+                            "MacOS",
+                            "Chromium",
+                        ),
                     ),
                     (
-                        home / "Applications" / "Moltskin Browser.app",
-                        ("Contents", "MacOS", "Chromium"),
+                        home,
+                        ("Applications", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
                     ),
                 ]
             )
-        for base_bundle, rel_parts in bundle_checks:
-            hit = _is_safe_regular_under(base_bundle, rel_parts)
+        for anchor, rel_parts in bundle_checks:
+            hit = _is_safe_regular_under(anchor, rel_parts)
             if hit is not None:
                 return str(hit)
-    elif os.name == "nt":
-        local_roots: List[Path] = []
+    elif platform_family == "nt":
+        local_specs: List[Tuple[Path, Tuple[str, ...]]] = []
+        seen_local: set[Path] = set()
         if not os.environ.get("SESSFORK_HOME"):
             env_local = os.environ.get("LOCALAPPDATA", "").strip()
             if env_local:
-                local_roots.append(Path(env_local))
+                if any(ch in env_local for ch in ("\x00", "\r", "\n")):
+                    raise BrowserProfileError("LOCALAPPDATA must not contain NUL or CRLF bytes")
+                local_anchor = Path(env_local).expanduser()
+                local_specs.append((local_anchor, ()))
+                seen_local.add(local_anchor)
         for home in homes:
             cand_local = home / "AppData" / "Local"
-            if cand_local not in local_roots:
-                local_roots.append(cand_local)
-        for local_app in local_roots:
+            if cand_local not in seen_local:
+                local_specs.append((home, ("AppData", "Local")))
+                seen_local.add(cand_local)
+        for anchor, prefix in local_specs:
             hits = _iter_moltskin_kernel_candidates(
-                local_app / "Moltskin" / "kernels",
+                anchor.joinpath(*prefix, "Moltskin", "kernels"),
                 platform_family="nt",
+                anchor=anchor,
+                rel_root=(*prefix, "Moltskin", "kernels"),
             )
             if hits:
                 return str(hits[0])
@@ -467,28 +616,47 @@ def detect_moltskin_chromium_executable(explicit: Optional[str] = None) -> str:
                 ("Moltskin", "browser", "chrome.exe"),
                 ("Programs", "Moltskin", "browser", "chrome.exe"),
             ):
-                hit = _is_safe_regular_under(local_app, rel)
+                hit = _is_safe_regular_under(anchor, (*prefix, *rel))
                 if hit is not None:
                     return str(hit)
         if not os.environ.get("SESSFORK_HOME"):
-            prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
-            hit = _is_safe_regular_under(prog_files, ("Moltskin", "browser", "chrome.exe"))
-            if hit is not None:
-                return str(hit)
+            env_prog = os.environ.get("PROGRAMFILES", r"C:\Program Files").strip()
+            if env_prog:
+                if any(ch in env_prog for ch in ("\x00", "\r", "\n")):
+                    raise BrowserProfileError("PROGRAMFILES must not contain NUL or CRLF bytes")
+                hit = _is_safe_regular_under(Path(env_prog), ("Moltskin", "browser", "chrome.exe"))
+                if hit is not None:
+                    return str(hit)
     else:
+        linux_kernel_specs: List[Tuple[Path, Tuple[str, ...]]] = []
+        seen_linux_roots: set[Path] = set()
+        if not os.environ.get("SESSFORK_HOME"):
+            env_xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+            if env_xdg:
+                if any(ch in env_xdg for ch in ("\x00", "\r", "\n")):
+                    raise BrowserProfileError("XDG_DATA_HOME must not contain NUL or CRLF bytes")
+                xdg_anchor = Path(env_xdg).expanduser()
+                if xdg_anchor.is_absolute():
+                    linux_kernel_specs.append((xdg_anchor, ("Moltskin", "kernels")))
+                    seen_linux_roots.add(xdg_anchor / "Moltskin" / "kernels")
         for home in homes:
+            cand_root = home / ".local" / "share" / "Moltskin" / "kernels"
+            if cand_root not in seen_linux_roots:
+                linux_kernel_specs.append((home, (".local", "share", "Moltskin", "kernels")))
+                seen_linux_roots.add(cand_root)
+        for anchor, rel_root in linux_kernel_specs:
             hits = _iter_moltskin_kernel_candidates(
-                home / ".local" / "share" / "Moltskin" / "kernels",
+                anchor.joinpath(*rel_root),
                 platform_family="linux",
+                anchor=anchor,
+                rel_root=rel_root,
             )
             if hits:
                 return str(hits[0])
-        for static_cand in (
-            Path("/opt/moltskin/browser/chrome"),
-            Path("/usr/local/bin/moltskin-chromium"),
-        ):
-            if static_cand.is_file() and not static_cand.is_symlink():
-                return str(static_cand)
+        for anchor, rel_parts in _system_moltskin_app_roots("linux"):
+            hit = _is_safe_regular_under(anchor, rel_parts)
+            if hit is not None:
+                return str(hit)
 
     found = shutil.which("moltskin-chromium")
     if found:
@@ -498,7 +666,7 @@ def detect_moltskin_chromium_executable(explicit: Optional[str] = None) -> str:
 
     raise BrowserProfileError(
         "Could not auto-detect moltskin-chromium binary. Pass --executable <PATH> "
-        "or set SESSFORK_MOLTSKIN_CHROMIUM_PATH (or MOLTSKIN_CHROMIUM_BINARY)."
+        "or set SESSFORK_MOLTSKIN_CHROMIUM_PATH, MOLTSKIN_CHROMIUM_BINARY, or MOLTSKIN_DATA_DIR."
     )
 
 
