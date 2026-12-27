@@ -675,17 +675,6 @@ impl BrowserManager {
         })
     }
 
-    #[cfg(test)]
-    pub fn tool_fill_form(
-        &mut self,
-        fields: &[FormFillField],
-        uploads: &[HandoffUploadSpec],
-        submit: bool,
-        scroll_to_submit: bool,
-    ) -> Result<String, String> {
-        self.tool_fill_form_with_settle(fields, uploads, submit, scroll_to_submit, None)
-    }
-
     pub fn tool_fill_form_with_settle(
         &mut self,
         fields: &[FormFillField],

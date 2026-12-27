@@ -686,7 +686,7 @@ fn tool_fill_form_batches_regular_fields_and_splits_on_wait_after_ms() {
     ]))
     .expect("parse sel fields");
     let receipt_sel = mgr
-        .tool_fill_form(&sel_fields, &[], false, true)
+        .tool_fill_form_with_settle(&sel_fields, &[], false, true, None)
         .expect("batch fill sel");
     assert!(receipt_sel.contains("5/5 verified (0 retried, 0 failed)"));
     assert!(!receipt_sel.contains("SECRET_VAL_"));
@@ -701,7 +701,7 @@ fn tool_fill_form_batches_regular_fields_and_splits_on_wait_after_ms() {
     ]))
     .expect("parse ref fields");
     let receipt_ref = mgr
-        .tool_fill_form(&ref_fields, &[], false, false)
+        .tool_fill_form_with_settle(&ref_fields, &[], false, false, None)
         .expect("batch fill refs");
     assert!(receipt_ref.contains("5/5 verified"));
 
@@ -713,7 +713,7 @@ fn tool_fill_form_batches_regular_fields_and_splits_on_wait_after_ms() {
     ]))
     .expect("parse split fields");
     let receipt_split = mgr
-        .tool_fill_form(&split_fields, &[], false, false)
+        .tool_fill_form_with_settle(&split_fields, &[], false, false, None)
         .expect("split fill");
     assert!(receipt_split.contains("3/3 verified"));
 
@@ -1837,7 +1837,7 @@ fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_is
         .expect("type into same-origin iframe input");
     assert!(type_out.contains("### Receipt"));
     let click_out = mgr
-        .tool_click(
+        .tool_click_with_settle(
             Some("e3"),
             None,
             false,
@@ -1845,13 +1845,14 @@ fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_is
             Some(false),
             Some(false),
             false,
+            0,
         )
         .expect("click same-origin iframe button");
     assert!(click_out.contains("### Receipt"));
 
     // 5. Clicking a structural container ref fails closed with actionable guidance.
     let click_container_err = mgr
-        .tool_click(Some("c1"), None, false, None, None, None, false)
+        .tool_click_with_settle(Some("c1"), None, false, None, None, None, false, 0)
         .expect_err("container ref cannot be clicked");
     assert!(click_container_err.contains("structural container ref"));
 
@@ -2034,7 +2035,7 @@ fn frame_aware_batch_and_fill_form_isolate_distinct_js_worlds() {
     ]))
     .expect("parse fields");
     let receipt = mgr
-        .tool_fill_form(&fields, &[], false, false)
+        .tool_fill_form_with_settle(&fields, &[], false, false, None)
         .expect("fill form across host + same-origin iframe");
     assert!(receipt.contains("3/3"));
 

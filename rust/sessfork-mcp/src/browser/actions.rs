@@ -302,30 +302,6 @@ impl BrowserManager {
         Ok(None)
     }
 
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn tool_click(
-        &mut self,
-        ref_id: Option<&str>,
-        selector: Option<&str>,
-        trusted: bool,
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
-        extract_markdown: bool,
-    ) -> Result<String, String> {
-        self.tool_click_with_settle(
-            ref_id,
-            selector,
-            trusted,
-            compact,
-            diff,
-            scope_modal,
-            extract_markdown,
-            0,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn tool_click_with_settle(
         &mut self,
