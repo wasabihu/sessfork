@@ -430,7 +430,9 @@ impl BrowserManager {
                 }
 
                 self.handoff.prune_dead();
-                let explicit_replace_id = handoff_id.map(str::trim).filter(|_| replace_existing);
+                let explicit_replace_id = handoff_id
+                    .map(str::trim)
+                    .filter(|s| replace_existing && !s.is_empty());
                 if let Some(id) = explicit_replace_id {
                     if !self.handoff.active_handoffs.contains_key(id) {
                         return Err(format!("Handoff '{id}' not found; no window replaced"));
@@ -1165,6 +1167,8 @@ mod tests {
         assert!(mgr.handoff.active_handoffs.contains_key("original"));
         mgr.handoff.last_handoff_started = None;
         assert!(replace(&mut mgr, "missing").contains("not found"));
+        assert!(replace(&mut mgr, "").contains("requires an active"));
+        assert!(replace(&mut mgr, "   ").contains("requires an active"));
         assert!(replace(&mut mgr, "original").contains("requires an active"));
         assert!(mgr.handoff.active_handoffs.contains_key("original"));
     }

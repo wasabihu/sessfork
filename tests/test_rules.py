@@ -290,6 +290,17 @@ class TestSkillAndRules(unittest.TestCase):
                 "malformed_markers",
             )
 
+            # Invalid UTF-8 bytes in existing rule file fail closed with BrowserProfileError.
+            bad_utf8 = b"# notes \xff\xfe\n"
+            opencode_md = home / ".config" / "opencode" / "AGENTS.md"
+            opencode_md.parent.mkdir(parents=True, exist_ok=True)
+            opencode_md.write_bytes(bad_utf8)
+            with self.assertRaises(BrowserProfileError):
+                install_global_rules(target="opencode", home=home, force=True)
+            with self.assertRaises(BrowserProfileError):
+                remove_global_rules(target="opencode", home=home)
+            self.assertEqual(opencode_md.read_bytes(), bad_utf8)
+
     def test_deduplicates_symlinked_profile_antigravity_rules_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             real_home = Path(tmp) / "real_home"

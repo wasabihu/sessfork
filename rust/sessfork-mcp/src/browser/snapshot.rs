@@ -835,20 +835,31 @@ impl BrowserManager {
             }
             // Only read the generated suffix, never ref-like text in a control label.
             let suffix = &entry.rendered[entry.key_len as usize..];
-            let id = suffix.strip_prefix(" [ref=").and_then(|s| s.strip_suffix(']')).or_else(|| {
-                // Collapsed landmarks put their scope ref before the generated count.
-                entry.rendered.strip_suffix(" controls collapsed; pass includeChrome=true or use browser_find)")?
-                    .rsplit_once(" [ref=")?.1.split_once("] (").map(|(id, _)| id)
-            });
-            let Some(id) = id else { continue };
-            if let Some((k, v)) = snap.ref_map.remove_entry(id) {
-                ax.ref_map.insert(k, v);
-            }
-            if let Some((k, v)) = snap.scope_ref_map.remove_entry(id) {
-                ax.scope_ref_map.insert(k, v);
-            }
-            if let Some((k, v)) = snap.ref_frame_map.remove_entry(id) {
-                ax.ref_frame_map.insert(k, v);
+            if let Some(id) = suffix.strip_prefix(" [ref=").and_then(|s| s.strip_suffix(']')) {
+                if let Some((k, v)) = snap.ref_map.remove_entry(id) {
+                    ax.ref_map.insert(k, v);
+                }
+                if let Some((k, v)) = snap.scope_ref_map.remove_entry(id) {
+                    ax.scope_ref_map.insert(k, v);
+                }
+                if let Some((k, v)) = snap.ref_frame_map.remove_entry(id) {
+                    ax.ref_frame_map.insert(k, v);
+                }
+            } else if let Some(id) = entry
+                .rendered
+                .strip_suffix(" controls collapsed; pass includeChrome=true or use browser_find)")
+                .and_then(|s| s.rsplit_once(" [ref="))
+                .and_then(|(_, tail)| tail.split_once("] ("))
+                .filter(|(_, count)| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+                .map(|(id, _)| id)
+            {
+                // Collapsed landmarks can only expose their own scope ref, never actionable refs.
+                if let Some((k, v)) = snap.scope_ref_map.remove_entry(id) {
+                    ax.scope_ref_map.insert(k, v);
+                    if let Some((fk, fv)) = snap.ref_frame_map.remove_entry(id) {
+                        ax.ref_frame_map.insert(fk, fv);
+                    }
+                }
             }
         }
     }

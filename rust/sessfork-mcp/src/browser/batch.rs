@@ -1433,6 +1433,7 @@ impl BrowserManager {
             let mut fusable_end = self.compute_fusable_batch_end(steps, next_idx);
             let multi_step = fusable_end.saturating_sub(next_idx) >= 2;
             let mut wait_probe = None;
+            let mut child_frame_post_probe: Option<String> = None;
             let mut no_writes_yet = true;
             if !matches!(steps[next_idx], BatchStep::WaitFor { .. }) {
                 // A later step's text must not promote an earlier, unrelated write.
@@ -1444,6 +1445,15 @@ impl BrowserManager {
                 if no_writes_yet {
                     wait_probe = Self::pending_text_wait_js(steps, end);
                     if let Some(expr) = wait_probe.as_deref() {
+                        let target_in_child_frame = match &steps[end - 1] {
+                            BatchStep::Click { target, .. }
+                            | BatchStep::Type { target, .. }
+                            | BatchStep::Select { target, .. }
+                            | BatchStep::Check { target, .. } => {
+                                self.batch_target_frame_key(target).is_some()
+                            }
+                            _ => false,
+                        };
                         if matches!(steps[end - 1], BatchStep::PressKey { .. }) {
                             wait_pending = self.eval_pending_waits(&sid, expr);
                         } else if multi_step {
@@ -1453,6 +1463,12 @@ impl BrowserManager {
                             if matches!(steps[fusable_end], BatchStep::Check { .. } | BatchStep::Select { .. }) {
                                 fast_form_tail = Some(fusable_end);
                             }
+                            wait_probe = None;
+                        } else if target_in_child_frame {
+                            // Child iframe actions run where `window !== window.top`, so
+                            // probe the top-frame wait state directly around dispatch.
+                            wait_pending = self.eval_pending_waits(&sid, expr);
+                            child_frame_post_probe = Some(expr.to_string());
                             wait_probe = None;
                         }
                     }
@@ -1476,6 +1492,13 @@ impl BrowserManager {
                     &mut wait_pending,
                 )?;
                 if consumed > 0 {
+                    if let Some(ref expr) = child_frame_post_probe {
+                        if wait_pending != 0
+                            && !self.cdp().is_ok_and(|c| c.has_write_since(&sid, batch_net_seq))
+                        {
+                            wait_pending &= self.eval_pending_waits(&sid, expr);
+                        }
+                    }
                     if no_writes_yet {
                         if let Some(sig) = seg_pre_sig {
                             evidence.pre_write_dom_sig = Some(sig);
@@ -1524,7 +1547,9 @@ impl BrowserManager {
                                 step_dispatched = true;
                                 let (blocked, pending) =
                                     self.execute_click_object(&sid, &obj_id, wait_probe.as_deref())?;
-                                wait_pending = pending;
+                                if wait_probe.is_some() {
+                                    wait_pending = pending;
+                                }
                                 Ok(blocked)
                             });
                     match click_attempt {
@@ -1620,6 +1645,44 @@ impl BrowserManager {
                                 break;
                             }
                         }
+                        Err(ref err)
+                            if step_dispatched && Self::is_destroyed_during_exec_error(err) =>
+                        {
+                            let (step_settle, _) = self.wait_after_interaction(
+                                &sid,
+                                &last_step_url,
+                                (prev_seq, prev_nav_seq),
+                                200,
+                            );
+                            mutated_dispatched += 1;
+                            should_settle |= step_settle;
+                            page_reloaded = true;
+                            let cur_url = self
+                                .sync_current_page_meta()
+                                .map(|(u, _, _)| u)
+                                .unwrap_or_else(|_| last_step_url.clone());
+                            last_step_url = cur_url;
+                            self.on_batch_step_navigated(
+                                &sid,
+                                prev_seq,
+                                true,
+                                *allow_navigation,
+                                &last_step_url,
+                                batch_start,
+                            );
+                            logs.push(format!(
+                                "step {}: click({}) -> OK (navigated)",
+                                step_no, target_lbl
+                            ));
+                            if !is_last && !*allow_navigation {
+                                stopped_early = Some(format!(
+                                    "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped to prevent blind clicks)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                                break;
+                            }
+                        }
                         Err(err) => {
                             return Err(format_batch_failure(
                                 &logs,
@@ -1647,7 +1710,9 @@ impl BrowserManager {
                                 let (blocked, pending) = self.execute_type_object(
                                     &sid, &obj_id, text, *clear, *submit, wait_probe.as_deref(),
                                 )?;
-                                wait_pending = pending;
+                                if wait_probe.is_some() {
+                                    wait_pending = pending;
+                                }
                                 Ok(blocked)
                             });
                     match type_attempt {
@@ -1730,6 +1795,47 @@ impl BrowserManager {
                                 break;
                             }
                         }
+                        Err(ref err)
+                            if step_dispatched && Self::is_destroyed_during_exec_error(err) =>
+                        {
+                            let (step_settle, _) = self.wait_after_interaction(
+                                &sid,
+                                &last_step_url,
+                                (prev_seq, prev_nav_seq),
+                                300,
+                            );
+                            mutated_dispatched += 1;
+                            should_settle |= step_settle;
+                            page_reloaded = true;
+                            let cur_url = self
+                                .sync_current_page_meta()
+                                .map(|(u, _, _)| u)
+                                .unwrap_or_else(|_| last_step_url.clone());
+                            last_step_url = cur_url;
+                            self.on_batch_step_navigated(
+                                &sid,
+                                prev_seq,
+                                true,
+                                *allow_navigation,
+                                &last_step_url,
+                                batch_start,
+                            );
+                            logs.push(format!(
+                                "step {}: type({}, {} chars{}) -> OK (navigated)",
+                                step_no,
+                                target_lbl,
+                                char_len,
+                                if *submit { ", submit=true" } else { "" },
+                            ));
+                            if !is_last && !*allow_navigation {
+                                stopped_early = Some(format!(
+                                    "STOPPED_NAVIGATED after step {} (URL/page changed; remaining {} step(s) skipped)",
+                                    step_no,
+                                    steps.len() - step_no
+                                ));
+                                break;
+                            }
+                        }
                         Err(err) => {
                             return Err(format_batch_failure(
                                 &logs,
@@ -1771,7 +1877,9 @@ impl BrowserManager {
                     });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                            wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
+                            if wait_probe.is_some() {
+                                wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
+                            }
                             mutated_dispatched += 1;
                             logs.push(format!("step {}: select({}) -> OK", step_no, target_lbl));
                         }
@@ -1824,7 +1932,9 @@ impl BrowserManager {
                     });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
-                            wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
+                            if wait_probe.is_some() {
+                                wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
+                            }
                             mutated_dispatched += 1;
                             logs.push(format!(
                                 "step {}: check({}, {}) -> OK",
@@ -2165,6 +2275,13 @@ impl BrowserManager {
                             sleep_dur.as_secs_f64()
                         ));
                     }
+                }
+            }
+            if let Some(ref expr) = child_frame_post_probe {
+                if wait_pending != 0
+                    && !self.cdp().is_ok_and(|c| c.has_write_since(&sid, batch_net_seq))
+                {
+                    wait_pending &= self.eval_pending_waits(&sid, expr);
                 }
             }
         }

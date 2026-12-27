@@ -1044,6 +1044,48 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
                     with self.assertRaises(BrowserProfileError):
                         detect_moltskin_chromium_executable()
 
+    def test_detect_moltskin_chromium_resolves_nested_wrapper_app_bundle_and_blocks_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_ms_wrap_") as tmp:
+            tmp_p = Path(tmp)
+            wrapper_app = tmp_p / "Moltskin.app"
+            nested_bin = (
+                wrapper_app
+                / "Contents"
+                / "Resources"
+                / "Moltskin Browser.app"
+                / "Contents"
+                / "MacOS"
+                / "Chromium"
+            )
+            nested_bin.parent.mkdir(parents=True, exist_ok=True)
+            nested_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # Explicit --executable pointing at outer Moltskin.app resolves to nested Chromium kernel.
+            self.assertEqual(detect_moltskin_chromium_executable(str(wrapper_app)), str(nested_bin))
+
+            # Env var pointing at outer Moltskin.app also resolves to nested Chromium kernel.
+            with mock.patch.dict(
+                os.environ,
+                {"SESSFORK_MOLTSKIN_CHROMIUM_PATH": str(wrapper_app)},
+                clear=False,
+            ):
+                self.assertEqual(detect_moltskin_chromium_executable(), str(nested_bin))
+
+            # Symlinked nested kernel inside Moltskin.app is rejected fail-closed.
+            real_target = tmp_p / "real_target"
+            real_target.write_text("#!/bin/sh\n", encoding="utf-8")
+            nested_bin.unlink()
+            os.symlink(real_target, nested_bin)
+            with self.assertRaises(BrowserProfileError):
+                detect_moltskin_chromium_executable(str(wrapper_app))
+            with mock.patch.dict(
+                os.environ,
+                {"SESSFORK_MOLTSKIN_CHROMIUM_PATH": str(wrapper_app)},
+                clear=False,
+            ):
+                with self.assertRaises(BrowserProfileError):
+                    detect_moltskin_chromium_executable()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -156,6 +156,15 @@ def _ensure_no_symlink(path: Path) -> None:
         raise BrowserProfileError(f"Refusing to touch symlinked rule path: {path}")
 
 
+def _read_rule_text_strict(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BrowserProfileError(
+            f"Rule file {path} is not valid UTF-8; refusing to modify."
+        ) from exc
+
+
 def _write_text_atomic_no_symlink(dest: Path, content: str, mode: int = 0o644) -> None:
     _ensure_no_symlink(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -324,7 +333,7 @@ def install_global_rules(
         # Even a standalone filename may belong to the user. Only replace a
         # marked block, keeping surrounding bytes (including CRLF) intact.
         if dest.is_file():
-            existing = dest.read_bytes().decode("utf-8")
+            existing = _read_rule_text_strict(dest)
             span = _locate_marker_span(existing, dest)
             if span is not None:
                 start, end = span
@@ -383,7 +392,7 @@ def remove_global_rules(
             results.append(_record(spec, "not_installed", detail="No managed rule present."))
             continue
 
-        existing = dest.read_bytes().decode("utf-8")
+        existing = _read_rule_text_strict(dest)
         span = _locate_marker_span(existing, dest)
         if span is None:
             results.append(_record(spec, "not_installed", detail="No managed rule markers present."))

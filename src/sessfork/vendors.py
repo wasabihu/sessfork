@@ -374,15 +374,24 @@ def _resolve_moltskin_bundle_or_binary(raw: str, *, label: str) -> Path:
     if path.is_symlink():
         raise BrowserProfileError(f"Refusing symlinked {label}: {path}")
     if path.suffix.lower() == ".app":
-        for exec_name in ("Chromium", "Moltskin Browser"):
+        rel_candidates: Tuple[Tuple[str, ...], ...] = (
+            ("Contents", "MacOS", "Chromium"),
+            ("Contents", "MacOS", "Moltskin Browser"),
+            ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+            ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Moltskin Browser"),
+        )
+        for rel in rel_candidates:
             cur = path
-            for seg in ("Contents", "MacOS", exec_name):
+            for seg in rel:
                 cur = cur / seg
                 if cur.is_symlink():
                     raise BrowserProfileError(f"Refusing symlinked {label}: {cur}")
             if cur.is_file():
                 return cur
         if path.is_dir():
+            nested = path / "Contents" / "Resources" / "Moltskin Browser.app"
+            if nested.is_dir() and not nested.is_symlink():
+                return nested / "Contents" / "MacOS" / "Chromium"
             return path / "Contents" / "MacOS" / "Chromium"
     return path
 
