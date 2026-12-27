@@ -624,6 +624,19 @@ impl BrowserManager {
         end
     }
 
+    fn eval_pending_waits(&self, sid: &str, expr: &str) -> u64 {
+        let Ok(cdp) = self.cdp() else { return 0 };
+        cdp.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+            Some(sid),
+            DEFAULT_CDP_TIMEOUT,
+        )
+        .ok()
+        .and_then(|v| v.pointer("/result/value").and_then(Value::as_u64))
+        .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_execute_fused_batch_segment(
         &mut self,
@@ -640,9 +653,9 @@ impl BrowserManager {
         page_reloaded: &mut bool,
         stopped_early: &mut Option<String>,
         wait_probe: Option<&str>,
-        wait_pending: &mut bool,
+        wait_pending: &mut u64,
     ) -> Result<(usize, Option<String>), String> {
-        if end.saturating_sub(start) < 2 {
+        if end <= start {
             return Ok((0, None));
         }
         let (prev_seq, prev_nav_seq) = {
@@ -709,7 +722,7 @@ impl BrowserManager {
                     break;
                 }
             }
-            if end.saturating_sub(start) < 2 {
+            if end <= start {
                 return Ok((0, None));
             }
         }
@@ -823,7 +836,6 @@ impl BrowserManager {
         let split_tail_click =
             seg_len >= 2 && matches!(steps.get(end - 1), Some(BatchStep::Click { .. }));
         let decl = if split_tail_click {
-            let probe = wait_probe.unwrap_or("false");
             format!(
                 r#"async function(plan) {{
   const __run = {base_decl};
@@ -837,15 +849,15 @@ impl BrowserManager {
     return {{ results: res1 }};
   }}
   const preClickSig = __sig();
-  const tail = __run.apply(this, [__tail, ...__rest]);
-  const waitPending = {probe};
-  const r2 = await tail;
+  const r2 = await __run.apply(this, [__tail, ...__rest]);
   const res2 = (r2 && Array.isArray(r2.results)) ? r2.results : [];
-  return {{ results: res1.concat(res2), preClickSig, waitPending }};
+  return {{ results: res1.concat(res2), preClickSig }};
 }}"#,
                 base_decl = base_decl,
                 sig_js = Self::dom_write_signature_js(),
             )
+        } else if let Some(probe) = wait_probe {
+            Self::action_with_wait_probe(&base_decl, probe)
         } else {
             base_decl
         };
@@ -988,8 +1000,8 @@ impl BrowserManager {
             }
         };
 
-        if split_tail_click {
-            *wait_pending = ev.pointer("/result/value/waitPending").and_then(Value::as_bool) == Some(true);
+        if wait_probe.is_some() {
+            *wait_pending = ev.pointer("/result/value/waitPending").and_then(Value::as_u64).unwrap_or(0);
         }
         let pre_click_sig = ev
             .pointer("/result/value/preClickSig")
@@ -1385,8 +1397,9 @@ impl BrowserManager {
             .map(|t| t.url.clone())
             .unwrap_or_default();
 
-        let mut wait_pending = false;
+        let mut wait_pending = 0u64;
         let batch_start = Instant::now();
+        let mut download_start = batch_start;
         let batch_dl_seq = self.cdp()?.current_download_seq();
         let batch_net_seq = self.cdp()?.last_network_seq(&sid);
         let mut evidence = ActionEvidence::default();
@@ -1399,6 +1412,7 @@ impl BrowserManager {
         let mut last_step_url = initial_url.clone();
 
         let mut next_idx = 0usize;
+        let mut fast_form_tail = None;
         while next_idx < steps.len() {
             if batch_start.elapsed() >= MAX_BATCH_WALL_TIMEOUT {
                 stopped_early = Some(format!(
@@ -1409,35 +1423,42 @@ impl BrowserManager {
                 break;
             }
 
-            let fusable_end = self.compute_fusable_batch_end(steps, next_idx);
+            // A download arriving during initial waits cannot be the result
+            // of a later action. Keep the wall-clock timeout anchored to batch_start.
+            if next_idx > 0 && mutated_dispatched == 0
+                && !matches!(steps[next_idx], BatchStep::WaitFor { .. })
+            {
+                download_start = Instant::now();
+            }
+            let mut fusable_end = self.compute_fusable_batch_end(steps, next_idx);
+            let multi_step = fusable_end.saturating_sub(next_idx) >= 2;
             let mut wait_probe = None;
             let mut no_writes_yet = true;
             if !matches!(steps[next_idx], BatchStep::WaitFor { .. }) {
                 // A later step's text must not promote an earlier, unrelated write.
-                wait_pending = false;
+                wait_pending = 0;
                 let end = fusable_end.max(next_idx + 1);
                 if next_idx > 0 {
                     no_writes_yet = self.cdp().is_ok_and(|c| !c.has_write_since(&sid, batch_net_seq));
                 }
                 if no_writes_yet {
-                    wait_probe = Self::pending_text_wait_js(&steps[end..]);
-                    if !matches!(steps[end - 1], BatchStep::Click { .. }) {
-                        // Keyboard and form actions retain the pre-dispatch check.
-                        if let Some(expr) = wait_probe.take() {
-                            wait_pending = self.cdp()?.call(
-                                    "Runtime.evaluate",
-                                    json!({ "expression": expr, "returnByValue": true }),
-                                    Some(&sid),
-                                    DEFAULT_CDP_TIMEOUT,
-                                )
-                                .ok()
-                                .and_then(|v| v.pointer("/result/value").and_then(Value::as_bool))
-                                .unwrap_or(false);
+                    wait_probe = Self::pending_text_wait_js(steps, end);
+                    if let Some(expr) = wait_probe.as_deref() {
+                        if matches!(steps[end - 1], BatchStep::PressKey { .. }) {
+                            wait_pending = self.eval_pending_waits(&sid, expr);
+                        } else if multi_step {
+                            // Check for earlier writes before attributing a wait to the last
+                            // action. Keep already-fused controls on their fast path.
+                            fusable_end -= 1;
+                            if matches!(steps[fusable_end], BatchStep::Check { .. } | BatchStep::Select { .. }) {
+                                fast_form_tail = Some(fusable_end);
+                            }
+                            wait_probe = None;
                         }
                     }
                 }
             }
-            if fusable_end.saturating_sub(next_idx) >= 2 {
+            if multi_step || fast_form_tail == Some(next_idx) {
                 let (consumed, seg_pre_sig) = self.try_execute_fused_batch_segment(
                     &sid,
                     steps,
@@ -1623,7 +1644,11 @@ impl BrowserManager {
                         self.resolve_batch_target_object_id(&sid, target)
                             .and_then(|obj_id| {
                                 step_dispatched = true;
-                                self.execute_type_object(&sid, &obj_id, text, *clear, *submit)
+                                let (blocked, pending) = self.execute_type_object(
+                                    &sid, &obj_id, text, *clear, *submit, wait_probe.as_deref(),
+                                )?;
+                                wait_pending = pending;
+                                Ok(blocked)
                             });
                     match type_attempt {
                         Ok(Some(ActionBlock::Guarded(intercept))) => {
@@ -1742,10 +1767,11 @@ impl BrowserManager {
                     };
                     let exec_res = resolved_obj.and_then(|obj_id| {
                         step_dispatched = true;
-                        self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                        self.execute_form_spec_on_object(&sid, &obj_id, &spec, wait_probe.as_deref())
                     });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
                             mutated_dispatched += 1;
                             logs.push(format!("step {}: select({}) -> OK", step_no, target_lbl));
                         }
@@ -1794,10 +1820,11 @@ impl BrowserManager {
                     };
                     let exec_res = resolved_obj.and_then(|obj_id| {
                         step_dispatched = true;
-                        self.execute_form_spec_on_object(&sid, &obj_id, &spec)
+                        self.execute_form_spec_on_object(&sid, &obj_id, &spec, wait_probe.as_deref())
                     });
                     match exec_res {
                         Ok(res) if res.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
+                            wait_pending = res.get("waitPending").and_then(Value::as_u64).unwrap_or(0);
                             mutated_dispatched += 1;
                             logs.push(format!(
                                 "step {}: check({}, {}) -> OK",
@@ -1952,12 +1979,29 @@ impl BrowserManager {
                             .unwrap_or(false);
                     }
                     for event_type in ["keyDown", "keyUp"] {
-                        if let Err(err) = cdp.call(
-                            "Input.dispatchKeyEvent",
-                            json!({ "type": event_type, "key": key }),
-                            Some(&sid),
-                            DEFAULT_CDP_TIMEOUT,
-                        ) {
+                        let params = json!({ "type": event_type, "key": key });
+                        // Sample alongside dispatch. When keyDown started a write,
+                        // don't let its fast response race ahead of a keyUp sample.
+                        let probe = wait_probe.as_deref().filter(|_| {
+                            wait_pending != 0 && (event_type == "keyDown" || !cdp.has_write_since(&sid, batch_net_seq))
+                        });
+                        let action = if let Some(expr) = probe {
+                            let calls = [
+                                ("Input.dispatchKeyEvent", params, Some(sid.as_str())),
+                                ("Runtime.evaluate", json!({ "expression": expr, "returnByValue": true }), Some(sid.as_str())),
+                            ];
+                            cdp.call_pipelined(&calls, DEFAULT_CDP_TIMEOUT).and_then(|res| {
+                                let mut replies = res.into_iter();
+                                let key_reply = replies.next().ok_or("Missing key event response")?;
+                                wait_pending &= replies.next().and_then(Result::ok)
+                                    .and_then(|v| v.pointer("/result/value").and_then(Value::as_u64))
+                                    .unwrap_or(0);
+                                key_reply
+                            })
+                        } else {
+                            cdp.call("Input.dispatchKeyEvent", params, Some(&sid), DEFAULT_CDP_TIMEOUT)
+                        };
+                        if let Err(err) = action {
                             return Err(format_batch_failure(
                                 &logs,
                                 mutated_dispatched + 1,
@@ -2044,12 +2088,12 @@ impl BrowserManager {
                         let remaining_wall =
                             MAX_BATCH_WALL_TIMEOUT.saturating_sub(batch_start.elapsed());
                         let wait_cap = Duration::from_secs_f64(cap_secs).min(remaining_wall);
-                        let batch = (mutated_dispatched > 0).then_some((batch_dl_seq, batch_start));
+                        let batch = (mutated_dispatched > 0).then_some((batch_dl_seq, download_start));
                         match self.wait_for_downloads_impl(&sid, wait_cap, batch) {
                             Ok(files) => {
                                 // Waiting may legitimately return an older download. Only a
                                 // new one can corroborate actions dispatched by this batch.
-                                let fresh = files.iter().any(|file| file.first_seen >= batch_start);
+                                let fresh = files.iter().any(|file| file.first_seen >= download_start);
                                 evidence.download_saved |= mutated_dispatched > 0 && fresh;
                                 let names: Vec<String> = files
                                     .iter()
@@ -2057,7 +2101,7 @@ impl BrowserManager {
                                     .collect();
                                 if mutated_dispatched > 0 && !fresh {
                                     stopped_early = Some(format!(
-                                        "step {}: wait_for(download=true) -> INCOMPLETE (download predates this batch): {}",
+                                        "step {}: wait_for(download=true) -> INCOMPLETE (download predates this batch's actions): {}",
                                         step_no, names.join(", ")
                                     ));
                                     break;
@@ -2090,7 +2134,7 @@ impl BrowserManager {
                             wait_cap,
                         ) {
                             Ok(msg) => {
-                                if std::mem::take(&mut wait_pending) {
+                                if wait_pending & (1 << idx) != 0 {
                                     evidence.waited_through = Some(self.cdp()?.last_network_seq(&sid));
                                 }
                                 logs.push(format!("step {}: wait_for -> {}", step_no, msg));
@@ -2126,14 +2170,14 @@ impl BrowserManager {
         }
 
         let saved_downloads =
-            self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false, Some(batch_start));
+            self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false, Some(download_start));
         let opts = self.resolve_snapshot_options(compact, scope_modal);
         let diff_mode = self.resolve_diff_mode(diff);
         evidence.download_saved = mutated_dispatched > 0
             && stopped_early.is_none()
             && logs.len() == steps.len()
             && (evidence.download_saved
-                || saved_downloads.iter().any(|file| file.first_seen >= batch_start));
+                || saved_downloads.iter().any(|file| file.first_seen >= download_start));
         let label = format!("browser_batch({}/{})", logs.len(), steps.len());
         let mut resp = self
             .format_action_response(

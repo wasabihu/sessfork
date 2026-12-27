@@ -118,12 +118,15 @@ impl BrowserManager {
         sid: &str,
         obj_id: &str,
         spec: &Value,
+        wait_probe: Option<&str>,
     ) -> Result<Value, String> {
+        let decl = single_field_fill_function_decl();
+        let probed = wait_probe.map(|probe| Self::action_with_wait_probe(decl, probe));
         let call_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": obj_id,
-                "functionDeclaration": single_field_fill_function_decl(),
+                "functionDeclaration": probed.as_deref().unwrap_or(decl),
                 "arguments": [{ "value": spec }],
                 "awaitPromise": true,
                 "returnByValue": true,

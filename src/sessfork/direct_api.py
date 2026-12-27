@@ -755,13 +755,24 @@ def _build_vault_headers_and_cookies(
 def _decode_proof_body(raw: bytes, content_type: str) -> Optional[str]:
     """A replacement character could make a negative text assertion pass."""
     charset = "utf-8"
-    params = content_type.lower().partition(";")[2].strip()
-    if "charset" in params and params != "charset=utf-8":
+    media_type, _, params = content_type.lower().partition(";")
+    # Match the regular JSON response path even when a server adds a legacy charset.
+    if "charset" in params and params.strip() != "charset=utf-8" and "json" not in media_type:
+        # The regular path also recognizes JSON sent as plain text. Keep the
+        # declared encoding for actual legacy text such as a GBK "[notice]".
+        if raw.lstrip().startswith((b"{", b"[")):
+            try:
+                utf8 = raw.decode("utf-8")
+                json.loads(utf8)
+                return utf8
+            except ValueError:
+                pass
         headers = Message()
         headers["Content-Type"] = content_type
-        charset = headers.get_content_charset()
-        if not charset:
-            return None
+        if headers.get_param("charset") is not None:
+            charset = headers.get_content_charset()
+            if not charset:
+                return None
     try:
         return raw.decode(charset)
     except (LookupError, ValueError):

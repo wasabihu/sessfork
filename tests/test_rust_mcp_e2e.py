@@ -2462,6 +2462,54 @@ class RustMcpE2ETestSuite(unittest.TestCase):
         self.assertFalse(error, clicked)
         self.assertIn("Expanded", clicked)
 
+    def test_private_baseline_diff_does_not_reactivate_old_page_refs(self) -> None:
+        client = self._receipt_client(60, "--toolset=full")
+        for mode in ("action", "direct", "truncated"):
+            with self.subTest(mode=mode):
+                err, page = client.call_tool("browser_navigate", {"url": self.origin + "/flat-link-main"})
+                self.assertFalse(err, page)
+                old = re.search(r'link "Third"[^\n]*\[ref=(e\d+)\]', page)
+                self.assertIsNotNone(old, page)
+                stale = old.group(1)
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {
+                    "url": self.origin + "/action-receipts", "snapshot": False,
+                })[0])
+                if mode == "truncated":
+                    self.assertFalse(client.call_tool("browser_evaluate", {"function": """() => {
+                        for (const id of ['redirect', 'drop', 'post'])
+                            document.getElementById(id).textContent = id + '-' + 'X'.repeat(175);
+                    }"""})[0])
+                    err, change = client.call_tool("browser_click", {
+                        "selector": "#view", "compact": True, "diff": True,
+                    })
+                    self.assertFalse(err, change)
+                    self.assertNotIn(f"[ref={stale}]", change)
+                    err, diff = client.call_tool("browser_snapshot", {
+                        "compact": True, "diff": True, "maxChars": 512,
+                    })
+                    self.assertFalse(err, diff)
+                    self.assertIn("[ref=e2]", diff)
+                    self.assertNotIn(f"[ref={stale}]", diff)
+                elif mode == "action":
+                    err, change = client.call_tool("browser_click", {"selector": "#view", "diff": True})
+                    self.assertFalse(err, change)
+                    self.assertNotIn(f"[ref={stale}]", change)
+                    shown = re.search(r'button "Details"[^\n]*\[ref=(e\d+)\]', change)
+                    self.assertIsNotNone(shown, change)
+                    err, clicked = client.call_tool("browser_click", {"ref": shown.group(1), "diff": True})
+                    self.assertFalse(err, clicked)
+                else:
+                    self.assertTrue(client.call_tool("browser_click", {"ref": stale})[0])
+                if mode != "truncated":
+                    err, diff = client.call_tool("browser_snapshot", {"diff": True})
+                    self.assertFalse(err, diff)
+                    self.assertIn("no changes", diff)
+                err, rejected = client.call_tool("browser_batch", {"steps": [{"action": "click", "ref": stale}]})
+                self.assertEqual(_E2ETestHandler.writes, [])
+                self.assertTrue(err, rejected)
+                self.assertIn("not found", rejected)
+
     def test_form_generic_challenge_id_needs_corroboration(self) -> None:
         assert RUST_MCP_BIN is not None and MOLI_BIN is not None
         for layout in (False, True):
@@ -2764,6 +2812,33 @@ class RustMcpE2ETestSuite(unittest.TestCase):
         self.assertTrue(error, replay)
         self.assertIn("not found", replay)
 
+    def test_export_during_leading_wait_is_not_the_click_result(self) -> None:
+        client = self._receipt_client()
+        self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
+        self.assertFalse(client.call_tool("browser_evaluate", {"function": """() => {
+            setTimeout(() => document.querySelector('#doc').click(), 140);
+        }"""})[0])
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "wait_for", "time": 0.45},
+                      {"action": "click", "selector": "#show"},
+                      {"action": "wait_for", "download": True, "time": 0.6}],
+            "savePlaybook": {"id": "leadingwait"},
+        })
+        self.assertFalse(error, text)
+        self.assertIn("(9 bytes)", text)
+        self.assertIn("INCOMPLETE", text)
+        self.assertNotIn("Playbook Saved", text)
+        self.assertTrue(client.call_tool("browser_batch", {"playbook": "leadingwait"})[0])
+        error, text = client.call_tool("browser_batch", {
+            "steps": [{"action": "wait_for", "time": 0.05},
+                      {"action": "click", "selector": "#doc"},
+                      {"action": "wait_for", "download": True, "time": 1}],
+            "savePlaybook": {"id": "realexport"},
+        })
+        self.assertFalse(error, text)
+        self.assertIn("Playbook Saved", text)
+        self.assertIn("(9 bytes)", text)
+
     def test_export_waits_for_new_file_even_when_old_file_is_ready(self) -> None:
         client = self._receipt_client()
         self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts"})[0])
@@ -2945,6 +3020,113 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 self.assertEqual(_E2ETestHandler.writes, ["/save-error" if failed else "/stats"])
                 self.assertEqual(error, failed, text)
                 self.assertIn("WRITE_FAILED" if failed else "WRITE_UNCONFIRMED", text)
+
+    def test_14_batch_text_waits_track_only_new_async_changes(self) -> None:
+        client = self._receipt_client()
+        click = {"action": "click", "selector": "#local"}
+
+        def wait(text):
+            return {"action": "wait_for", "text": text, "time": 1}
+
+        busy = """() => {
+            const p = document.querySelector('p');
+            document.querySelector('#local').addEventListener('click', () => {
+                p.textContent = 'Busy';
+                setTimeout(() => p.textContent = 'AlreadyHere', 110);
+            });
+        }"""
+        keyboard = """() => {
+            document.body.onkeydown = e => {
+                if (e.key === 'Enter') { e.preventDefault(); document.querySelector('#local').click(); }
+            };
+            document.body.tabIndex = 1;
+            document.body.focus();
+        }"""
+        enter = {"action": "press_key", "key": "Enter"}
+        typed = {"action": "type", "selector": "#field", "text": "Alice"}
+        submit = dict(typed, submit=True, allowMidSubmit=True)
+        controls = """() => {
+            document.body.insertAdjacentHTML('beforeend',
+                '<input type="checkbox" id="check"><select id="pick"><option>A</option><option>B</option></select>');
+            for (const id of ['check', 'pick'])
+                document.getElementById(id).onchange = () => document.querySelector('#local').click();
+        }"""
+        check = {"action": "check", "selector": "#check", "checked": True}
+        pick = {"action": "select", "selector": "#pick", "value": "B"}
+        field_write = """() => {
+            document.querySelector('#field').oninput = () => {
+                localStorage.setItem('draft', 'saved');
+                fetch('/stats', {method:'POST'});
+            };
+            const view = document.querySelector('#direct');
+            view.onclick = () => setTimeout(() => view.textContent = 'Details', 60);
+        }"""
+        prior_write = f"""() => {{
+            ({controls})();
+            ({field_write})();
+            for (const id of ['check', 'pick'])
+                document.getElementById(id).onchange = document.querySelector('#direct').onclick;
+        }}"""
+        for name, setup, steps, failed in (
+            ("multiple", None, [{"action": "click", "selector": "#delayed_post"},
+                                wait("AlreadyHere"), wait("Result")], True),
+            ("hidden", """() => {
+                document.body.insertAdjacentHTML('beforeend', '<span style="display:none">Result</span>');
+            }""", [{"action": "click", "selector": "#delayed_post"}, wait("Result")], True),
+            ("aria", """() => {
+                const el = document.querySelector('#local');
+                el.addEventListener('click', () => el.setAttribute('aria-label', 'DraftConfirmed'));
+            }""", [click, wait("DraftConfirmed")], False),
+            ("progress", """() => document.querySelector('#delayed_post').addEventListener(
+                'click', e => e.target.textContent = 'Waiting')""",
+             [{"action": "click", "selector": "#delayed_post"},
+              wait("Waiting"), {"action": "wait_for", "anyText": ["Result", "Done"], "time": 1}], True),
+            ("restored", busy, [click, wait("AlreadyHere")], False),
+            ("gone", busy, [click, {"action": "wait_for", "textGone": "Busy", "time": 1}], False),
+            ("microtask", """() => {
+                document.querySelector('#local').onclick = function() {
+                    localStorage.setItem('draft', 'saved');
+                    Promise.resolve().then(() => Promise.resolve().then(() => this.textContent = 'Stored'));
+                    fetch('/stats', {method:'POST'});
+                };
+            }""", [click, wait("Stored")], False),
+            ("keydown", keyboard, [enter, wait("Stored")], False),
+            ("keyup", keyboard.replace("onkeydown", "onkeyup"), [enter, wait("Stored")], False),
+            ("submit", keyboard, [submit, wait("Stored")], False),
+            ("submit-up", keyboard.replace("onkeydown", "onkeyup"), [submit, wait("Stored")], False),
+            ("check", controls, [check, wait("AlreadyHere"), wait("Stored")], False),
+            ("select", controls, [pick, wait("AlreadyHere"), wait("Stored")], False),
+            ("fused-select", controls, [typed, pick, wait("AlreadyHere"), wait("Stored")], False),
+            ("check-failure", controls.replace("#local", "#delayed_post"),
+             [check, wait("AlreadyHere"), wait("Result")], True),
+            ("oninput", """() => {
+                document.querySelector('#field').oninput = () => document.querySelector('#local').click();
+            }""", [typed, wait("AlreadyHere"), wait("Stored")], False),
+            ("input", field_write, [typed, {"action": "click", "selector": "#direct"}, wait("Details")], False),
+            ("input-select", prior_write, [typed, pick, wait("AlreadyHere"), wait("Details")], False),
+            ("input-check", prior_write, [typed, check, wait("AlreadyHere"), wait("Details")], False),
+        ):
+            with self.subTest(case=name):
+                _E2ETestHandler.writes.clear()
+                self.assertFalse(client.call_tool("browser_navigate", {"url": self.origin + "/action-receipts-ext"})[0])
+                if setup:
+                    error, msg = client.call_tool("browser_evaluate", {
+                        "function": f"() => {{ localStorage.removeItem('draft'); ({setup})(); }}",
+                    })
+                    self.assertFalse(error, msg)
+                if not failed:
+                    # The UI can finish before the local stats server responds.
+                    # Let the 500 arrive without adding any text evidence.
+                    steps = [*steps, {"action": "wait_for", "time": 0.1}]
+                error, text = client.call_tool("browser_batch", {"steps": steps})
+                self.assertEqual(_E2ETestHandler.writes, ["/save-error" if failed else "/stats"])
+                self.assertEqual(error, failed, text)
+                self.assertIn("WRITE_FAILED" if failed else "WRITE_UNCONFIRMED", text)
+                self.assertIn(" -> 500", text)
+                if not failed:
+                    err, val = client.call_tool("browser_evaluate", {"function": "() => localStorage.getItem('draft')"})
+                    self.assertFalse(err, val)
+                    self.assertEqual(json.loads(val), "saved")
 
     def test_14_get_does_not_mask_failed_write(self) -> None:
         client = self._receipt_client()

@@ -1677,6 +1677,26 @@ class ActionProofTests(unittest.TestCase):
         self.assertEqual(rc, EXIT_OK if passed else EXIT_EXPECTATION_FAILED)
         self.assertIs(proof["passed"], passed)
         self.assertIs(proof["checks"][0]["passed"], passed)
+        return json.loads(out.getvalue())
+
+    def test_json_proof_does_not_reinterpret_utf8_as_a_legacy_charset(self) -> None:
+        body = '{"state":"失败","ok":true}'.encode()
+        for mime in ("application/json", "application/problem+json", "application/x-json",
+                     "text/plain", "application/octet-stream"):
+            ctype = mime + "; charset=ISO-8859-1"
+            for expr in ("not-contains:失败", "json:state!=失败", "status=200"):
+                with self.subTest(mime=mime, expr=expr):
+                    result = self._check_body_proof(body, expr, expr == "status=200", content_type=ctype)
+                    if expr == "status=200":
+                        self.assertEqual(result["data"]["state"], "失败")
+        self._check_body_proof(body, "json:ok=true", True,
+                               content_type='application/json; profile="urn:example:charset:v1"')
+        self._check_body_proof(body, "contains:失败", True,
+                               content_type='text/plain; profile="urn:example:charset:v1"')
+        self._check_body_proof("[提示]提交失败".encode("gbk"), "contains:失败", True,
+                               content_type="text/plain; charset=gbk")
+        self._check_body_proof(b'{"state":"bad\xff"}', "not-contains:失败", False,
+                               content_type="application/json; charset=ISO-8859-1")
 
     def test_expect_body_requires_available_decodable_content(self) -> None:
         for charset in ("utf-8", "gbk"):

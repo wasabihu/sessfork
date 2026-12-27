@@ -3,13 +3,22 @@ use super::config::{DEFAULT_CDP_TIMEOUT, DEFAULT_MAX_SNAPSHOT_CHARS, ISOLATED_WO
 use super::frames::{FrameTreeEntry, MAX_IFRAME_DEPTH, MAX_SAME_ORIGIN_IFRAMES, collect_frame_tree_hierarchy, iframe_describe_is_sandboxed_opaque, is_same_origin_http_iframe};
 use super::params::BatchTarget;
 use super::state::LastSnapshotState;
-use crate::ax::{AxFindQuery, AxSnapshot, CachedAxTree, ChildFrameAxAttachment, ChildFrameAxKind, RefRegistry, SnapshotEntry, SnapshotOptions, SubtreeSnapshotError, ax_nodes_contain_iframe, compute_snapshot_diff, find_in_ax_tree, format_ax_subtree_with_options, format_ax_tree_with_options, format_snapshot_diff, merge_iframe_ax_nodes, resolve_ax_target_backend_id};
+use crate::ax::{AxFindQuery, AxSnapshot, CachedAxTree, ChildFrameAxAttachment, ChildFrameAxKind, RefRegistry, SnapshotDiff, SnapshotEntry, SnapshotOptions, SubtreeSnapshotError, ax_nodes_contain_iframe, compute_snapshot_diff, find_in_ax_tree, format_ax_subtree_with_options, format_ax_tree_with_options, format_snapshot_diff, merge_iframe_ax_nodes, resolve_ax_target_backend_id};
 use crate::cdp::{AxDeltaDrain, CdpPipeClient};
 use crate::forms::unique_selector_for_object_js;
 use serde_json::{Value, json};
 use std::thread;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
+
+impl super::state::TabAxState {
+    fn publish_full_refs(&mut self, snap: &mut AxSnapshot) {
+        self.ref_map = std::mem::take(&mut snap.ref_map);
+        self.scope_ref_map = std::mem::take(&mut snap.scope_ref_map);
+        self.ref_frame_map = std::mem::take(&mut snap.ref_frame_map);
+        self.private_baseline = false;
+    }
+}
 
 impl BrowserManager {
     pub(super) fn resolve_snapshot_options_with_chrome(
@@ -258,9 +267,9 @@ impl BrowserManager {
                 tab.ax.ref_registry.reset();
             }
             let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ax.ref_registry);
-            tab.ax.ref_map = std::mem::take(&mut s.ref_map);
-            tab.ax.scope_ref_map = std::mem::take(&mut s.scope_ref_map);
-            tab.ax.ref_frame_map = std::mem::take(&mut s.ref_frame_map);
+            if !tab.ax.private_baseline {
+                tab.ax.publish_full_refs(&mut s);
+            }
             tab.ax.ref_top_nav_seq = cur_nav_seq;
             s
         } else {
@@ -439,9 +448,9 @@ impl BrowserManager {
             }
             let nodes: &[Value] = tab.ax.ax_cache.as_ref().map_or(&[], CachedAxTree::nodes);
             let mut s = format_ax_tree_with_options(nodes, max_chars, opts, &mut tab.ax.ref_registry);
-            tab.ax.ref_map = std::mem::take(&mut s.ref_map);
-            tab.ax.scope_ref_map = std::mem::take(&mut s.scope_ref_map);
-            tab.ax.ref_frame_map = std::mem::take(&mut s.ref_frame_map);
+            if !tab.ax.private_baseline {
+                tab.ax.publish_full_refs(&mut s);
+            }
             tab.ax.ref_top_nav_seq = cur_nav_seq;
             s
         } else {
@@ -775,26 +784,15 @@ impl BrowserManager {
         if tab.ax.last_snapshot.is_some() {
             return;
         }
-        // A private diff baseline must not publish new refs. Keep only the handles
-        // already issued to the caller (e.g. by browser_find after snapshot=false).
-        let refs = std::mem::take(&mut tab.ax.ref_map);
-        let scope_refs = std::mem::take(&mut tab.ax.scope_ref_map);
-        let frame_refs = std::mem::take(&mut tab.ax.ref_frame_map);
-        let nav_seq = tab.ax.ref_top_nav_seq;
-        let baseline = self.capture_settled_snapshot(
+        // Keep comparison data separate from handles issued to the caller.
+        tab.ax.private_baseline = true;
+        if let Ok((url, title, snap)) = self.capture_settled_snapshot(
             DEFAULT_MAX_SNAPSHOT_CHARS,
             opts,
             false,
             false,
             None,
-        );
-        if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
-            tab.ax.ref_map = refs;
-            tab.ax.scope_ref_map = scope_refs;
-            tab.ax.ref_frame_map = frame_refs;
-            tab.ax.ref_top_nav_seq = nav_seq;
-        }
-        if let Ok((url, title, snap)) = baseline {
+        ) {
             self.record_last_snapshot(
                 url,
                 title,
@@ -803,6 +801,55 @@ impl BrowserManager {
                 opts,
                 snap.truncated,
             );
+        }
+    }
+
+    // A diff after snapshot=false must not expose the entire internal AX map.
+    // Only a full public snapshot ends this restriction. Normal snapshots keep
+    // the existing O(1) map swap and never need to inspect the diff here.
+    pub(super) fn publish_visible_refs(
+        &mut self,
+        snap: &mut AxSnapshot,
+        diff: Option<&SnapshotDiff>,
+        max_chars: usize,
+    ) {
+        let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) else {
+            return;
+        };
+        let ax = &mut tab.ax;
+        if !ax.private_baseline {
+            return;
+        }
+        let Some(diff) = diff else {
+            ax.publish_full_refs(snap);
+            return;
+        };
+        ax.ref_map.retain(|k, v| snap.ref_map.get(k) == Some(v));
+        ax.scope_ref_map.retain(|k, v| snap.scope_ref_map.get(k) == Some(v));
+        ax.ref_frame_map.retain(|k, v| snap.ref_frame_map.get(k) == Some(v));
+        let mut used = 0;
+        for entry in &diff.added {
+            used += 3 + entry.rendered.len(); // Same budget as format_snapshot_diff.
+            if used > max_chars {
+                break;
+            }
+            // Only read the generated suffix, never ref-like text in a control label.
+            let suffix = &entry.rendered[entry.key_len as usize..];
+            let id = suffix.strip_prefix(" [ref=").and_then(|s| s.strip_suffix(']')).or_else(|| {
+                // Collapsed landmarks put their scope ref before the generated count.
+                entry.rendered.strip_suffix(" controls collapsed; pass includeChrome=true or use browser_find)")?
+                    .rsplit_once(" [ref=")?.1.split_once("] (").map(|(id, _)| id)
+            });
+            let Some(id) = id else { continue };
+            if let Some((k, v)) = snap.ref_map.remove_entry(id) {
+                ax.ref_map.insert(k, v);
+            }
+            if let Some((k, v)) = snap.scope_ref_map.remove_entry(id) {
+                ax.scope_ref_map.insert(k, v);
+            }
+            if let Some((k, v)) = snap.ref_frame_map.remove_entry(id) {
+                ax.ref_frame_map.insert(k, v);
+            }
         }
     }
 

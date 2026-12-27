@@ -180,6 +180,39 @@ class TestSkillAndRules(unittest.TestCase):
                     action("antigravity", home)
                 self.assertEqual(dest.read_bytes(), malformed)
 
+    def test_documented_marker_examples_are_not_managed_rules(self) -> None:
+        for sample in (
+            f"Start with `{RULE_START_MARKER}`.\nUser instructions\nEnd with `{RULE_END_MARKER}`.\n",
+            f"```markdown\n{RULE_START_MARKER}\nUser instructions\n{RULE_END_MARKER}\n```\n",
+            f"```inline```\n\n```\n{RULE_START_MARKER}\nUser instructions\n{RULE_END_MARKER}\n```\n",
+            f"~~~\n{RULE_START_MARKER}\nUser instructions\n{RULE_END_MARKER}\n~~~\n",
+        ):
+            with self.subTest(sample=sample), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                dest = home / ".gemini" / "config" / "rules" / STANDALONE_RULE_FILENAME
+                dest.parent.mkdir(parents=True)
+                original = sample.replace("\n", "\r\n").encode()
+                dest.write_bytes(original)
+                self.assertEqual(inspect_global_rules("antigravity", home)[0]["status"], "custom_rule_detected")
+                self.assertEqual(install_global_rules("antigravity", home)[0]["status"], "skipped_custom_rule")
+                self.assertEqual(remove_global_rules("antigravity", home)[0]["status"], "not_installed")
+                self.assertEqual(dest.read_bytes(), original)
+                install_global_rules("antigravity", home, force=True)
+                self.assertEqual(install_global_rules("antigravity", home)[0]["status"], "unchanged")
+                remove_global_rules("antigravity", home)
+                self.assertEqual(dest.read_bytes(), original)
+
+    def test_unclosed_code_fence_does_not_swallow_managed_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            dest = home / ".gemini" / "config" / "rules" / STANDALONE_RULE_FILENAME
+            dest.parent.mkdir(parents=True)
+            original = b"# Notes\n```md\nunfinished\n"
+            dest.write_bytes(original)
+            with self.assertRaises(BrowserProfileError):
+                install_global_rules("antigravity", home, force=True)
+            self.assertEqual(dest.read_bytes(), original)
+
     def test_custom_rule_conflict_detection_and_force_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)

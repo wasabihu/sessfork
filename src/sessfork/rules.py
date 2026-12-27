@@ -216,8 +216,30 @@ def _has_custom_inline_rule(text: str) -> bool:
 
 
 def _locate_marker_span(text: str, path: Path) -> Optional[Tuple[int, int]]:
-    start_count = text.count(RULE_START_MARKER)
-    end_count = text.count(RULE_END_MARKER)
+    if RULE_START_MARKER not in text and RULE_END_MARKER not in text:
+        return None
+    # Only standalone marker lines outside Markdown code fences are ours.
+    start_count = end_count = offset = 0
+    start_idx = end_idx = end_pos = -1
+    fence = ""
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip(" \t\r\n")
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", content)
+        if fence:
+            if marker and marker.group(1).startswith(fence) and marker.end() == len(content):
+                fence = ""
+        elif marker:
+            # A backtick in the info string makes this inline code, not an opener.
+            if marker.group(1).startswith("~") or "`" not in content[marker.end():]:
+                fence = marker.group(1)
+        elif content == RULE_START_MARKER:
+            start_count += 1
+            start_idx = offset
+        elif content == RULE_END_MARKER:
+            end_count += 1
+            end_idx = offset
+            end_pos = offset + len(line)
+        offset += len(line)
     if start_count == 0 and end_count == 0:
         return None
     if start_count != 1 or end_count != 1:
@@ -225,17 +247,10 @@ def _locate_marker_span(text: str, path: Path) -> Optional[Tuple[int, int]]:
             f"Malformed sessfork rule markers in {path} "
             f"(found {start_count} start and {end_count} end markers); refusing to modify."
         )
-    start_idx = text.index(RULE_START_MARKER)
-    end_idx = text.index(RULE_END_MARKER)
     if end_idx < start_idx:
         raise BrowserProfileError(
             f"Malformed sessfork rule markers in {path} (end precedes start); refusing to modify."
         )
-    end_pos = end_idx + len(RULE_END_MARKER)
-    if end_pos < len(text) and text[end_pos : end_pos + 2] == "\r\n":
-        end_pos += 2
-    elif end_pos < len(text) and text[end_pos : end_pos + 1] == "\n":
-        end_pos += 1
     return start_idx, end_pos
 
 
@@ -339,6 +354,8 @@ def install_global_rules(
             else:
                 prefix = existing.rstrip()
                 new_content = f"{prefix}\n\n{block}" if prefix else block
+            if _locate_marker_span(new_content, dest) is None:
+                raise BrowserProfileError(f"Unclosed Markdown code fence in {dest}; refusing to append rules.")
             _write_text_atomic_no_symlink(dest, new_content)
             results.append(_record(spec, "installed", detail="Appended managed rule block."))
         else:

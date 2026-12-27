@@ -85,35 +85,26 @@ impl BrowserManager {
             .map(ToString::to_string)
     }
 
-    // Probe in the click's JS turn. Text already present or rendered synchronously
-    // cannot corroborate a later HTTP failure. An unavailable probe is inconclusive.
-    pub(super) fn pending_text_wait_js(following: &[BatchStep]) -> Option<String> {
-        let step = following.iter().find(|step| !matches!(step,
-            BatchStep::WaitFor { text: None, text_gone: None, any_text, download: false, .. }
-                if any_text.is_empty()
-        ));
-        let Some(BatchStep::WaitFor { text, text_gone, any_text, download: false, .. }) = step else {
-            return None;
-        };
-        let needle = text.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let gone = text_gone.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let branches: Vec<String> = any_text
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if needle.is_none() && gone.is_none() && branches.is_empty() {
+    // One bit per batch step (MAX_BATCH_STEPS = 12). A wait already satisfied
+    // before dispatch or by the immediate UI update is not evidence of a response.
+    pub(super) fn pending_text_wait_js(steps: &[BatchStep], start: usize) -> Option<String> {
+        let mut checks = Vec::new();
+        for (idx, step) in steps.iter().enumerate().skip(start) {
+            let BatchStep::WaitFor { text, text_gone, any_text, download, .. } = step else {
+                break;
+            };
+            let text = text.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let text_gone = text_gone.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if !download && (text.is_some() || text_gone.is_some() || !any_text.is_empty()) {
+                checks.push((idx, text, text_gone, any_text));
+            }
+        }
+        if checks.is_empty() {
             return None;
         }
-        let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
-        let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
-        let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
+        let checks = serde_json::to_string(&checks).ok()?;
         let expr = format!(
             r#"(() => {{
-  const needle = {needle_js};
-  const gone = {gone_js};
-  const branches = {branches_js};
-  const hasPos = Boolean(needle || branches.length);
   const isNodeVisible = (node) => {{
     let cur = node;
     while (cur && cur.nodeType === 1) {{
@@ -138,7 +129,7 @@ impl BrowserManager {
     }}
     return true;
   }};
-  const collectVisibleDomText = (root) => {{
+  const collectVisibleDomText = (root, stopOnMatch) => {{
     if (!root) return "";
     const out = [];
     const stack = [root];
@@ -149,7 +140,10 @@ impl BrowserManager {
       if (!node) continue;
       if (node.nodeType === 3) {{
         const v = node.nodeValue;
-        if (v && v.trim()) out.push(v);
+        if (v && v.trim()) {{
+          out.push(v);
+          if (stopOnMatch && stopOnMatch(v)) break;
+        }}
         continue;
       }}
       if (node.nodeType !== 1) continue;
@@ -165,45 +159,41 @@ impl BrowserManager {
     }}
     return out.join("\n");
   }};
-  const matchPositive = (hay) => {{
-    if (needle && hay.includes(needle)) return true;
-    for (let i = 0; i < branches.length; i++) {{
-      if (hay.includes(branches[i])) return true;
+  const visibleText = (document.body && document.body.innerText) || "";
+  const checks = {checks};
+  let fullText = null, rawText = null, labels = "";
+  let pending = 0;
+  for (const [idx, needle, gone, branches] of checks) {{
+    const match = hay => (!needle && !branches.length) || (needle && hay.includes(needle))
+        || branches.some(b => hay.includes(b));
+    if (!gone && match(visibleText)) continue;
+    if (gone && visibleText.includes(gone)) {{ pending |= (1 << idx); continue; }}
+    if (rawText === null) {{
+      const nodes = document.body ? document.body.querySelectorAll('[aria-label]') : [];
+      for (let i = 0; i < nodes.length && i < 200; i++) {{
+        if (isNodeVisible(nodes[i])) labels += "\n" + nodes[i].getAttribute("aria-label");
+      }}
+      rawText = visibleText + "\n" + ((document.body && document.body.textContent) || "") + labels;
     }}
-    return false;
-  }};
-  const visibleText = (document.body && document.body.innerText) ? document.body.innerText : "";
-  let posOk = hasPos ? matchPositive(visibleText) : false;
-  if (!gone && posOk) return true;
-  let bodyText = visibleText;
-  if (document.body && (gone || (hasPos && !posOk))) {{
-    const domVisible = collectVisibleDomText(document.body);
-    if (domVisible) {{
-      bodyText = bodyText ? (bodyText + "\n" + domVisible) : domVisible;
-      if (hasPos && !posOk) posOk = matchPositive(bodyText);
-      if (!gone && posOk) return true;
+    // A single-line match must occur in one text node, innerText or an ARIA label.
+    // Raw DOM can rule out a match, but hidden text must never prove one.
+    if (fullText === null && !(needle || "").includes("\n") && !branches.some(b => b.includes("\n"))
+        && !match(rawText)) {{
+      pending |= (1 << idx);
+      continue;
     }}
-    const ariaParts = [];
-    const ariaNodes = document.body.querySelectorAll('[aria-label]');
-    for (let i = 0; i < ariaNodes.length && i < 200; i++) {{
-      const el = ariaNodes[i];
-      if (!isNodeVisible(el)) continue;
-      const al = el.getAttribute("aria-label");
-      if (al) ariaParts.push(al);
+    if (fullText === null) {{
+      // Only the final positive wait can finish on one visible node. Earlier
+      // waits and absence checks must leave the complete text available.
+      const stop = !gone && idx === checks[checks.length - 1][0] ? match : null;
+      fullText = visibleText + "\n" + collectVisibleDomText(document.body, stop) + labels;
     }}
-    if (ariaParts.length) {{
-      bodyText = bodyText + "\n" + ariaParts.join("\n");
-      if (hasPos && !posOk) posOk = matchPositive(bodyText);
-    }}
+    if (!match(fullText) || (gone && fullText.includes(gone))) pending |= (1 << idx);
   }}
-  const goneOk = gone ? (!bodyText.includes(gone)) : true;
-  if (gone && hasPos) return goneOk && posOk;
-  if (posOk) return true;
-  if (gone && goneOk) return true;
-  return false;
+  return pending;
 }})()"#
         );
-        Some(format!("(() => {{ try {{ return window === window.top && !({expr}); }} catch (_) {{ return false; }} }})()"))
+        Some(format!("(() => {{ try {{ return window === window.top ? {expr} : 0; }} catch (_) {{ return 0; }} }})()"))
     }
 
     pub(super) fn format_page_response(
@@ -228,7 +218,7 @@ impl BrowserManager {
                 .and_then(|t| t.ax.last_snapshot.take())
         };
 
-        let (url, title, snap) =
+        let (url, title, mut snap) =
             self.capture_settled_snapshot(max_chars, opts, settle_spa, reset_refs, None)?;
         let mut out = Self::format_page_header(&url, &title, Some(&snap));
 
@@ -244,6 +234,7 @@ impl BrowserManager {
         if can_diff {
             if let Some(ref p) = prev {
                 let diff = compute_snapshot_diff(&p.entries, &snap.entries);
+                self.publish_visible_refs(&mut snap, Some(&diff), max_chars);
                 if diff.is_empty() && p.title == title {
                     out.push_str("\n### Diff\n(no changes since previous snapshot)\n");
                 } else if diff.is_empty() {
@@ -255,6 +246,7 @@ impl BrowserManager {
                 }
             }
         } else {
+            self.publish_visible_refs(&mut snap, None, max_chars);
             out.push_str("\n### Snapshot\n```yaml\n");
             out.push_str(&snap.yaml);
             out.push_str("```\n");
@@ -1012,6 +1004,7 @@ impl BrowserManager {
         out.push('\n');
 
         if diff_mode && comparable {
+            self.publish_visible_refs(&mut snap, diff.as_ref(), if is_no_op { 0 } else { max_chars });
             if !is_no_op {
                 if let Some(ref d) = diff {
                     if !d.is_empty() {
@@ -1022,6 +1015,7 @@ impl BrowserManager {
                 }
             }
         } else {
+            self.publish_visible_refs(&mut snap, None, max_chars);
             out.push_str("\n### Snapshot\n```yaml\n");
             out.push_str(&snap.yaml);
             out.push_str("```\n");

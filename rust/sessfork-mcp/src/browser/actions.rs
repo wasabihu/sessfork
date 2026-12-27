@@ -66,12 +66,29 @@ impl BrowserManager {
         self.execute_click_object(sid, &obj_id, None).map(|(block, _)| block)
     }
 
+    pub(super) fn action_with_wait_probe(decl: &str, probe: &str) -> String {
+        format!(
+            r#"async function() {{
+  const pending = () => {probe};
+  const before = pending();
+  const action = ({decl}).apply(this, arguments);
+  // Sample after immediate UI callbacks, before async form read-back or network I/O.
+  await 0;
+  await 0;
+  const remaining = before && (before & pending());
+  const result = await action;
+  result.waitPending = remaining;
+  return result;
+}}"#,
+        )
+    }
+
     pub(super) fn execute_click_object(
         &self,
         sid: &str,
         obj_id: &str,
         wait_probe: Option<&str>,
-    ) -> Result<(Option<ActionBlock>, bool), String> {
+    ) -> Result<(Option<ActionBlock>, u64), String> {
         let decl = if self.core.cfg.guard_destructive {
             build_click_function_decl(self.guard.token(), GUARD_DEFAULT_WINDOW_MS)
         } else {
@@ -90,7 +107,7 @@ impl BrowserManager {
             .to_string()
         };
         let decl = match wait_probe {
-            Some(probe) => format!("function() {{ const result = ({decl}).call(this); result.waitPending = {probe}; return result; }}"),
+            Some(probe) => Self::action_with_wait_probe(&decl, probe),
             None => decl,
         };
         let click_res = self.cdp()?.call(
@@ -98,6 +115,7 @@ impl BrowserManager {
             json!({
                 "objectId": obj_id,
                 "functionDeclaration": decl,
+                "awaitPromise": wait_probe.is_some(),
                 "returnByValue": true,
             }),
             Some(sid),
@@ -108,14 +126,14 @@ impl BrowserManager {
         }
         if let Some(guard_val) = click_res.pointer("/result/value/guardBlocked") {
             if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate") {
-                return Ok((Some(ActionBlock::Guarded(intercept)), false));
+                return Ok((Some(ActionBlock::Guarded(intercept)), 0));
             }
         }
         let blocked = click_res
             .pointer("/result/value/blocked")
             .and_then(|v| v.as_str())
             .map(|s| ActionBlock::DomState(s.to_string()));
-        let pending = click_res.pointer("/result/value/waitPending").and_then(Value::as_bool) == Some(true);
+        let pending = click_res.pointer("/result/value/waitPending").and_then(Value::as_u64).unwrap_or(0);
         Ok((blocked, pending))
     }
 
@@ -414,7 +432,7 @@ impl BrowserManager {
         submit: bool,
     ) -> Result<Option<ActionBlock>, String> {
         let obj_id = self.resolve_target_object_id(sid, ref_id, selector)?;
-        self.execute_type_object(sid, &obj_id, text, clear, submit)
+        self.execute_type_object(sid, &obj_id, text, clear, submit, None).map(|(block, _)| block)
     }
 
     pub(super) fn execute_type_object(
@@ -424,14 +442,20 @@ impl BrowserManager {
         text: &str,
         clear: bool,
         submit: bool,
-    ) -> Result<Option<ActionBlock>, String> {
+        wait_probe: Option<&str>,
+    ) -> Result<(Option<ActionBlock>, u64), String> {
         let func = build_type_function_decl(self.core.cfg.guard_destructive, self.guard.token());
+        let func = match wait_probe {
+            Some(probe) => Self::action_with_wait_probe(&func, probe),
+            None => func,
+        };
 
         let type_res = self.cdp()?.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": obj_id,
                 "functionDeclaration": func,
+                "awaitPromise": wait_probe.is_some(),
                 "arguments": [
                     { "value": text },
                     { "value": clear },
@@ -447,13 +471,15 @@ impl BrowserManager {
         }
         if let Some(guard_val) = type_res.pointer("/result/value/guardBlocked") {
             if let Some(intercept) = parse_guard_intercept_value(guard_val, "pre_gate") {
-                return Ok(Some(ActionBlock::Guarded(intercept)));
+                return Ok((Some(ActionBlock::Guarded(intercept)), 0));
             }
         }
-        Ok(type_res
+        let blocked = type_res
             .pointer("/result/value/blocked")
             .and_then(|v| v.as_str())
-            .map(|s| ActionBlock::DomState(s.to_string())))
+            .map(|s| ActionBlock::DomState(s.to_string()));
+        let pending = type_res.pointer("/result/value/waitPending").and_then(Value::as_u64).unwrap_or(0);
+        Ok((blocked, pending))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -830,7 +856,7 @@ impl BrowserManager {
             .get_mut(self.core.current_tab)
             .and_then(|t| t.ax.last_snapshot.take());
         self.mark_current_tab_action_dispatched();
-        let (url, title, snap) = self.capture_settled_snapshot(
+        let (url, title, mut snap) = self.capture_settled_snapshot(
             DEFAULT_MAX_SNAPSHOT_CHARS,
             opts,
             should_settle,
@@ -873,6 +899,7 @@ impl BrowserManager {
         if diff_mode && comparable {
             if let Some(ref p) = prev {
                 let d = compute_snapshot_diff(&p.entries, &snap.entries);
+                self.publish_visible_refs(&mut snap, Some(&d), DEFAULT_MAX_SNAPSHOT_CHARS);
                 if !d.is_empty() {
                     out.push_str("\n### Diff\n```diff\n");
                     out.push_str(&format_snapshot_diff(&d, DEFAULT_MAX_SNAPSHOT_CHARS));
@@ -880,6 +907,7 @@ impl BrowserManager {
                 }
             }
         } else {
+            self.publish_visible_refs(&mut snap, None, DEFAULT_MAX_SNAPSHOT_CHARS);
             out.push_str("\n### Snapshot\n```yaml\n");
             out.push_str(&snap.yaml);
             out.push_str("```\n");

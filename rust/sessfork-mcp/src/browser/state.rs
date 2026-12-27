@@ -116,6 +116,7 @@ pub(super) struct TabAxState {
     pub(super) has_child_frames: bool,
     pub(super) selector_ref_map: HashMap<String, String>,
     pub(super) ref_registry: RefRegistry,
+    pub(super) private_baseline: bool,
     pub(super) last_snapshot: Option<LastSnapshotState>,
     pub(super) last_subtree_snapshot: Option<(i64, LastSnapshotState)>,
     pub(super) ax_cache: Option<CachedAxTree>,
@@ -134,6 +135,7 @@ impl TabAxState {
         self.ax_dirty_without_events = false;
         self.has_child_frames = false;
         self.ref_registry.reset();
+        self.private_baseline = false;
     }
 }
 

@@ -155,17 +155,18 @@ impl HandoffController {
 }
 
 impl BrowserManager {
-    fn handoff_source_index(&self, id: &str) -> Result<usize, String> {
+    fn handoff_source_index(&self, id: &str) -> Result<Option<usize>, String> {
         let Some(ho) = self.handoff.active_handoffs.get(id) else {
             if !self.handoff.is_active() {
                 return Err("No active browser_handoff session".to_string());
             }
             return Err(format!("Handoff '{}' not found (active: {})", id, self.handoff.active_ids_csv()));
         };
-        let index = self.core.tabs.iter().position(|tab| {
-            tab.target_id == ho.tab_target_id && tab.context_name == ho.source_context_name
-        }).ok_or_else(|| format!("Handoff '{id}' source tab no longer exists; window kept open"))?;
-        if self.core.scoped_tab_active && self.core.current_tab != index {
+        let index = self.core.tabs.iter().position(|tab| tab.target_id == ho.tab_target_id);
+        if index.is_some_and(|i| self.core.tabs[i].context_name != ho.source_context_name) {
+            return Err(format!("Handoff '{id}' source tab context changed; window kept open"));
+        }
+        if self.core.scoped_tab_active && index != Some(self.core.current_tab) {
             return Err(format!("tabId does not match the source tab of handoff '{id}'"));
         }
         Ok(index)
@@ -797,21 +798,29 @@ impl BrowserManager {
                     None | Some(Value::Null) => Vec::new(),
                     Some(v) => parse_form_fill_fields(v)?,
                 };
+                let parsed_uploads = parse_handoff_uploads(uploads_val)?;
+                // Explicit selectors can still address the handoff window after its
+                // source tab closes. Never resolve a ref against a different tab.
+                if source_idx.is_none()
+                    && (parsed_fields.iter().any(|f| f.ref_id.is_some() || f.selector.is_none())
+                        || parsed_uploads.iter().any(|u| u.ref_id.is_some() || u.selector.is_none()))
+                {
+                    return Err(format!("Handoff '{req_id}' source tab no longer exists; pass explicit selectors without refs"));
+                }
                 let resolved_fields = if parsed_fields.is_empty() {
                     Vec::new()
                 } else {
                     self.resolve_form_fields_from_config(&parsed_fields)?
                 };
-                let parsed_uploads = parse_handoff_uploads(uploads_val)?;
                 if resolved_fields.is_empty() && parsed_uploads.is_empty() {
                     return Err("browser_handoff action='fill' requires non-empty 'fields' or 'uploads'".to_string());
                 }
-                let source = &self.core.tabs[source_idx];
+                let source = source_idx.map(|i| &self.core.tabs[i]);
                 let mut validated_uploads = Vec::with_capacity(parsed_uploads.len());
                 for u in &parsed_uploads {
                     let (canon, names) = self.validate_upload_paths_against_roots(&u.paths)?;
                     let eff_sel = self.resolve_handoff_upload_selector(
-                        Some(source),
+                        source,
                         u.selector.as_deref(),
                         u.ref_id.as_deref(),
                     )?;
@@ -836,6 +845,12 @@ impl BrowserManager {
                     None,
                 )?;
                 let sanitized = sanitize_url_for_receipt(&cur_url);
+                if source_idx.is_none() {
+                    return Ok(format!(
+                        "HANDOFF_FILLED id={} url={}\n\n{}\n\nSource tab closed. Review the temporary window manually. Completion cannot sync back to the closed tab.",
+                        req_id, sanitized, receipt.trim_end()
+                    ));
+                }
                 Ok(format!(
                     "HANDOFF_FILLED id={} url={}\n\n{}\n\nAsk the user to review and manually click Submit in the opened window, then call browser_handoff(action=\"complete\", handoffId=\"{}\").",
                     req_id, sanitized, receipt.trim_end(), req_id
@@ -905,7 +920,8 @@ impl BrowserManager {
                     .ok_or_else(|| "Missing required parameter 'handoffId'".to_string())?;
                 let extra_allow = parse_allow_domains(allow_domains_val)?;
 
-                let source_idx = self.handoff_source_index(req_id)?;
+                let source_idx = self.handoff_source_index(req_id)?
+                    .ok_or_else(|| format!("Handoff '{req_id}' source tab no longer exists; window kept open"))?;
                 self.require_tab_connection()?;
                 let src_context_name = self.core.tabs[source_idx].context_name.clone();
 
@@ -1194,6 +1210,25 @@ mod tests {
     }
 
     #[test]
+    fn detached_handoff_allows_only_explicit_selector_fill() {
+        let mut mgr = manager_with_handoff();
+        mgr.core.tabs.push(test_tab("B"));
+        let fill = |mgr: &mut BrowserManager, fields: Value, uploads: Option<&Value>| {
+            mgr.tool_handoff("fill", Some("original"), None, false, None, Some(&fields), uploads,
+                false, false, None, (None, None)).unwrap_err()
+        };
+        let fields = json!([{"selector": "#answer", "value": "42"}]);
+        // A selector is resolved in the handoff window, whose test double has no CDP.
+        assert!(fill(&mut mgr, fields.clone(), None).contains("CDP connection is closed"));
+        let uploads = json!([{"ref":"e7", "paths":["unused.txt"]}]);
+        assert!(fill(&mut mgr, fields.clone(), Some(&uploads)).contains("source tab"));
+        assert!(fill(&mut mgr, json!([{"ref":"e7","value":"42"}]), None).contains("source tab"));
+        mgr.core.scoped_tab_active = true;
+        assert!(fill(&mut mgr, fields, None).contains("source tab"));
+        assert!(mgr.handoff.active_handoffs.contains_key("original"));
+    }
+
+    #[test]
     fn handoff_upload_refs_do_not_fall_back_to_current_tab() {
         let mut mgr = manager_with_handoff();
         mgr.core.tabs.extend([test_tab("A"), test_tab("B")]);
@@ -1209,7 +1244,7 @@ mod tests {
         let err = fill(&mut mgr);
         assert!(err.contains("could not be mapped"), "{err}");
         mgr.core.tabs[0].ax.selector_ref_map.insert("e7".into(), "#attachment".into());
-        let source = mgr.handoff_source_index("original").unwrap();
+        let source = mgr.handoff_source_index("original").unwrap().unwrap();
         assert_eq!(
             mgr.resolve_handoff_upload_selector(Some(&mgr.core.tabs[source]), None, Some("e7")).unwrap(),
             "#attachment"

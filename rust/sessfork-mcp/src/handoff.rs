@@ -551,6 +551,14 @@ fn bring_handoff_window_to_front_os(pid: u32) {
 #[cfg(not(target_os = "macos"))]
 fn bring_handoff_window_to_front_os(_pid: u32) {}
 
+fn check_handoff_navigation(result: &Value) -> Result<(), String> {
+    // Page.navigate can succeed at the protocol level while showing a network error page.
+    if let Some(error) = result.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Err(format!("Handoff navigation failed: {}", crate::network::redact_text(error, 400)));
+    }
+    Ok(())
+}
+
 pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHandoff, String> {
     let validated_url = validate_http_handoff_url(req.start_url)?;
     check_handoff_start_host_allowed(&validated_url)?;
@@ -773,12 +781,13 @@ pub fn launch_handoff_window(req: HandoffLaunchRequest<'_>) -> Result<ActiveHand
         }
 
         let prev_seq = cdp.current_load_seq(&session_id);
-        let _ = cdp.call(
+        let navigation = cdp.call(
             "Page.navigate",
             json!({ "url": &validated_url }),
             Some(&session_id),
             HANDOFF_CDP_TIMEOUT,
         )?;
+        check_handoff_navigation(&navigation)?;
         if req.wait_for_load {
             let _ = cdp.wait_for_load_advance(&session_id, prev_seq, Duration::from_secs(8));
             let ready_deadline = Instant::now() + Duration::from_secs(3);
@@ -990,6 +999,14 @@ fn read_isolated_local_storage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_navigation_cannot_finish_window_launch() {
+        let result = json!({"frameId": "A", "errorText": "net::ERR_CONNECTION_REFUSED"});
+        assert!(check_handoff_navigation(&result).unwrap_err().contains("ERR_CONNECTION_REFUSED"));
+        assert!(check_handoff_navigation(&json!({"frameId": "A"})).is_ok());
+        assert!(check_handoff_navigation(&json!({"frameId": "A", "errorText": ""})).is_ok());
+    }
 
     #[test]
     fn parse_handoff_timeout_enforces_range() {

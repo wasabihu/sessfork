@@ -1660,6 +1660,22 @@ fn format_ax_tree_core(
     let mut ref_map: HashMap<String, i64> = HashMap::with_capacity((nodes.len() / 5).min(1024));
     let mut scope_ref_map: HashMap<String, i64> = HashMap::new();
     let mut ref_frame_map: HashMap<String, String> = HashMap::new();
+    // Reserve stable IDs when measuring rows, but publish only refs the caller can see.
+    let mut publish_ref = |id: &str, bid: i64, frame: Option<&str>, scope: bool| {
+        let map = if scope {
+            &mut scope_ref_map
+        } else {
+            &mut ref_map
+        };
+        if !map.contains_key(id) {
+            map.insert(id.to_string(), bid);
+        }
+        if let Some(fid) = frame {
+            if !ref_frame_map.contains_key(id) {
+                ref_frame_map.insert(id.to_string(), fid.to_string());
+            }
+        }
+    };
     let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(
         if opts.interactive_only {
             nodes.len() / 4
@@ -1668,7 +1684,7 @@ fn format_ax_tree_core(
         }
         .clamp(64, 4096),
     );
-    let mut collapsed_chrome: Vec<String> = Vec::new();
+    let mut collapsed_chrome = Vec::new();
     let mut content_lines: usize = 0;
     // Count raw visible content nodes BEFORE `interactive_only` filtering so plain-text pages
     // (e.g. `<p>Hello</p>`) don't look like empty SPA loading shells in `--compact` mode.
@@ -1713,13 +1729,7 @@ fn format_ax_tree_core(
                     }
                 }
                 let scope_ref_suffix = if let Some(bid) = p.backend_id {
-                    let cref = registry.get_or_assign_scope_str(bid).to_string();
-                    scope_ref_map.entry(cref.clone()).or_insert(bid);
-                    if let Some(fid) = p.frame_id {
-                        ref_frame_map
-                            .entry(cref.clone())
-                            .or_insert_with(|| fid.to_string());
-                    }
+                    let cref = registry.get_or_assign_scope_str(bid);
                     format!(" [ref={}]", cref)
                 } else {
                     String::new()
@@ -1737,7 +1747,7 @@ fn format_ax_tree_core(
                         p.role, escaped, scope_ref_suffix, summary.interactive_count
                     )
                 };
-                collapsed_chrome.push(line);
+                collapsed_chrome.push((line, p.backend_id, p.frame_id));
                 raw_content_nodes += 1;
             }
             continue;
@@ -1831,18 +1841,7 @@ fn format_ax_tree_core(
             }
 
             let (ref_str_opt, is_scope_ref) = if p.is_actionable {
-                let r = p.backend_id.map(|bid| {
-                    let ref_id = registry.get_or_assign_str(bid);
-                    if !ref_map.contains_key(ref_id) {
-                        ref_map.insert(ref_id.to_string(), bid);
-                    }
-                    if let Some(fid) = p.frame_id {
-                        if !ref_frame_map.contains_key(ref_id) {
-                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
-                        }
-                    }
-                    ref_id
-                });
+                let r = p.backend_id.map(|bid| registry.get_or_assign_str(bid));
                 (r, false)
             } else if !is_isolated_iframe
                 && !is_root_doc
@@ -1851,23 +1850,13 @@ fn format_ax_tree_core(
                     || is_same_origin_iframe
                     || (is_explicit_subtree_root && is_subtree_container_role(p.role, has_name)))
             {
-                let r = p.backend_id.map(|bid| {
-                    let ref_id = registry.get_or_assign_scope_str(bid);
-                    if !scope_ref_map.contains_key(ref_id) {
-                        scope_ref_map.insert(ref_id.to_string(), bid);
-                    }
-                    if let Some(fid) = p.frame_id {
-                        if !ref_frame_map.contains_key(ref_id) {
-                            ref_frame_map.insert(ref_id.to_string(), fid.to_string());
-                        }
-                    }
-                    ref_id
-                });
+                let r = p
+                    .backend_id
+                    .map(|bid| registry.get_or_assign_scope_str(bid));
                 (r, true)
             } else {
                 (None, false)
             };
-            let _ = is_scope_ref;
 
             let ref_extra_len = ref_str_opt.map(|r| 7 + r.len()).unwrap_or(0);
             let indent = if opts.interactive_only {
@@ -1885,7 +1874,8 @@ fn format_ax_tree_core(
             }
             yaml.push_str("- ");
             yaml.push_str(&key_buf);
-            if let Some(ref_id) = ref_str_opt {
+            if let (Some(ref_id), Some(bid)) = (ref_str_opt, p.backend_id) {
+                publish_ref(ref_id, bid, p.frame_id, is_scope_ref);
                 yaml.push_str(" [ref=");
                 yaml.push_str(ref_id);
                 yaml.push(']');
@@ -1945,11 +1935,14 @@ fn format_ax_tree_core(
     }
 
     if !truncated && !collapsed_chrome.is_empty() {
-        for line in collapsed_chrome {
+        for (line, backend_id, frame_id) in collapsed_chrome {
             let needed = 2 + line.len() + 1;
             if yaml.len() + needed > max_chars {
                 truncated = true;
                 break;
+            }
+            if let Some(bid) = backend_id {
+                publish_ref(registry.get_or_assign_scope_str(bid), bid, frame_id, true);
             }
             yaml.push_str("- ");
             yaml.push_str(&line);
@@ -3137,6 +3130,44 @@ mod tests {
         assert_eq!(unscoped.active_modal.as_deref(), Some("Delete Item"));
         assert!(!unscoped.modal_scoped);
         assert!(unscoped.yaml.contains("Background"));
+    }
+
+    #[test]
+    fn truncated_snapshot_publishes_only_rendered_refs_and_frame_owners() {
+        let nodes = vec![
+            json!({"nodeId":"0","role":{"value":"RootWebArea"},"childIds":["nav","panel"]}),
+            json!({"nodeId":"nav","role":{"value":"navigation"},"childIds":["link"],
+                "backendDOMNodeId":1,"_sessforkFrameId":"child"}),
+            json!({"nodeId":"link","role":{"value":"link"},"name":{"value":"Home"},
+                "backendDOMNodeId":2,"_sessforkFrameId":"child"}),
+            json!({"nodeId":"panel","role":{"value":"region"},"name":{"value":"Panel"},
+                "childIds":["save"],"backendDOMNodeId":3,"_sessforkFrameId":"child"}),
+            json!({"nodeId":"save","role":{"value":"button"},"name":{"value":"Save"},
+                "backendDOMNodeId":4,"_sessforkFrameId":"child"}),
+        ];
+        let opts = SnapshotOptions {
+            collapse_chrome: true,
+            ..SnapshotOptions::default()
+        };
+        let mut reg = RefRegistry::new();
+        let full = format_ax_tree_with_options(&nodes, 4096, opts, &mut reg);
+        assert_eq!(full.ref_map.len(), 1);
+        assert_eq!(full.scope_ref_map.len(), 2);
+        assert_eq!(full.ref_frame_map.len(), 3);
+        // Cut the budget immediately before each row, including the deferred navigation.
+        let mut budget = 0;
+        for line in full.yaml.lines() {
+            let snap = format_ax_tree_with_options(&nodes, budget, opts, &mut reg);
+            for id in full.ref_frame_map.keys() {
+                let visible = full.yaml[..budget].contains(&format!("[ref={id}]"));
+                assert_eq!(snap.ref_frame_map.contains_key(id), visible);
+                assert_eq!(
+                    snap.ref_map.contains_key(id) || snap.scope_ref_map.contains_key(id),
+                    visible
+                );
+            }
+            budget += line.len() + 1;
+        }
     }
 
     #[test]
