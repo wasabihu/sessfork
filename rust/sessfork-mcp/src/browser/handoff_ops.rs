@@ -654,7 +654,8 @@ impl BrowserManager {
                 let live_origin_json =
                     serde_json::to_string(&live_origin).unwrap_or_else(|_| "\"\"".to_string());
                 let ls_read_expr = format!(
-                    "(() => {{ try {{ const __exp={live_origin_json}; if(!__exp||location.origin.toLowerCase()!==__exp) return '[]'; return JSON.stringify(Object.entries(window.localStorage || {{}})); }} catch (_) {{ return '[]'; }} }})()"
+                    "(() => {{ try {{ const __exp={live_origin_json}; if(!__exp||location.origin.toLowerCase()!==__exp) return '[]'; return JSON.stringify(Object.entries(window.localStorage || {{}}).filter(([k])=>k!=='{marker}')); }} catch (_) {{ return '[]'; }} }})()",
+                    marker = crate::storage::LS_REV_MARKER_KEY
                 );
                 if let Ok(eval_res) =
                     self.eval_in_isolated_world_strict(&sid, &top_frame.frame_id, &ls_read_expr)

@@ -977,7 +977,8 @@ fn read_isolated_local_storage(
         .call(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify(Object.entries(window.localStorage || {}))",
+                // Keep in sync with `storage::LS_REV_MARKER_KEY`: never export the hydration marker.
+                "expression": "JSON.stringify(Object.entries(window.localStorage || {}).filter(([k])=>k!=='__sessfork_ls_rev'))",
                 "contextId": ctx_id,
                 "returnByValue": true,
             }),

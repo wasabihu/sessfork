@@ -660,10 +660,28 @@ fn redact_url_inner(raw: &str, depth: usize) -> String {
             if idx > 0 {
                 out.push('/');
             }
-            if !seg.is_empty() && looks_like_secret_value(seg) {
+            if seg.is_empty() {
+                continue;
+            }
+            // Path (matrix) parameters such as `home;jsessionid=8F3A...` carry URL-rewritten
+            // session IDs; treat each `;k=v` like a query parameter.
+            let mut parts = seg.split(';');
+            let head = parts.next().unwrap_or("");
+            if !head.is_empty() && looks_like_secret_value(head) {
                 out.push_str("[REDACTED]");
             } else {
-                out.push_str(seg);
+                out.push_str(head);
+            }
+            for param in parts {
+                out.push(';');
+                match param.split_once('=') {
+                    Some((k, v)) if is_sensitive_query_key(k) || looks_like_secret_value(v) => {
+                        out.push_str(k);
+                        out.push_str("=[REDACTED]");
+                    }
+                    _ if looks_like_secret_value(param) => out.push_str("[REDACTED]"),
+                    _ => out.push_str(param),
+                }
             }
         }
     }
@@ -1643,6 +1661,16 @@ pub fn format_batch_failure(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn redact_url_strips_path_matrix_session_ids() {
+        // Guards against: `;jsessionid=` URL-rewritten sessions leaking to the agent.
+        let out = super::redact_url("https://app.example.com/portal/home;jsessionid=8F3A1C77B2D04E9A?x=1");
+        assert!(!out.contains("8F3A1C77B2D04E9A"), "{out}");
+        assert!(out.contains("/portal/home;jsessionid=[REDACTED]"), "{out}");
+        let plain = super::redact_url("https://example.com/a;v=2/b");
+        assert!(plain.contains("/a;v=2/b"), "{plain}");
+    }
+
     use super::*;
     use serde_json::json;
 

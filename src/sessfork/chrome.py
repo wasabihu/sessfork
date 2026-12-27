@@ -19,8 +19,11 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlparse
 
 from sessfork.crypto import (
+    LINUX_ITERATIONS,
+    CryptoError,
     decrypt_chromium_cookie,
     decrypt_chromium_cookies_batch,
+    derive_aes_key,
     get_safe_storage_key,
 )
 from sessfork.localstorage import OriginEntry, extract_local_storage
@@ -829,6 +832,23 @@ def extract_cookies(
             aes_key=active_key,
             db_version=db_version,
         )
+        # Linux Chromium always encrypts `v10` rows with the hardcoded "peanuts" key and
+        # only `v11` rows with the keyring secret, so one profile can mix both envelopes.
+        if _is_linux():
+            v10_key = _linux_v10_key()
+            retry_idx = [
+                i
+                for i, dec in enumerate(decrypted_list)
+                if dec is None and aes_flags[i] and batch_inputs[i][0][:3] == b"v10"
+            ]
+            if retry_idx and v10_key != active_key:
+                retried = decrypt_chromium_cookies_batch(
+                    [batch_inputs[i] for i in retry_idx],
+                    aes_key=v10_key,
+                    db_version=db_version,
+                )
+                for i, dec in zip(retry_idx, retried):
+                    decrypted_list[i] = dec
         cookies_out: List[CookieDict] = []
         encrypted_ok = 0
         for idx, decrypted in enumerate(decrypted_list):
@@ -879,9 +899,27 @@ def extract_cookies(
     # Self-heal a stale cached key (only meaningful when the opt-in cache was used)
     if aes_key is None and cache_key and not refresh_key and encrypted_seen > 0 and encrypted_ok == 0:
         key = get_safe_storage_key(browser=browser, use_cache=True, refresh=True)
-        cookies, _, _ = _decrypt_rows(key)
+        cookies, encrypted_seen, encrypted_ok = _decrypt_rows(key)
+
+    # Returning a silently emptied list here would let the caller overwrite previously
+    # saved, still-valid cookies for these domains with nothing.
+    if encrypted_seen > 0 and encrypted_ok == 0:
+        raise CryptoError(
+            f"Could not decrypt any of {encrypted_seen} encrypted cookie(s) in {source_db}; "
+            "the browser Safe Storage key does not match. Existing saved state was left "
+            "unchanged. Re-run with --refresh-key, or on Linux install `secret-tool` "
+            "(libsecret-tools) so the keyring secret can be read."
+        )
 
     return cookies, source_db
+
+
+def _is_linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _linux_v10_key() -> bytes:
+    return derive_aes_key(b"peanuts", LINUX_ITERATIONS)
 
 
 def _hash_regular_file_nofollow(

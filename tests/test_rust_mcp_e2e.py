@@ -12,6 +12,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import stat
@@ -532,12 +533,16 @@ setTimeout(() => {
 
 class _MCPClient:
     def __init__(self, binary: Path, args: List[str]):
+        # Isolate HOME so site memory/playbooks written under ~/.sessfork by one run never leak
+        # into the developer's real profile or skew later runs (learned wait presets, etc.).
+        self._home = tempfile.mkdtemp(prefix="sf_e2e_home_")
         self.proc = subprocess.Popen(
             [str(binary)] + args,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
+            env={**os.environ, "HOME": self._home},
         )
         self._id = 0
 
@@ -596,6 +601,7 @@ class _MCPClient:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=2)
+        shutil.rmtree(self._home, ignore_errors=True)
 
 
 def _child_pids(parent_pid: int) -> List[int]:
@@ -636,6 +642,20 @@ RUST_MCP_BIN = _LOCAL_RELEASE_BIN if _LOCAL_RELEASE_BIN.is_file() else find_rust
 MOLI_BIN = find_moli_binary()
 
 
+def _stale_local_release_reason() -> Optional[str]:
+    if RUST_MCP_BIN != _LOCAL_RELEASE_BIN:
+        return None
+    crate = _LOCAL_RELEASE_BIN.parents[2]
+    sources = [crate / "Cargo.toml", crate / "Cargo.lock", *(crate / "src").rglob("*.rs")]
+    newest = max((p for p in sources if p.is_file()), key=lambda p: p.stat().st_mtime, default=None)
+    if newest is not None and newest.stat().st_mtime > _LOCAL_RELEASE_BIN.stat().st_mtime:
+        return (
+            f"{_LOCAL_RELEASE_BIN} is older than {newest.relative_to(crate)}; "
+            "run `cargo build --release` in rust/sessfork-mcp before the E2E suite"
+        )
+    return None
+
+
 @unittest.skipUnless(
     RUST_MCP_BIN is not None and MOLI_BIN is not None,
     "Requires both native Rust `sessfork-mcp` and `moli` binaries installed",
@@ -643,6 +663,9 @@ MOLI_BIN = find_moli_binary()
 class RustMcpE2ETestSuite(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        stale = _stale_local_release_reason()
+        if stale:
+            raise RuntimeError(stale)
         cls.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _E2ETestHandler)
         cls.server.daemon_threads = True
         cls.port = cls.server.server_address[1]
@@ -1029,6 +1052,42 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 while time.time() < deadline and _pid_alive(second_moli_pid):
                     time.sleep(0.05)
                 self.assertFalse(_pid_alive(second_moli_pid), f"Orphan moli PID {second_moli_pid} survived SIGKILL!")
+            finally:
+                client.close()
+
+    def test_06b_new_tab_same_origin_keeps_app_written_local_storage(self) -> None:
+        # Guards against: a new same-origin tab re-running hydration (`localStorage.clear()`)
+        # because the revision marker lived only in per-tab sessionStorage, wiping keys the
+        # app wrote in another tab (e.g. rotated refresh tokens).
+        assert RUST_MCP_BIN is not None and MOLI_BIN is not None
+        with tempfile.TemporaryDirectory(prefix="sf_e2e_newtab_") as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir(mode=0o700)
+            state_file = out_dir / "state.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "cookies": [],
+                        "origins": [{"origin": self.origin, "localStorage": [{"name": "tok", "value": "forked"}]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            client = _MCPClient(RUST_MCP_BIN, [f"--moli={MOLI_BIN}", f"--output-dir={out_dir}"])
+            try:
+                client.initialize()
+                is_err, txt = client.call_tool("browser_set_storage_state", {"filename": str(state_file)})
+                self.assertFalse(is_err, txt)
+                is_err, txt = client.call_tool("browser_navigate", {"url": f"{self.origin}/form"})
+                self.assertFalse(is_err, txt)
+
+                is_err, txt = client.call_tool("browser_tabs", {"action": "new"})
+                self.assertFalse(is_err, txt)
+                is_err, nav = client.call_tool("browser_navigate", {"url": f"{self.origin}/whoami?tab=b"})
+                self.assertFalse(is_err, nav)
+                title = _page_title(nav)
+                self.assertIn('"tok":"forked"', title)
+                self.assertIn('"app_written":"keep_in_same_rev"', title)
             finally:
                 client.close()
 

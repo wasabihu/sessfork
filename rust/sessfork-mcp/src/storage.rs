@@ -10,7 +10,29 @@ use std::io::{ErrorKind, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hydration marker key. Kept in BOTH `sessionStorage` (per tab: an app `localStorage.clear()`
+/// on logout must not trigger re-hydration in that tab) and `localStorage` (shared by every tab
+/// of the browser context: a newly opened same-origin tab must not `localStorage.clear()` keys
+/// the app wrote in another tab).
+pub const LS_REV_MARKER_KEY: &str = "__sessfork_ls_rev";
+
+/// Marker value for `rev`. Prefixed with a per-process nonce so a restarted server (whose `rev`
+/// counter restarts at 1) still re-hydrates instead of matching a marker left in a persistent
+/// profile by the previous process.
+fn ls_rev_token_json(rev: u64) -> String {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    let nonce = NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}{:x}", std::process::id(), nanos)
+    });
+    serde_json::to_string(&format!("{nonce}:{rev}")).unwrap_or_else(|_| "\"\"".to_string())
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct StorageState {
@@ -674,8 +696,9 @@ pub fn build_local_storage_init_script(origins: &[OriginState], rev: u64) -> Str
     let pairs: Vec<(String, Vec<(&str, &str)>)> = map.into_iter().collect();
     let serialized = serde_json::to_string(&pairs).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(()=>{{try{{const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __m=new Map({pairs});localStorage.clear();const __e=__m.get(location.origin.toLowerCase());if(__e){{for(const [k,v] of __e){{localStorage.setItem(k,v);}}}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
-        rev = rev,
+        "(()=>{{try{{const __rev={rev};const __k='{marker}';if(sessionStorage.getItem(__k)===__rev||localStorage.getItem(__k)===__rev)return;const __m=new Map({pairs});localStorage.clear();const __e=__m.get(location.origin.toLowerCase());if(__e){{for(const [k,v] of __e){{localStorage.setItem(k,v);}}}}localStorage.setItem(__k,__rev);sessionStorage.setItem(__k,__rev);}}catch(_){{}}}})();",
+        rev = ls_rev_token_json(rev),
+        marker = LS_REV_MARKER_KEY,
         pairs = serialized,
     )
 }
@@ -760,7 +783,7 @@ pub struct OriginScriptIndex {
 
 /// Build an isolated-world single-origin LocalStorage hydration script containing ONLY the
 /// entries for `target_origin`, guarded at runtime by `location.origin.toLowerCase() === expected`
-/// and tracked per-tab via `sessionStorage` (`__sessfork_ls_rev`).
+/// and tracked via `LS_REV_MARKER_KEY` in both `sessionStorage` and `localStorage`.
 pub fn build_single_origin_local_storage_script(
     target_origin: &str,
     entries: &[(&str, &str)],
@@ -770,9 +793,10 @@ pub fn build_single_origin_local_storage_script(
     let expected_json = serde_json::to_string(&wanted).unwrap_or_else(|_| "\"\"".to_string());
     let serialized = serde_json::to_string(entries).unwrap_or_else(|_| "[]".to_string());
     format!(
-        "(()=>{{try{{const __expected={expected};if(!__expected||location.origin.toLowerCase()!==__expected)return;const __rev={rev};const __k='__sessfork_ls_rev';if(sessionStorage.getItem(__k)===String(__rev))return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}sessionStorage.setItem(__k,String(__rev));}}catch(_){{}}}})();",
+        "(()=>{{try{{const __expected={expected};if(!__expected||location.origin.toLowerCase()!==__expected)return;const __rev={rev};const __k='{marker}';if(sessionStorage.getItem(__k)===__rev||localStorage.getItem(__k)===__rev)return;const __e={entries};localStorage.clear();for(const [k,v] of __e){{localStorage.setItem(k,v);}}localStorage.setItem(__k,__rev);sessionStorage.setItem(__k,__rev);}}catch(_){{}}}})();",
         expected = expected_json,
-        rev = rev,
+        rev = ls_rev_token_json(rev),
+        marker = LS_REV_MARKER_KEY,
         entries = serialized,
     )
 }

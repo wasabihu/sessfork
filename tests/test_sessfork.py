@@ -522,12 +522,14 @@ class SessforkTestSuite(unittest.TestCase):
             conn2.commit()
             conn2.close()
 
-            # Without the opt-in cache, a wrong key is NOT retried (no pointless second prompt)
+            # Without the opt-in cache, a wrong key is NOT retried (no pointless second prompt),
+            # and an all-undecryptable result fails loudly instead of returning [] that would
+            # overwrite previously saved cookies for the domain.
             with mock.patch("sessfork.chrome.get_safe_storage_key", side_effect=[wrong_key]) as m_once:
-                cookies_once, _ = extract_cookies(["github.com"], db_path=enc_db)
+                with self.assertRaises(CryptoError):
+                    extract_cookies(["github.com"], db_path=enc_db)
                 self.assertEqual(m_once.call_count, 1)
                 self.assertEqual(m_once.call_args_list[0].kwargs["use_cache"], False)
-                self.assertEqual(cookies_once, [])
 
             # With the opt-in cache, a stale cached key self-heals via one forced refresh
             with mock.patch("sessfork.chrome.get_safe_storage_key", side_effect=[wrong_key, real_key]) as m_heal:
@@ -537,6 +539,42 @@ class SessforkTestSuite(unittest.TestCase):
                 self.assertEqual(m_heal.call_args_list[1].kwargs["refresh"], True)
                 self.assertEqual(len(cookies2), 1)
                 self.assertEqual(cookies2[0]["value"], "fresh_val")
+
+    def test_linux_mixed_v10_v11_rows_use_their_own_keys(self) -> None:
+        # Guards against: Linux v10 rows ("peanuts" key) and v11 rows (keyring key) being
+        # decrypted with one key, silently dropping half the cookies.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "Cookies"
+            keyring_key = derive_aes_key(b"keyring-secret", 1)
+            peanuts_key = derive_aes_key(b"peanuts", 1)
+            future_exp = _unix_to_chromium_us(time.time() + 3600)
+            v10_blob = _encrypt_cookie_blob("old_v10", ".github.com", peanuts_key)
+            v11_blob = b"v11" + _encrypt_cookie_blob("new_v11", ".github.com", keyring_key)[3:]
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);")
+            conn.execute("INSERT INTO meta VALUES ('version', '24');")
+            conn.execute(
+                """
+                CREATE TABLE cookies (
+                    host_key TEXT, name TEXT, value TEXT, encrypted_value BLOB,
+                    path TEXT, expires_utc INTEGER, is_secure INTEGER,
+                    is_httponly INTEGER, has_expires INTEGER, samesite INTEGER
+                );
+                """
+            )
+            for name, blob in (("a", v10_blob), ("b", v11_blob)):
+                conn.execute(
+                    "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    (".github.com", name, "", blob, "/", future_exp, 1, 1, 1, 1),
+                )
+            conn.commit()
+            conn.close()
+
+            with mock.patch("sessfork.chrome._is_linux", return_value=True), mock.patch(
+                "sessfork.chrome.get_safe_storage_key", return_value=keyring_key
+            ):
+                cookies, _ = extract_cookies(["github.com"], db_path=db)
+            self.assertEqual({c["name"]: c["value"] for c in cookies}, {"a": "old_v10", "b": "new_v11"})
 
     def test_hot_reload_mirror_and_refresh_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
