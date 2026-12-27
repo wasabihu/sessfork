@@ -302,6 +302,7 @@ impl BrowserManager {
         Ok(None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn tool_click(
         &mut self,
@@ -312,6 +313,30 @@ impl BrowserManager {
         diff: Option<bool>,
         scope_modal: Option<bool>,
         extract_markdown: bool,
+    ) -> Result<String, String> {
+        self.tool_click_with_settle(
+            ref_id,
+            selector,
+            trusted,
+            compact,
+            diff,
+            scope_modal,
+            extract_markdown,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn tool_click_with_settle(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        trusted: bool,
+        compact: Option<bool>,
+        diff: Option<bool>,
+        scope_modal: Option<bool>,
+        extract_markdown: bool,
+        settle_ms: u64,
     ) -> Result<String, String> {
         if trusted && !self.trusted_click_supported() {
             return Err(
@@ -367,6 +392,10 @@ impl BrowserManager {
         } else {
             self.wait_after_interaction(&sid, &before_url, prev_seqs, 300)
         };
+        let eff_settle_ms = settle_ms.min(5_000);
+        if blocked.is_none() && eff_settle_ms > 0 {
+            self.settle_after_action(&sid, prev_net_seq, Duration::from_millis(eff_settle_ms));
+        }
         let mut evidence = ActionEvidence {
             dispatch_seq: Some(dispatch_seq),
             ..Default::default()

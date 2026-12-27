@@ -12,7 +12,7 @@ use crate::proxy::{extract_country_from_preflight_body, ProxySpec, DEFAULT_PROXY
 use crate::storage::{load_storage_state_file, OriginScriptIndex};
 use crate::trace::resolve_sessfork_root;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -56,6 +56,7 @@ impl BrowserManager {
                 current_tab: 0,
                 scoped_tab_active: false,
                 isolated_tab_expired: false,
+                reaped_default_tab_ids: HashSet::new(),
                 active_default_storage_state,
                 default_state_fingerprint: None,
                 default_state_host_cookies: HashMap::new(),
@@ -186,6 +187,16 @@ impl BrowserManager {
                 launched.cleanup_after_cdp_close(Duration::from_millis(1500));
             } else {
                 launched.cleanup();
+            }
+        }
+        for tab in &self.core.tabs {
+            if tab.context_name == "default" {
+                if self.core.reaped_default_tab_ids.len() >= 64 {
+                    self.core.reaped_default_tab_ids.clear();
+                }
+                self.core
+                    .reaped_default_tab_ids
+                    .insert(tab.target_id.clone());
             }
         }
         self.clear_disconnected_tabs();
@@ -972,6 +983,27 @@ impl BrowserManager {
         Ok(())
     }
 
+    pub(crate) fn take_reaped_default_tab_id(&mut self, tab_id: &str) -> bool {
+        self.core.reaped_default_tab_ids.remove(tab_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_reaped_default_tab_id_for_test(&mut self, tab_id: &str) {
+        self.core.reaped_default_tab_ids.insert(tab_id.to_string());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_isolated_tab_expired_for_test(&mut self, expired: bool) {
+        self.core.isolated_tab_expired = expired;
+    }
+
+    pub(crate) fn current_tab_target_id(&self) -> Option<String> {
+        self.core
+            .tabs
+            .get(self.core.current_tab)
+            .map(|t| t.target_id.clone())
+    }
+
     pub(crate) fn activate_tab_by_id_scoped(
         &mut self,
         tab_id: &str,
@@ -1371,6 +1403,7 @@ impl BrowserManager {
                     let _ = self.open_tab_in_context(ctx_name)?;
                 }
                 self.core.isolated_tab_expired = false;
+        self.core.reaped_default_tab_ids.clear();
                 Ok(self.format_open_tabs())
             }
             "select" => {
@@ -1382,6 +1415,7 @@ impl BrowserManager {
                 )?;
                 self.core.current_tab = idx;
                 self.core.isolated_tab_expired = false;
+        self.core.reaped_default_tab_ids.clear();
                 let mut out = self.format_open_tabs();
                 if let Some(hint) = self.maybe_site_hint_for_current_tab(false) {
                     out.push_str(&hint);
@@ -1444,6 +1478,7 @@ impl BrowserManager {
             ));
         }
         self.core.isolated_tab_expired = false;
+        self.core.reaped_default_tab_ids.clear();
         self.guard.on_teardown(&self.core);
         self.trace.on_teardown(&self.core);
         self.handoff.cleanup_active();

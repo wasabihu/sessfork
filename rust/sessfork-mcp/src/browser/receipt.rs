@@ -10,7 +10,7 @@ use crate::storage::normalize_origin;
 use crate::trace::record_site_layout_blind_hit;
 use serde_json::{Value, json};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl BrowserManager {
     pub(super) fn dom_write_signature_js() -> &'static str {
@@ -313,6 +313,58 @@ impl BrowserManager {
             }
         }
         (should_settle, loaded)
+    }
+
+    /// Event-driven bounded post-action settle for async SPA writes and DOM updates.
+    pub(super) fn settle_after_action(
+        &mut self,
+        sid: &str,
+        prev_net_seq: u64,
+        budget: Duration,
+    ) {
+        if budget.is_zero() {
+            return;
+        }
+        let deadline = Instant::now() + budget;
+        let Ok(cdp) = self.cdp() else {
+            return;
+        };
+        let prev_mut_seq = cdp.current_mutation_seq(sid);
+        let has_writes = !Self::collect_triggered_writes(cdp, sid, prev_net_seq).is_empty();
+        if has_writes {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                cdp.wait_for_writes_since(sid, prev_net_seq, rem);
+            }
+            let post_mut_seq = cdp.current_mutation_seq(sid);
+            let dom_grace = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            if !dom_grace.is_zero() {
+                let _ = cdp.wait_for_mutation_advance(sid, post_mut_seq, dom_grace);
+            }
+        } else {
+            let kickoff = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(300));
+            if !kickoff.is_zero() {
+                let _ = cdp.wait_for_mutation_advance(sid, prev_mut_seq, kickoff);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if !rem.is_zero()
+                && !Self::collect_triggered_writes(cdp, sid, prev_net_seq).is_empty()
+            {
+                cdp.wait_for_writes_since(sid, prev_net_seq, rem);
+                let post_mut_seq = cdp.current_mutation_seq(sid);
+                let dom_grace = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250));
+                if !dom_grace.is_zero() {
+                    let _ = cdp.wait_for_mutation_advance(sid, post_mut_seq, dom_grace);
+                }
+            }
+        }
+        self.clear_current_tab_fresh_meta();
     }
 
     pub(super) fn track_no_op_streak(&mut self, action_label: &str, is_no_op: bool) -> u32 {

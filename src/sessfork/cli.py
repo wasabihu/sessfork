@@ -1639,6 +1639,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if raw_argv and raw_argv[0] == "seed":
         return _run_seed_cli(raw_argv[1:])
 
+    _action_subcommand_aliases = {
+        "status": "--status",
+        "refresh": "--refresh",
+        "prune": "--prune",
+    }
+    if raw_argv and raw_argv[0] in _action_subcommand_aliases:
+        flag = _action_subcommand_aliases[raw_argv[0]]
+        rest = raw_argv[1:]
+        raw_argv = rest if flag in rest else [flag, *rest]
+
     parser = build_parser()
     args = parser.parse_args(raw_argv)
     root_state_path: Path = args.state_file.expanduser()

@@ -3,7 +3,7 @@ use super::hooks::{ActionHook, ActionKind, ActionMeta};
 use super::state::{FormBatchOutcome, StagedUpload, TabState};
 use super::BrowserManager;
 use crate::cdp::CdpPipeClient;
-use crate::forms::{FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField, batch_fill_form_function_decl, build_batch_fill_evaluate_expression, build_find_control_by_label_expression, build_inspect_forms_expression, build_post_fill_check_expression, build_submit_form_expression, contains_dangerous_html, extract_json_pointer, extract_markdown_section, format_fill_receipt_with_uploads, format_inspect_forms_response, has_pending_script_only_captcha, single_field_fill_function_decl, site_memory_captcha_providers, unique_selector_for_object_js};
+use crate::forms::{FormFieldMode, FormFillField, HandoffUploadSpec, ResolvedFormField, batch_fill_form_function_decl, build_batch_fill_evaluate_expression, build_find_control_by_label_expression, build_inspect_forms_expression, build_post_fill_check_expression, build_post_submit_summary_expression, build_submit_form_expression, contains_dangerous_html, extract_json_pointer, extract_markdown_section, format_fill_receipt_with_uploads, format_inspect_forms_response, format_post_submit_summary, has_pending_script_only_captcha, single_field_fill_function_decl, site_memory_captcha_providers, unique_selector_for_object_js};
 use crate::guard::{GuardIntercept, build_form_submit_guard_check_js, format_guard_receipt, sanitize_guard_text};
 use crate::storage::{normalize_origin, read_form_value_file};
 use crate::trace::{
@@ -675,12 +675,24 @@ impl BrowserManager {
         })
     }
 
+    #[cfg(test)]
     pub fn tool_fill_form(
         &mut self,
         fields: &[FormFillField],
         uploads: &[HandoffUploadSpec],
         submit: bool,
         scroll_to_submit: bool,
+    ) -> Result<String, String> {
+        self.tool_fill_form_with_settle(fields, uploads, submit, scroll_to_submit, None)
+    }
+
+    pub fn tool_fill_form_with_settle(
+        &mut self,
+        fields: &[FormFillField],
+        uploads: &[HandoffUploadSpec],
+        submit: bool,
+        scroll_to_submit: bool,
+        settle_ms: Option<u64>,
     ) -> Result<String, String> {
         if fields.is_empty() && uploads.is_empty() {
             return Err("Parameter 'fields' must be a non-empty array".to_string());
@@ -959,6 +971,7 @@ impl BrowserManager {
 
         let mut actually_submitted = false;
         let mut guarded_submit_receipt: Option<String> = None;
+        let mut post_submit_summary: Option<String> = None;
         if submit {
             let mut allow_submit = true;
             if self.core.cfg.guard_destructive {
@@ -1010,6 +1023,7 @@ impl BrowserManager {
                     self.cdp()?.current_load_seq(&sid),
                     self.cdp()?.current_nav_start_seq(&sid),
                 );
+                let prev_net_seq = self.cdp()?.last_network_seq(&sid);
                 self.clear_current_tab_fresh_meta();
                 let submit_expr = build_submit_form_expression(scope_form_selector.as_deref());
                 let sub_ev = self.cdp()?.call(
@@ -1023,7 +1037,58 @@ impl BrowserManager {
                 )?;
                 if sub_ev.pointer("/result/value").and_then(|v| v.as_bool()) == Some(true) {
                     actually_submitted = true;
-                    let _ = self.wait_after_interaction(&sid, &before_url, prev_seqs, 400);
+                    let (_, page_reloaded) =
+                        self.wait_after_interaction(&sid, &before_url, prev_seqs, 400);
+                    let eff_settle_ms = settle_ms
+                        .map(|v| v.min(5_000))
+                        .unwrap_or(if page_reloaded { 0 } else { 600 });
+                    if eff_settle_ms > 0 {
+                        self.settle_after_action(
+                            &sid,
+                            prev_net_seq,
+                            Duration::from_millis(eff_settle_ms),
+                        );
+                    }
+                    let active_dialog = self.cdp().ok().and_then(|c| c.active_dialog(&sid));
+                    let summary_val = if active_dialog.is_some() {
+                        let (u, t, _) = self.sync_current_page_meta().unwrap_or_default();
+                        json!({ "url": u, "title": t, "alerts": [], "statuses": [] })
+                    } else {
+                        let summary_expr = build_post_submit_summary_expression();
+                        self.cdp()
+                            .ok()
+                            .and_then(|c| {
+                                c.call(
+                                    "Runtime.evaluate",
+                                    json!({ "expression": summary_expr, "returnByValue": true }),
+                                    Some(&sid),
+                                    Duration::from_secs(3),
+                                )
+                                .ok()
+                            })
+                            .and_then(|ev| ev.pointer("/result/value").cloned())
+                            .unwrap_or_else(|| {
+                                let (u, t, _) = self.sync_current_page_meta().unwrap_or_default();
+                                json!({ "url": u, "title": t, "alerts": [], "statuses": [] })
+                            })
+                    };
+                    let mut rendered = format_post_submit_summary(&before_url, &summary_val);
+                    if let Some(dlg) = active_dialog {
+                        if rendered.is_empty() {
+                            rendered.push_str("\n### Post-Submit\n");
+                        }
+                        let msg = crate::network::redact_text(&dlg.message, 160)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        rendered.push_str(&format!(
+                            "- Active Dialog: {} \"{}\"\n",
+                            dlg.dialog_type, msg
+                        ));
+                    }
+                    if !rendered.is_empty() {
+                        post_submit_summary = Some(rendered);
+                    }
                 }
             }
         }
@@ -1070,6 +1135,9 @@ impl BrowserManager {
             &post_check,
             actually_submitted,
         );
+        if let Some(summary) = post_submit_summary {
+            out.push_str(&summary);
+        }
         if let Some(guard_msg) = guarded_submit_receipt {
             out.push_str("\n### Receipt\n");
             out.push_str(&guard_msg);

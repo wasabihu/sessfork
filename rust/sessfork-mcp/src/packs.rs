@@ -205,7 +205,7 @@ pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
         }
         "browser_find" => Some("browser_find(text?, anyOf[]?, role?, maxResults?, tabId?)"),
         "browser_click" => {
-            Some("browser_click(ref?, selector?, trusted?, compact?, diff?, extract?, tabId?)")
+            Some("browser_click(ref?, selector?, trusted?, settleMs?, compact?, diff?, extract?, tabId?)")
         }
         "browser_type" => {
             Some("browser_type(text, ref?, selector?, clear?, submit?, compact?, diff?, tabId?)")
@@ -229,7 +229,7 @@ pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
         "browser_take_screenshot" => Some("browser_take_screenshot(filename?, tabId?)"),
         "browser_inspect_forms" => Some("browser_inspect_forms(selector?, tabId?)"),
         "browser_fill_form" => {
-            Some("browser_fill_form(fields[]?, uploads[]?, submit?, scrollToSubmit?, tabId?)")
+            Some("browser_fill_form(fields=[{ref|selector|label,mode?,value?,checked?,optionLabel?,valueFromFile?,waitAfterMs?}]?, uploads=[{ref?,selector?,paths[]}]?, submit?, settleMs?, scrollToSubmit?, tabId?)")
         }
         "browser_file_upload" => {
             Some("browser_file_upload(paths[], ref?, selector?, compact?, diff?, scopeModal?, tabId?)")
@@ -249,7 +249,7 @@ pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
             Some("browser_evaluate(function?|expression?, frameId?, allowCrossOrigin?, expectedOrigin?, tabId?)")
         }
         "browser_handoff" => {
-            Some("browser_handoff(action=start|fill|status|complete|cancel, handoffId?, reason?, persist?, allowDomains[]?, fields[]?, uploads[]?, scrollToSubmit?, replaceExisting?, carryDomState?, compact?, scopeModal?, tabId?)")
+            Some("browser_handoff(action=start|fill|status|complete|cancel, handoffId?, reason?, persist?, allowDomains[]?, fields=[{ref|selector|label,mode?,value?,checked?,optionLabel?}]?, uploads=[{ref?,selector?,paths[]}]?, scrollToSubmit?, replaceExisting?, carryDomState?, compact?, scopeModal?, tabId?)")
         }
         "browser_set_storage_state" => Some("browser_set_storage_state(filename, tabId?)"),
         "browser_trace" => {

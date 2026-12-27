@@ -120,8 +120,9 @@ pub fn tools_manifest() -> Value {
                         "description": "Optional 1..10 file uploads [{ ref?, selector?, paths: [...] }] validated against --upload-root and attached atomically after 'fields' before post-fill validation/submit",
                         "items": { "type": "object" }
                     },
-                    "submit": { "type": "boolean", "description": "Click the form's submit button after filling (default: false)" },
-                    "scrollToSubmit": { "type": "boolean", "description": "Scroll submit button into view for human review when submit=false (default: true)" }
+                    "submit": { "type": "boolean", "description": "Click submit after filling (default: false); returns post-submit URL/alerts" },
+                    "settleMs": { "type": "integer", "description": "Post-submit settle wait in ms (0..5000)" },
+                    "scrollToSubmit": { "type": "boolean", "description": "Scroll submit into view when submit=false (default: true)" }
                 }
             }
         }),
@@ -198,7 +199,8 @@ pub fn tools_manifest() -> Value {
                     "ref": { "type": "string", "description": "Snapshot element ref (e.g. 'e1')" },
                     "selector": { "type": "string", "description": "Fallback CSS selector" },
                     "element": { "type": "string", "description": "Human-readable element label (optional)" },
-                    "trusted": { "type": "boolean", "description": "Dispatch real CDP mouseMoved/mousePressed/mouseReleased events at the box-model quad center (requires --layout or --cdp-url; satisfies isTrusted=true listeners)" },
+                    "trusted": { "type": "boolean", "description": "Dispatch real CDP mouse events (requires --layout or --cdp-url; isTrusted=true)" },
+                    "settleMs": { "type": "integer", "description": "Event-driven SPA write/DOM wait in ms (0..5000)" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" },
@@ -633,7 +635,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot (optional extract='markdown' to include card/body text).",
+            "description": "Click by ref/selector; returns receipt + diff/snapshot (optional settleMs, extract='markdown').",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -641,6 +643,7 @@ pub fn core_tools_manifest() -> Value {
                     "ref": { "type": "string" },
                     "selector": { "type": "string" },
                     "trusted": { "type": "boolean" },
+                    "settleMs": { "type": "integer" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "extract": { "type": "string", "enum": ["markdown"] }
@@ -674,7 +677,8 @@ pub fn core_tools_manifest() -> Value {
                 "properties": {
                     "fields": { "type": "array", "items": { "type": "object" } },
                     "uploads": { "type": "array", "items": { "type": "object" } },
-                    "submit": { "type": "boolean" }
+                    "submit": { "type": "boolean" },
+                    "settleMs": { "type": "integer" }
                 }
             }
         }),
@@ -804,7 +808,8 @@ pub fn compact_tools_manifest() -> Value {
                 "properties": {
                     "fields": { "type": "array", "items": { "type": "object" } },
                     "uploads": { "type": "array", "items": { "type": "object" } },
-                    "submit": { "type": "boolean" }
+                    "submit": { "type": "boolean" },
+                    "settleMs": { "type": "integer" }
                 }
             }
         }),
@@ -869,7 +874,7 @@ pub fn compact_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click element by ref or CSS selector; returns Action Receipt + diff/snapshot (optional extract='markdown' to include card/body text).",
+            "description": "Click by ref/selector; returns receipt + diff/snapshot (optional settleMs, extract='markdown').",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -877,6 +882,7 @@ pub fn compact_tools_manifest() -> Value {
                     "ref": { "type": "string" },
                     "selector": { "type": "string" },
                     "trusted": { "type": "boolean" },
+                    "settleMs": { "type": "integer" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "extract": { "type": "string", "enum": ["markdown"] }
@@ -1361,11 +1367,19 @@ fn execute_regular_tool_call(
             );
         }
     }
+    let mut recovered_reaped_tab: Option<String> = None;
     let scoped_prev_tab = if let Some(ref tid) = requested_tab_id {
         if tool_supports_scoped_tab_id(tool_name) {
             match browser.activate_tab_by_id_scoped(tid) {
                 Ok(prev) => Some(prev),
-                Err(e) => return (e, true),
+                Err(e) => {
+                    if tool_name == "browser_navigate" && browser.take_reaped_default_tab_id(tid) {
+                        recovered_reaped_tab = Some(tid.clone());
+                        browser.current_tab_target_id().map(Some)
+                    } else {
+                        return (e, true);
+                    }
+                }
             }
         } else {
             None
@@ -1380,7 +1394,13 @@ fn execute_regular_tool_call(
         None
     };
     let started = Instant::now();
-    let outcome = dispatch_tool(tool_name, args, browser, session.pack_state.denied_packs());
+    let outcome = dispatch_tool_with_context(
+        tool_name,
+        args,
+        browser,
+        session.pack_state.denied_packs(),
+        recovered_reaped_tab.as_deref(),
+    );
     if let Some(snap) = trace_snap {
         browser.finish_tool_trace(snap, tool_name, args, started.elapsed(), &outcome);
     }
@@ -1733,11 +1753,35 @@ pub fn handle_jsonrpc_message_with_session(
     }
 }
 
+fn parse_optional_settle_ms(args: &Value) -> Result<Option<u64>, String> {
+    match args.get("settleMs") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(|ms| Some(ms.min(5_000)))
+            .ok_or_else(|| {
+                "Parameter 'settleMs' must be a non-negative integer (0..5000)".to_string()
+            }),
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn dispatch_tool(
     name: &str,
     args: &Value,
     browser: &mut BrowserManager,
     denied_packs: PackSet,
+) -> Result<String, String> {
+    dispatch_tool_with_context(name, args, browser, denied_packs, None)
+}
+
+fn dispatch_tool_with_context(
+    name: &str,
+    args: &Value,
+    browser: &mut BrowserManager,
+    denied_packs: PackSet,
+    recovered_reaped_tab: Option<&str>,
 ) -> Result<String, String> {
     if let Some(pack) = tool_pack(name) {
         if denied_packs.contains(pack) {
@@ -1785,6 +1829,7 @@ fn dispatch_tool(
             if new_tab && explicit_tab_id {
                 return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
             }
+            let effective_explicit_tab_id = explicit_tab_id && recovered_reaped_tab.is_none();
             let timeout_ms = args
                 .get("timeoutMs")
                 .and_then(|v| v.as_u64())
@@ -1823,7 +1868,8 @@ fn dispatch_tool(
                 wait_until_explicit,
                 use_site_hints,
                 new_tab,
-                explicit_tab_id,
+                explicit_tab_id: effective_explicit_tab_id,
+                recovered_from_reaped_tab: recovered_reaped_tab.map(ToString::to_string),
                 timeout_ms,
                 wait_for_text,
                 wait_for_text_gone,
@@ -1911,11 +1957,12 @@ fn dispatch_tool(
                 .get("submit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let settle_ms = parse_optional_settle_ms(args)?;
             let scroll_to_submit = args
                 .get("scrollToSubmit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            browser.tool_fill_form(&fields, &uploads, submit, scroll_to_submit)
+            browser.tool_fill_form_with_settle(&fields, &uploads, submit, scroll_to_submit, settle_ms)
         }
         "browser_extract_table" => {
             let selector = args.get("selector").and_then(|v| v.as_str());
@@ -1981,6 +2028,7 @@ fn dispatch_tool(
                 .get("trusted")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let settle_ms = parse_optional_settle_ms(args)?.unwrap_or(0);
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
@@ -1994,7 +2042,7 @@ fn dispatch_tool(
                     ));
                 }
             };
-            browser.tool_click(
+            browser.tool_click_with_settle(
                 ref_id,
                 selector,
                 trusted,
@@ -2002,6 +2050,7 @@ fn dispatch_tool(
                 diff,
                 scope_modal,
                 extract_markdown,
+                settle_ms,
             )
         }
         "browser_type" => {
@@ -4767,6 +4816,138 @@ mod tests {
         assert!(
             core_txt.contains("Missing required parameter 'url'") && core_txt.contains("Signature: browser_navigate("),
             "unexpected core proxy error: {core_txt}"
+        );
+    }
+
+    #[test]
+    fn settle_ms_parsing_clamps_and_rejects_invalid_values() {
+        assert_eq!(parse_optional_settle_ms(&json!({})).unwrap(), None);
+        assert_eq!(parse_optional_settle_ms(&json!({"settleMs": null})).unwrap(), None);
+        assert_eq!(parse_optional_settle_ms(&json!({"settleMs": 0})).unwrap(), Some(0));
+        assert_eq!(parse_optional_settle_ms(&json!({"settleMs": 1500})).unwrap(), Some(1500));
+        assert_eq!(parse_optional_settle_ms(&json!({"settleMs": 99_999})).unwrap(), Some(5_000));
+        for bad in [json!(-1), json!("1500"), json!(1.5), json!(true)] {
+            let err = parse_optional_settle_ms(&json!({"settleMs": bad})).unwrap_err();
+            assert!(err.contains("settleMs"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn reaped_default_tab_id_recovers_only_on_navigate_and_fails_closed_elsewhere() {
+        let mut mgr = make_test_browser_manager(ToolsetMode::Full);
+        mgr.record_reaped_default_tab_id_for_test("REAPED_DEFAULT_1");
+
+        // Negative control 1: browser_snapshot with reaped tabId MUST still fail closed.
+        let snap_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": { "name": "browser_snapshot", "arguments": { "tabId": "REAPED_DEFAULT_1" } }
+            }),
+            &mut mgr,
+        )
+        .expect("snapshot error");
+        assert_eq!(snap_resp["result"]["isError"], true);
+        let snap_txt = snap_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(snap_txt.contains("Unknown tabId 'REAPED_DEFAULT_1'"), "{snap_txt}");
+
+        // Negative control 2: newTab + reaped tabId MUST still fail closed.
+        let combo_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 902,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "https://example.com", "newTab": true, "tabId": "REAPED_DEFAULT_1" } }
+            }),
+            &mut mgr,
+        )
+        .expect("combo error");
+        assert_eq!(combo_resp["result"]["isError"], true);
+        let combo_txt = combo_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(combo_txt.contains("cannot be combined"), "{combo_txt}");
+
+        // Negative control 3: unknown non-reaped tabId on browser_navigate MUST still fail closed.
+        let unknown_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 903,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "https://example.com", "tabId": "NEVER_EXISTED" } }
+            }),
+            &mut mgr,
+        )
+        .expect("unknown error");
+        assert_eq!(unknown_resp["result"]["isError"], true);
+        let unknown_txt = unknown_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(unknown_txt.contains("Unknown tabId 'NEVER_EXISTED'"), "{unknown_txt}");
+
+        // Positive control: browser_navigate with a recorded reaped default tabId bypasses
+        // Unknown tabId and enters navigate validation (blocking file:// proves dispatch ran).
+        let nav_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 904,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "file:///etc/passwd", "tabId": "REAPED_DEFAULT_1" } }
+            }),
+            &mut mgr,
+        )
+        .expect("recovered navigate response");
+        assert_eq!(nav_resp["result"]["isError"], true);
+        let nav_txt = nav_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            nav_txt.contains("Blocked URL"),
+            "expected recovered navigate to reach URL validation instead of Unknown tabId, got: {nav_txt}"
+        );
+        // One-shot consumption: a second reuse of the consumed reaped ID fails closed.
+        let reuse_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 905,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "https://example.com", "tabId": "REAPED_DEFAULT_1" } }
+            }),
+            &mut mgr,
+        )
+        .expect("reuse error");
+        assert_eq!(reuse_resp["result"]["isError"], true);
+        let reuse_txt = reuse_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(reuse_txt.contains("Unknown tabId 'REAPED_DEFAULT_1'"), "{reuse_txt}");
+
+        // Cross-path regression: when isolated_tab_expired=true alongside a reaped default tab,
+        // recovering the reaped default tab MUST bypass isolated_tab_expired (reaching engine start)
+        // while an unqualified navigate (no tabId) MUST still fail closed with Isolated tab expired.
+        mgr.set_isolated_tab_expired_for_test(true);
+        mgr.record_reaped_default_tab_id_for_test("REAPED_DEFAULT_WITH_ISO");
+        let unqual_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 906,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "https://example.com" } }
+            }),
+            &mut mgr,
+        )
+        .expect("unqualified isolated expired error");
+        assert_eq!(unqual_resp["result"]["isError"], true);
+        let unqual_txt = unqual_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(unqual_txt.contains("Isolated tab expired"), "{unqual_txt}");
+
+        let rec_iso_resp = handle_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 907,
+                "method": "tools/call",
+                "params": { "name": "browser_navigate", "arguments": { "url": "https://example.com", "tabId": "REAPED_DEFAULT_WITH_ISO" } }
+            }),
+            &mut mgr,
+        )
+        .expect("recovered default tab with isolated expired");
+        let rec_iso_txt = rec_iso_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            !rec_iso_txt.contains("Isolated tab expired") && !rec_iso_txt.contains("Unknown tabId"),
+            "recovered default tab should reach engine start instead of failing isolated_tab_expired/Unknown tabId, got: {rec_iso_txt}"
         );
     }
 }

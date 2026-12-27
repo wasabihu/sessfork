@@ -2891,6 +2891,65 @@ class SessforkTestSuite(unittest.TestCase):
                     self.assertIsNone(resolve_effective_profile(None))
                     self.assertEqual(resolve_cookie_db("chrome", None), default_db)
 
+    def test_action_subcommand_aliases_status_refresh_prune(self) -> None:
+        from contextlib import redirect_stdout
+        from sessfork import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "state.json"
+            state_file.write_text(json.dumps({"cookies": [], "origins": []}), encoding="utf-8")
+
+            # 1. `sessfork status --json` works identically to `sessfork --status --json`
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = cli.main(["status", "--json", "--state-file", str(state_file)])
+            self.assertEqual(rc, 0)
+            status_data = json.loads(out_buf.getvalue())
+            self.assertEqual(status_data["path"], str(state_file.resolve()))
+
+            # 2. `sessfork prune --dry-run --json` works identically to `--prune`
+            prune_buf = io.StringIO()
+            with redirect_stdout(prune_buf):
+                rc = cli.main(["prune", "--dry-run", "--json", "--state-file", str(state_file)])
+            self.assertEqual(rc, 0)
+            prune_data = json.loads(prune_buf.getvalue())
+            self.assertEqual(prune_data["action"], "prune")
+            self.assertTrue(prune_data["dry_run"])
+
+            # 3. `sessfork refresh --json` routes through --refresh (empty state returns error cleanly)
+            refresh_buf = io.StringIO()
+            with redirect_stdout(refresh_buf):
+                rc = cli.main(["refresh", "--json", "--state-file", str(state_file)])
+            self.assertEqual(rc, 1)
+            refresh_data = json.loads(refresh_buf.getvalue())
+            self.assertFalse(refresh_data.get("ok", True))
+
+            # 4. Negative control: domain starting with `status.` passed to cli.main()
+            # must NOT rewrite into --status and must reach domain-forking with domains=['status.github.com'].
+            captured_args = {}
+            orig_build = cli.build_parser
+
+            def _capturing_parser():
+                p = orig_build()
+                orig_parse = p.parse_args
+
+                def _wrapped_parse(argv=None, *a, **kw):
+                    ns = orig_parse(argv, *a, **kw)
+                    captured_args["argv"] = list(argv) if argv is not None else []
+                    captured_args["status"] = ns.status
+                    captured_args["domains"] = list(ns.domains)
+                    raise SystemExit(0)
+
+                p.parse_args = _wrapped_parse
+                return p
+
+            with mock.patch.object(cli, "build_parser", side_effect=_capturing_parser):
+                with self.assertRaises(SystemExit):
+                    cli.main(["status.github.com", "--state-file", str(state_file)])
+            self.assertFalse(captured_args["status"])
+            self.assertEqual(captured_args["domains"], ["status.github.com"])
+            self.assertNotIn("--status", captured_args["argv"])
+
 
 if __name__ == "__main__":
     unittest.main()

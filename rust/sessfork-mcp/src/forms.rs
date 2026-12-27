@@ -2633,6 +2633,152 @@ pub fn build_submit_form_expression(form_selector: Option<&str>) -> String {
     )
 }
 
+pub fn build_post_submit_summary_expression() -> String {
+    r#"(() => {
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  const isVisible = (el) => {
+    if (!el || el.hidden) return false;
+    if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return false;
+    try {
+      const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+    } catch (_) {}
+    return true;
+  };
+  const collect = (selectors) => {
+    const out = [];
+    const seen = new Set();
+    for (const sel of selectors) {
+      let nodes;
+      try { nodes = document.querySelectorAll(sel); } catch (_) { continue; }
+      for (const n of nodes) {
+        if (!isVisible(n)) continue;
+        if (n.matches && n.matches("input, textarea, select")) {
+          const msg = clean(n.validationMessage || "");
+          if (msg && !seen.has(msg)) {
+            seen.add(msg);
+            out.push(msg.slice(0, 200));
+          }
+          continue;
+        }
+        const txt = clean(n.innerText || n.textContent || "");
+        if (!txt || txt.length > 400) continue;
+        const clipped = txt.slice(0, 200);
+        if (!seen.has(clipped)) {
+          seen.add(clipped);
+          out.push(clipped);
+          if (out.length >= 8) return out;
+        }
+      }
+    }
+    return out;
+  };
+  const alerts = collect([
+    '[role="alert"]',
+    '.form-group__error',
+    '.form-errors',
+    '.errorlist',
+    '.notification-bar--danger',
+    '.alert-danger',
+    '.alert-error',
+    '.flash-error',
+    '.el-form-item__error',
+    '.el-message--error',
+    '.ant-form-item-explain-error',
+    '.ant-message-error',
+    '.arco-form-message',
+    '.invalid-feedback',
+    '.error-msg',
+    '[aria-invalid="true"]'
+  ]);
+  const statuses = collect([
+    '[role="status"]',
+    '.notification-bar--success',
+    '.alert-success',
+    '.flash-notice',
+    '.flash-success',
+    '.ant-message-success',
+    '.el-message--success'
+  ]).filter((s) => !alerts.includes(s));
+  return {
+    url: String(window.location && window.location.href ? window.location.href : ""),
+    title: clean(document.title || "").slice(0, 200),
+    alerts,
+    statuses
+  };
+})()"#
+        .to_string()
+}
+
+pub fn format_post_submit_summary(before_url: &str, post_submit: &Value) -> String {
+    let raw_url = post_submit
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let title = post_submit
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let alerts: Vec<&str> = post_submit
+        .get("alerts")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+    let statuses: Vec<&str> = post_submit
+        .get("statuses")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .take(8)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if raw_url.is_empty() && title.is_empty() && alerts.is_empty() && statuses.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\n### Post-Submit\n");
+    if !raw_url.is_empty() {
+        let safe_url = crate::network::redact_url(raw_url);
+        let changed = !before_url.is_empty() && raw_url != before_url;
+        out.push_str(&format!(
+            "- Page URL: {}{}\n",
+            safe_url,
+            if changed { " (changed)" } else { "" }
+        ));
+    }
+    if !title.is_empty() {
+        let safe_title: String = crate::network::redact_text(title, 200)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !safe_title.is_empty() {
+            out.push_str(&format!("- Page Title: {}\n", safe_title));
+        }
+    }
+    if !alerts.is_empty() {
+        out.push_str("- Alerts / Errors:\n");
+        for a in alerts {
+            out.push_str(&format!("  - {}\n", crate::network::redact_text(a, 200)));
+        }
+    }
+    if !statuses.is_empty() {
+        out.push_str("- Status:\n");
+        for s in statuses {
+            out.push_str(&format!("  - {}\n", crate::network::redact_text(s, 200)));
+        }
+    }
+    out
+}
+
 pub fn format_fill_receipt(
     results: &[(String, Value)],
     post_check: &Value,
@@ -3448,5 +3594,70 @@ mod tests {
         let scoped_js =
             build_inspect_forms_expression(Some("#contact-form")).expect("scoped inspect js");
         assert!(scoped_js.contains(r##"const scopeSel = "#contact-form";"##));
+    }
+
+    #[test]
+    fn post_submit_summary_formats_url_change_alerts_statuses_and_redacts_secrets() {
+        let js = build_post_submit_summary_expression();
+        assert!(js.contains(".form-group__error"));
+        assert!(js.contains("[role=\"alert\"]"));
+        assert!(js.contains("[role=\"status\"]"));
+        // Zero secret echo: must never read form input .value directly.
+        assert!(!js.contains(".value"), "post-submit summary JS must never read input values");
+        assert!(!js.contains(".click("), "post-submit summary JS must be strictly read-only");
+
+        let err_val = json!({
+            "url": "https://pypi.org/manage/account/publishing/#errors",
+            "title": "Trusted Publisher Management · PyPI",
+            "alerts": [
+                "This project name is too similar to an existing project",
+                "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig1234567890"
+            ],
+            "statuses": []
+        });
+        let out = format_post_submit_summary(
+            "https://pypi.org/manage/account/publishing/",
+            &err_val,
+        );
+        assert!(out.contains("### Post-Submit"));
+        assert!(out.contains("https://pypi.org/manage/account/publishing/#errors (changed)"));
+        assert!(out.contains("This project name is too similar to an existing project"));
+        assert!(!out.contains("sig1234567890"), "JWT secret must be redacted");
+
+        let ok_val = json!({
+            "url": "https://pypi.org/manage/account/publishing/",
+            "title": "Trusted Publisher Management · PyPI",
+            "alerts": [],
+            "statuses": ["Added pending publisher for agent-skillvet"]
+        });
+        let ok_out = format_post_submit_summary(
+            "https://pypi.org/manage/account/publishing/",
+            &ok_val,
+        );
+        assert!(!ok_out.contains("(changed)"));
+        assert!(ok_out.contains("- Status:\n  - Added pending publisher for agent-skillvet"));
+
+        let empty_out = format_post_submit_summary(
+            "https://example.com/",
+            &json!({ "url": "", "title": "", "alerts": [], "statuses": [] }),
+        );
+        assert!(empty_out.is_empty());
+
+        // URL userinfo, sensitive query tokens, OAuth fragments, and multiline/secret titles must redact cleanly.
+        let secret_val = json!({
+            "url": "https://alice:supersecret@example.com/callback?token=tok_secret_99#access_token=oauth_xyz",
+            "title": "Done\nBearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.titleSig999",
+            "alerts": [],
+            "statuses": []
+        });
+        let secret_out = format_post_submit_summary("https://example.com/login", &secret_val);
+        assert!(!secret_out.contains("supersecret"), "userinfo must be redacted: {secret_out}");
+        assert!(!secret_out.contains("tok_secret_99"), "query token must be redacted: {secret_out}");
+        assert!(!secret_out.contains("oauth_xyz"), "OAuth fragment must be redacted: {secret_out}");
+        assert!(!secret_out.contains("titleSig999"), "title JWT must be redacted: {secret_out}");
+        assert!(
+            !secret_out.contains("- Page Title: Done\nBearer"),
+            "title newlines must be collapsed: {secret_out}"
+        );
     }
 }

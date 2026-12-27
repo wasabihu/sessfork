@@ -17,6 +17,23 @@ use std::time::{Duration, Instant};
 /// Maximum number of concurrent isolated `browser_handoff` windows per MCP server instance.
 pub const MAX_CONCURRENT_HANDOFFS: usize = 4;
 
+pub(super) fn wait_handoff_start_cooldown(
+    last_started: Option<Instant>,
+    cooldown: Duration,
+) -> Duration {
+    let Some(last) = last_started else {
+        return Duration::ZERO;
+    };
+    let elapsed = Instant::now().saturating_duration_since(last);
+    if elapsed < cooldown {
+        let rem = cooldown - elapsed;
+        std::thread::sleep(rem);
+        rem
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Disjoint optional controller owning non-blocking 2-phase human handoff window state
 /// and start-cooldown enforcement (mutually exclusive with idle browser reaping).
 ///
@@ -438,16 +455,6 @@ impl BrowserManager {
                         return Err(format!("Handoff '{id}' not found; no window replaced"));
                     }
                 }
-                if let Some(last) = self.handoff.last_handoff_started {
-                    let elapsed = now.saturating_duration_since(last);
-                    if elapsed < HANDOFF_START_COOLDOWN {
-                        let rem_ms = (HANDOFF_START_COOLDOWN - elapsed).as_millis();
-                        return Err(format!(
-                            "browser_handoff start cooldown active ({}ms remaining); wait briefly before opening another window",
-                            rem_ms
-                        ));
-                    }
-                }
 
                 let extra_allow = parse_allow_domains(allow_domains_val)?;
                 if self.core.cdp.as_ref().is_none_or(|c| c.is_closed()) || self.core.tabs.is_empty() {
@@ -717,6 +724,15 @@ impl BrowserManager {
                     .join("handoff");
 
                 let has_prefill = !resolved_fields.is_empty() || !validated_uploads.is_empty();
+                // Serialize rapid consecutive handoff launches internally (max 2s) after all
+                // fail-fast preflight checks succeed, instead of failing the caller turn.
+                let waited = wait_handoff_start_cooldown(
+                    self.handoff.last_handoff_started,
+                    HANDOFF_START_COOLDOWN,
+                );
+                if !waited.is_zero() {
+                    self.handoff.prune_dead();
+                }
                 let ho = self.handoff.launch_window(HandoffLaunchRequest {
                     headed_bin: &headed_bin,
                     handoff_root: &handoff_root,
@@ -1163,8 +1179,15 @@ mod tests {
             mgr.tool_handoff("start", Some(id), None, false, None, None, None,
                 false, true, None, (None, None)).unwrap_err()
         };
+        // Even with an active cooldown, fail-fast preflight errors must reject immediately
+        // without sleeping or removing the original window.
         mgr.handoff.last_handoff_started = Some(Instant::now());
-        assert!(replace(&mut mgr, "original").contains("cooldown"));
+        let before = Instant::now();
+        assert!(replace(&mut mgr, "original").contains("requires an active"));
+        assert!(
+            before.elapsed() < Duration::from_millis(500),
+            "invalid preflight should fail fast without sleeping cooldown"
+        );
         assert!(mgr.handoff.active_handoffs.contains_key("original"));
         mgr.handoff.last_handoff_started = None;
         assert!(replace(&mut mgr, "missing").contains("not found"));
@@ -1172,6 +1195,19 @@ mod tests {
         assert!(replace(&mut mgr, "   ").contains("requires an active"));
         assert!(replace(&mut mgr, "original").contains("requires an active"));
         assert!(mgr.handoff.active_handoffs.contains_key("original"));
+    }
+
+    #[test]
+    fn handoff_start_cooldown_waits_remaining_spacing() {
+        let cooldown = Duration::from_millis(40);
+        assert_eq!(wait_handoff_start_cooldown(None, cooldown), Duration::ZERO);
+        let expired = Instant::now().checked_sub(Duration::from_millis(100));
+        assert_eq!(wait_handoff_start_cooldown(expired, cooldown), Duration::ZERO);
+
+        let started = Instant::now();
+        let waited = wait_handoff_start_cooldown(Some(started), cooldown);
+        assert!(waited > Duration::ZERO && waited <= cooldown);
+        assert!(started.elapsed() >= cooldown);
     }
 
     #[test]

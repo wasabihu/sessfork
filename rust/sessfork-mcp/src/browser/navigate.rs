@@ -130,18 +130,37 @@ impl BrowserManager {
         if nav_opts.new_tab && nav_opts.explicit_tab_id {
             return Err("Parameters 'newTab' and 'tabId' cannot be combined".to_string());
         }
+        let recovering_reaped_default = nav_opts.recovered_from_reaped_tab.is_some();
         // Do not respawn into default when the originating isolated tab went stale.
-        if !nav_opts.explicit_tab_id && self.core.isolated_tab_expired {
+        if !nav_opts.explicit_tab_id
+            && !recovering_reaped_default
+            && self.core.isolated_tab_expired
+        {
             return Err(
                 "Isolated tab expired. Use browser_tabs to create or select a tab before navigating."
                     .to_string(),
             );
         }
-        if self.core.tabs.get(self.core.current_tab).is_some_and(|t| t.context_name != "default") {
+        let had_live_tabs = self.core.cdp.as_ref().is_some_and(|c| !c.is_closed())
+            && !self.core.tabs.is_empty();
+        if !recovering_reaped_default
+            && self
+                .core
+                .tabs
+                .get(self.core.current_tab)
+                .is_some_and(|t| t.context_name != "default")
+        {
             self.require_tab_connection()?;
             self.core.last_activity = Some(Instant::now());
         } else {
-            self.ensure_started()?;
+            if recovering_reaped_default {
+                self.ensure_started_allowing_expired()?;
+            } else {
+                self.ensure_started()?;
+            }
+            if recovering_reaped_default && had_live_tabs {
+                self.open_tab_in_context("default")?;
+            }
         }
         // Only the default context may opt into remembered profile routing.
         let (ctx_name_pre, ctx_ephemeral_pre, _) = self.current_context_trace_meta();
@@ -157,6 +176,7 @@ impl BrowserManager {
         };
         let mut auto_routed_profile: Option<String> = None;
         if !nav_opts.explicit_tab_id
+            && !recovering_reaped_default
             && ctx_name_pre == "default"
             && !ctx_ephemeral_pre
             && self.core.cfg.default_profile.is_none()
@@ -550,6 +570,12 @@ impl BrowserManager {
             if let Some(lh) = layout_hint {
                 extra_headers.push_str(&lh);
             }
+        }
+        if let Some(ref old_tid) = nav_opts.recovered_from_reaped_tab {
+            extra_headers.push_str(&format!(
+                "- Tab Note: previous tabId '{}' expired after idle timeout; navigated in new tab\n",
+                old_tid
+            ));
         }
         if !event_seen {
             extra_headers.push_str("- Wait Hint: WARN: navigation event deadline reached\n");

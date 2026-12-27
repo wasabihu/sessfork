@@ -2296,6 +2296,7 @@ def verify_d13_human_handoff_isolation(
                 assert not res_nav.get("result", {}).get("isError"), f"nav failed: {res_nav}"
                 base_children = set(_find_child_pids(client.proc.pid))
 
+                t_s1 = time.monotonic()
                 res_s1 = client.call_tool(
                     "browser_handoff",
                     {"action": "start", "reason": "Complete login"},
@@ -2308,8 +2309,21 @@ def verify_d13_human_handoff_isolation(
                     and "DONT_ECHO_QUERY" not in txt_s1
                 )
 
-                res_conc = client.call_tool("browser_handoff", {"action": "start"})
-                conc_blocked = bool(res_conc.get("result", {}).get("isError"))
+                # Consecutive start serializes internally over the 2s cooldown and opens
+                # a second isolated concurrent window (2/4) without failing the turn.
+                t_before_s2 = time.monotonic()
+                res_s2_conc = client.call_tool("browser_handoff", {"action": "start"})
+                elapsed_s2 = time.monotonic() - t_before_s2
+                txt_s2_conc = _extract_mcp_text(res_s2_conc)
+                ho2_conc = _parse_handoff_id(txt_s2_conc)
+                conc_and_cooldown_ok = (
+                    not res_s2_conc.get("result", {}).get("isError")
+                    and ho2_conc.startswith("ho_")
+                    and ho2_conc != ho1
+                    and "activeWindows=2/4" in txt_s2_conc
+                    and (time.monotonic() - t_s1) >= 1.9
+                    and elapsed_s2 >= 1.5
+                )
 
                 res_bad_allow = client.call_tool(
                     "browser_handoff",
@@ -2319,9 +2333,8 @@ def verify_d13_human_handoff_isolation(
 
                 res_c1 = client.call_tool("browser_handoff", {"action": "cancel", "handoffId": ho1})
                 c1_ok = not res_c1.get("result", {}).get("isError") and "HANDOFF_CANCELLED" in _extract_mcp_text(res_c1)
-
-                res_cool = client.call_tool("browser_handoff", {"action": "start"})
-                cooldown_blocked = bool(res_cool.get("result", {}).get("isError"))
+                res_c2 = client.call_tool("browser_handoff", {"action": "cancel", "handoffId": ho2_conc})
+                c2_ok = not res_c2.get("result", {}).get("isError") and "HANDOFF_CANCELLED" in _extract_mcp_text(res_c2)
 
                 runner.record(
                     domain,
@@ -2330,12 +2343,13 @@ def verify_d13_human_handoff_isolation(
                     and no_handoff_blocked
                     and blank_blocked
                     and s1_ok
-                    and conc_blocked
+                    and conc_and_cooldown_ok
                     and bad_allow_blocked
                     and c1_ok
-                    and cooldown_blocked,
+                    and c2_ok,
                     f"bad_t={bad_timeout_codes}, no_ho={no_handoff_blocked}, blank={blank_blocked}, "
-                    f"s1={s1_ok}, conc={conc_blocked}, bad_allow={bad_allow_blocked}, c1={c1_ok}, cooldown={cooldown_blocked}",
+                    f"s1={s1_ok}, conc_cd={conc_and_cooldown_ok} (dt={elapsed_s2:.2f}s), "
+                    f"bad_allow={bad_allow_blocked}, c1={c1_ok}, c2={c2_ok}",
                 )
 
                 # D13.2: Domain-scoped return (cookies + localStorage + persist=True) & zero secret echo

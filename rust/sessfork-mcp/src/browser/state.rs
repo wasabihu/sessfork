@@ -7,7 +7,7 @@ use crate::proxy::ProxySpec;
 use crate::storage::{ContentFingerprint128, OriginScriptIndex, OriginState};
 use crate::trace::{parse_role_and_name_from_ax_key, TargetAnchor, TraceTab};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
 
@@ -180,6 +180,7 @@ pub struct BrowserCore {
     pub(super) current_tab: usize,
     pub(super) scoped_tab_active: bool,
     pub(super) isolated_tab_expired: bool,
+    pub(super) reaped_default_tab_ids: HashSet<String>,
     pub(super) active_default_storage_state: Option<PathBuf>,
     pub(super) default_state_fingerprint: Option<(SystemTime, u64)>,
     pub(super) default_state_host_cookies: HashMap<String, usize>,
