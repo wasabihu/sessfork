@@ -105,6 +105,7 @@ from sessfork.vendors import (
     SUPPORTED_IMPORT_VENDORS,
     build_attach_launcher,
     build_fingerprint_chromium_launcher,
+    build_moltskin_chromium_launcher,
     discover_and_import_vendors,
     rotate_profile_seed,
 )
@@ -493,7 +494,7 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
     p_create.add_argument("--accept-language", default=None, help="HTTP Accept-Language header override")
     p_create.add_argument("--engine", choices=sorted(VALID_PROFILE_ENGINES), default=None, help="Preferred engine (moli, chrome, attach, spawn, or http)")
     p_create.add_argument("--emulation", choices=sorted(VALID_EMULATION_MODES), default=None, help="Emulation strategy ('standard' or 'passthrough')")
-    p_create.add_argument("--preset", choices=SUPPORTED_CREATE_PRESETS, default=None, help="Fingerprint browser preset (e.g. fingerprint-chromium)")
+    p_create.add_argument("--preset", choices=SUPPORTED_CREATE_PRESETS, default=None, help="Fingerprint browser preset (fingerprint-chromium or moltskin-chromium)")
     p_create.add_argument("--executable", default=None, help="Explicit fingerprint browser binary path for --preset")
     p_create.add_argument("--seed", type=int, default=None, help="32-bit positive fingerprint seed (1..=2147483647)")
     p_create.add_argument("--headed", action="store_true", help="Launch preset browser in headed mode (omit --headless=new)")
@@ -602,13 +603,22 @@ def _run_profile_cli(profile_argv: List[str]) -> int:
                 vendor_slug = "fingerprint-chromium"
                 if eff_emulation is None:
                     eff_emulation = "passthrough"
+            elif args.preset == "moltskin-chromium":
+                launcher_cfg = build_moltskin_chromium_launcher(
+                    executable=args.executable,
+                    seed=args.seed,
+                    headless=not args.headed,
+                )
+                vendor_slug = "moltskin-chromium"
+                if eff_emulation is None:
+                    eff_emulation = "passthrough"
             elif args.attach_cdp:
                 launcher_cfg = build_attach_launcher(args.attach_cdp)
                 if eff_emulation is None:
                     eff_emulation = "passthrough"
             elif args.executable or args.seed is not None or args.headed:
                 raise BrowserProfileError(
-                    "--executable, --seed, and --headed require --preset fingerprint-chromium"
+                    f"--executable, --seed, and --headed require --preset ({' or '.join(SUPPORTED_CREATE_PRESETS)})"
                 )
 
             saved_cfg, summary = create_or_update_profile(

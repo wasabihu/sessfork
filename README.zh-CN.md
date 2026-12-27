@@ -279,10 +279,11 @@ sessfork profile create us-qa \
   --proxy socks5h://127.0.0.1:1080 \
   --timezone America/New_York --locale en-US
 
-# 创建指纹浏览器隔离环境，或一键导入本机 BitBrowser / AdsPower / ShardBrowser 已有环境
+# 创建 Moltskin Chromium 159（MIT）或 fingerprint-chromium 隔离环境，或一键导入本机桌面指纹浏览器
+sessfork profile create qa-ms --preset moltskin-chromium
 sessfork profile create fp-work --preset fingerprint-chromium
 sessfork profile import
-sessfork --setup --vault fp-work
+sessfork --setup --vault qa-ms --packs core
 
 # 创建阅后即焚环境（全程只驻留内存，绝不向磁盘写 state.json）
 sessfork profile create scratch-jp --timezone Asia/Tokyo --locale ja-JP --ephemeral
@@ -292,7 +293,7 @@ sessfork github.com linear.app --vault work -p "Profile 4"
 sessfork profile list
 ```
 
-*（开源选型矩阵、macOS `arm64` 安装卸载与避坑、`passthrough` 持久化机制及三引擎同场实测对比，详见 [`docs/fingerprint-browsers.md`](docs/fingerprint-browsers.md)。）*
+*（MIT Moltskin Chromium 159 接入与 M5 实测见 [`docs/moltskin.md`](docs/moltskin.md)；完整开源选型矩阵、macOS `arm64` 安装卸载与避坑、`passthrough` 持久化机制及多引擎同场实测对比，详见 [`docs/fingerprint-browsers.md`](docs/fingerprint-browsers.md)。）*
 
 在 MCP 中可直接通过 `browser_tabs(action="new", profile="us-qa")` 切换不同代理/身份的沙箱上下文（MCP 参数硬禁直接传外网代理 URL，防提示词注入劫持凭证），也可启动时传 `sessfork-mcp --profile us-qa --block-private-networks`。
 

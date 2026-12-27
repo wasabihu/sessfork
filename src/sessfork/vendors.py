@@ -1,13 +1,17 @@
 # =============================================================================
 # FROZEN MODULE — RFC-001 §4 (Freeze & Marginalize)
 # Maintenance boundary: NO new commercial antidetect browser vendor hardcoding.
-# Existing 3 vendors (BitBrowser, AdsPower, ShardBrowser) + fingerprint-chromium
-# are under regression and P0/P1 security maintenance ONLY. New vendors MUST use
+# Existing 3 commercial HTTP vendors (BitBrowser, AdsPower, ShardBrowser) remain
+# under regression and P0/P1 security maintenance ONLY. Open-source standalone
+# patched Chromium binaries (`adryfish/fingerprint-chromium`, `yushui2022/Moltskin-Browser`
+# Layer 1 `moltskin-chromium`) use ONLY the pure `spawn` 3-primitive with zero
+# runtime dependencies or bundled binaries. New commercial vendors MUST use
 # generic `profile.json` 3-primitive templates or external `sessfork-provider-<vendor>`.
 # =============================================================================
 
 """Configuration-time fingerprint browser discovery, 3-primitive preset builders,
-and seed rotation for BitBrowser, AdsPower, ShardBrowser, and adryfish/fingerprint-chromium.
+and seed rotation for BitBrowser, AdsPower, ShardBrowser, adryfish/fingerprint-chromium,
+and yushui2022/Moltskin-Browser (MIT standalone Chromium kernel).
 
 Zero external dependencies (Python 3.9+ stdlib only). At runtime, `sessfork-mcp` executes
 only the pure-Rust `attach`, `spawn`, and `http` primitives written into `profile.json`.
@@ -61,10 +65,11 @@ ADSPOWER_DEFAULT_PORT = 50325
 SHARDBROWSER_DEFAULT_PORT = 40325
 
 SUPPORTED_IMPORT_VENDORS = ("auto", "bitbrowser", "adspower", "shardbrowser")
-SUPPORTED_CREATE_PRESETS = ("fingerprint-chromium",)
+SUPPORTED_CREATE_PRESETS = ("fingerprint-chromium", "moltskin-chromium")
 MAX_VENDOR_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 
 _NON_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_KERNEL_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){1,3}$")
 
 
 def _validate_loopback_port(port: int, label: str = "port") -> int:
@@ -259,6 +264,269 @@ def build_fingerprint_chromium_launcher(
             "--lang={locale}",
             "--accept-lang={accept_language}",
             "--disable-non-proxied-udp",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--user-data-dir={user_data_dir}",
+        ]
+    )
+    for extra in extra_args or []:
+        if extra and str(extra).strip():
+            args.append(str(extra).strip())
+
+    launcher: Dict[str, Any] = {
+        "driver": "spawn",
+        "executable": resolved_exe,
+        "seed": resolved_seed,
+        "args": args,
+    }
+    if user_data_dir is not None and user_data_dir.strip():
+        launcher["userDataDir"] = user_data_dir.strip()
+    return validate_launcher_config(launcher)
+
+
+def _is_safe_regular_under(base: Path, parts: Sequence[str]) -> Optional[Path]:
+    """Walk `base / parts...`, rejecting any symlink along the walked segment."""
+    if base.is_symlink():
+        return None
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    if cur.is_file():
+        return cur
+    return None
+
+
+def _kernel_version_sort_key(entry: Path) -> Tuple[int, Tuple[int, ...], str]:
+    name = entry.name
+    if _KERNEL_VERSION_RE.match(name):
+        return (1, tuple(int(p) for p in name.split(".")), name)
+    return (0, (), name)
+
+
+def _iter_moltskin_kernel_candidates(kernels_root: Path, *, platform_family: str) -> List[Path]:
+    """Return discovered non-symlink Moltskin Chromium binaries sorted newest-version first."""
+    if kernels_root.is_symlink() or not kernels_root.is_dir():
+        return []
+    try:
+        entries = list(kernels_root.iterdir())
+    except OSError:
+        return []
+
+    ver_dirs = [e for e in entries if not e.is_symlink() and e.is_dir()]
+    ver_dirs.sort(key=_kernel_version_sort_key, reverse=True)
+
+    found: List[Path] = []
+    for ver_dir in ver_dirs:
+        if platform_family == "darwin":
+            rel_candidates: List[Tuple[str, ...]] = [
+                ("Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+                ("Moltskin Browser.app", "Contents", "MacOS", "Moltskin Browser"),
+                ("Chromium.app", "Contents", "MacOS", "Chromium"),
+            ]
+            for rel in rel_candidates:
+                hit = _is_safe_regular_under(ver_dir, rel)
+                if hit is not None:
+                    found.append(hit)
+        elif platform_family == "nt":
+            direct = _is_safe_regular_under(ver_dir, ("chrome.exe",))
+            if direct is not None:
+                found.append(direct)
+            try:
+                sub_dirs = sorted(
+                    (c for c in ver_dir.iterdir() if not c.is_symlink() and c.is_dir()),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                sub_dirs = []
+            for sub in sub_dirs:
+                hit = _is_safe_regular_under(sub, ("chrome.exe",))
+                if hit is not None:
+                    found.append(hit)
+        else:
+            direct = _is_safe_regular_under(ver_dir, ("chrome",))
+            if direct is not None:
+                found.append(direct)
+            try:
+                sub_dirs = sorted(
+                    (c for c in ver_dir.iterdir() if not c.is_symlink() and c.is_dir()),
+                    key=lambda p: p.name,
+                )
+            except OSError:
+                sub_dirs = []
+            for sub in sub_dirs:
+                hit = _is_safe_regular_under(sub, ("chrome",))
+                if hit is not None:
+                    found.append(hit)
+    return found
+
+
+def _resolve_moltskin_bundle_or_binary(raw: str, *, label: str) -> Path:
+    """Validate an explicit or env-configured Moltskin binary or `.app` bundle path fail-closed."""
+    cleaned = raw.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise BrowserProfileError(f"{label} must not contain NUL or CRLF bytes")
+    path = Path(cleaned).expanduser()
+    if path.is_symlink():
+        raise BrowserProfileError(f"Refusing symlinked {label}: {path}")
+    if path.suffix.lower() == ".app":
+        for exec_name in ("Chromium", "Moltskin Browser"):
+            cur = path
+            for seg in ("Contents", "MacOS", exec_name):
+                cur = cur / seg
+                if cur.is_symlink():
+                    raise BrowserProfileError(f"Refusing symlinked {label}: {cur}")
+            if cur.is_file():
+                return cur
+        if path.is_dir():
+            return path / "Contents" / "MacOS" / "Chromium"
+    return path
+
+
+def detect_moltskin_chromium_executable(explicit: Optional[str] = None) -> str:
+    """Locate standalone MIT `yushui2022/Moltskin-Browser` Chromium binary or validate an explicit path."""
+    if explicit is not None and explicit.strip():
+        resolved = _resolve_moltskin_bundle_or_binary(explicit, label="Executable path")
+        return str(resolved)
+
+    for env_name in ("SESSFORK_MOLTSKIN_CHROMIUM_PATH", "MOLTSKIN_CHROMIUM_BINARY"):
+        env_override = os.environ.get(env_name, "").strip()
+        if env_override:
+            resolved = _resolve_moltskin_bundle_or_binary(env_override, label=env_name)
+            if resolved.is_file() and not resolved.is_symlink():
+                return str(resolved)
+
+    homes = _candidate_user_homes()
+    if sys.platform == "darwin":
+        for home in homes:
+            hits = _iter_moltskin_kernel_candidates(
+                home / "Library" / "Application Support" / "Moltskin" / "kernels",
+                platform_family="darwin",
+            )
+            if hits:
+                return str(hits[0])
+
+        bundle_checks: List[Tuple[Path, Tuple[str, ...]]] = [
+            (
+                Path("/Applications/Moltskin.app"),
+                ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+            ),
+            (
+                Path("/Applications/Moltskin Browser.app"),
+                ("Contents", "MacOS", "Chromium"),
+            ),
+        ]
+        for home in homes:
+            bundle_checks.extend(
+                [
+                    (
+                        home / "Applications" / "Moltskin.app",
+                        ("Contents", "Resources", "Moltskin Browser.app", "Contents", "MacOS", "Chromium"),
+                    ),
+                    (
+                        home / "Applications" / "Moltskin Browser.app",
+                        ("Contents", "MacOS", "Chromium"),
+                    ),
+                ]
+            )
+        for base_bundle, rel_parts in bundle_checks:
+            hit = _is_safe_regular_under(base_bundle, rel_parts)
+            if hit is not None:
+                return str(hit)
+    elif os.name == "nt":
+        local_roots: List[Path] = []
+        if not os.environ.get("SESSFORK_HOME"):
+            env_local = os.environ.get("LOCALAPPDATA", "").strip()
+            if env_local:
+                local_roots.append(Path(env_local))
+        for home in homes:
+            cand_local = home / "AppData" / "Local"
+            if cand_local not in local_roots:
+                local_roots.append(cand_local)
+        for local_app in local_roots:
+            hits = _iter_moltskin_kernel_candidates(
+                local_app / "Moltskin" / "kernels",
+                platform_family="nt",
+            )
+            if hits:
+                return str(hits[0])
+            for rel in (
+                ("Moltskin", "browser", "chrome.exe"),
+                ("Programs", "Moltskin", "browser", "chrome.exe"),
+            ):
+                hit = _is_safe_regular_under(local_app, rel)
+                if hit is not None:
+                    return str(hit)
+        if not os.environ.get("SESSFORK_HOME"):
+            prog_files = Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+            hit = _is_safe_regular_under(prog_files, ("Moltskin", "browser", "chrome.exe"))
+            if hit is not None:
+                return str(hit)
+    else:
+        for home in homes:
+            hits = _iter_moltskin_kernel_candidates(
+                home / ".local" / "share" / "Moltskin" / "kernels",
+                platform_family="linux",
+            )
+            if hits:
+                return str(hits[0])
+        for static_cand in (
+            Path("/opt/moltskin/browser/chrome"),
+            Path("/usr/local/bin/moltskin-chromium"),
+        ):
+            if static_cand.is_file() and not static_cand.is_symlink():
+                return str(static_cand)
+
+    found = shutil.which("moltskin-chromium")
+    if found:
+        found_path = Path(found)
+        if found_path.is_file() and not found_path.is_symlink():
+            return str(found_path)
+
+    raise BrowserProfileError(
+        "Could not auto-detect moltskin-chromium binary. Pass --executable <PATH> "
+        "or set SESSFORK_MOLTSKIN_CHROMIUM_PATH (or MOLTSKIN_CHROMIUM_BINARY)."
+    )
+
+
+def build_moltskin_chromium_launcher(
+    *,
+    executable: Optional[str] = None,
+    seed: Optional[int] = None,
+    headless: bool = True,
+    user_data_dir: Optional[str] = None,
+    extra_args: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Build a pure `spawn` 3-primitive launcher config for MIT `yushui2022/Moltskin-Browser` Chromium.
+
+    Timezone is propagated automatically via the `TZ` environment variable by `sessfork-mcp`
+    (`launcher.rs`), which Moltskin's ICU patch honors on both POSIX and Windows.
+    """
+    resolved_exe = detect_moltskin_chromium_executable(executable)
+    resolved_seed = (
+        validate_fingerprint_seed(seed) if seed is not None else generate_fingerprint_seed()
+    )
+
+    args: List[str] = []
+    if headless:
+        args.append("--headless=new")
+    args.extend(
+        [
+            "--moltskin-hide-webdriver",
+            "--moltskin-port-scan-protection",
+            "--moltskin-hardware-seed={seed}",
+            "--moltskin-canvas-noise={seed}",
+            "--moltskin-client-rects-noise={seed}",
+            "--moltskin-audio-noise={seed}",
+            "--moltskin-locale={locale}",
+            "--lang={locale}",
+            "--accept-lang={accept_language}",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",

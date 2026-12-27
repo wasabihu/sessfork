@@ -30,10 +30,13 @@ from sessfork.profiles import (
 )
 from sessfork.vendors import (
     ADSPOWER_DEFAULT_PORT,
+    SUPPORTED_CREATE_PRESETS,
     build_adspower_launcher,
     build_bitbrowser_launcher,
+    build_moltskin_chromium_launcher,
     build_shardbrowser_launcher,
     detect_fingerprint_chromium_executable,
+    detect_moltskin_chromium_executable,
     discover_adspower_endpoint,
     discover_and_import_vendors,
     generate_fingerprint_seed,
@@ -779,6 +782,267 @@ class VendorDiscoveryAndPresetsTests(unittest.TestCase):
                 self.assertTrue(delete_profile("shop-custom", profiles_dir=profiles_dir))
             self.assertFalse(custom_pdir.exists())
             self.assertEqual(keep_sentinel_target.read_text(encoding="utf-8"), "keep_me")
+
+    def test_moltskin_chromium_preset_cli_create_headed_and_seed_rotation(self) -> None:
+        self.assertIn("moltskin-chromium", SUPPORTED_CREATE_PRESETS)
+        with tempfile.TemporaryDirectory(prefix="sf_ms_preset_") as tmp:
+            tmp_p = Path(tmp)
+            root_state = tmp_p / "state.json"
+            profiles_dir = tmp_p / "profiles"
+            app_bundle = tmp_p / "Moltskin Browser.app"
+            fake_bin = app_bundle / "Contents" / "MacOS" / "Chromium"
+            fake_bin.parent.mkdir(parents=True, exist_ok=True)
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            # Passing a .app bundle directory resolves to Contents/MacOS/Chromium cleanly.
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "create",
+                        "qa-ms",
+                        "--preset",
+                        "moltskin-chromium",
+                        "--executable",
+                        str(app_bundle),
+                        "--seed",
+                        "24681357",
+                        "--timezone",
+                        "America/New_York",
+                        "--locale",
+                        "en-US",
+                        "--accept-language",
+                        "en-US,en;q=0.9",
+                        "--no-require-proxy",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            created = json.loads(out.getvalue())
+            self.assertTrue(created["ok"])
+            self.assertEqual(created["profile"]["vendor"], "moltskin-chromium")
+            self.assertEqual(created["profile"]["launcher_driver"], "spawn")
+            self.assertEqual(created["profile"]["launcher_seed"], 24681357)
+            self.assertEqual(created["profile"]["emulation"], "passthrough")
+
+            raw_cfg = load_profile("qa-ms", profiles_dir)
+            self.assertEqual(raw_cfg["launcher"]["executable"], str(fake_bin))
+            args_list = raw_cfg["launcher"]["args"]
+            self.assertIn("--headless=new", args_list)
+            self.assertIn("--moltskin-hide-webdriver", args_list)
+            self.assertIn("--moltskin-port-scan-protection", args_list)
+            self.assertIn("--moltskin-hardware-seed={seed}", args_list)
+            self.assertIn("--moltskin-canvas-noise={seed}", args_list)
+            self.assertIn("--moltskin-client-rects-noise={seed}", args_list)
+            self.assertIn("--moltskin-audio-noise={seed}", args_list)
+            self.assertIn("--moltskin-locale={locale}", args_list)
+            self.assertIn("--lang={locale}", args_list)
+            self.assertIn("--accept-lang={accept_language}", args_list)
+            self.assertIn("--force-webrtc-ip-handling-policy=disable_non_proxied_udp", args_list)
+            self.assertIn("--webrtc-ip-handling-policy=disable_non_proxied_udp", args_list)
+            self.assertIn("--use-mock-keychain", args_list)
+            self.assertIn("--password-store=basic", args_list)
+            self.assertIn("--user-data-dir={user_data_dir}", args_list)
+            # Timezone is propagated via TZ env var by Rust launcher.rs (no --timezone flag).
+            self.assertFalse(any(a.startswith("--timezone=") for a in args_list))
+
+            # Headed mode omits --headless=new and accepts extra_args.
+            headed_cfg = build_moltskin_chromium_launcher(
+                executable=str(fake_bin),
+                seed=998877,
+                headless=False,
+                extra_args=["--window-size=1280,800"],
+            )
+            self.assertNotIn("--headless=new", headed_cfg["args"])
+            self.assertIn("--window-size=1280,800", headed_cfg["args"])
+
+            # Seed rotation wipes user-data/ and updates seed cleanly.
+            udir = profile_dir("qa-ms", profiles_dir) / "user-data"
+            (udir / "Default").mkdir(parents=True, exist_ok=True)
+            stale = udir / "Default" / "Cookies"
+            stale.write_text("stale_ms_cookie", encoding="utf-8")
+            rot_out = io.StringIO()
+            with redirect_stdout(rot_out):
+                rc = cli.main(
+                    [
+                        "profile",
+                        "rotate-seed",
+                        "qa-ms",
+                        "--seed",
+                        "87654321",
+                        "--state-file",
+                        str(root_state),
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rot_json = json.loads(rot_out.getvalue())
+            self.assertEqual(rot_json["old_seed"], 24681357)
+            self.assertEqual(rot_json["new_seed"], 87654321)
+            self.assertTrue(rot_json["wiped_user_data"])
+            self.assertFalse(stale.exists())
+            self.assertEqual(load_profile("qa-ms", profiles_dir)["launcher"]["seed"], 87654321)
+            self.assertTrue(delete_profile("qa-ms", profiles_dir))
+
+    def test_detect_moltskin_chromium_version_sorting_env_and_sessfork_home_isolation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_ms_detect_") as tmp:
+            tmp_p = Path(tmp)
+            real_home = tmp_p / "real_home"
+            sandbox_home = tmp_p / "sandbox_home"
+            kernels_root = real_home / "Library" / "Application Support" / "Moltskin" / "kernels"
+
+            bins = {}
+            for ver in ("99.0.0.1", "159.0.8154.59", "159.0.8154.113"):
+                b = kernels_root / ver / "Moltskin Browser.app" / "Contents" / "MacOS" / "Chromium"
+                b.parent.mkdir(parents=True, exist_ok=True)
+                b.write_text("#!/bin/sh\n", encoding="utf-8")
+                bins[ver] = b
+
+            # Numeric version sorting picks 159.0.8154.113 over 159.0.8154.59 and 99.0.0.1.
+            with mock.patch("sessfork.vendors.sys.platform", "darwin"), mock.patch(
+                "sessfork.vendors.real_user_home", return_value=real_home
+            ), mock.patch("sessfork.vendors.Path.home", return_value=sandbox_home), mock.patch(
+                "sessfork.vendors.shutil.which", return_value=None
+            ), mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SESSFORK_MOLTSKIN_CHROMIUM_PATH", None)
+                os.environ.pop("MOLTSKIN_CHROMIUM_BINARY", None)
+                os.environ.pop("SESSFORK_HOME", None)
+                self.assertEqual(detect_moltskin_chromium_executable(), str(bins["159.0.8154.113"]))
+
+            # SESSFORK_HOME test isolation: real_user_home returns empty sandbox_home,
+            # must NOT leak into Path.home() (real_home).
+            with mock.patch("sessfork.vendors.sys.platform", "darwin"), mock.patch(
+                "sessfork.vendors.real_user_home", return_value=sandbox_home
+            ), mock.patch("sessfork.vendors.Path.home", return_value=real_home), mock.patch(
+                "sessfork.vendors.shutil.which", return_value=None
+            ), mock.patch.dict(os.environ, {"SESSFORK_HOME": str(sandbox_home)}, clear=False):
+                os.environ.pop("SESSFORK_MOLTSKIN_CHROMIUM_PATH", None)
+                os.environ.pop("MOLTSKIN_CHROMIUM_BINARY", None)
+                with mock.patch("sessfork.vendors._is_safe_regular_under", autospec=True) as mock_safe:
+                    def _block_sys_apps(base: Path, parts: Any) -> Any:
+                        if str(base).startswith("/Applications/"):
+                            return None
+                        cur = base
+                        if cur.is_symlink():
+                            return None
+                        for part in parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                return None
+                        return cur if cur.is_file() else None
+
+                    mock_safe.side_effect = _block_sys_apps
+                    with self.assertRaises(BrowserProfileError):
+                        detect_moltskin_chromium_executable()
+
+            # Env var override precedence: SESSFORK_MOLTSKIN_CHROMIUM_PATH > MOLTSKIN_CHROMIUM_BINARY
+            env_bin_primary = tmp_p / "primary-bin"
+            env_bin_primary.write_text("#!/bin/sh\n", encoding="utf-8")
+            env_app_fallback = kernels_root / "159.0.8154.59" / "Moltskin Browser.app"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SESSFORK_MOLTSKIN_CHROMIUM_PATH": str(env_bin_primary),
+                    "MOLTSKIN_CHROMIUM_BINARY": str(env_app_fallback),
+                },
+                clear=False,
+            ):
+                self.assertEqual(detect_moltskin_chromium_executable(), str(env_bin_primary))
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SESSFORK_MOLTSKIN_CHROMIUM_PATH": "",
+                    "MOLTSKIN_CHROMIUM_BINARY": str(env_app_fallback),
+                },
+                clear=False,
+            ):
+                self.assertEqual(detect_moltskin_chromium_executable(), str(bins["159.0.8154.59"]))
+
+            # NUL / CRLF rejected fail-closed.
+            with self.assertRaises(BrowserProfileError):
+                detect_moltskin_chromium_executable("/tmp/bad\x00path")
+            with self.assertRaises(BrowserProfileError):
+                detect_moltskin_chromium_executable("/tmp/bad\npath")
+            with mock.patch.dict(os.environ, {"SESSFORK_MOLTSKIN_CHROMIUM_PATH": "/tmp/bad\r\nbin"}):
+                with self.assertRaises(BrowserProfileError):
+                    detect_moltskin_chromium_executable()
+
+            # Linux discovery checks ~/.local/share/Moltskin/kernels/<newest>/chrome
+            lin_old = real_home / ".local" / "share" / "Moltskin" / "kernels" / "158.0.8127.88" / "chrome"
+            lin_new = real_home / ".local" / "share" / "Moltskin" / "kernels" / "159.0.8154.113" / "chrome"
+            for p in (lin_old, lin_new):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("#!/bin/sh\n", encoding="utf-8")
+            with mock.patch("sessfork.vendors.sys.platform", "linux"), mock.patch(
+                "sessfork.vendors.os.name", "posix"
+            ), mock.patch("sessfork.vendors.real_user_home", return_value=real_home), mock.patch(
+                "sessfork.vendors.shutil.which", return_value=None
+            ), mock.patch.dict(os.environ, {"SESSFORK_HOME": str(real_home)}, clear=False):
+                os.environ.pop("SESSFORK_MOLTSKIN_CHROMIUM_PATH", None)
+                os.environ.pop("MOLTSKIN_CHROMIUM_BINARY", None)
+                self.assertEqual(detect_moltskin_chromium_executable(), str(lin_new))
+
+    def test_detect_moltskin_chromium_rejects_symlinks_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sf_ms_sym_") as tmp:
+            tmp_p = Path(tmp)
+            real_target = tmp_p / "real_bin"
+            real_target.write_text("#!/bin/sh\n", encoding="utf-8")
+            evil_link = tmp_p / "evil_link"
+            os.symlink(real_target, evil_link)
+
+            # Explicit symlink rejected fail-closed.
+            with self.assertRaises(BrowserProfileError):
+                detect_moltskin_chromium_executable(str(evil_link))
+
+            # Env symlink rejected fail-closed.
+            with mock.patch.dict(os.environ, {"SESSFORK_MOLTSKIN_CHROMIUM_PATH": str(evil_link)}):
+                with self.assertRaises(BrowserProfileError):
+                    detect_moltskin_chromium_executable()
+
+            # Discovered newer version with symlinked binary is skipped in favor of real older version.
+            real_home = tmp_p / "home"
+            kernels_root = real_home / "Library" / "Application Support" / "Moltskin" / "kernels"
+            real_159 = kernels_root / "159.0.8154.113" / "Moltskin Browser.app" / "Contents" / "MacOS" / "Chromium"
+            real_159.parent.mkdir(parents=True, exist_ok=True)
+            real_159.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            sym_160_bin = kernels_root / "160.0.0.1" / "Moltskin Browser.app" / "Contents" / "MacOS" / "Chromium"
+            sym_160_bin.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(real_target, sym_160_bin)
+
+            sym_161_dir = kernels_root / "161.0.0.1"
+            os.symlink(kernels_root / "159.0.8154.113", sym_161_dir)
+
+            with mock.patch("sessfork.vendors.sys.platform", "darwin"), mock.patch(
+                "sessfork.vendors.real_user_home", return_value=real_home
+            ), mock.patch("sessfork.vendors.shutil.which", return_value=None), mock.patch.dict(
+                os.environ, {"SESSFORK_HOME": str(real_home)}, clear=False
+            ):
+                os.environ.pop("SESSFORK_MOLTSKIN_CHROMIUM_PATH", None)
+                os.environ.pop("MOLTSKIN_CHROMIUM_BINARY", None)
+                self.assertEqual(detect_moltskin_chromium_executable(), str(real_159))
+
+                # Removing the real binary leaves only symlinks -> must raise fail-closed.
+                real_159.unlink()
+                with mock.patch("sessfork.vendors._is_safe_regular_under", autospec=True) as mock_safe:
+                    def _no_sys_apps(base: Path, parts: Any) -> Any:
+                        if str(base).startswith("/Applications/"):
+                            return None
+                        cur = base
+                        if cur.is_symlink():
+                            return None
+                        for part in parts:
+                            cur = cur / part
+                            if cur.is_symlink():
+                                return None
+                        return cur if cur.is_file() else None
+
+                    mock_safe.side_effect = _no_sys_apps
+                    with self.assertRaises(BrowserProfileError):
+                        detect_moltskin_chromium_executable()
 
 
 if __name__ == "__main__":
