@@ -388,9 +388,8 @@ impl BrowserManager {
         playbook_id_opt: Option<&str>,
         params: &HashMap<String, String>,
         save_playbook: Option<&SavePlaybookSpec>,
-        snapshot_opts: (Option<bool>, Option<bool>, Option<bool>),
+        snapshot_opts: crate::browser::ActionSnapshotOptions,
     ) -> Result<String, String> {
-        let (compact, diff, scope_modal) = snapshot_opts;
         let (ctx_name, ctx_ephemeral, _) = self.current_context_trace_meta();
         if let Some(raw_pb_id) = playbook_id_opt {
             if steps_opt.is_some() {
@@ -417,7 +416,7 @@ impl BrowserManager {
                 .ok_or_else(|| format!("Playbook '{}' not found for host '{}'", pb_id, host))?
                 .clone();
             let steps = Self::materialize_playbook_steps(&pb, params)?;
-            let res = self.tool_batch(&steps, compact, diff, scope_modal);
+            let res = self.tool_batch(&steps, snapshot_opts);
             match res {
                 Ok((mut resp, outcome)) => {
                     let stats = record_playbook_outcome(
@@ -466,7 +465,13 @@ impl BrowserManager {
                         None => String::new(),
                     };
                     let snap_fallback = self
-                        .tool_snapshot(8_000, Some(true), Some(false), scope_modal, None)
+                        .tool_snapshot(
+                            8_000,
+                            Some(true),
+                            Some(false),
+                            snapshot_opts.scope_modal,
+                            None,
+                        )
                         .unwrap_or_default();
                     Err(format!(
                         "Playbook '{}' failed and degraded gracefully{}: {}\nFallback: continue with live page controls below instead of retrying this playbook.\n\n{}",
@@ -512,7 +517,7 @@ impl BrowserManager {
             } else {
                 self.core.tabs.get(self.core.current_tab).map(|t| t.url.clone()).unwrap_or_default()
             };
-            let (mut resp, outcome) = self.tool_batch(steps, compact, diff, scope_modal)?;
+            let (mut resp, outcome) = self.tool_batch(steps, snapshot_opts)?;
             let clean_batch = outcome == BatchOutcome::Complete;
             if let Some(mut pb) = pending_pb {
                 // Replay looks up the playbook on the page where its steps start.
@@ -1358,7 +1363,8 @@ impl BrowserManager {
         if line.starts_with("DOWNLOAD_SAVED |") {
             return BatchOutcome::Complete;
         }
-        let wait_only_noop = mutations == 0 && line.starts_with("WARNING: NO_OP |");
+        let wait_only_noop = mutations == 0
+            && (line.starts_with("WARNING: NO_OP |") || line.starts_with("DISPATCHED |"));
         // An explicit UI sequence can finish before an async job does.
         // The job itself remains unconfirmed and cannot drive auto-promotion.
         let ui_completed = mutations > 0 && line.starts_with("UI_CHANGED |");
@@ -1371,9 +1377,7 @@ impl BrowserManager {
     pub(super) fn tool_batch(
         &mut self,
         steps: &[BatchStep],
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
+        snapshot_opts: crate::browser::ActionSnapshotOptions,
     ) -> Result<(String, BatchOutcome), String> {
         if steps.is_empty() || steps.len() > MAX_BATCH_STEPS {
             return Err(format!(
@@ -1383,11 +1387,12 @@ impl BrowserManager {
             ));
         }
         self.ensure_started()?;
-        let pre_opts = self.resolve_snapshot_options(compact, scope_modal);
+        let pre_opts =
+            self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
         let has_mutation_step = steps
             .iter()
             .any(|s| !matches!(s, BatchStep::WaitFor { .. }));
-        if has_mutation_step {
+        if has_mutation_step && snapshot_opts.include_snapshot {
             self.ensure_baseline_snapshot(pre_opts);
         }
         let sid = self.current_session_id()?;
@@ -2288,8 +2293,8 @@ impl BrowserManager {
 
         let saved_downloads =
             self.harvest_downloads(&sid, batch_dl_seq, Duration::from_millis(2_500), false, Some(download_start));
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        let diff_mode = self.resolve_diff_mode(diff);
+        let opts = self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
+        let diff_mode = self.resolve_diff_mode(snapshot_opts.diff);
         evidence.download_saved = mutated_dispatched > 0
             && stopped_early.is_none()
             && logs.len() == steps.len()
@@ -2306,6 +2311,7 @@ impl BrowserManager {
                 page_reloaded,
                 opts,
                 diff_mode,
+                snapshot_opts.include_snapshot,
                 (mutated_dispatched > 0).then_some(batch_net_seq),
                 evidence,
             )
@@ -2332,9 +2338,14 @@ impl BrowserManager {
             batch_section.push('\n');
         }
         if let Some(reason) = stopped_early {
-            if let Some(pos) = resp.find("\n### Receipt\nOK |") {
-                let start = pos + "\n### Receipt\n".len();
-                resp.replace_range(start..start + 2, "INCOMPLETE");
+            for prefix in ["OK |", "DISPATCHED |"] {
+                let needle = format!("\n### Receipt\n{prefix}");
+                if let Some(pos) = resp.find(&needle) {
+                    let start = pos + "\n### Receipt\n".len();
+                    let status_len = prefix.len() - " |".len();
+                    resp.replace_range(start..start + status_len, "INCOMPLETE");
+                    break;
+                }
             }
             batch_section.push_str("- ");
             batch_section.push_str(&reason);

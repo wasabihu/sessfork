@@ -31,7 +31,8 @@ mod tests;
 pub use config::BrowserConfig;
 pub use params::{
     parse_batch_params, parse_batch_steps, parse_save_playbook_spec, parse_scout_options,
-    parse_upload_paths, NavigateCallOptions, NavigateExtractMode, NavigationWaitUntil,
+    parse_upload_paths, ActionSnapshotOptions, NavigateCallOptions, NavigateExtractMode,
+    NavigationWaitUntil,
 };
 
 use handoff_ops::HandoffController;

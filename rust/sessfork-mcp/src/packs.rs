@@ -194,7 +194,8 @@ pub fn tool_pack(name: &str) -> Option<PackId> {
 
 /// Concise 1-line inline parameter card for Tier 2 MCP clients that ignore `list_changed`
 /// notifications but allow invoking tools outside the initial `tools/list` snapshot.
-pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
+/// Omits `trusted?` when layout rendering / real CDP mouse events are unavailable.
+pub fn tool_inline_param_card_for_mode(name: &str, trusted_supported: bool) -> Option<&'static str> {
     match name {
         "browser_navigate" => {
             Some("browser_navigate(url, snapshot?, compact?, waitUntil?, timeoutMs?, waitForText?, waitForTextGone?, waitForAnyText[]?, extract?, newTab?, tabId?)")
@@ -204,11 +205,13 @@ pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
             Some("browser_snapshot(ref?, maxChars?, compact?, diff?, scopeModal?, includeChrome?, tabId?)")
         }
         "browser_find" => Some("browser_find(text?, anyOf[]?, role?, maxResults?, tabId?)"),
-        "browser_click" => {
-            Some("browser_click(ref?, selector?, trusted?, settleMs?, compact?, diff?, extract?, tabId?)")
-        }
+        "browser_click" => Some(if trusted_supported {
+            "browser_click(ref?, selector?, trusted?, settleMs?, snapshot?, compact?, diff?, extract?, tabId?)"
+        } else {
+            "browser_click(ref?, selector?, settleMs?, snapshot?, compact?, diff?, extract?, tabId?)"
+        }),
         "browser_type" => {
-            Some("browser_type(text, ref?, selector?, clear?, submit?, compact?, diff?, tabId?)")
+            Some("browser_type(text, ref?, selector?, clear?, submit?, snapshot?, compact?, diff?, tabId?)")
         }
         "browser_press_key" => {
             Some("browser_press_key(key, compact?, diff?, scopeModal?, tabId?)")
@@ -235,7 +238,7 @@ pub fn tool_inline_param_card(name: &str) -> Option<&'static str> {
             Some("browser_file_upload(paths[], ref?, selector?, compact?, diff?, scopeModal?, tabId?)")
         }
         "browser_batch" => {
-            Some("browser_batch(steps[]?, playbook?, params?, savePlaybook?, compact?, diff?, scopeModal?, tabId?)")
+            Some("browser_batch(steps[]?, playbook?, params?, savePlaybook?, snapshot?, compact?, diff?, scopeModal?, tabId?)")
         }
         "browser_wait_for" => {
             Some("browser_wait_for(text?, textGone?, anyText[]?, download?, time?, snapshot?, tabId?)")
@@ -753,6 +756,7 @@ impl PackState {
         requested: &[PackId],
         mutation: &PackMutation,
         include_schemas: bool,
+        trusted_supported: bool,
     ) -> String {
         let mut lines = Vec::new();
         let verb = if action == "disable" {
@@ -807,7 +811,8 @@ impl PackState {
                     continue;
                 }
                 for &tool_name in pack.tools() {
-                    if let Some(card) = tool_inline_param_card(tool_name) {
+                    if let Some(card) = tool_inline_param_card_for_mode(tool_name, trusted_supported)
+                    {
                         lines.push(format!("- [{pack_name}] {card}", pack_name = pack.as_str()));
                     }
                 }
@@ -876,7 +881,7 @@ mod tests {
                     pack.as_str()
                 );
                 assert!(
-                    tool_inline_param_card(name).is_some(),
+                    tool_inline_param_card_for_mode(name, true).is_some(),
                     "missing inline param card for '{name}'"
                 );
             }

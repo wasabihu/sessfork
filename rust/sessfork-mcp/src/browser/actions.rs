@@ -308,9 +308,7 @@ impl BrowserManager {
         ref_id: Option<&str>,
         selector: Option<&str>,
         trusted: bool,
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
+        snapshot_opts: crate::browser::ActionSnapshotOptions,
         extract_markdown: bool,
         settle_ms: u64,
     ) -> Result<String, String> {
@@ -321,8 +319,10 @@ impl BrowserManager {
             );
         }
         self.ensure_started()?;
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        self.ensure_baseline_snapshot(opts);
+        let opts = self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
+        if snapshot_opts.include_snapshot {
+            self.ensure_baseline_snapshot(opts);
+        }
         let sid = self.current_session_id()?;
         let before_url = self
             .core.tabs
@@ -392,8 +392,8 @@ impl BrowserManager {
         evidence.download_saved = saved_downloads
             .iter()
             .any(|file| file.first_seen >= click_start);
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        let diff_mode = self.resolve_diff_mode(diff);
+        let opts = self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
+        let diff_mode = self.resolve_diff_mode(snapshot_opts.diff);
         let mut resp = self.format_action_response(
             &label,
             &before_url,
@@ -403,6 +403,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            snapshot_opts.include_snapshot,
             blocked.is_none().then_some(prev_net_seq),
             evidence,
         )?;
@@ -495,13 +496,13 @@ impl BrowserManager {
         text: &str,
         clear: bool,
         submit: bool,
-        compact: Option<bool>,
-        diff: Option<bool>,
-        scope_modal: Option<bool>,
+        snapshot_opts: crate::browser::ActionSnapshotOptions,
     ) -> Result<String, String> {
         self.ensure_started()?;
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        self.ensure_baseline_snapshot(opts);
+        let opts = self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
+        if snapshot_opts.include_snapshot {
+            self.ensure_baseline_snapshot(opts);
+        }
         let sid = self.current_session_id()?;
         let before_url = self
             .core.tabs
@@ -522,8 +523,8 @@ impl BrowserManager {
         } else {
             (false, false)
         };
-        let opts = self.resolve_snapshot_options(compact, scope_modal);
-        let diff_mode = self.resolve_diff_mode(diff);
+        let opts = self.resolve_snapshot_options(snapshot_opts.compact, snapshot_opts.scope_modal);
+        let diff_mode = self.resolve_diff_mode(snapshot_opts.diff);
         let label = format!(
             "browser_type({}{})",
             ref_id.or(selector).unwrap_or("target"),
@@ -538,6 +539,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            snapshot_opts.include_snapshot,
             blocked.is_none().then_some(prev_net_seq),
             ActionEvidence { dispatch_seq: Some(dispatch_seq), ..Default::default() },
         )
@@ -751,6 +753,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            true,
             Some(prev_net_seq),
             ActionEvidence {
                 dispatch_seq: Some(dispatch_seq),
@@ -1070,6 +1073,7 @@ impl BrowserManager {
             page_reloaded,
             opts,
             diff_mode,
+            true,
             blocked.is_none().then_some(prev_net_seq),
             ActionEvidence { dispatch_seq: Some(dispatch_seq), ..Default::default() },
         )

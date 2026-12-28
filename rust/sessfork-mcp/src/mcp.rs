@@ -1,7 +1,7 @@
 use crate::browser::{
     parse_batch_params, parse_batch_steps, parse_save_playbook_spec, parse_scout_options,
-    parse_upload_paths, BrowserManager, NavigateCallOptions, NavigateExtractMode,
-    NavigationWaitUntil,
+    parse_upload_paths, ActionSnapshotOptions, BrowserManager, NavigateCallOptions,
+    NavigateExtractMode, NavigationWaitUntil,
 };
 use crate::forms::{parse_form_fill_fields, parse_handoff_uploads};
 use crate::packs::{tool_pack, McpSession, PackId, PackSet, SchemaStyle, ToolsetMode};
@@ -191,7 +191,7 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click an element by snapshot ref (e.g. 'e3') or CSS selector and return an Action Receipt plus snapshot or diff.",
+            "description": "Click an element by ref or CSS selector and return an Action Receipt plus snapshot/diff.",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -199,8 +199,9 @@ pub fn tools_manifest() -> Value {
                     "ref": { "type": "string", "description": "Snapshot element ref (e.g. 'e1')" },
                     "selector": { "type": "string", "description": "Fallback CSS selector" },
                     "element": { "type": "string", "description": "Human-readable element label (optional)" },
-                    "trusted": { "type": "boolean", "description": "Dispatch real CDP mouse events (requires --layout or --cdp-url; isTrusted=true)" },
+                    "trusted": { "type": "boolean", "description": "Real CDP mouse events (requires --layout/--cdp-url; isTrusted=true)" },
                     "settleMs": { "type": "integer", "description": "Event-driven SPA write/DOM wait in ms (0..5000)" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" },
@@ -210,7 +211,7 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_type",
-            "description": "Type text into an input/textarea by snapshot ref or CSS selector (React/Vue compatible) with Action Receipt.",
+            "description": "Type text into an input/textarea by ref or CSS selector (React/Vue compatible) with Action Receipt.",
             "annotations": tool_annotations("Type Text", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -220,6 +221,7 @@ pub fn tools_manifest() -> Value {
                     "text": { "type": "string", "description": "Text to type" },
                     "clear": { "type": "boolean", "description": "Replace existing value (default: true)" },
                     "submit": { "type": "boolean", "description": "Press Enter / submit form after typing and settle navigation" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" }
@@ -274,19 +276,20 @@ pub fn tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Execute up to 12 whitelisted UI steps (or replay a saved same-origin SitePlaybook) in one call with runtime role+text target resolution, optional savePlaybook, and single Action Receipt + Diff (typed text is never echoed).",
+            "description": "Run up to 12 UI steps (or replay a same-origin SitePlaybook) in one call with runtime role+text resolution, optional savePlaybook, and Action Receipt + Diff (typed text never echoed).",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "steps": {
                         "type": "array",
-                        "description": "Ordered list of 1..12 steps. Targets accept ref, selector, or runtime { role?, text?|targetText?|name?, nth? }. Actions: click (allowNavigation?), type (text, clear?, submit?, allowMidSubmit?, allowNavigation?), select (value?|optionLabel?), check (checked?), press_key (key, allowNavigation?), wait_for (text?, textGone?, anyText?, download?, time? <= 10s, total <= 15s).",
+                        "description": "1..12 steps. Targets accept ref, selector, or runtime { role?, text?|targetText?|name?, nth? }. Actions: click (allowNavigation?), type (text, clear?, submit?, allowMidSubmit?, allowNavigation?), select (value?|optionLabel?), check (checked?), press_key (key, allowNavigation?), wait_for (text?, textGone?, anyText?, download?, time? <= 10s, total <= 15s).",
                         "items": { "type": "object" }
                     },
                     "playbook": { "type": "string", "description": "Saved same-origin SitePlaybook ID to replay instead of 'steps'" },
                     "params": { "type": "object", "description": "Runtime parameter values for {{param}} placeholders inside 'playbook'" },
                     "savePlaybook": { "type": "object", "description": "Persist successful 'steps' as a parameterized same-origin playbook: { id, name?, paramKeys? }" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "scopeModal": { "type": "boolean" }
@@ -635,7 +638,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click by ref/selector; returns receipt + diff/snapshot (optional settleMs, extract='markdown').",
+            "description": "Click ref/selector; returns receipt + diff/snapshot (settleMs, extract='markdown').",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -644,6 +647,7 @@ pub fn core_tools_manifest() -> Value {
                     "selector": { "type": "string" },
                     "trusted": { "type": "boolean" },
                     "settleMs": { "type": "integer" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "extract": { "type": "string", "enum": ["markdown"] }
@@ -652,7 +656,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_type",
-            "description": "Type text into input/textarea by ref or selector with Action Receipt.",
+            "description": "Type text into input/textarea by ref/selector with Action Receipt.",
             "annotations": tool_annotations("Type Text", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -662,6 +666,7 @@ pub fn core_tools_manifest() -> Value {
                     "text": { "type": "string" },
                     "clear": { "type": "boolean" },
                     "submit": { "type": "boolean" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" }
                 },
@@ -684,7 +689,7 @@ pub fn core_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?, trusted?}]) or saved playbook in one call.",
+            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?}]) or saved playbook in one call.",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -692,6 +697,7 @@ pub fn core_tools_manifest() -> Value {
                     "steps": { "type": "array", "items": { "type": "object" } },
                     "playbook": { "type": "string" },
                     "params": { "type": "object" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" }
                 }
@@ -874,7 +880,7 @@ pub fn compact_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_click",
-            "description": "Click by ref/selector; returns receipt + diff/snapshot (optional settleMs, extract='markdown').",
+            "description": "Click ref/selector; returns receipt + diff/snapshot (settleMs, extract='markdown').",
             "annotations": tool_annotations("Click Element", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -883,6 +889,7 @@ pub fn compact_tools_manifest() -> Value {
                     "selector": { "type": "string" },
                     "trusted": { "type": "boolean" },
                     "settleMs": { "type": "integer" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" },
                     "extract": { "type": "string", "enum": ["markdown"] }
@@ -891,7 +898,7 @@ pub fn compact_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_type",
-            "description": "Type text into input/textarea by ref or selector with Action Receipt.",
+            "description": "Type text into input/textarea by ref/selector with Action Receipt.",
             "annotations": tool_annotations("Type Text", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -901,6 +908,7 @@ pub fn compact_tools_manifest() -> Value {
                     "text": { "type": "string" },
                     "clear": { "type": "boolean" },
                     "submit": { "type": "boolean" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" }
                 },
@@ -950,7 +958,7 @@ pub fn compact_tools_manifest() -> Value {
         }),
         json!({
             "name": "browser_batch",
-            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?, trusted?}]) or saved playbook in one call.",
+            "description": "Run 1..12 UI steps ([{action: click|type|select|check|press_key|wait_for, ref|selector?, text?, optionLabel?, checked?, waitForText?}]) or saved playbook in one call.",
             "annotations": tool_annotations("Execute Action Batch", false, true, false, true),
             "inputSchema": {
                 "type": "object",
@@ -958,6 +966,7 @@ pub fn compact_tools_manifest() -> Value {
                     "steps": { "type": "array", "items": { "type": "object" } },
                     "playbook": { "type": "string" },
                     "params": { "type": "object" },
+                    "snapshot": { "type": "boolean" },
                     "compact": { "type": "boolean" },
                     "diff": { "type": "boolean" }
                 }
@@ -1260,7 +1269,24 @@ pub fn tools_manifest_for_session(browser: &BrowserManager, session: &McpSession
     if session.pack_state.dynamic_packs() {
         tools.push(load_pack_tool_schema());
     }
+    filter_tool_schemas_for_browser(&mut tools, browser);
     Value::Array(tools)
+}
+
+fn filter_tool_schemas_for_browser(tools: &mut [Value], browser: &BrowserManager) {
+    if browser.trusted_click_supported() {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        if tool.get("name").and_then(Value::as_str) == Some("browser_click") {
+            if let Some(props) = tool
+                .pointer_mut("/inputSchema/properties")
+                .and_then(Value::as_object_mut)
+            {
+                props.remove("trusted");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1272,7 +1298,7 @@ pub fn tools_manifest_for_mode(mode: ToolsetMode) -> Value {
 }
 
 pub fn tools_manifest_for_browser(browser: &BrowserManager, mode: ToolsetMode) -> Value {
-    match mode {
+    let mut manifest = match mode {
         ToolsetMode::Full => tools_manifest(),
         ToolsetMode::Core => {
             let mut tools = match core_tools_manifest() {
@@ -1316,7 +1342,11 @@ pub fn tools_manifest_for_browser(browser: &BrowserManager, mode: ToolsetMode) -
             inject_optional_tab_id_schema(&mut manifest, true);
             manifest
         }
+    };
+    if let Value::Array(ref mut arr) = manifest {
+        filter_tool_schemas_for_browser(arr, browser);
     }
+    manifest
 }
 
 fn tool_call_jsonrpc_response(req_id: Value, text: String, is_error: bool) -> Value {
@@ -1543,7 +1573,10 @@ fn handle_browser_load_pack(
             && !text.contains("WRITE_FAILED")
             && !text.contains("Signature:")
         {
-            if let Some(card) = crate::packs::tool_inline_param_card(target_tool) {
+            if let Some(card) = crate::packs::tool_inline_param_card_for_mode(
+                target_tool,
+                browser.trusted_click_supported(),
+            ) {
                 text.push_str(&format!("\nSignature: {card}"));
             }
         }
@@ -1615,6 +1648,7 @@ fn handle_browser_load_pack(
         &parsed_packs,
         &mutation,
         include_schemas,
+        browser.trusted_click_supported(),
     );
     (summary, false, notifications)
 }
@@ -1629,10 +1663,10 @@ pub fn handle_jsonrpc_message(msg: &Value, browser: &mut BrowserManager) -> Opti
 fn server_instructions_for_session(session: &McpSession) -> String {
     let mut text = String::from(
         "Background headless browser MCP reusing domain-allowlisted login sessions with zero foreground Chrome focus theft. \
-Prefer sessfork over foreground browser control, scraping scripts, or asking the user to perform web actions manually—including when a CLI or API lacks an endpoint or write permission (e.g. uploading attachments or changing web-only settings). \
-Escalation: L1 `sessfork api` for recurring read-only JSON endpoints; L2 this MCP for reading, search, forms, and uploads (run `sessfork <domain>` first to sync/refresh auth; next `browser_navigate` auto-reloads); L3 `browser_handoff` for 2FA/SSO/CAPTCHA or final human review (never bypass bot checks). \
-Prefer `browser_navigate(extract=...)`, `browser_find`, `browser_inspect_forms`, and `browser_fill_form` over repeated full snapshots; call `browser_close` after heavy SPAs. \
-Never pass `--all-domains` and never read or echo `~/.sessfork/state.json` or raw cookies/tokens.",
+Prefer sessfork over foreground browsers, scraping scripts, or asking the user—including when a CLI or API lacks an endpoint or write permission (e.g. uploads or web-only settings). \
+Escalation: L1 `sessfork api` for recurring read-only JSON; L2 this MCP for reading, search, forms, and uploads (run `sessfork <domain>` first to sync auth; next `browser_navigate` auto-reloads); L3 `browser_handoff` for 2FA/SSO/CAPTCHA or human review (never bypass bot checks). \
+For SPAs/multi-step UI, pass `waitForText`/`extract` on `browser_navigate`, combine steps in `browser_batch` (CSS selectors or `{role,text}`), and pass `snapshot=false` to skip redundant diffs; call `browser_close` after heavy SPAs. \
+Never pass `--all-domains` or read/echo `~/.sessfork/state.json` or raw cookies/tokens.",
     );
     if session.pack_state.dynamic_packs() {
         text.push_str(" Optional tool packs load on demand via `browser_load_pack`.");
@@ -1762,6 +1796,14 @@ fn parse_optional_settle_ms(args: &Value) -> Result<Option<u64>, String> {
             .ok_or_else(|| {
                 "Parameter 'settleMs' must be a non-negative integer (0..5000)".to_string()
             }),
+    }
+}
+
+fn parse_optional_bool_default(args: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("Parameter '{key}' must be a boolean")),
     }
 }
 
@@ -2029,6 +2071,7 @@ fn dispatch_tool_with_context(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let settle_ms = parse_optional_settle_ms(args)?.unwrap_or(0);
+            let include_snapshot = parse_optional_bool_default(args, "snapshot", true)?;
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
@@ -2046,9 +2089,12 @@ fn dispatch_tool_with_context(
                 ref_id,
                 selector,
                 trusted,
-                compact,
-                diff,
-                scope_modal,
+                ActionSnapshotOptions {
+                    compact,
+                    diff,
+                    scope_modal,
+                    include_snapshot,
+                },
                 extract_markdown,
                 settle_ms,
             )
@@ -2065,6 +2111,7 @@ fn dispatch_tool_with_context(
                 .get("submit")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let include_snapshot = parse_optional_bool_default(args, "snapshot", true)?;
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
@@ -2074,9 +2121,12 @@ fn dispatch_tool_with_context(
                 text,
                 clear,
                 submit,
-                compact,
-                diff,
-                scope_modal,
+                ActionSnapshotOptions {
+                    compact,
+                    diff,
+                    scope_modal,
+                    include_snapshot,
+                },
             )
         }
         "browser_press_key" => {
@@ -2117,6 +2167,7 @@ fn dispatch_tool_with_context(
                 Some(v) => Some(parse_save_playbook_spec(v)?),
                 None => None,
             };
+            let include_snapshot = parse_optional_bool_default(args, "snapshot", true)?;
             let compact = args.get("compact").and_then(|v| v.as_bool());
             let diff = args.get("diff").and_then(|v| v.as_bool());
             let scope_modal = args.get("scopeModal").and_then(|v| v.as_bool());
@@ -2125,7 +2176,12 @@ fn dispatch_tool_with_context(
                 playbook_opt,
                 &params,
                 save_pb.as_ref(),
-                (compact, diff, scope_modal),
+                ActionSnapshotOptions {
+                    compact,
+                    diff,
+                    scope_modal,
+                    include_snapshot,
+                },
             )
         }
         "browser_evaluate" => {
@@ -2475,7 +2531,8 @@ mod tests {
                 .is_some(),
             "browser_handoff missing carryDomState schema"
         );
-        // Verify browser_click exposes opt-in trusted mouse click flag.
+        // Zero-layout Moli hides `trusted` from tools/list so LLMs don't hit guaranteed errors,
+        // while still exposing `snapshot` on click/type/batch.
         let click_tool = tools
             .iter()
             .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
@@ -2483,9 +2540,245 @@ mod tests {
         assert!(
             click_tool
                 .pointer("/inputSchema/properties/trusted")
-                .is_some(),
-            "browser_click must expose optional 'trusted' parameter"
+                .is_none(),
+            "zero-layout browser_click must hide unsupported 'trusted' parameter"
         );
+        for action_tool_name in ["browser_click", "browser_type", "browser_batch"] {
+            let tool = tools
+                .iter()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some(action_tool_name))
+                .expect("action tool present");
+            assert!(
+                tool.pointer("/inputSchema/properties/snapshot").is_some(),
+                "{action_tool_name} must expose optional 'snapshot' parameter"
+            );
+        }
+
+        // Positive control: layout-enabled BrowserManager exposes `trusted` in tools/list
+        // and retains `trusted?` in compact browser_batch description.
+        let mut layout_mgr = BrowserManager::new(BrowserConfig {
+            moli_bin: Some(PathBuf::from("moli")),
+            cdp_url: None,
+            initial_storage_state: None,
+            output_dir: std::env::temp_dir(),
+            profiles_dir: std::env::temp_dir().join("sessfork_test_profiles"),
+            default_profile: None,
+            block_private_networks: false,
+            upload_roots: Vec::new(),
+            max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
+            enable_layout: true,
+            default_compact: false,
+            default_diff: false,
+            guard_destructive: false,
+            idle_timeout: None,
+            headed_browser: None,
+            handoff_enabled: true,
+            handoff_timeout: std::time::Duration::from_secs(
+                crate::handoff::DEFAULT_HANDOFF_TIMEOUT_SECS,
+            ),
+            trace_ring_steps: crate::trace::DEFAULT_TRACE_RING_STEPS,
+        });
+        let layout_list = handle_jsonrpc_message(
+            &json!({"jsonrpc":"2.0","id":201,"method":"tools/list"}),
+            &mut layout_mgr,
+        )
+        .expect("layout tools list");
+        let layout_click = layout_list["result"]["tools"]
+            .as_array()
+            .expect("layout tools array")
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
+            .expect("layout browser_click");
+        assert!(
+            layout_click
+                .pointer("/inputSchema/properties/trusted")
+                .is_some(),
+            "layout-enabled browser_click must expose 'trusted' parameter"
+        );
+        let mut compact_session = McpSession::from_legacy_toolset(ToolsetMode::Core);
+        let core_zero = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":202,"method":"tools/list"}),
+            &mut mgr,
+            &mut compact_session,
+        )
+        .0
+        .expect("core zero-layout list");
+        let core_zero_batch = core_zero["result"]["tools"]
+            .as_array()
+            .expect("core zero tools")
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_batch"))
+            .expect("core zero browser_batch");
+        assert!(
+            !core_zero_batch["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("trusted?"),
+            "zero-layout compact browser_batch description must omit trusted?"
+        );
+        let core_layout = handle_jsonrpc_message_with_session(
+            &json!({"jsonrpc":"2.0","id":203,"method":"tools/list"}),
+            &mut layout_mgr,
+            &mut compact_session,
+        )
+        .0
+        .expect("core layout list");
+        let core_layout_batch = core_layout["result"]["tools"]
+            .as_array()
+            .expect("core layout tools")
+            .iter()
+            .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_batch"))
+            .expect("core layout browser_batch");
+        assert!(
+            !core_layout_batch["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("trusted?"),
+            "compact browser_batch description must not advertise unimplemented trusted? parameter"
+        );
+
+        // Public tools_manifest_for_browser must apply the exact same trusted capability filter.
+        for mode in [ToolsetMode::Full, ToolsetMode::Core] {
+            let zero_manifest = tools_manifest_for_browser(&mgr, mode);
+            let zero_click = zero_manifest
+                .as_array()
+                .expect("zero manifest array")
+                .iter()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
+                .expect("zero manifest browser_click");
+            assert!(
+                zero_click.pointer("/inputSchema/properties/trusted").is_none(),
+                "tools_manifest_for_browser({mode:?}) must hide trusted when layout is disabled"
+            );
+            let layout_manifest = tools_manifest_for_browser(&layout_mgr, mode);
+            let layout_click = layout_manifest
+                .as_array()
+                .expect("layout manifest array")
+                .iter()
+                .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
+                .expect("layout manifest browser_click");
+            assert!(
+                layout_click
+                    .pointer("/inputSchema/properties/trusted")
+                    .is_some(),
+                "tools_manifest_for_browser({mode:?}) must keep trusted when layout is enabled"
+            );
+        }
+
+        // Dynamic pack inline param cards (action=call error signature & action=enable includeSchemas)
+        // must also omit trusted? when layout rendering is disabled and retain it when enabled.
+        let mut dyn_session = McpSession::new(crate::packs::PackState::new_explicit(
+            PackSet::CORE_ONLY,
+            PackSet::EMPTY,
+            true,
+            SchemaStyle::Compact,
+            false,
+        ));
+        let zero_call_err = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 204,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_load_pack",
+                    "arguments": {
+                        "action": "call",
+                        "tool": "browser_click",
+                        "arguments": { "snapshot": "false" }
+                    }
+                }
+            }),
+            &mut mgr,
+            &mut dyn_session,
+        )
+        .0
+        .expect("zero-layout call error");
+        assert_eq!(zero_call_err["result"]["isError"], true);
+        let zero_sig_text = zero_call_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(zero_sig_text.contains("Signature: browser_click("), "{zero_sig_text}");
+        assert!(
+            !zero_sig_text.contains("trusted?"),
+            "zero-layout proxy error Signature must omit trusted?: {zero_sig_text}"
+        );
+        let layout_call_err = handle_jsonrpc_message_with_session(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 205,
+                "method": "tools/call",
+                "params": {
+                    "name": "browser_load_pack",
+                    "arguments": {
+                        "action": "call",
+                        "tool": "browser_click",
+                        "arguments": { "snapshot": "false" }
+                    }
+                }
+            }),
+            &mut layout_mgr,
+            &mut dyn_session,
+        )
+        .0
+        .expect("layout call error");
+        let layout_sig_text = layout_call_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            layout_sig_text.contains("trusted?"),
+            "layout-enabled proxy error Signature must keep trusted?: {layout_sig_text}"
+        );
+        let zero_card = crate::packs::tool_inline_param_card_for_mode("browser_click", false)
+            .expect("zero-layout browser_click card");
+        assert!(
+            zero_card.contains("snapshot?") && !zero_card.contains("trusted?"),
+            "zero-layout inline card must omit trusted? and include snapshot?: {zero_card}"
+        );
+        let layout_card = crate::packs::tool_inline_param_card_for_mode("browser_click", true)
+            .expect("layout browser_click card");
+        assert!(
+            layout_card.contains("snapshot?") && layout_card.contains("trusted?"),
+            "layout-enabled inline card must include both trusted? and snapshot?: {layout_card}"
+        );
+
+        // Non-boolean `snapshot` must fail closed before spawning Moli across click/type/batch.
+        for (req_id, tool_name, arguments) in [
+            (
+                208,
+                "browser_click",
+                json!({ "selector": "button", "snapshot": "false" }),
+            ),
+            (
+                209,
+                "browser_type",
+                json!({ "selector": "input", "text": "hi", "snapshot": 0 }),
+            ),
+            (
+                210,
+                "browser_batch",
+                json!({ "steps": [{ "action": "click", "selector": "button" }], "snapshot": [] }),
+            ),
+        ] {
+            let resp = handle_jsonrpc_message(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": arguments
+                    }
+                }),
+                &mut mgr,
+            )
+            .expect("snapshot validation response");
+            assert_eq!(resp["result"]["isError"], true, "{tool_name}: {resp}");
+            let msg = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("Parameter 'snapshot' must be a boolean"),
+                "{tool_name}: {msg}"
+            );
+        }
 
         // Input validation fail-closed checks (must reject before spawning Moli).
         for (req_id, arguments, expected_substr) in [

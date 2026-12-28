@@ -1830,9 +1830,12 @@ fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_is
             "tok-fixture-iframe-001",
             true,
             false,
-            Some(false),
-            Some(false),
-            Some(false),
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(false),
+                diff: Some(false),
+                scope_modal: Some(false),
+                include_snapshot: true,
+            },
         )
         .expect("type into same-origin iframe input");
     assert!(type_out.contains("### Receipt"));
@@ -1841,9 +1844,12 @@ fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_is
             Some("e3"),
             None,
             false,
-            Some(false),
-            Some(false),
-            Some(false),
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(false),
+                diff: Some(false),
+                scope_modal: Some(false),
+                include_snapshot: true,
+            },
             false,
             0,
         )
@@ -1852,7 +1858,14 @@ fn mock_cdp_subtree_snapshot_and_same_origin_iframe_actions_with_cross_origin_is
 
     // 5. Clicking a structural container ref fails closed with actionable guidance.
     let click_container_err = mgr
-        .tool_click_with_settle(Some("c1"), None, false, None, None, None, false, 0)
+        .tool_click_with_settle(
+            Some("c1"),
+            None,
+            false,
+            crate::browser::ActionSnapshotOptions::default(),
+            false,
+            0,
+        )
         .expect_err("container ref cannot be clicked");
     assert!(click_container_err.contains("structural container ref"));
 
@@ -3000,11 +3013,531 @@ fn single_step_batch_click_with_wait_probe_handles_destroyed_context_as_navigati
         },
     ];
     let (resp, outcome) = mgr
-        .tool_batch(&steps, Some(true), Some(false), None)
+        .tool_batch(
+            &steps,
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(true),
+                diff: Some(false),
+                scope_modal: None,
+                include_snapshot: true,
+            },
+        )
         .expect("destroyed context during awaited click must be treated as navigation");
     assert_eq!(outcome, BatchOutcome::Complete);
     assert!(resp.contains("click(e1) -> OK (navigated)"), "{resp}");
     assert!(resp.contains("Dashboard ready"), "{resp}");
+
+    mgr.core.cdp = None;
+    let _ = srv.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn action_snapshot_false_skips_ax_tree_and_returns_receipt_only() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::OwnedFd;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let (srv_read, cli_write) = std::io::pipe().expect("pipe1");
+    let (cli_read, mut srv_write) = std::io::pipe().expect("pipe2");
+    let cli_read_file = fs::File::from(OwnedFd::from(cli_read));
+    let cli_write_file = fs::File::from(OwnedFd::from(cli_write));
+    let ax_calls = Arc::new(AtomicUsize::new(0));
+    let ax_calls_srv = Arc::clone(&ax_calls);
+
+    let srv = std::thread::spawn(move || {
+        let mut reader = BufReader::new(srv_read);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(0, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    if let Ok(req) = serde_json::from_slice::<Value>(&buf) {
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let reply = match method {
+                            "Accessibility.getFullAXTree" => {
+                                ax_calls_srv.fetch_add(1, Ordering::SeqCst);
+                                json!({
+                                    "id": id,
+                                    "result": {
+                                        "nodes": [
+                                            { "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] },
+                                            { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Like" } }
+                                        ]
+                                    }
+                                })
+                            }
+                            "Runtime.evaluate" => {
+                                let expr = req
+                                    .pointer("/params/expression")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if expr.contains("document.readyState") {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "value": {
+                                                    "url": "https://x.com/wasabi1029/status/123",
+                                                    "title": "Post / X",
+                                                    "readyState": "complete"
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if expr.contains("querySelector") {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "objectId": "obj-like" } }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "value": "ok" } }
+                                    })
+                                }
+                            }
+                            "Page.getFrameTree" => json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": {
+                                            "id": "frame-top",
+                                            "url": "https://x.com/wasabi1029/status/123"
+                                        }
+                                    }
+                                }
+                            }),
+                            "DOM.getDocument" => json!({
+                                "id": id,
+                                "result": { "root": { "nodeId": 1 } }
+                            }),
+                            "DOM.querySelector" => json!({
+                                "id": id,
+                                "result": { "nodeId": 7 }
+                            }),
+                            "DOM.resolveNode" => json!({
+                                "id": id,
+                                "result": { "object": { "objectId": "obj-like" } }
+                            }),
+                            "Runtime.callFunctionOn" => json!({
+                                "id": id,
+                                "result": { "result": { "value": { "blocked": null } } }
+                            }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        let mut out = serde_json::to_vec(&reply).expect("serialize");
+                        out.push(0);
+                        srv_write.write_all(&out).expect("write");
+                        srv_write.flush().expect("flush");
+                    }
+                }
+            }
+        }
+    });
+
+    let mut mgr = make_hook_test_manager(false, false);
+    mgr.core.cdp = Some(CdpPipeClient::from_pipe_files_for_test(
+        cli_read_file,
+        cli_write_file,
+    ));
+
+    // 1. snapshot=false on browser_click skips Accessibility.getFullAXTree completely.
+    // Here the initial tab URL ("https://hook.example/settings") changes to x.com,
+    // so observable navigation yields OK | URL changed: ... | snapshot omitted.
+    let click_resp = mgr
+        .tool_click_with_settle(
+            None,
+            Some("[data-testid='like']"),
+            false,
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(true),
+                diff: Some(true),
+                scope_modal: None,
+                include_snapshot: false,
+            },
+            false,
+            0,
+        )
+        .expect("click with snapshot=false");
+    assert_eq!(
+        ax_calls.load(Ordering::SeqCst),
+        0,
+        "snapshot=false must not fetch AXTree"
+    );
+    assert!(click_resp.contains("### Page"), "{click_resp}");
+    assert!(click_resp.contains("### Receipt\nOK | URL changed:"), "{click_resp}");
+    assert!(click_resp.contains("snapshot omitted"), "{click_resp}");
+    assert!(!click_resp.contains("### Snapshot"), "{click_resp}");
+    assert!(!click_resp.contains("### Diff"), "{click_resp}");
+
+    // 1b. snapshot=false on browser_type (same URL, 0 observable changes) skips AXTree
+    // and emits DISPATCHED (not OK) so unverified actions never pollute learning/playbooks.
+    let type_resp = mgr
+        .tool_type(
+            None,
+            Some("[data-testid='tweetTextarea_0']"),
+            "hello world",
+            true,
+            false,
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(true),
+                diff: Some(true),
+                scope_modal: None,
+                include_snapshot: false,
+            },
+        )
+        .expect("type with snapshot=false");
+    assert_eq!(
+        ax_calls.load(Ordering::SeqCst),
+        0,
+        "type snapshot=false must not fetch AXTree"
+    );
+    assert!(
+        type_resp.contains("### Receipt\nDISPATCHED |"),
+        "same-page zero-change snapshot=false must emit DISPATCHED: {type_resp}"
+    );
+    assert!(!BrowserManager::action_allows_learning(&type_resp));
+    assert!(type_resp.contains("snapshot omitted"), "{type_resp}");
+    assert!(!type_resp.contains("### Snapshot"), "{type_resp}");
+    assert!(!type_resp.contains("### Diff"), "{type_resp}");
+
+    // 2. snapshot=false on browser_batch (same URL, 0 observable changes) also skips AXTree,
+    // emits DISPATCHED, and reports BatchOutcome::Incomplete so savePlaybook/ok_count stay clean.
+    let batch_steps = vec![BatchStep::Click {
+        target: BatchTarget {
+            ref_id: None,
+            selector: Some("[data-testid='like']".to_string()),
+            role: None,
+            text: None,
+            nth: 0,
+        },
+        allow_navigation: false,
+    }];
+    let (batch_resp, outcome) = mgr
+        .tool_batch(
+            &batch_steps,
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(true),
+                diff: Some(true),
+                scope_modal: None,
+                include_snapshot: false,
+            },
+        )
+        .expect("batch with snapshot=false");
+    assert_eq!(outcome, BatchOutcome::Incomplete);
+    assert_eq!(
+        ax_calls.load(Ordering::SeqCst),
+        0,
+        "batch snapshot=false must not fetch AXTree"
+    );
+    assert!(batch_resp.contains("### Batch"), "{batch_resp}");
+    assert!(
+        batch_resp.contains("### Receipt\nDISPATCHED |"),
+        "unverified batch snapshot=false must emit DISPATCHED: {batch_resp}"
+    );
+    assert!(!BrowserManager::action_allows_learning(&batch_resp));
+    assert!(batch_resp.contains("snapshot omitted"), "{batch_resp}");
+    assert!(!batch_resp.contains("### Snapshot"), "{batch_resp}");
+    assert!(!batch_resp.contains("### Diff"), "{batch_resp}");
+
+    // 3. Control: default snapshot=true still fetches AXTree and returns snapshot.
+    let default_resp = mgr
+        .tool_click_with_settle(
+            None,
+            Some("[data-testid='like']"),
+            false,
+            crate::browser::ActionSnapshotOptions::default(),
+            false,
+            0,
+        )
+        .expect("click with default snapshot=true");
+    assert!(
+        ax_calls.load(Ordering::SeqCst) > 0,
+        "default snapshot=true must still fetch AXTree"
+    );
+    assert!(default_resp.contains("### Snapshot"), "{default_resp}");
+
+    mgr.core.cdp = None;
+    let _ = srv.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn action_snapshot_false_p1_p2_invariants() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::OwnedFd;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let (srv_read, cli_write) = std::io::pipe().expect("pipe1");
+    let (cli_read, mut srv_write) = std::io::pipe().expect("pipe2");
+    let cli_read_file = fs::File::from(OwnedFd::from(cli_read));
+    let cli_write_file = fs::File::from(OwnedFd::from(cli_write));
+    // Phase 0: same-page https://app.example/a (no network error)
+    // Phase 1: navigate to https://app.example/b (no network error)
+    // Phase 2: navigate to https://app.example/c + background POST 500 after dispatch
+    // Phase 3: stay on https://app.example/c + direct POST 500 (0 UI progress -> WRITE_FAILED)
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_srv = Arc::clone(&phase);
+
+    let srv = std::thread::spawn(move || {
+        let mut reader = BufReader::new(srv_read);
+        let mut buf = Vec::new();
+        let mut net_req_id = 0usize;
+        let send_msg = |writer: &mut std::io::PipeWriter, msg: &Value| {
+            let mut out = serde_json::to_vec(msg).expect("serialize");
+            out.push(0);
+            writer.write_all(&out).expect("write");
+            writer.flush().expect("flush");
+        };
+        loop {
+            buf.clear();
+            match reader.read_until(0, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    if let Ok(req) = serde_json::from_slice::<Value>(&buf) {
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        let cur_phase = phase_srv.load(Ordering::SeqCst);
+                        let cur_url = match cur_phase {
+                            0 => "https://app.example/a",
+                            1 => "https://app.example/b",
+                            _ => "https://app.example/c",
+                        };
+                        let reply = match method {
+                            "Runtime.evaluate" => {
+                                let expr = req
+                                    .pointer("/params/expression")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if expr.contains("document.readyState") {
+                                    if cur_phase == 2 || cur_phase == 3 {
+                                        net_req_id += 1;
+                                        let rid = format!("bg-err-{net_req_id}");
+                                        send_msg(
+                                            &mut srv_write,
+                                            &json!({
+                                                "method": "Network.requestWillBeSent",
+                                                "sessionId": "S_HOOK",
+                                                "params": {
+                                                    "requestId": rid,
+                                                    "type": "Fetch",
+                                                    "request": {
+                                                        "method": "POST",
+                                                        "url": "https://app.example/api/telemetry"
+                                                    }
+                                                }
+                                            }),
+                                        );
+                                        send_msg(
+                                            &mut srv_write,
+                                            &json!({
+                                                "method": "Network.responseReceived",
+                                                "sessionId": "S_HOOK",
+                                                "params": {
+                                                    "requestId": rid,
+                                                    "type": "Fetch",
+                                                    "response": {
+                                                        "url": "https://app.example/api/telemetry",
+                                                        "status": 500,
+                                                        "mimeType": "application/json",
+                                                        "headers": {}
+                                                    }
+                                                }
+                                            }),
+                                        );
+                                        send_msg(
+                                            &mut srv_write,
+                                            &json!({
+                                                "method": "Network.loadingFinished",
+                                                "sessionId": "S_HOOK",
+                                                "params": {
+                                                    "requestId": rid,
+                                                    "encodedDataLength": 64.0
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "value": {
+                                                    "url": cur_url,
+                                                    "title": "App",
+                                                    "readyState": "complete"
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if expr.contains("querySelector") {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "objectId": "obj-btn" } }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "value": "ok" } }
+                                    })
+                                }
+                            }
+                            "Page.getFrameTree" => json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": {
+                                            "id": "frame-top",
+                                            "url": cur_url
+                                        }
+                                    }
+                                }
+                            }),
+                            "DOM.getDocument" => json!({
+                                "id": id,
+                                "result": { "root": { "nodeId": 1 } }
+                            }),
+                            "DOM.querySelector" => json!({
+                                "id": id,
+                                "result": { "nodeId": 7 }
+                            }),
+                            "DOM.resolveNode" => json!({
+                                "id": id,
+                                "result": { "object": { "objectId": "obj-btn" } }
+                            }),
+                            "Runtime.callFunctionOn" => json!({
+                                "id": id,
+                                "result": { "result": { "value": { "blocked": null } } }
+                            }),
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        send_msg(&mut srv_write, &reply);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut mgr = make_hook_test_manager(false, false);
+    mgr.core.cdp = Some(CdpPipeClient::from_pipe_files_for_test(
+        cli_read_file,
+        cli_write_file,
+    ));
+    mgr.core.tabs[0].url = "https://app.example/a".to_string();
+    mgr.core.tabs[0].title = "App".to_string();
+    mgr.core.tabs[0]
+        .ax
+        .selector_ref_map
+        .insert("f1".to_string(), "button[type='submit']".to_string());
+    mgr.core.tabs[0].consecutive_no_op = Some(("browser_click(e1)".to_string(), 2));
+
+    let no_snap = crate::browser::ActionSnapshotOptions {
+        compact: Some(true),
+        diff: Some(true),
+        scope_modal: None,
+        include_snapshot: false,
+    };
+
+    // P2-4 + P1-2 (same-page): resets consecutive_no_op, retains selector_ref_map, emits DISPATCHED.
+    let same_page_resp = mgr
+        .tool_click_with_settle(None, Some("button.same"), false, no_snap, false, 0)
+        .expect("same-page snapshot=false click");
+    assert!(
+        same_page_resp.contains("### Receipt\nDISPATCHED |"),
+        "{same_page_resp}"
+    );
+    assert!(!BrowserManager::action_allows_learning(&same_page_resp));
+    assert!(
+        mgr.core.tabs[0].consecutive_no_op.is_none(),
+        "same-page snapshot=false action must reset consecutive_no_op streak"
+    );
+    assert!(
+        mgr.core.tabs[0].ax.selector_ref_map.contains_key("f1"),
+        "same-page snapshot=false action must keep selector_ref_map intact"
+    );
+
+    // P1-1 (stopped_early on DISPATCHED): batch stopped_early must rewrite DISPATCHED -> INCOMPLETE.
+    let early_steps = vec![
+        BatchStep::Click {
+            target: BatchTarget {
+                ref_id: None,
+                selector: Some("button.same".to_string()),
+                role: None,
+                text: None,
+                nth: 0,
+            },
+            allow_navigation: false,
+        },
+        BatchStep::WaitFor {
+            text: None,
+            text_gone: None,
+            any_text: Vec::new(),
+            download: false,
+            seconds: Some(100.0),
+        },
+    ];
+    let (early_resp, early_outcome) = mgr
+        .tool_batch(&early_steps, no_snap)
+        .expect("stopped_early batch with snapshot=false");
+    assert_eq!(early_outcome, BatchOutcome::Incomplete);
+    assert!(
+        early_resp.contains("### Receipt\nINCOMPLETE |"),
+        "stopped_early must replace DISPATCHED with INCOMPLETE: {early_resp}"
+    );
+    assert!(early_resp.contains("STOPPED_TIMEOUT"), "{early_resp}");
+
+    // P1-2 (cross-page): navigation under snapshot=false clears selector_ref_map so stale f1 fails closed.
+    phase.store(1, Ordering::SeqCst);
+    let nav_resp = mgr
+        .tool_click_with_settle(None, Some("a.next"), false, no_snap, false, 0)
+        .expect("navigating snapshot=false click");
+    assert!(nav_resp.contains("### Receipt\nOK | URL changed:"), "{nav_resp}");
+    assert!(
+        mgr.core.tabs[0].ax.selector_ref_map.is_empty(),
+        "navigation under snapshot=false must call clear_snapshot_state() to clear stale selector_ref_map"
+    );
+    let stale_ref_err = mgr
+        .tool_click_with_settle(Some("f1"), None, false, no_snap, false, 0)
+        .expect_err("stale cross-page f1 must fail closed after snapshot=false navigation");
+    assert!(stale_ref_err.contains("not found in current snapshot"), "{stale_ref_err}");
+
+    // P1-3 (downgrade): URL change + background POST 500 after dispatch -> WRITE_UNCONFIRMED (not WRITE_FAILED).
+    phase.store(2, Ordering::SeqCst);
+    let bg_err_resp = mgr
+        .tool_click_with_settle(None, Some("a.checkout"), false, no_snap, false, 0)
+        .expect("navigating click with background POST 500");
+    assert!(
+        bg_err_resp.contains("### Receipt\nWRITE_UNCONFIRMED |"),
+        "UI progress + post-dispatch background POST 500 must downgrade to WRITE_UNCONFIRMED: {bg_err_resp}"
+    );
+    assert!(
+        bg_err_resp.contains("HTTP error observed; link to this action uncertain"),
+        "{bg_err_resp}"
+    );
+
+    // P1-3 (negative control): 0 UI progress + POST 500 must remain WRITE_FAILED.
+    phase.store(3, Ordering::SeqCst);
+    let direct_err_resp = mgr
+        .tool_click_with_settle(None, Some("button.save"), false, no_snap, false, 0)
+        .expect("same-page click with POST 500");
+    assert!(
+        direct_err_resp.contains("### Receipt\nWRITE_FAILED |"),
+        "0 UI progress + POST 500 must stay WRITE_FAILED: {direct_err_resp}"
+    );
 
     mgr.core.cdp = None;
     let _ = srv.join();

@@ -81,6 +81,25 @@ impl NavigateExtractMode {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ActionSnapshotOptions {
+    pub compact: Option<bool>,
+    pub diff: Option<bool>,
+    pub scope_modal: Option<bool>,
+    pub include_snapshot: bool,
+}
+
+impl Default for ActionSnapshotOptions {
+    fn default() -> Self {
+        Self {
+            compact: None,
+            diff: None,
+            scope_modal: None,
+            include_snapshot: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NavigateCallOptions {
     pub include_snapshot: bool,

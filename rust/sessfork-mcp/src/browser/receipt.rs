@@ -387,7 +387,7 @@ impl BrowserManager {
         }
     }
 
-    pub(super) fn trusted_click_supported(&self) -> bool {
+    pub fn trusted_click_supported(&self) -> bool {
         self.core.cfg.enable_layout || self.core.cfg.cdp_url.is_some() || self.default_profile_uses_launcher()
     }
 
@@ -629,6 +629,25 @@ impl BrowserManager {
         }
     }
 
+    fn should_downgrade_background_write_failure(
+        status: &str,
+        effective_ui_changed: bool,
+        triggered_writes: &[&crate::network::NetworkEntry],
+        evidence: &ActionEvidence,
+    ) -> bool {
+        // A failed background fetch alongside UI progress need not belong to
+        // this action. When the action produced 0 UI progress (or was explicitly
+        // waited through), keep direct HTTP errors as WRITE_FAILED.
+        status == "WRITE_FAILED"
+            && effective_ui_changed
+            && triggered_writes.iter().any(|e| {
+                e.resource_type != "Document"
+                    && (e.failed || e.status.is_some_and(|s| s >= 400))
+                    && (evidence.dispatch_seq.is_some_and(|seq| e.seq > seq)
+                        || evidence.waited_through.is_none_or(|seq| e.seq > seq))
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn format_action_response(
         &mut self,
@@ -640,6 +659,7 @@ impl BrowserManager {
         page_reloaded: bool,
         opts: SnapshotOptions,
         diff_mode: bool,
+        include_snapshot: bool,
         prev_net_seq: Option<u64>,
         evidence: ActionEvidence,
     ) -> Result<String, String> {
@@ -652,6 +672,177 @@ impl BrowserManager {
         // already hold a baseline snapshot: skip redundant AXTree fetch AND preserve `prev` so
         // any concurrent background DOM change is never swallowed.
         let trusted_supported = self.trusted_click_supported();
+        if !include_snapshot {
+            let prev_url = prev
+                .as_ref()
+                .map(|p| p.url.clone())
+                .unwrap_or_else(|| before_url.to_string());
+            let prev_title = prev.as_ref().map(|p| p.title.clone());
+            if let Some(ActionBlock::DomState(reason)) = blocked {
+                if prev_net_seq.is_none() {
+                    let streak = self.track_no_op_streak(action_label, true);
+                    let loop_hint =
+                        Self::format_loop_guard_suffix_for_mode(streak, trusted_supported);
+                    let (url, title) = match prev {
+                        Some(p) => {
+                            let u = p.url.clone();
+                            let t = p.title.clone();
+                            if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
+                                tab.ax.last_snapshot = Some(p);
+                            }
+                            (u, t)
+                        }
+                        None => self
+                            .sync_current_page_meta()
+                            .map(|(u, t, _)| (u, t))
+                            .unwrap_or_else(|_| (before_url.to_string(), String::new())),
+                    };
+                    return Ok(format!(
+                        "### Page\n- Page URL: {}\n- Page Title: {}\n\n### Receipt\nWARNING: NO_OP | {} target is {} (0 page changes). Resolve prerequisite validation or enable the control first.{}\n",
+                        url, title, action_label, reason, loop_hint
+                    ));
+                }
+            }
+
+            self.mark_current_tab_action_dispatched();
+            // Stale baseline was already removed via `.take()` above so the next
+            // snapshot=true call builds a clean baseline instead of diffing across
+            // skipped actions.
+            let sid_opt = self.current_session_id().ok();
+            if blocked.is_none() && !should_settle {
+                if let (Some(seq), Some(sid)) = (prev_net_seq, sid_opt.as_deref()) {
+                    if let Ok(c) = self.cdp() {
+                        let writes = Self::collect_triggered_writes(c, sid, seq);
+                        if writes.iter().any(Self::entry_still_inflight) {
+                            c.wait_for_writes_since(sid, seq, NO_OP_NETWORK_RECHECK_DELAY);
+                        }
+                    }
+                }
+            }
+            let (url, title, _) = self.sync_current_page_meta()?;
+            let url_changed = url != prev_url;
+            if url_changed && normalize_origin(&url) != normalize_origin(&prev_url) {
+                self.reconcile_tab_landed_origin(self.core.current_tab);
+            }
+            let title_changed = prev_title.as_deref().is_some_and(|t| t != title);
+            let new_popups = if blocked.is_none() {
+                self.collect_new_popups_for_current_tab()
+            } else {
+                Vec::new()
+            };
+            let triggered_write_entries: Vec<crate::network::NetworkEntry> =
+                match (prev_net_seq, sid_opt.as_deref()) {
+                    (Some(seq), Some(sid)) => self
+                        .cdp()
+                        .ok()
+                        .map(|c| Self::collect_triggered_writes(c, sid, seq))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+            let triggered_writes: Vec<&crate::network::NetworkEntry> =
+                triggered_write_entries.iter().collect();
+
+            if url_changed || page_reloaded {
+                if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
+                    tab.clear_snapshot_state();
+                    tab.staged_uploads.clear();
+                    tab.consecutive_no_op = None;
+                }
+            }
+            self.track_no_op_streak(action_label, false);
+
+            let receipt = if let Some(block) = blocked.filter(|_| triggered_writes.is_empty()) {
+                match block {
+                    ActionBlock::DomState(reason) => format!(
+                        "INCOMPLETE | {action_label} | Later step blocked: target is {reason}. Check earlier steps before retrying."
+                    ),
+                    ActionBlock::Guarded(intercept) => {
+                        format_guard_receipt(action_label, intercept, self.core.cfg.handoff_enabled)
+                    }
+                }
+            } else if evidence.download_saved
+                && triggered_writes.is_empty()
+                && !url_changed
+                && !page_reloaded
+                && new_popups.is_empty()
+                && blocked.is_none()
+            {
+                format!("DOWNLOAD_SAVED | {action_label} | File saved without a page change.")
+            } else {
+                let mut parts: Vec<String> = Vec::with_capacity(4);
+                if url_changed {
+                    parts.push(format!("URL changed: {} -> {}", prev_url, url));
+                } else if page_reloaded {
+                    parts.push("Page reloaded".to_string());
+                }
+                if title_changed && !url_changed {
+                    parts.push(format!("Title changed: \"{}\"", title));
+                }
+                if !new_popups.is_empty() {
+                    parts.push(format!(
+                        "Opened {} popup tab(s) from tab {}",
+                        new_popups.len(),
+                        self.core.current_tab
+                    ));
+                }
+                if !triggered_writes.is_empty() {
+                    let ui_changed = !parts.is_empty();
+                    let mut status = Self::write_status(
+                        &triggered_writes,
+                        blocked.is_none() && ui_changed,
+                    );
+                    if Self::should_downgrade_background_write_failure(
+                        status,
+                        ui_changed,
+                        &triggered_writes,
+                        &evidence,
+                    ) {
+                        status = "WRITE_UNCONFIRMED";
+                        parts.push("HTTP error observed; link to this action uncertain".to_string());
+                    }
+                    parts.push(Self::format_compact_api_list(&triggered_writes, 2));
+                    if let Some(block) = blocked {
+                        parts.push(match block {
+                            ActionBlock::DomState(reason) => {
+                                format!("Later step blocked: target is {reason}")
+                            }
+                            ActionBlock::Guarded(intercept) => format_guard_receipt(
+                                action_label,
+                                intercept,
+                                self.core.cfg.handoff_enabled,
+                            ),
+                        });
+                    }
+                    format!(
+                        "{status} | {action_label} | {}. Do not repeat. Verify the result via browser_network or browser_wait_for.",
+                        parts.join(" | ")
+                    )
+                } else if evidence.file_selected {
+                    format!("UI_CHANGED | {action_label} | File selected locally; server receipt not verified.")
+                } else if parts.is_empty() {
+                    // Zero observable navigation/title/popup/write changes without an AXTree diff:
+                    // emit DISPATCHED (not OK) so unverified actions never pollute auto-playbooks,
+                    // savePlaybook, playbook degradation stats, or trustedClickOk memory.
+                    format!("DISPATCHED | {} | snapshot omitted", action_label)
+                } else {
+                    format!("OK | {} | snapshot omitted", parts.join(" | "))
+                }
+            };
+
+            let mut out = Self::format_page_header(&url, &title, None);
+            out.push_str("\n### Receipt\n");
+            out.push_str(&receipt);
+            out.push('\n');
+            if let Some(status_line) = Self::format_tab_status_line(
+                self.core.tabs.len(),
+                self.core.current_tab,
+                &new_popups,
+            ) {
+                out.push_str(&status_line);
+            }
+            return Ok(out);
+        }
+
         if let Some(ActionBlock::DomState(reason)) = blocked {
             // A later blocked step does not cancel earlier dispatched batch steps.
             if diff_mode && prev_net_seq.is_none() {
@@ -1008,18 +1199,12 @@ impl BrowserManager {
                     &triggered_writes,
                     blocked.is_none() && effective_ui_changed,
                 );
-                // A failed background fetch alongside UI progress need not belong to
-                // this action. When the action produced 0 UI progress (or was explicitly
-                // waited through), keep direct HTTP errors as WRITE_FAILED.
-                if status == "WRITE_FAILED"
-                    && effective_ui_changed
-                    && triggered_writes.iter().any(|e| {
-                        e.resource_type != "Document"
-                            && (e.failed || e.status.is_some_and(|s| s >= 400))
-                            && (evidence.dispatch_seq.is_some_and(|seq| e.seq > seq)
-                                || evidence.waited_through.is_none_or(|seq| e.seq > seq))
-                    })
-                {
+                if Self::should_downgrade_background_write_failure(
+                    status,
+                    effective_ui_changed,
+                    &triggered_writes,
+                    &evidence,
+                ) {
                     status = "WRITE_UNCONFIRMED";
                     parts.push("HTTP error observed; link to this action uncertain".to_string());
                 }
