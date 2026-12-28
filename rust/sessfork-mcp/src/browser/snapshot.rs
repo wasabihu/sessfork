@@ -285,7 +285,16 @@ impl BrowserManager {
         mut_seq: u64,
         has_child_frames: bool,
     ) -> Option<Value> {
-        let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) else {
+        // Bound Rust wrapper RAM across many open tabs (e.g. 24-48+ heavy-DOM contexts) by
+        // retaining the raw CachedAxTree only on the active tab while keeping lightweight
+        // ref_map/last_snapshot state on background tabs.
+        let active_idx = self.core.current_tab;
+        for (idx, tab) in self.core.tabs.iter_mut().enumerate() {
+            if idx != active_idx {
+                tab.ax.ax_cache = None;
+            }
+        }
+        let Some(tab) = self.core.tabs.get_mut(active_idx) else {
             return Some(json!({ "nodes": nodes }));
         };
         tab.ax.ax_dirty_without_events = false;
@@ -295,10 +304,15 @@ impl BrowserManager {
             return Some(json!({ "nodes": [] }));
         }
         if !has_child_frames {
-            if let Some(c) = CachedAxTree::from_full_nodes(nodes.clone(), ax_seq, load_seq, mut_seq)
-            {
-                tab.ax.ax_cache = Some(c);
-                return None;
+            match CachedAxTree::try_from_full_nodes(nodes, ax_seq, load_seq, mut_seq) {
+                Ok(c) => {
+                    tab.ax.ax_cache = Some(c);
+                    return None;
+                }
+                Err(orig_nodes) => {
+                    tab.ax.ax_cache = None;
+                    return Some(json!({ "nodes": orig_nodes }));
+                }
             }
         }
         tab.ax.ax_cache = None;
@@ -644,7 +658,7 @@ impl BrowserManager {
                     break;
                 }
                 let step_wait = rem.min(Duration::from_millis(120));
-                let (advanced, ax_supported) = if let Ok(c) = self.cdp() {
+                let advanced = if let Ok(c) = self.cdp() {
                     let adv = c.wait_for_mutation_advance(&sid, last_mut_seq, step_wait);
                     if adv {
                         // Coalesce hydration bursts within a 12ms quiet window (capped at 24ms).
@@ -660,10 +674,10 @@ impl BrowserManager {
                             }
                         }
                     }
-                    (adv, c.ax_events_supported(&sid))
+                    adv
                 } else {
                     thread::sleep(step_wait);
-                    (false, false)
+                    false
                 };
                 let cur_load_seq = self
                     .cdp()
@@ -676,19 +690,30 @@ impl BrowserManager {
                 let load_advanced = cur_load_seq != last_load_seq;
                 last_load_seq = cur_load_seq;
 
-                if !advanced && !load_advanced && ax_supported && ready_state == "complete" {
-                    continue;
-                }
+                let prev_ready_state = ready_state.clone();
                 if let Ok((u, t, rs)) = self.sync_current_page_meta() {
                     self.clear_current_tab_fresh_meta();
                     url = u;
                     title = t;
                     ready_state = rs;
                 }
-                if !ax_supported {
-                    if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
-                        tab.ax.ax_dirty_without_events = true;
-                    }
+                // If we already rendered real content (not a loading shell) and are only waiting
+                // for subresources (`readyState != "complete"`), skip redundant full-DOM AX grabs
+                // on quiet ticks where neither mutations/load events nor readyState changed.
+                // Conversely, when `looks_like_loading_shell` is true (<=2 content nodes), always
+                // poll `getFullAXTree` on the 120ms cadence because Chromium does not emit
+                // `Accessibility.nodesUpdated` or `DOM.*` events for nested subtree hydration.
+                if !snap.looks_like_loading_shell
+                    && !advanced
+                    && !load_advanced
+                    && ready_state == prev_ready_state
+                    && ready_state != "complete"
+                {
+                    continue;
+                }
+                if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
+                    tab.ax.ax_dirty_without_events = true;
+                    tab.ax.ax_cache = None;
                 }
                 if let Ok(next_snap) = self.capture_snapshot(max_chars, opts, false) {
                     let improved = next_snap.content_lines > snap.content_lines

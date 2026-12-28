@@ -1997,6 +1997,31 @@ fn create_cloexec_pipe() -> Result<(RawFd, RawFd), String> {
     Ok((fds[0], fds[1]))
 }
 
+/// Best-effort async-signal-safe `RLIMIT_NOFILE` soft-limit lift for spawned `moli` children.
+/// macOS shells default to `ulimit -n 256`, which exhausts FDs around 14 concurrent Moli
+/// contexts even though the kernel hard limit is much higher (`>= 10240`).
+#[cfg(unix)]
+pub(crate) unsafe fn raise_child_nofile_soft_limit() {
+    const TARGET_NOFILE: libc::rlim_t = 4096;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit`/`setrlimit` are direct syscalls with no heap allocation or locks.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < TARGET_NOFILE
+    {
+        let desired = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= TARGET_NOFILE {
+            TARGET_NOFILE
+        } else {
+            rl.rlim_max
+        };
+        if desired > rl.rlim_cur {
+            rl.rlim_cur = desired;
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
+        }
+    }
+}
+
 #[cfg(unix)]
 fn close_fd_quiet(fd: RawFd) {
     let _ = unsafe { libc::close(fd) };
@@ -2047,6 +2072,7 @@ impl CdpPipeClient {
                 if libc::setpgid(0, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                raise_child_nofile_soft_limit();
 
                 let mut src_in = r_in;
                 let mut src_out = w_out;
@@ -2191,6 +2217,7 @@ impl CdpPipeClient {
                 if libc::setpgid(0, 0) < 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                raise_child_nofile_soft_limit();
                 Ok(())
             });
         }
@@ -5484,5 +5511,65 @@ mod tests {
         assert!(shared.has_inflight_network(sid));
         shared.record_network_finished(sid, "poll", Some(16));
         assert!(!shared.has_inflight_network(sid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raise_child_nofile_soft_limit_lifts_child_fd_limit() {
+        use std::os::unix::process::CommandExt;
+
+        let mut parent_rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut parent_rl) },
+            0,
+            "getrlimit(RLIMIT_NOFILE) must succeed"
+        );
+        let expected_floor: libc::rlim_t = if parent_rl.rlim_max == libc::RLIM_INFINITY {
+            4096
+        } else {
+            parent_rl.rlim_max.min(4096)
+        };
+
+        // Artificially simulate macOS's default `ulimit -n 256` inside the child before calling
+        // `raise_child_nofile_soft_limit()` so this test proves the lift even in tuned shells.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "ulimit -n"]);
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut rl = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0
+                    && rl.rlim_cur > 256
+                    && (rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max >= 256)
+                {
+                    rl.rlim_cur = 256;
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+                }
+                raise_child_nofile_soft_limit();
+                Ok(())
+            });
+        }
+        let output = cmd.output().expect("spawn /bin/sh -c 'ulimit -n'");
+        assert!(output.status.success(), "ulimit -n exited non-zero");
+        let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let child_nofile: libc::rlim_t = if raw.eq_ignore_ascii_case("unlimited") {
+            libc::rlim_t::MAX
+        } else {
+            raw.parse::<libc::rlim_t>()
+                .unwrap_or_else(|e| panic!("unexpected ulimit -n output {:?}: {}", raw, e))
+        };
+        assert!(
+            child_nofile >= expected_floor,
+            "expected child RLIMIT_NOFILE >= {} (parent max={}), got {} ({:?})",
+            expected_floor,
+            parent_rl.rlim_max,
+            child_nofile,
+            raw
+        );
     }
 }

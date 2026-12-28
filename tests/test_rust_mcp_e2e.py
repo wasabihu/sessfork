@@ -3136,8 +3136,13 @@ class RustMcpE2ETestSuite(unittest.TestCase):
                 const el = document.querySelector('#local');
                 el.addEventListener('click', () => el.setAttribute('aria-label', 'DraftConfirmed'));
             }""", [click, wait("DraftConfirmed")], False),
-            ("progress", """() => document.querySelector('#delayed_post').addEventListener(
-                'click', e => e.target.textContent = 'Waiting')""",
+            ("progress", """() => {
+                const b = document.querySelector('#delayed_post');
+                b.onclick = () => {
+                    b.textContent = 'Waiting';
+                    setTimeout(() => fetch('/save-error', {method:'POST'}).then(() => b.textContent = 'Result'), 160);
+                };
+            }""",
              [{"action": "click", "selector": "#delayed_post"},
               wait("Waiting"), {"action": "wait_for", "anyText": ["Result", "Done"], "time": 1}], True),
             ("restored", busy, [click, wait("AlreadyHere")], False),

@@ -3542,3 +3542,304 @@ fn action_snapshot_false_p1_p2_invariants() {
     mgr.core.cdp = None;
     let _ = srv.join();
 }
+
+#[cfg(unix)]
+#[test]
+fn mutating_action_forces_full_ax_reload_even_after_root_only_nodes_updated() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::OwnedFd;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let (srv_read, cli_write) = std::io::pipe().expect("pipe1");
+    let (cli_read, mut srv_write) = std::io::pipe().expect("pipe2");
+    let cli_read_file = fs::File::from(OwnedFd::from(cli_read));
+    let cli_write_file = fs::File::from(OwnedFd::from(cli_write));
+    let ax_calls = Arc::new(AtomicUsize::new(0));
+    let ax_calls_srv = Arc::clone(&ax_calls);
+    let clicked = Arc::new(AtomicBool::new(false));
+    let clicked_srv = Arc::clone(&clicked);
+
+    let srv = std::thread::spawn(move || {
+        let mut reader = BufReader::new(srv_read);
+        let mut buf = Vec::new();
+        let mut sent_load_complete = false;
+        let send_frame = |w: &mut std::io::PipeWriter, val: &Value| {
+            let mut out = serde_json::to_vec(val).expect("serialize");
+            out.push(0);
+            w.write_all(&out).expect("write");
+            w.flush().expect("flush");
+        };
+        loop {
+            buf.clear();
+            match reader.read_until(0, &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if buf.last() == Some(&0) {
+                        buf.pop();
+                    }
+                    if let Ok(req) = serde_json::from_slice::<Value>(&buf) {
+                        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                        if !sent_load_complete && method == "Accessibility.getFullAXTree" {
+                            // Mimic Chromium advertising Accessibility event support via loadComplete.
+                            send_frame(
+                                &mut srv_write,
+                                &json!({
+                                    "method": "Accessibility.loadComplete",
+                                    "sessionId": "S_HOOK",
+                                    "params": {
+                                        "root": {
+                                            "nodeId": "1",
+                                            "role": { "value": "RootWebArea" },
+                                            "backendDOMNodeId": 1,
+                                            "childIds": ["2"]
+                                        }
+                                    }
+                                }),
+                            );
+                            sent_load_complete = true;
+                        }
+                        let reply = match method {
+                            "Accessibility.getFullAXTree" => {
+                                ax_calls_srv.fetch_add(1, Ordering::SeqCst);
+                                if clicked_srv.load(Ordering::SeqCst) {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "nodes": [
+                                                { "nodeId": "1", "role": { "value": "RootWebArea" }, "backendDOMNodeId": 1, "childIds": ["2", "3"] },
+                                                { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Open Modal" }, "backendDOMNodeId": 10 },
+                                                { "nodeId": "3", "role": { "value": "dialog" }, "name": { "value": "Confirm Action" }, "backendDOMNodeId": 19, "properties": [{ "name": "modal", "value": { "value": true } }], "childIds": ["4"] },
+                                                { "nodeId": "4", "role": { "value": "button" }, "name": { "value": "Confirm Modal" }, "backendDOMNodeId": 20 }
+                                            ]
+                                        }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "nodes": [
+                                                { "nodeId": "1", "role": { "value": "RootWebArea" }, "backendDOMNodeId": 1, "childIds": ["2"] },
+                                                { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Open Modal" }, "backendDOMNodeId": 10 }
+                                            ]
+                                        }
+                                    })
+                                }
+                            }
+                            "Runtime.evaluate" => {
+                                let expr = req
+                                    .pointer("/params/expression")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                if expr.contains("querySelector") {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "objectId": "obj-modal" } }
+                                    })
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "value": {
+                                                    "href": "https://hook.example/settings",
+                                                    "url": "https://hook.example/settings",
+                                                    "title": "Settings",
+                                                    "readyState": "complete"
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                            "Page.getFrameTree" => json!({
+                                "id": id,
+                                "result": {
+                                    "frameTree": {
+                                        "frame": {
+                                            "id": "frame-top",
+                                            "url": "https://hook.example/settings"
+                                        }
+                                    }
+                                }
+                            }),
+                            "DOM.getDocument" => json!({
+                                "id": id,
+                                "result": { "root": { "nodeId": 1 } }
+                            }),
+                            "DOM.querySelector" => json!({
+                                "id": id,
+                                "result": { "nodeId": 10 }
+                            }),
+                            "DOM.resolveNode" => json!({
+                                "id": id,
+                                "result": { "object": { "objectId": "obj-modal" } }
+                            }),
+                            "Runtime.callFunctionOn" => {
+                                clicked_srv.store(true, Ordering::SeqCst);
+                                // Mimic Chromium 160: emit a RootWebArea-only nodesUpdated delta
+                                // that omits newly inserted modal subtree nodes.
+                                send_frame(
+                                    &mut srv_write,
+                                    &json!({
+                                        "method": "Accessibility.nodesUpdated",
+                                        "sessionId": "S_HOOK",
+                                        "params": {
+                                            "nodes": [
+                                                { "nodeId": "1", "role": { "value": "RootWebArea" }, "backendDOMNodeId": 1, "childIds": ["2"] }
+                                            ]
+                                        }
+                                    }),
+                                );
+                                json!({
+                                    "id": id,
+                                    "result": { "result": { "value": { "blocked": null } } }
+                                })
+                            }
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        send_frame(&mut srv_write, &reply);
+                    }
+                }
+            }
+        }
+    });
+
+    let mut mgr = make_hook_test_manager(false, false);
+    mgr.core.cdp = Some(CdpPipeClient::from_pipe_files_for_test(
+        cli_read_file,
+        cli_write_file,
+    ));
+
+    let init_snap = mgr
+        .tool_snapshot(32_000, Some(true), Some(false), None, None)
+        .expect("initial snapshot");
+    assert!(init_snap.contains("Open Modal"), "{init_snap}");
+    assert_eq!(ax_calls.load(Ordering::SeqCst), 1);
+    assert!(mgr.core.tabs[0].ax.ax_cache.is_some());
+    assert!(
+        mgr.core
+            .cdp
+            .as_ref()
+            .expect("cdp")
+            .ax_events_supported("S_HOOK"),
+        "loadComplete must enable ax_events_supported on session"
+    );
+
+    let click_resp = mgr
+        .tool_click_with_settle(
+            None,
+            Some("#open-modal"),
+            false,
+            crate::browser::ActionSnapshotOptions {
+                compact: Some(true),
+                diff: Some(true),
+                scope_modal: None,
+                include_snapshot: true,
+            },
+            false,
+            0,
+        )
+        .expect("click must reload full AX tree after RootWebArea-only nodesUpdated");
+    let calls_after_click = ax_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after_click >= 2,
+        "mutating click must force fresh Accessibility.getFullAXTree, got {} calls",
+        calls_after_click
+    );
+    assert!(
+        click_resp.contains("Confirm Modal"),
+        "post-click snapshot must include newly opened modal button: {click_resp}"
+    );
+    assert!(
+        !click_resp.contains("WARNING: NO_OP"),
+        "post-click modal open must not be misclassified as NO_OP: {click_resp}"
+    );
+
+    // Intra-turn read after snapshot (with no intervening mutating action) still hits 0-RTT ax_cache.
+    let find_resp = mgr
+        .tool_find(Some("Confirm Modal"), &[], Some("button"), 5, 0)
+        .expect("intra-turn find");
+    assert!(find_resp.contains("Confirm Modal"), "{find_resp}");
+    assert_eq!(
+        ax_calls.load(Ordering::SeqCst),
+        calls_after_click,
+        "intra-turn browser_find must reuse fresh ax_cache with 0 extra getFullAXTree calls"
+    );
+
+    mgr.core.cdp = None;
+    let _ = srv.join();
+}
+
+#[test]
+fn store_ax_nodes_in_cache_evicts_inactive_tabs_and_preserves_active_tab() {
+    let mut mgr = make_hook_test_manager(false, false);
+    mgr.core.tabs.push(TabState {
+        trace_tab: mgr.trace.new_tab(),
+        target_id: "T_SECOND".to_string(),
+        session_id: "S_SECOND".to_string(),
+        context_name: "default".to_string(),
+        url: "https://hook.example/tab2".to_string(),
+        title: "Tab 2".to_string(),
+        init_script_id: None,
+        installed_init_origin: None,
+        ax: TabAxState::default(),
+        fresh_meta: None,
+        webmcp_error: None,
+        staged_uploads: Vec::new(),
+        last_hinted_host: None,
+        pending_combobox_mismatch: None,
+        consecutive_no_op: None,
+        last_observed_popup_seq: 0,
+        last_layout_blind_recorded_nav: None,
+    });
+
+    let nodes_tab0 = vec![
+        json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] }),
+        json!({ "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Tab0Btn" } }),
+    ];
+    mgr.core.current_tab = 0;
+    assert!(
+        mgr.store_ax_nodes_in_cache(nodes_tab0, 1, 1, 1, false).is_none(),
+        "valid top-frame AX nodes must move into active tab ax_cache without overflow clone"
+    );
+    assert!(mgr.core.tabs[0].ax.ax_cache.is_some());
+    assert!(mgr.core.tabs[1].ax.ax_cache.is_none());
+    mgr.core.tabs[0].ax.ref_map.insert("e1".to_string(), 101);
+
+    let nodes_tab1 = vec![
+        json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": ["2"] }),
+        json!({ "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Tab1Btn" } }),
+    ];
+    mgr.core.current_tab = 1;
+    assert!(mgr.store_ax_nodes_in_cache(nodes_tab1, 2, 1, 1, false).is_none());
+    assert!(
+        mgr.core.tabs[1].ax.ax_cache.is_some(),
+        "active tab must retain CachedAxTree"
+    );
+    assert!(
+        mgr.core.tabs[0].ax.ax_cache.is_none(),
+        "inactive background tab must evict heavy raw CachedAxTree to bound wrapper RSS"
+    );
+    assert_eq!(
+        mgr.core.tabs[0].ax.ref_map.get("e1"),
+        Some(&101),
+        "evicting raw ax_cache must preserve lightweight ref_map on background tab"
+    );
+
+    // Overflow / child-frame fallback returns original moved nodes and clears ax_cache.
+    let child_frame_nodes = vec![
+        json!({ "nodeId": "1", "role": { "value": "RootWebArea" }, "childIds": [] }),
+    ];
+    let overflow = mgr
+        .store_ax_nodes_in_cache(child_frame_nodes, 3, 1, 1, true)
+        .expect("has_child_frames must bypass ax_cache and return moved nodes");
+    assert_eq!(
+        overflow.get("nodes").and_then(Value::as_array).map(Vec::len),
+        Some(1)
+    );
+    assert!(mgr.core.tabs[1].ax.ax_cache.is_none());
+}

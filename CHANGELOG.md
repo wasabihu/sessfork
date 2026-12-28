@@ -11,6 +11,16 @@ All notable changes to this project are documented here. This project follows [S
   - Expiry and dead-window reaping are per window and never touch sibling windows.
 
 ### Fixed
+- **Chromium `CachedAxTree` stale-snapshot freeze after mutating actions (`rust/sessfork-mcp/src/browser/{lifecycle,snapshot,receipt}.rs`)**:
+  - Invalidated per-tab `ax_cache` on mutating action dispatch (`mark_current_tab_action_dispatched`) and `NO_OP` rechecks so Chromium builds whose `Accessibility.getFullAXTree` does not register nested subtrees in `nodes_requested_` (emitting only `RootWebArea` `nodesUpdated` or none on modal/filter/value mutations) always observe post-action state, while preserving 0-RTT intra-turn `snapshot -> find` cache reuse before mutations.
+  - Refined SPA settle polling in `snapshot.rs`: skips redundant full-DOM AX captures on quiet `readyState != "complete"` ticks once real content has rendered (`!looks_like_loading_shell`), while still polling lightweight loading shells (`<= 2` content nodes) on the 120 ms cadence to catch nested Chromium SPA hydration that emits zero CDP events.
+- **Multi-tab wrapper RSS bloat under high concurrency (`rust/sessfork-mcp/src/{ax.rs,browser/snapshot.rs}`)**:
+  - Added move-only `CachedAxTree::try_from_full_nodes()` to eliminate per-snapshot `nodes.clone()` and evicted raw `ax_cache` on inactive tabs while keeping lightweight `ref_map`/`last_snapshot` state, cutting `sessfork-mcp` wrapper RSS by ~88% at 48 concurrent heavy-DOM contexts (`316.6 MB -> 38.2 MB` on Moli, `676.7 MB -> 80.6 MB` on Chrome).
+- **macOS default `ulimit -n 256` FD exhaustion on managed `moli` children (`rust/sessfork-mcp/src/{cdp.rs,api_server.rs}`)**:
+  - Added async-signal-safe `raise_child_nofile_soft_limit()` in `pre_exec` to lift managed `moli` child `RLIMIT_NOFILE` soft limits up to `min(hard, 4096)` automatically, allowing 48 concurrent Moli contexts (`0` errors, `0` leaks) without manual shell `ulimit -n` tuning.
+- **Test & Security Suite Parity (`scripts/security_verify.py`, `tests/test_rust_mcp_e2e.py`, `rust/sessfork-mcp/src/{browser/tests.rs,cdp.rs}`)**:
+  - Updated `D17` exact schema byte assertions (`full=26,773 B`, `legacy_core=5,106 B`, `packs_core=4,463 B` / `6.00×`, `dyn=5,302 B` / `5.05×` with `>5×` invariant intact) and synchronized live documentation byte figures and incremental AX scope wording.
+  - Eliminated a 35 ms timing race in `test_rust_mcp_e2e.py` (`case="progress"`) and added Rust regression unit tests covering Chromium `RootWebArea`-only `nodesUpdated` cache invalidation, inactive-tab `ax_cache` eviction, and child `RLIMIT_NOFILE` lifting.
 - **`browser_close` no longer kills open handoff windows (`rust/sessfork-mcp/src/browser/lifecycle.rs`)**: refuses teardown while any live handoff window remains; server shutdown (`Drop`) still cleans up all windows.
 - **Agent-facing error hints**: max-windows and `browser_close` refusal errors now tell agents to wait and retry, and to cancel only their own `handoffId`, instead of nudging them to cancel or replace other conversations' windows.
 

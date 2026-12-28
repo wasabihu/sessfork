@@ -1250,6 +1250,13 @@ impl BrowserManager {
     pub(super) fn mark_current_tab_action_dispatched(&mut self) {
         if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
             tab.ax.ax_dirty_without_events = true;
+            // Chromium's Accessibility.getFullAXTree does not register subtree nodes in
+            // InspectorAccessibilityAgent's nodes_requested_ set, so DOM mutations inside
+            // subtrees (modals, filtered rows, input values) may only emit a RootWebArea
+            // nodesUpdated or none at all. Drop ax_cache on mutating actions so the next
+            // snapshot always observes post-action state while keeping 0-RTT intra-turn
+            // snapshot -> find cache reuse before mutations.
+            tab.ax.ax_cache = None;
         }
     }
 

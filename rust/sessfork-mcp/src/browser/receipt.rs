@@ -940,19 +940,7 @@ impl BrowserManager {
                         } else {
                             NO_OP_IDLE_RECHECK_DELAY
                         };
-                        let mut_advanced =
-                            c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
-                        if !mut_advanced
-                            && c.ax_events_supported(sid)
-                            && self
-                                .core.tabs
-                                .get(self.core.current_tab)
-                                .filter(|t| !t.ax.has_child_frames)
-                                .and_then(|t| t.ax.ax_cache.as_ref())
-                                .is_some_and(|cache| c.is_ax_cache_up_to_date(sid, cache.ax_seq))
-                        {
-                            should_recheck_snapshot = false;
-                        }
+                        let _ = c.wait_for_mutation_advance(sid, prev_mut_seq, recheck_budget);
                     }
                 }
                 if had_write_activity {
@@ -969,6 +957,10 @@ impl BrowserManager {
             }
             if should_recheck_snapshot {
                 self.clear_current_tab_fresh_meta();
+                if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
+                    tab.ax.ax_dirty_without_events = true;
+                    tab.ax.ax_cache = None;
+                }
                 let (u2, t2, s2) =
                     self.capture_settled_snapshot(max_chars, opts, false, false, Some(before_url))?;
                 let (u2, t2, s2) = if u2 != before_url && s2.looks_like_loading_shell {

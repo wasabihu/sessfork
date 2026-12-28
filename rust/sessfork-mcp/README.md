@@ -164,10 +164,10 @@ See the main [sessfork README](../../README.md) for full session-forking docs.
 | `--layout` | off (DOM-first) | Enable Moli's on-demand layout engine (required for screenshots) |
 | `--compact` | off | Default snapshots to zero-layout distilled interactive+semantic view & active-modal scoping |
 | `--diff` | off | Default `click`/`type`/`press_key` to Action Receipts (`OK` / `WARNING: NO_OP`) + shift-invariant `+/-` diffs (cuts 8-step cumulative input tokens by **85.4%**) |
-| `--toolset <full\|core>` | `full` (`27` tools) | Legacy binary switch (`SESSFORK_MCP_TOOLSET`): `full` (`26,437 B` / `~6,610 tk`, 27 verbose tools) or `core` (`5,019 B` / `~1,255 tk`, 9-base compact tools; conflicts fail-closed with `--packs`, exit `2`) |
-| `--packs <CSV\|preset>` | none (uses `--toolset`) | Orthogonal Capability Packs (`SESSFORK_MCP_PACKS`): 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) + startup-immutable Policy Pack `guard`, or presets `minimal` (`core`, `4,426 B` / `~1,107 tk`, **`-83.3%` / `5.97×`**), `research` (`core,extract`, `~1,599 tk`), `triage` (`core,extract,handoff,guard`, `~1,900 tk`, `-71.3%`), `automation` (`core,forms,batch,handoff`, `~2,059 tk`), `all` (`27` compact tools, `13,504 B`) |
+| `--toolset <full\|core>` | `full` (`27` tools) | Legacy binary switch (`SESSFORK_MCP_TOOLSET`): `full` (`26,773 B` / `~6,693 tk`, 27 verbose tools) or `core` (`5,106 B` / `~1,277 tk`, 9-base compact tools; conflicts fail-closed with `--packs`, exit `2`) |
+| `--packs <CSV\|preset>` | none (uses `--toolset`) | Orthogonal Capability Packs (`SESSFORK_MCP_PACKS`): 9 disjoint Tool Packs (`core`, `extract`, `forms`, `batch`, `network`, `eval`, `handoff`, `trace`, `webmcp`) + startup-immutable Policy Pack `guard`, or presets `minimal` (`core`, `4,463 B` / `~1,116 tk`, **`-83.3%` / `6.00×`**), `research` (`core,extract`, `~1,608 tk`), `triage` (`core,extract,handoff,guard`, `~1,909 tk`, `-71.5%`), `automation` (`core,forms,batch,handoff`, `~2,081 tk`), `all` (`27` compact tools, `13,591 B`) |
 | `--deny-packs <CSV>` | none | Fail-closed pack deny-list (`SESSFORK_MCP_DENY_PACKS`, e.g. `--deny-packs eval`): removes tools from `tools/list`, rejects direct `tools/call`, and blocks dynamic `browser_load_pack` (`enable`/`disable`/`call`) (`core` and `guard` cannot be denied, exit `2`) |
-| `--dynamic-packs` | off | Enable `browser_load_pack` (`838 B`, `destructiveHint: true`, compact pack→tool map) + `capabilities.tools.listChanged = true` (`SESSFORK_MCP_DYNAMIC_PACKS=1`). `--packs core --dynamic-packs` starts at **`5,265 B` / `~1,317 tk`** (`-80.1%` / `5.02×` vs `full`), emits `notifications/tools/list_changed`, returns inline param cards, and supports `action="call"` universal proxy for static-catalog hosts (`guard` remains startup-immutable and reuses the full `GuardHook` pipeline) |
+| `--dynamic-packs` | off | Enable `browser_load_pack` (`838 B`, `destructiveHint: true`, compact pack→tool map) + `capabilities.tools.listChanged = true` (`SESSFORK_MCP_DYNAMIC_PACKS=1`). `--packs core --dynamic-packs` starts at **`5,302 B` / `~1,326 tk`** (`-80.2%` / `5.05×` vs `full`), emits `notifications/tools/list_changed`, returns inline param cards, and supports `action="call"` universal proxy for static-catalog hosts (`guard` remains startup-immutable and reuses the full `GuardHook` pipeline) |
 | `--schema-style <auto\|compact\|full>` | `auto` | Schema verbosity (`SESSFORK_MCP_SCHEMA_STYLE`): `auto` uses `compact` for `--packs` and `full` for default `--toolset full` |
 | `--trace-steps <N>` | `128` (`1..=1024`) | In-RAM per-context `browser_trace` ring buffer capacity (`SESSFORK_TRACE_STEPS` also supported; zero default disk writes; use `browser_trace(action="save"\|"start")` to persist redacted `0600` `.jsonl` files and same-origin `~/.sessfork/sites/{host}.json` memory) |
 | `--guard-destructive` | off (`--no-guard-destructive` to disable) | Opt-in pre-execution fence (`SESSFORK_GUARD_DESTRUCTIVE`) blocking destructive clicks (incl. `trusted=true`), `submit=true` fills, Enter submits, and isolated-world `browser_evaluate` mutations fail-closed (`BLOCKED: GUARDED_DESTRUCTIVE`), routing human confirmation to `browser_handoff` (`browser_webmcp_call` writes require explicit `confirm=true`; conflicts fail-closed with `--packs` containing `guard`/`triage`, exit `2`) |
@@ -182,14 +182,16 @@ All **27 tools** remain compiled inside the single `~2.67 MiB` (`2,804,128 B`) s
 
 | Mode | Tools | Measured `{"tools":[...]}` Bytes | ~Tokens / Turn | Savings vs. `full` |
 | :--- | :---: | ---: | ---: | :---: |
-| Default `--toolset full` (verbose) | `27` | `26,437 B` | `6,610 tk` | baseline (`1.00×`) |
-| Legacy `--toolset core` (9-base, `--no-handoff`) | `9` | `5,019 B` | `1,255 tk` | `-81.0%` (`5.27×`) |
-| **`--packs core`** *(Track A · static)* | `9` | **`4,426 B`** | **`1,107 tk`** | **`-83.3%` (`5.97×`)** |
-| **`--packs core --dynamic-packs`** *(Track B · on-demand + proxy)* | `10` | **`5,265 B`** | **`1,317 tk`** | **`-80.1%` (`5.02×`)** |
-| **`--packs research`** (`core,extract`) | `13` | `6,393 B` | `1,599 tk` | `-75.8%` (`4.14×`) |
-| **`--packs triage --deny-packs eval`** (`core,extract,handoff,guard`) | `15` | `7,599 B` | `1,900 tk` | `-71.3%` (`3.48×`) |
-| **`--packs automation`** (`core,forms,batch,handoff`) | `16` | `8,236 B` | `2,059 tk` | `-68.8%` (`3.21×`) |
-| `--packs all` *(compact 27 tools)* | `27` | `13,504 B` | `3,376 tk` | `-48.9%` (`1.96×`) |
+| Default `--toolset full` (verbose) | `27` | `26,773 B` | `6,693 tk` | baseline (`1.00×`) |
+| Legacy `--toolset core` (9-base, `--no-handoff`) | `9` | `5,106 B` | `1,277 tk` | `-80.9%` (`5.24×`) |
+| **`--packs core`** *(Track A · static)* | `9` | **`4,463 B`** | **`1,116 tk`** | **`-83.3%` (`6.00×`)** |
+| **`--packs core --dynamic-packs`** *(Track B · on-demand + proxy)* | `10` | **`5,302 B`** | **`1,326 tk`** | **`-80.2%` (`5.05×`)** |
+| **`--packs research`** (`core,extract`) | `13` | `6,430 B` | `1,608 tk` | `-76.0%` (`4.16×`) |
+| **`--packs triage --deny-packs eval`** (`core,extract,handoff,guard`) | `15` | `7,636 B` | `1,909 tk` | `-71.5%` (`3.51×`) |
+| **`--packs automation`** (`core,forms,batch,handoff`) | `16` | `8,323 B` | `2,081 tk` | `-68.9%` (`3.22×`) |
+| `--packs all` *(compact 27 tools)* | `27` | `13,591 B` | `3,398 tk` | `-49.2%` (`1.97×`) |
+
+*(Measured with `--cdp-url` / `--layout` where `browser_click.trusted` is exposed; default zero-layout Moli trims another `29–113 B` automatically — e.g. `--packs core` is `4,434 B` / `6.01×` and `--packs core --dynamic-packs` is `5,273 B` / `5.06×`.)*
 
 ## Small-Model Ergonomic Mode (`--compact --diff`, Zero Layout)
 

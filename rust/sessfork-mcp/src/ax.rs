@@ -72,19 +72,22 @@ pub struct CachedAxTree {
 }
 
 impl CachedAxTree {
-    pub fn from_full_nodes(
+    pub fn try_from_full_nodes(
         nodes: Vec<Value>,
         ax_seq: u64,
         load_seq: u64,
         mutation_seq: u64,
-    ) -> Option<Self> {
+    ) -> Result<Self, Vec<Value>> {
         if nodes.is_empty() || nodes.len() > MAX_CACHED_AX_NODES {
-            return None;
+            return Err(nodes);
         }
-        let _root_id = nodes[0]
+        let has_valid_root = nodes[0]
             .get("nodeId")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
+            .is_some_and(|s| !s.is_empty());
+        if !has_valid_root {
+            return Err(nodes);
+        }
         let mut id_to_idx = HashMap::with_capacity(nodes.len());
         for (idx, node) in nodes.iter().enumerate() {
             if let Some(nid) = node.get("nodeId").and_then(Value::as_str) {
@@ -98,9 +101,9 @@ impl CachedAxTree {
             .and_then(Value::as_str)
             .is_some_and(|rid| id_to_idx.get(rid) == Some(&0))
         {
-            return None;
+            return Err(nodes);
         }
-        Some(Self {
+        Ok(Self {
             nodes,
             id_to_idx,
             ax_seq,
@@ -108,6 +111,16 @@ impl CachedAxTree {
             mutation_seq,
             dirty_deletes: 0,
         })
+    }
+
+    #[cfg(test)]
+    pub fn from_full_nodes(
+        nodes: Vec<Value>,
+        ax_seq: u64,
+        load_seq: u64,
+        mutation_seq: u64,
+    ) -> Option<Self> {
+        Self::try_from_full_nodes(nodes, ax_seq, load_seq, mutation_seq).ok()
     }
 
     #[inline]

@@ -810,6 +810,7 @@ fn spawn_moli_loopback_process(
             if libc::setpgid(0, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            crate::cdp::raise_child_nofile_soft_limit();
             Ok(())
         });
     }
@@ -908,6 +909,7 @@ fn spawn_chrome_loopback_process(
             if libc::setpgid(0, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            crate::cdp::raise_child_nofile_soft_limit();
             Ok(())
         });
     }

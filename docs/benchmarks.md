@@ -317,7 +317,7 @@ Full methodology, differential bit-exactness proofs (`200/200` randomized AX tre
 | **L2 · 600-Origin `--refresh` Fingerprint Short-Circuit** | `67.064 ms` | **`0.227 ms`** (`0.513 ms` CLI) | **`296.0×` faster** (`20.9×` vs L1) |
 | **L2 · 50-Tab Single-Origin Differential Hot-Reload** | `152` cmds / `1.135 ms` | **`3` cmds / `0.021 ms`** | **`50.7×` cmds · `54.0×` IPC** |
 | **L2 · `serve-api` Warm Standby Pool Hydration** | `10` serial RTTs / `0.117 ms` | **`1` pipelined RTT / `0.050 ms`** | **`10.0×` RTT · `2.3×` IPC** |
-| **L3 · 5,043-Node AX Incremental Delta Sync** | `6.899 ms` / `685,044 B` | **`0.086 ms` / `3,521 B`** | **`80.2×` faster · `-99.5%` bytes** |
+| **L3 · 5,043-Node AX Incremental Delta Sync** *(read-only / polling)* | `6.899 ms` / `685,044 B` | **`0.086 ms` / `3,521 B`** | **`80.2×` faster · `-99.5%` bytes** |
 | **L3 · Intra-Turn `snapshot` + `browser_find` Cache Reuse** | `22.135 ms` (`2` full AX) | **`3.955 ms` (`0` extra AX)** | **`5.6×` faster** |
 | **L3 · `--guard-destructive` Clean Click Micro-Fence** | `59.634 ms` (`55 ms` sleep) | **`5.088 ms` (`4 ms` fence)** | **`11.7×` faster** |
 | **L3 · 6-Step Fused `browser_batch` Pipeline** | `77.207 ms` (`15` RTT) | **`10.712 ms` (`3` RTT)** | **`7.2×` faster** |
@@ -327,6 +327,7 @@ Full methodology, differential bit-exactness proofs (`200/200` randomized AX tre
 - **Ad-hoc low-reasoning loops (`W1 gpt-6-luna`):** Models that choose step-by-step inspection over emitting parameterized `browser_batch(savePlaybook=...)` do not earn Playbook step collapse (only passive quirks/alias/profile savings apply).
 - **Destructive / credential forms intentionally never memorized:** Any playbook step touching `input[type="password"]`, OTP/secret fields, or guarded destructive actions is refused from persistence (`D15_site_memory_and_playbook_guards`); `--guard-destructive` interrupts replay rather than marking the playbook healthy/broken.
 - **Full layout/ARIA rewrites:** If both accessible roles and labels change simultaneously, stale playbooks degrade after 2 consecutive failures (`fail_count >= 3 && fail_count > success_count` or stale `>90d`), incurring one fresh discovery turn to re-learn.
+- **AX cache invalidation across mutating actions:** After mutating actions (`click`, `type`, `press_key`, `evaluate`, `webmcp_call`), `sessfork-mcp` intentionally drops `CachedAxTree` and runs a clean `Accessibility.getFullAXTree` so Chromium builds that omit nested subtree nodes from `Accessibility.nodesUpdated` never freeze on stale snapshots; `80.2×` delta sync applies to non-mutating / polling reads, while intra-turn `snapshot -> find` still reuses the cached tree at 0 RTT before the next write.
 - **Hard anti-bot gates (`knownCaptcha`):** Site memory caches detected `turnstile` / `recaptcha` / `hcaptcha` presence so future sessions stop/handoff immediately instead of burning tokens on retries; `sessfork` never bypasses CAPTCHAs.
 
 ---
@@ -344,7 +345,7 @@ Measured on **macOS 26.6.2 (Apple Silicon `arm64`)** using `codex-cli 0.179.0-al
 
 **Guidance for Operators:**
 - Use **Track A static presets** (`--packs research`, `--packs triage --deny-packs eval`, `--packs automation`) as the default on static-catalog MCP clients whenever the task boundary is known — zero proxy overhead and lowest end-to-end token burn.
-- Use **Track B dynamic mode** (`--packs core --dynamic-packs`) when sharing a tight context window across many MCP servers or running open-ended exploration: startup cost stays **`>5×` smaller than `full`** (`5,265 B`), Tier 1 clients hot-refresh via `list_changed`, and static-catalog clients seamlessly fall back to `browser_load_pack(action="call")` while preserving `--deny-packs` and startup-immutable `--guard-destructive` (`53/53 PASS` in `scripts/security_verify.py`).
+- Use **Track B dynamic mode** (`--packs core --dynamic-packs`) when sharing a tight context window across many MCP servers or running open-ended exploration: startup cost stays **`>5×` smaller than `full`** (`5,302 B` / `5.05×` with `trusted`, `5,273 B` / `5.06×` on zero-layout Moli), Tier 1 clients hot-refresh via `list_changed`, and static-catalog clients seamlessly fall back to `browser_load_pack(action="call")` while preserving `--deny-packs` and startup-immutable `--guard-destructive` (`53/53 PASS` in `scripts/security_verify.py`).
 
 ---
 

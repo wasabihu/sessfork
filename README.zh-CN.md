@@ -28,7 +28,7 @@
 | :--- | :---: | :---: | :--- |
 | **直接带登录态（免重登 / 免 2FA）？** | 空白环境（撞登录墙） | 暴露整个 Chrome | **按域名白名单最小权限分叉** |
 | **会抢占你正在看的 Chrome 窗口？** | 独立窗口 | 会（打断前台操作） | **绝不抢焦点** — 纯后台静默无头 |
-| **工具 Schema 与页面 Token 消耗** | `7,242` tk / `174k` 单任务 | 原始 DOM/AX 膨胀 | **`1,107` tk (`--packs core`, `-83.3%` / `5.97×`) · `1,317` tk (`--dynamic-packs`, `5.02×`) / 省 85% 页面 Token** |
+| **工具 Schema 与页面 Token 消耗** | `7,242` tk / `174k` 单任务 | 原始 DOM/AX 膨胀 | **`1,116` tk (`--packs core`, `-83.3%` / `6.00×`) · `1,326` tk (`--dynamic-packs`, `5.05×`) / 省 85% 页面 Token** |
 | **12 路重型 DOM 内存与冷启动** | `2.44 GB` / `1,788 ms` | 复用主 Chrome 内存 | **`226 MB` (`-90.7%`) / `4.6 ms` (`388×` 提速)** |
 | **运行时依赖** | Node.js + Playwright | Node.js + Chrome | **零依赖**（`~2.67 MiB` Rust MCP + 标准库 CLI） |
 
@@ -42,10 +42,10 @@
 <details>
 <summary><strong>查看 <code>v0.8.2</code> 完整更新亮点</strong> — 按需能力包（Schema 直降 <code>83.3%</code> + 静态客户端代理）、可插拔会话来源协议、22 模块 Rust 引擎与 <code>53/53</code> 安全验证</summary>
 
-- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,426 B`（`~1,107` tk，`-83.3%` / `5.97×`）**；`--packs core --dynamic-packs` 首屏仅 **`5,265 B`（`~1,317` tk，`-80.1%` / `5.02×`）**，通过 `browser_load_pack`（声明 `destructiveHint: true`）发出 `notifications/tools/list_changed` 并内置 `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录 MCP 客户端）；`--deny-packs eval` 在列表、直调、动态加载与代理调用四处物理封死。
+- **L2 正交 MCP 能力包与按需热加载（`--packs` / `--deny-packs` / `--dynamic-packs`）：** 将全部 27 个工具拆为 9 个互不重叠的能力包（`core`、`extract`、`forms`、`batch`、`network`、`eval`、`handoff`、`trace`、`webmcp`）+ 启动锁死的 `guard` 策略包。`--packs core` 首屏仅 **`4,463 B`（`~1,116` tk，`-83.3%` / `6.00×`；零布局 Moli 默认 `4,434 B`）**；`--packs core --dynamic-packs` 首屏仅 **`5,302 B`（`~1,326` tk，`-80.2%` / `5.05×`；零布局 Moli 默认 `5,273 B`）**，通过 `browser_load_pack`（声明 `destructiveHint: true`）发出 `notifications/tools/list_changed` 并内置 `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录 MCP 客户端）；`--deny-packs eval` 在列表、直调、动态加载与代理调用四处物理封死。
 - **L1 可插拔会话来源协议（`sessfork.provider.v1`）：** 把 Chrome 本地解密降格为内置 Provider 之一（与 `native-host`、`fingerprint-vendor`、`file-import` 并列），开放 fail-closed 外部 `sessfork-provider-<name>` 插件协议、单写者 `0600` `O_NOFOLLOW` 暂存、零凭据回显扫描、越权域名二次剥离、TTL 夹紧与 `provenance.json` 来源台账（`sessfork providers list|health`）。
 - **Phase 1 模块化 Rust 引擎与零开销 `ActionHook`：** 将 1.72 万行单体 `browser.rs` 拆解为 22 个高内聚 `src/browser/*.rs` 子模块与零循环依赖 `primitives.rs`，引入静态分发 `ActionHook`（`GuardHook`/`TraceHook`）与 4 字段解耦 `BrowserManager`，安全验证扩充至 **`53/53 PASS`（D1–D18）** —— 仍保持 **`~2.67 MiB`** 单二进制与**零新增依赖**。
-- **延续 `v0.7.0` 核心底座：** 同源站点记忆与改版自愈（`~/.sessfork/sites/{host}.json`）、三层底层加速（`296×` `--refresh` 短路、`80.2×` 增量 AX、`7.2×` 融合批处理）、三原语指纹浏览器接管、128 步飞行黑匣子（`browser_trace`）、`carryDomState` 人工复核交接与 L1 `sessfork api`。完整细节见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/rfc-pluginization-on-demand.md](docs/rfc-pluginization-on-demand.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- **延续 `v0.7.0` 核心底座：** 同源站点记忆与改版自愈（`~/.sessfork/sites/{host}.json`）、三层底层加速（`296×` `--refresh` 短路、`80.2×` 只读/轮询增量 AX、`7.2×` 融合批处理）、三原语指纹浏览器接管、128 步飞行黑匣子（`browser_trace`）、`carryDomState` 人工复核交接与 L1 `sessfork api`。完整细节见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/rfc-pluginization-on-demand.md](docs/rfc-pluginization-on-demand.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 </details>
 
@@ -59,7 +59,7 @@
 
 ```bash
 # Claude Code（npx 一行接入，自动下载并校验 SHA-256 预编译 Rust 二进制）
-# --packs core --dynamic-packs 首屏仅 5,265 B（~1,317 tk，较 full 缩减 5.02×），兼容动态与静态目录客户端
+# --packs core --dynamic-packs 首屏仅 5,302 B（~1,326 tk，较 full 缩减 5.05×），兼容动态与静态目录客户端
 claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
 
 # 或通过 Homebrew 安装 ~2.67 MiB 原生二进制（macOS & Linux）
@@ -80,7 +80,7 @@ claude mcp add sessfork-mcp -- sessfork-mcp --packs core --dynamic-packs
 }
 ```
 
-> **静态预设 vs 动态按需选型建议**：若你使用**静态目录 MCP 客户端**（如 Codex CLI）且任务边界明确，推荐直接固定轻量静态预设（如 `--packs automation` 仅 `8,236 B` / `-68.8%` 或 `--packs triage --deny-packs eval` 仅 `7,599 B` / `-71.3%`），零代理中转、总调用与 Token 均最低；若上下文同时挂载多个 MCP 服务或需自由探索，使用 `--packs core --dynamic-packs`（`5,265 B` / `-80.1%`），借助 `list_changed` + `action="call"` 代理在所有客户端均可免重启解锁全部 27 工具（实测见 [docs/benchmarks.md](docs/benchmarks.md)）。
+> **静态预设 vs 动态按需选型建议**：若你使用**静态目录 MCP 客户端**（如 Codex CLI）且任务边界明确，推荐直接固定轻量静态预设（如 `--packs automation` 仅 `8,323 B` / `-68.9%` 或 `--packs triage --deny-packs eval` 仅 `7,636 B` / `-71.5%`），零代理中转、总调用与 Token 均最低；若上下文同时挂载多个 MCP 服务或需自由探索，使用 `--packs core --dynamic-packs`（`5,302 B` / `-80.2%`），借助 `list_changed` + `action="call"` 代理在所有客户端均可免重启解锁全部 27 工具（实测见 [docs/benchmarks.md](docs/benchmarks.md)）。
 
 *（默认自动接入 [`moli`](https://github.com/lexmount/moli)，也可通过 `--cdp-url http://127.0.0.1:9222` 直连任意本地 Chromium/Chrome —— 详见 [rust/sessfork-mcp/README.md](rust/sessfork-mcp/README.md)。）*
 
@@ -528,7 +528,7 @@ SESSFORK_RUST_MCP_PATH=rust/sessfork-mcp/target/release/sessfork-mcp python3 scr
 python3 scripts/stress_test.py
 ```
 
-实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、增量 AX 同步 `80.2×`、融合批处理 `7.2×`、`--packs core` `5.97×` / `--dynamic-packs` `5.02×` 首屏瘦身、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D18` `53/53` 对抗验证全绿）。
+实测基准数据与安全报告见 [docs/benchmarks.md](docs/benchmarks.md)、[docs/performance-layer1-to-3.md](docs/performance-layer1-to-3.md) 与 [docs/security-report.md](docs/security-report.md)（macOS ARM64：LevelDB 600 站点冷提取 `13.4×`、增量 `--refresh` 短路 `296.0×`、只读/轮询增量 AX 同步 `80.2×`、融合批处理 `7.2×`、`--packs core` `6.00×` / `--dynamic-packs` `5.05×` 首屏瘦身、16 进程并发写入丢更新率 `0%`、50-Origin 热重载 `20/20` 零崩溃、8 路独立 `serve-api` Moli 会话平均每路仅 `42.2 MiB` 且零孤儿，`D1..D18` `53/53` 对抗验证全绿）。
 
 ## 商业支持与异步工程定制
 

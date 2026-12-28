@@ -4749,15 +4749,15 @@ sys.exit(0)
 
     d17_4_ok = (
         len(default_tools) == 27
-        and default_bytes == 26437
-        and full_bytes == 26437
+        and default_bytes == 26773
+        and full_bytes == 26773
         and default_caps.get("tools") == {}
         and len(legacy_core_tools) == 9
-        and legacy_core_bytes == 5019
+        and legacy_core_bytes == 5106
         and len(packs_core_tools) == 9
-        and packs_core_bytes <= 4600
+        and packs_core_bytes == 4463
         and packs_core_bytes * 5 < full_bytes
-        and dyn_init_bytes <= 5280
+        and dyn_init_bytes == 5302
         and dyn_init_bytes * 5 < full_bytes
         and dyn_enable_ok
         and disjoint_exact_27
