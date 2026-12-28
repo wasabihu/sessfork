@@ -29,14 +29,14 @@
 
 如果只需要纯开源、带最新安全补丁与 Apple Developer ID 签名的 Chromium 159 内核（无需安装完整桌面管理端），推荐直接下载上游官方 `chromium-kernels` 发行包并落盘至标准用户目录，由 `sessfork` 通过纯 `spawn` 原语自动发现：
 
-- **官方发行资产**：`https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v118.tar.gz`
-- **官方核验 SHA-256（解压前必须强校验）**：`8f010b9c86949ba23b6fe3b6ccd951d86e967f3bf16df360d26192e169cb2314`
+- **官方发行资产**：`https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v120.tar.gz`
+- **官方核验 SHA-256（解压前必须强校验）**：`c32a324c186e2a45b2d44003f85758a59a424e1dad3a0f2258c2a342a2fde420`
 - **二进制特征**：内部包为 `Moltskin Browser.app/Contents/MacOS/Chromium`（`Mach-O 64-bit executable arm64`，`Developer ID Application` 签名 + Hardened Runtime + Apple 公证，无需 `xattr` 去隔离，汇报 `40` 项原生 `--moltskin-*` 能力）。
 
 ```bash
 # 1. 下载官方 159.0.8154.113 macOS arm64 内核归档并做 Fail-Closed SHA-256 校验
-URL="https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v118.tar.gz"
-EXPECTED="8f010b9c86949ba23b6fe3b6ccd951d86e967f3bf16df360d26192e169cb2314"
+URL="https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v120.tar.gz"
+EXPECTED="c32a324c186e2a45b2d44003f85758a59a424e1dad3a0f2258c2a342a2fde420"
 curl -fSL -o /tmp/moltskin-kernel-159.tar.gz "$URL"
 echo "${EXPECTED}  /tmp/moltskin-kernel-159.tar.gz" | shasum -a 256 -c -
 

@@ -17,8 +17,8 @@ Moltskin's Layer 1 standalone kernel ships **10 orthogonal Chromium C++ patches 
 Always verify the official upstream `SHA-256` checksum **before** extracting:
 
 ```bash
-URL="https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v118.tar.gz"
-EXPECTED="8f010b9c86949ba23b6fe3b6ccd951d86e967f3bf16df360d26192e169cb2314"
+URL="https://github.com/yushui2022/Moltskin-Browser/releases/download/chromium-kernels/moltskin-kernel-159.0.8154.113-macos-arm64-v120.tar.gz"
+EXPECTED="c32a324c186e2a45b2d44003f85758a59a424e1dad3a0f2258c2a342a2fde420"
 
 curl -fSL -o /tmp/moltskin-kernel-159.tar.gz "$URL"
 echo "${EXPECTED}  /tmp/moltskin-kernel-159.tar.gz" | shasum -a 256 -c -
@@ -32,8 +32,8 @@ rm -f /tmp/moltskin-kernel-159.tar.gz
 "$DEST/Moltskin Browser.app/Contents/MacOS/Chromium" --version --moltskin-capabilities
 ```
 
-> **Windows (`x64`)**: Official release asset `moltskin-kernel-159.0.8154.113-windows-x64-v118.zip` (`SHA-256`: `9981ae0aace7f164733ae67280623c90839e2412ecb2b3ecac5a1cf2020368af`) extracted under `%LOCALAPPDATA%\Moltskin\kernels\159.0.8154.113\` (flat or one wrapper folder down, including `Browser\chrome.exe`) is also auto-discovered.  
-> **Linux & custom data directories**: Discovery follows `SESSFORK_MOLTSKIN_CHROMIUM_PATH` > `MOLTSKIN_CHROMIUM_BINARY` > `MOLTSKIN_DATA_DIR/kernels` > OS defaults (`~/Library/Application Support/Moltskin/kernels` on macOS, `%LOCALAPPDATA%\Moltskin\kernels` on Windows, `$XDG_DATA_HOME/Moltskin/kernels` falling back to `~/.local/share/Moltskin/kernels` on Linux), or pass `--executable <path-or-.app>` explicitly. Symlinks along any walked segment (including inside `.app` bundles) are rejected fail-closed.
+> **Windows (`x64`)**: Official release asset `moltskin-kernel-159.0.8154.113-windows-x64-v120.zip` (`SHA-256`: `18ca60b624756e1455c66652b6c91a06a709815c010d42b8b8d24e5cba412014`) extracted under `%LOCALAPPDATA%\Moltskin\kernels\159.0.8154.113\` (flat or one wrapper folder down, including `Browser\chrome.exe`) is also auto-discovered.  
+> **Linux (`x86_64`) & custom data directories**: Official release asset `moltskin-kernel-159.0.8154.113-linux-x64-v120.tar.gz` (`SHA-256`: `6bf70bbc2387ac37ef25eae34334bde5d04e3f04b9f8fe8a5a156fa006abaf23`). Discovery follows `SESSFORK_MOLTSKIN_CHROMIUM_PATH` > `MOLTSKIN_CHROMIUM_BINARY` > `MOLTSKIN_DATA_DIR/kernels` > OS defaults (`~/Library/Application Support/Moltskin/kernels` on macOS, `%LOCALAPPDATA%\Moltskin\kernels` on Windows, `$XDG_DATA_HOME/Moltskin/kernels` falling back to `~/.local/share/Moltskin/kernels` on Linux), or pass `--executable <path-or-.app>` explicitly. Symlinks along any walked segment (including inside `.app` bundles) are rejected fail-closed.
 
 ### Step 2 — Create an Isolated Vault with `--preset moltskin-chromium`
 
