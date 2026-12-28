@@ -4,8 +4,32 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    # Note: GitHub Actions does not evaluate `paths` for tag pushes, so `v*` tags always run full CI.
+    # Keep docs read by unit tests tested: README.md (test_direct_api.py), docs/openclaw.md
+    # (test_openclaw_triage_desk.py), skills/**/SKILL.md, and examples/**/*.md.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "docs/openclaw.md"
+      - "!seo/**"
+      - "!CHANGELOG.md"
+      - "!LICENSE"
+      - "!README.zh-CN.md"
+      - "!SECURITY.md"
+      - "!llms-install.md"
   pull_request:
     branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "docs/openclaw.md"
+      - "!seo/**"
+      - "!CHANGELOG.md"
+      - "!LICENSE"
+      - "!README.zh-CN.md"
+      - "!SECURITY.md"
+      - "!llms-install.md"
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
