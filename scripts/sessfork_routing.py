@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import random
 import re
 import tempfile
 import threading
@@ -19,6 +20,9 @@ _WINDOW = 8
 _MAX_BUCKETS = 128
 _TTL = 24 * 3600
 _BACKOFF = 300
+_LOCK_TIMEOUT = 1.0
+_LOCK_MIN_SLEEP = 0.002
+_LOCK_MAX_SLEEP = 0.02
 _WRITE_LOCK = threading.Lock()
 
 
@@ -52,22 +56,29 @@ def _valid(row, now):
             and (row[2] is None or (type(row[2]) is int and 0 <= row[2] <= 600_000)))
 
 
-def _lock(fd):
+def _lock(fd, timeout=None):
     # Also serialize writers from separate CLI processes. Never wait on a
     # stalled writer indefinitely; losing a timing sample is harmless.
-    for attempt in range(10):
+    budget = _LOCK_TIMEOUT if timeout is None else max(0.0, float(timeout))
+    deadline = time.monotonic() + budget
+    delay = _LOCK_MIN_SLEEP
+    while True:
         try:
             if os.name == "nt":
                 import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
         except (BlockingIOError, PermissionError):
-            if attempt == 9:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise
-            time.sleep(0.005)
+            sleep_for = min(remaining, delay * random.uniform(0.75, 1.25))
+            time.sleep(sleep_for)
+            delay = min(_LOCK_MAX_SLEEP, delay * 1.5)
 
 
 class Router:

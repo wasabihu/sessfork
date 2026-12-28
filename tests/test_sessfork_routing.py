@@ -6,11 +6,14 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import sessfork_routing
 from sessfork_routing import Router
 
 URL = "https://example.org/docs/topic"
@@ -266,3 +269,45 @@ class RoutingTest(unittest.TestCase):
                 task.result()
         group = next(iter(json.loads(self.path.read_text()).values()))
         self.assertEqual((len(group["obscura"]), len(group["moli"])), (8, 4))
+
+    def test_lock_survives_brief_contention_and_bounds_stalled_wait(self):
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_lock(duration=None):
+            with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as handle:
+                sessfork_routing._lock(handle.fileno(), timeout=0)
+                acquired.set()
+                if duration is not None:
+                    time.sleep(duration)
+                else:
+                    release.wait(timeout=5)
+
+        # Hold the cross-process lock longer than the old 45 ms budget (120 ms).
+        holder = threading.Thread(target=hold_lock, args=(0.12,))
+        holder.start()
+        self.assertTrue(acquired.wait(timeout=2))
+        self.record("moli")
+        holder.join(timeout=2)
+        group = next(iter(json.loads(self.path.read_text()).values()))
+        self.assertEqual(len(group["moli"]), 1)
+
+        # A permanently stalled lock must still time out cleanly without hanging.
+        acquired.clear()
+        stalled = threading.Thread(target=hold_lock)
+        stalled.start()
+        try:
+            self.assertTrue(acquired.wait(timeout=2))
+            started = time.monotonic()
+            with patch.object(sessfork_routing, "_LOCK_TIMEOUT", 0.05):
+                self.record("obscura")
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            stalled.join(timeout=2)
+        self.assertLess(elapsed, 0.5)
+        group = next(iter(json.loads(self.path.read_text()).values()))
+        self.assertNotIn("obscura", group)
+        self.assertEqual(len(group["moli"]), 1)
