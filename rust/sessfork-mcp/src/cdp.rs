@@ -2006,7 +2006,9 @@ fn create_cloexec_pipe() -> Result<(RawFd, RawFd), String> {
 /// where async-signal-safe syscalls (`getrlimit`/`setrlimit`) are permitted.
 #[cfg(unix)]
 pub(crate) unsafe fn raise_child_nofile_soft_limit() {
-    const TARGET_NOFILE: libc::rlim_t = 4096;
+    // Keep below macOS OPEN_MAX (10240) so setrlimit never fails with EINVAL when rlim_max is RLIM_INFINITY,
+    // while giving managed moli children headroom past 256 concurrent contexts (~4,138 FDs).
+    const TARGET_NOFILE: libc::rlim_t = 8192;
     let mut rl = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -5535,9 +5537,9 @@ mod tests {
             "getrlimit(RLIMIT_NOFILE) must succeed"
         );
         let expected_floor: libc::rlim_t = if parent_rl.rlim_max == libc::RLIM_INFINITY {
-            4096
+            8192
         } else {
-            parent_rl.rlim_max.min(4096)
+            parent_rl.rlim_max.min(8192)
         };
 
         // Artificially simulate macOS's default `ulimit -n 256` inside the child before calling
