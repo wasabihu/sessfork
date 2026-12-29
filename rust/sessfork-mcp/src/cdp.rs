@@ -2000,6 +2000,10 @@ fn create_cloexec_pipe() -> Result<(RawFd, RawFd), String> {
 /// Best-effort async-signal-safe `RLIMIT_NOFILE` soft-limit lift for spawned `moli` children.
 /// macOS shells default to `ulimit -n 256`, which exhausts FDs around 14 concurrent Moli
 /// contexts even though the kernel hard limit is much higher (`>= 10240`).
+///
+/// # Safety
+/// Must only be called in a `CommandExt::pre_exec` hook (or single-threaded child context)
+/// where async-signal-safe syscalls (`getrlimit`/`setrlimit`) are permitted.
 #[cfg(unix)]
 pub(crate) unsafe fn raise_child_nofile_soft_limit() {
     const TARGET_NOFILE: libc::rlim_t = 4096;
@@ -2017,6 +2021,8 @@ pub(crate) unsafe fn raise_child_nofile_soft_limit() {
         };
         if desired > rl.rlim_cur {
             rl.rlim_cur = desired;
+            // SAFETY: `rl` is a valid stack `libc::rlimit` with `rlim_cur <= rlim_max`, and
+            // `setrlimit` is an async-signal-safe direct syscall.
             let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) };
         }
     }
@@ -5522,6 +5528,7 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
+        // SAFETY: `parent_rl` is a valid stack-allocated `libc::rlimit` passed to `getrlimit`.
         assert_eq!(
             unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut parent_rl) },
             0,
@@ -5537,6 +5544,8 @@ mod tests {
         // `raise_child_nofile_soft_limit()` so this test proves the lift even in tuned shells.
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "ulimit -n"]);
+        // SAFETY: The `pre_exec` closure only invokes async-signal-safe `getrlimit`/`setrlimit`
+        // syscalls and `raise_child_nofile_soft_limit()` with no heap allocation or locks.
         unsafe {
             cmd.pre_exec(|| {
                 let mut rl = libc::rlimit {
