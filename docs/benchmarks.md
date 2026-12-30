@@ -345,7 +345,7 @@ Measured on **macOS 26.6.2 (Apple Silicon `arm64`)** using `codex-cli 0.179.0-al
 
 **Guidance for Operators:**
 - Use **Track A static presets** (`--packs research`, `--packs triage --deny-packs eval`, `--packs automation`) as the default on static-catalog MCP clients whenever the task boundary is known — zero proxy overhead and lowest end-to-end token burn.
-- Use **Track B dynamic mode** (`--packs core --dynamic-packs`) when sharing a tight context window across many MCP servers or running open-ended exploration: startup cost stays **`>5×` smaller than `full`** (`5,302 B` / `5.05×` with `trusted`, `5,273 B` / `5.06×` on zero-layout Moli), Tier 1 clients hot-refresh via `list_changed`, and static-catalog clients seamlessly fall back to `browser_load_pack(action="call")` while preserving `--deny-packs` and startup-immutable `--guard-destructive` (`53/53 PASS` in `scripts/security_verify.py`).
+- Use **Track B dynamic mode** (`--packs core --dynamic-packs`) when sharing a tight context window across many MCP servers or running open-ended exploration: startup cost stays **`>5×` smaller than `full`** (`5,274 B` / `5.08×` with `trusted`, `5,229 B` / `5.02×` on zero-layout Moli), Tier 1 clients hot-refresh via `list_changed`, and static-catalog clients seamlessly fall back to `browser_load_pack(action="call")` while preserving `--deny-packs` and startup-immutable `--guard-destructive` (`53/53 PASS` in `scripts/security_verify.py`).
 
 ---
 

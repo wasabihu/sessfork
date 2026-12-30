@@ -108,6 +108,15 @@ impl PackId {
         }
     }
 
+    /// Layout-aware description: zero-layout mode hides `browser_take_screenshot`, so `extract`
+    /// must not advertise screenshots there.
+    pub const fn description_for_mode(self, layout_supported: bool) -> &'static str {
+        match self {
+            Self::Extract if !layout_supported => "Markdown/table extraction and concurrent URL scouting",
+            other => other.description(),
+        }
+    }
+
     /// Exact disjoint list of MCP tools belonging to this pack.
     pub const fn tools(self) -> &'static [&'static str] {
         match self {
@@ -744,7 +753,7 @@ impl PackState {
                 status,
                 visible_tools.len(),
                 visible_tools.join(", "),
-                pack.description()
+                pack.description_for_mode(layout_supported)
             ));
         }
         lines.push(

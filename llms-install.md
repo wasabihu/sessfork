@@ -2,7 +2,7 @@
 
 *For AI agents and developers connecting `sessfork` / `sessfork-mcp` to an MCP client.*
 
-`sessfork` forks live Chrome/Edge authentication state (Cookies + LocalStorage) into isolated headless AI agent browsers (and named per-proxy Profile Vaults) with zero foreground window focus theft, and ships **`sessfork-mcp`** — a single `~2.67 MiB` zero-Tokio / zero-Node.js Rust CDP MCP server + loopback `serve-api` (`-83.3%` startup schema with `--packs core` / `-80.2%` with `--packs core --dynamic-packs`, `-85.4%` cumulative input tokens with `--compact --diff`, `66.6 MB` peak RAM on Moli, `53/53` adversarial security checks).
+`sessfork` forks live Chrome/Edge authentication state (Cookies + LocalStorage) into isolated headless AI agent browsers (and named per-proxy Profile Vaults) with zero foreground window focus theft, and ships **`sessfork-mcp`** — a single `~2.67 MiB` zero-Tokio / zero-Node.js Rust CDP MCP server + loopback `serve-api` (`-83.3%` startup schema with `--packs core` / `-80.3%` with `--packs core --dynamic-packs`, `-85.4%` cumulative input tokens with `--compact --diff`, `66.6 MB` peak RAM on Moli, `53/53` adversarial security checks).
 
 ## Option 1 · Zero-Install via `uvx` (Python CLI + Moli / Chrome bridge)
 
@@ -83,7 +83,7 @@ Then hot-reload the forked `0600` storage state inside the MCP session without r
 
 ## Security Guarantees
 
-- Exposes **27** browser/CDP tools partitioned into **9** orthogonal Capability Packs (`--packs core` at `4,463 B` / `--packs core --dynamic-packs` at `5,302 B` with `action="call"` proxy + startup-immutable `guard`) with full MCP `annotations` (`10` read-only, `9` destructive/open-world, plus `destructiveHint: true` on `browser_load_pack` when enabled) and **0** raw cookie or `localStorage` export tools (`tools/list` never leaks raw credentials into LLM context, and `serve-api` exposes zero secret-read endpoints).
+- Exposes **27** browser/CDP tools (26 in default zero-layout mode, screenshot hidden) partitioned into **9** orthogonal Capability Packs (`--packs core` at `4,463 B` / `--packs core --dynamic-packs` at `5,274 B` with `action="call"` proxy + startup-immutable `guard`) with full MCP `annotations` (`10` read-only, `9` destructive/open-world, plus `destructiveHint: true` on `browser_load_pack` when enabled) and **0** raw cookie or `localStorage` export tools (`tools/list` never leaks raw credentials into LLM context, and `serve-api` exposes zero secret-read endpoints).
 - `browser_file_upload` is disabled by default unless explicit `--upload-root <DIR>` allowlists are passed, enforcing `--max-upload-mb` limits and unconditionally blocking symlinks, `.sessfork`, `--output-dir`, and `--storage-state`.
 - Cross-origin iframe evaluation is rejected by default unless explicitly bound with `(frameId, allowCrossOrigin: true, expectedOrigin)` inside an isolated CDP world — CSP headers are never stripped.
 - `browser_batch` redacts password inputs and aborts immediately (`STOPPED_NAVIGATED`) if an earlier step navigates to a new page.

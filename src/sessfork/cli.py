@@ -28,6 +28,7 @@ from sessfork.direct_api import (
     VALID_FORMATS,
     DirectApiError,
     ExpectSpec,
+    _format_skipped_cookies_tag,
     delete_recipe,
     evaluate_action_proof,
     execute_direct_request,
@@ -844,6 +845,14 @@ def _parse_pick_fields(raw_pick: Optional[str]) -> List[str]:
     return [item.strip() for item in raw_pick.split(",") if item.strip()]
 
 
+def _skipped_cookie_error_note(result: Dict[str, Any]) -> str:
+    """Redacted stderr suffix for skipped vault cookies (count + reasons only, never names/values)."""
+    tag = _format_skipped_cookies_tag(result)
+    if not tag:
+        return ""
+    return f"{tag}; a skipped session cookie may explain auth failures"
+
+
 def _emit_api_execution_result(
     result: Dict[str, Any],
     *,
@@ -884,7 +893,7 @@ def _emit_api_execution_result(
             elif exit_code in (EXIT_AUTH_EXPIRED, EXIT_WAF_FALLBACK):
                 diag = result.get("diagnosis") or "request_failed"
                 next_act = result.get("next_action") or f"HTTP {result.get('status')}"
-                print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
+                print(f"sessfork api error [{diag}]: {next_act}{_skipped_cookie_error_note(result)}", file=sys.stderr)
             else:
                 failed_checks = [c for c in proof["checks"] if not c["passed"]]
                 if failed_checks:
@@ -912,7 +921,7 @@ def _emit_api_execution_result(
             else:
                 diag = result.get("diagnosis") or "request_failed"
                 next_act = result.get("next_action") or f"HTTP {result.get('status')}"
-                print(f"sessfork api error [{diag}]: {next_act}", file=sys.stderr)
+                print(f"sessfork api error [{diag}]: {next_act}{_skipped_cookie_error_note(result)}", file=sys.stderr)
             return exit_code
 
     if shape_only:

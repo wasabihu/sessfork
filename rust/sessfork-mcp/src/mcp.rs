@@ -1134,11 +1134,18 @@ pub fn compact_tools_manifest() -> Value {
 
 /// Lightweight dynamic capability-pack management & static-client proxy meta-tool
 /// (`<= 860 B`, keeping `--packs core --dynamic-packs` under `5,280 B` and strictly `>5x` smaller than `full`).
-pub fn load_pack_tool_schema() -> Value {
+/// The pack->tool map uses exact `browser_<suffix>` names; `take_screenshot` is only listed when
+/// layout is supported (`--layout` / `--cdp-url` / launcher profile), mirroring tools/list filtering.
+pub fn load_pack_tool_schema(layout_supported: bool) -> Value {
+    let extract = if layout_supported {
+        "extract(extract_markdown/extract_table/scout/take_screenshot)"
+    } else {
+        "extract(extract_markdown/extract_table/scout)"
+    };
     json!({
         "name": "browser_load_pack",
-        "description": "Load/call optional packs (action=call,tool,arguments if hidden): extract(markdown/table/scout), forms(inspect/fill/upload), batch(batch/wait), network(network/console), eval(frames/evaluate), handoff(handoff/storage), trace, webmcp.",
-        "annotations": tool_annotations("Capability Packs", false, true, false, true),
+        "description": format!("action=call if hidden; browser_*: {extract},forms(inspect_forms/fill_form/file_upload),batch(batch/wait_for),network(network/console_messages),eval(frames/evaluate),handoff(handoff/set_storage_state),trace,webmcp(webmcp_list/webmcp_call)"),
+        "annotations": tool_annotations("Packs", false, true, false, true),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1267,7 +1274,7 @@ pub fn tools_manifest_for_session(browser: &BrowserManager, session: &McpSession
     };
 
     if session.pack_state.dynamic_packs() {
-        tools.push(load_pack_tool_schema());
+        tools.push(load_pack_tool_schema(browser.trusted_click_supported()));
     }
     filter_tool_schemas_for_browser(&mut tools, browser);
     Value::Array(tools)
@@ -4557,6 +4564,10 @@ mod tests {
     }
 
     fn make_test_browser_manager(_toolset: ToolsetMode) -> BrowserManager {
+        make_test_browser_manager_with_layout(false)
+    }
+
+    fn make_test_browser_manager_with_layout(enable_layout: bool) -> BrowserManager {
         BrowserManager::new(BrowserConfig {
             moli_bin: Some(PathBuf::from("nonexistent_moli_for_packs_test")),
             cdp_url: None,
@@ -4567,7 +4578,7 @@ mod tests {
             block_private_networks: false,
             upload_roots: Vec::new(),
             max_upload_bytes: crate::storage::DEFAULT_MAX_UPLOAD_BYTES,
-            enable_layout: false,
+            enable_layout,
             default_compact: false,
             default_diff: false,
             guard_destructive: false,
@@ -4603,13 +4614,23 @@ mod tests {
             );
         }
 
-        let load_pack = load_pack_tool_schema();
-        let load_pack_bytes = serde_json::to_string(&load_pack).unwrap().len();
-        assert!(
-            load_pack_bytes <= 860,
-            "browser_load_pack must be <= 860 B, got {} B",
-            load_pack_bytes
-        );
+        for layout in [false, true] {
+            let lp = load_pack_tool_schema(layout);
+            let lp_bytes = serde_json::to_string(&lp).unwrap().len();
+            assert!(lp_bytes <= 860, "browser_load_pack must be <= 860 B, got {lp_bytes} B");
+            let desc = lp["description"].as_str().unwrap_or("");
+            let optional = PackId::ALL_TOOL_PACKS.iter().filter(|p| **p != PackId::Core);
+            for t in optional.flat_map(|p| p.tools().iter()) {
+                let suffix = t.trim_start_matches("browser_");
+                let expect = layout || *t != "browser_take_screenshot";
+                let listed = desc.contains(&format!("({suffix}"))
+                    || desc.contains(&format!("/{suffix}/"))
+                    || desc.contains(&format!("/{suffix})"))
+                    || desc.contains(&format!(",{suffix},"));
+                assert_eq!(listed, expect, "layout={layout}: tool suffix '{suffix}' in: {desc}");
+            }
+        }
+        let load_pack = load_pack_tool_schema(false);
         assert!(
             load_pack.pointer("/inputSchema/properties/tabId").is_none(),
             "browser_load_pack must not expose tabId"
@@ -4694,6 +4715,28 @@ mod tests {
             dyn_payload.len(),
             full_payload.len()
         );
+
+        // Layout mode (`--layout` / `--cdp-url`) lists take_screenshot in browser_load_pack and
+        // must still meet the same budgets against its 27-tool full manifest.
+        let mut layout_mgr = make_test_browser_manager_with_layout(true);
+        let measure = |mgr: &mut BrowserManager, session: &mut McpSession| {
+            let (resp, _) = handle_jsonrpc_message_with_session(
+                &json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+                mgr,
+                session,
+            );
+            let tools = resp.unwrap()["result"]["tools"].clone();
+            let n = tools.as_array().map(Vec::len).unwrap_or(0);
+            (n, serde_json::to_string(&json!({ "tools": tools })).unwrap().len())
+        };
+        let (lf_n, lf_bytes) = measure(
+            &mut layout_mgr,
+            &mut McpSession::from_legacy_toolset(ToolsetMode::Full),
+        );
+        let (ld_n, ld_bytes) = measure(&mut layout_mgr, &mut dyn_session);
+        assert_eq!((lf_n, ld_n), (27, 10));
+        assert!(ld_bytes <= 5_280, "layout dyn must be <= 5,280 B, got {ld_bytes} B");
+        assert!(ld_bytes * 5 < lf_bytes, "layout dyn={ld_bytes} B vs full={lf_bytes} B");
     }
 
     #[test]

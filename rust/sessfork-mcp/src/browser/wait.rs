@@ -71,7 +71,9 @@ pub(super) fn format_wait_diagnostic_hints(
                 "page language is '{}' while waiting for ASCII text (UI locale mismatch?)",
                 clean_lang
             ));
-        } else if has_substantial_non_ascii_ui(preview) {
+        } else if clean_lang.is_empty() && has_substantial_non_ascii_ui(preview) {
+            // Only fall back to the preview heuristic when the page declares no lang; an explicit
+            // `en*` page full of CJK user content is not a UI locale mismatch.
             hints.push(
                 "page UI appears non-English while waiting for ASCII text (UI locale mismatch?)"
                     .to_string(),
@@ -405,7 +407,20 @@ impl BrowserManager {
   const title = String(document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const text = String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, {});
   const lang = String((document.documentElement && document.documentElement.lang) || '').trim().slice(0, 16);
-  const hasPassword = Boolean(document.querySelector && document.querySelector('input[type="password"]'));
+  const pwVisible = (el) => {{
+    for (let cur = el, d = 0; cur && cur.nodeType === 1 && d < 32; cur = cur.parentElement, d++) {{
+      if (cur.hidden || (cur.getAttribute && cur.getAttribute('aria-hidden') === 'true')) return false;
+      const st = cur.style;
+      if (st && (st.display === 'none' || st.visibility === 'hidden')) return false;
+      if (cur === document.body) break;
+    }}
+    if (typeof getComputedStyle === 'function') {{
+      try {{ const cs = getComputedStyle(el); if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false; }} catch (_) {{}}
+    }}
+    return true;
+  }};
+  const pwInputs = document.querySelectorAll ? Array.from(document.querySelectorAll('input[type="password"]')).slice(0, 8) : [];
+  const hasPassword = pwInputs.some(pwVisible);
   return {{ url: String(location.href || ''), title, text, lang, hasPassword }};
 }})()"#,
             WAIT_TIMEOUT_PREVIEW_MAX_CHARS

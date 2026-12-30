@@ -964,6 +964,14 @@ def execute_direct_request(
         host = parsed.hostname or ""
         port = parsed.port or _default_port_for_scheme(scheme)
         host_hdr = f"[{host}]" if ":" in host else host
+        if not host_hdr.isascii():
+            # Host must be ASCII on the wire: IDNA-encode (xn--) like ssl does for SNI.
+            try:
+                host_hdr = host_hdr.encode("idna").decode("ascii")
+            except UnicodeError:
+                raise DirectApiError(
+                    "HTTP client rejected malformed request target (category=target: hostname cannot be IDNA-encoded) (value redacted)"
+                ) from None
         req_headers.setdefault(
             "Host",
             f"{host_hdr}:{port}" if parsed.port else host_hdr,

@@ -1026,6 +1026,51 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(len(_MockApiHandler.received), 0)
         self.assertNotIn("SECRET_LS_CRLF", out_l.getvalue() + err_l.getvalue())
 
+    def test_idn_host_header_is_idna_encoded_not_custom_header_error(self) -> None:
+        def fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> List[Any]:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", self.port))]
+
+        for idn_host in ("例子.test", "bücher.test"):
+            with self.subTest(host=idn_host):
+                _MockApiHandler.received.clear()
+                with mock.patch("socket.getaddrinfo", side_effect=fake_getaddrinfo):
+                    res = execute_direct_request(
+                        url=f"http://{idn_host}:{self.port}/items",
+                        state_file=self.state_file,
+                        allow_private=True,
+                    )
+                self.assertTrue(res["ok"], res)
+                host_hdr = _MockApiHandler.received[-1]["headers"].get("host", "")
+                expected = idn_host.encode("idna").decode("ascii")
+                self.assertTrue(expected.startswith("xn--"), expected)
+                self.assertEqual(host_hdr, f"{expected}:{self.port}")
+                self.assertTrue(host_hdr.isascii(), host_hdr)
+
+    def test_text_mode_auth_error_surfaces_skipped_cookie_tag_without_secret(self) -> None:
+        base = {"domain": "127.0.0.1", "path": "/", "secure": False, "httpOnly": False, "expires": 0}
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    dict(base, name="sid", value="GOOD_SESSION_VAL"),
+                    dict(base, name="wx_sess", value="秘密会话_SECRET_CJK"),
+                ],
+                "origins": [],
+            },
+            self.state_file,
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(
+                ["api", "get", f"http://127.0.0.1:{self.port}/unauthorized", "-s", str(self.state_file), "--allow-private"]
+            )
+        self.assertEqual(rc, EXIT_AUTH_EXPIRED)
+        self.assertIn("(skipped=1:non_latin1_value)", err.getvalue())
+        self.assertIn("skipped session cookie may explain auth failures", err.getvalue())
+        combined = out.getvalue() + err.getvalue()
+        for secret in ("秘密会话_SECRET_CJK", "GOOD_SESSION_VAL", "wx_sess"):
+            self.assertNotIn(secret, combined)
+
     def test_dirty_non_latin1_or_invalid_name_cookies_are_skipped_without_secret_leak(self) -> None:
         base_url = f"http://127.0.0.1:{self.port}"
         save_storage_state_atomic(

@@ -25,7 +25,7 @@
 2. **消除 MCP 工具膨胀税（L2 Token 效率与市场切口）**：
    - 在完全向后兼容 `--toolset <full|core>` 的前提下，将 `rust/sessfork-mcp/src/mcp.rs` 的全部 **27 个工具**无遗漏切分为正交的 **Capability Packs**，支持：
      - **Track A（100% 客户端兼容）**：静态启动参数 `--packs core,extract,handoff`、`--deny-packs eval`、`--schema-style <auto|compact|full>`。
-     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`838 B / ~210 tk`，自带紧凑 `pack -> tools` 映射）+ MCP `notifications/tools/list_changed` + `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录客户端）。
+     - **Track B（按需动态加载）**：轻量元工具 `browser_load_pack`（`810 B / ~203 tk`，自带紧凑 `pack -> tools` 映射）+ MCP `notifications/tools/list_changed` + `action="call"` 通用安全代理（兼容忽略 `list_changed` 的静态目录客户端）。
 3. **冻结低杠杆外围模块，防止仓库继续膨胀**：
    - 明确划定 `Core Kernel` / `Swappable Provider` / `Optional Pack` / `Freeze / Archive / Isolate` 四象限维护红线，对 `ui_server.py`、`vendors.py`、`extension/idor_engine.js`、`moli_bridge.py` 执行功能冻结。
 4. **放大上游生态默认依赖优势**：
@@ -357,13 +357,13 @@
 - **握手能力声明**（`mcp.rs:802`）：
   - 当 `dynamic_packs == true`：`initialize` 返回 `"capabilities": { "tools": { "listChanged": true } }`；
   - 当 `dynamic_packs == false`：维持 `"capabilities": { "tools": {} }`。
-- **轻量元工具 `browser_load_pack`（实测 `838 B / ~210 tk`）**：
+- **轻量元工具 `browser_load_pack`（实测 `810 B / ~203 tk`；零布局模式不列 `take_screenshot`，`794 B`）**：
   ```json
   {
     "name": "browser_load_pack",
-    "description": "Load/call optional packs (use action=call,tool,arguments if new tools stay hidden): extract(markdown/table/scout/screenshot), forms(inspect_forms/fill_form/file_upload), batch(batch/wait_for), network(network/console), eval(frames/evaluate), handoff(handoff/storage_state), trace(trace), webmcp(list/call).",
+    "description": "action=call if hidden; browser_*: extract(extract_markdown/extract_table/scout/take_screenshot),forms(inspect_forms/fill_form/file_upload),batch(batch/wait_for),network(network/console_messages),eval(frames/evaluate),handoff(handoff/set_storage_state),trace,webmcp(webmcp_list/webmcp_call)",
     "annotations": {
-      "title": "Capability Packs",
+      "title": "Packs",
       "readOnlyHint": false,
       "destructiveHint": true,
       "idempotentHint": false,

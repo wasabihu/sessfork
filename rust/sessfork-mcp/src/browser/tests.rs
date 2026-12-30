@@ -3912,4 +3912,18 @@ fn wait_diagnostic_hints_detect_locale_mismatch_and_auth_walls_without_false_pos
         )
         .is_none()
     );
+
+    // Negative control 3: explicit lang="en" page with CJK-heavy user content while waiting for
+    // ASCII text must not trigger the preview-based "non-English UI" heuristic.
+    assert!(
+        format_wait_diagnostic_hints(
+            "https://example.com/forum/thread/1",
+            "发布你的回复 首页 探索 通知 私信 推荐 正在关注 趋势 中文用户评论内容",
+            "en",
+            false,
+            Some("Post your reply"),
+            &[],
+        )
+        .is_none()
+    );
 }
