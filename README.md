@@ -583,7 +583,7 @@ Building an AI browser, local agent sandbox, or high-concurrency MCP runtime and
 [![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 
-Additional docs: [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
+Additional docs: [OpenClaw Integration](docs/openclaw.md) · [Obscura Stealth CDP](docs/obscura.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
 
 ## License
 
