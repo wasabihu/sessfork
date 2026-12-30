@@ -1137,7 +1137,7 @@ pub fn compact_tools_manifest() -> Value {
 pub fn load_pack_tool_schema() -> Value {
     json!({
         "name": "browser_load_pack",
-        "description": "Load/call optional packs (use action=call,tool,arguments if new tools stay hidden): extract(markdown/table/scout/screenshot), forms(inspect_forms/fill_form/file_upload), batch(batch/wait_for), network(network/console), eval(frames/evaluate), handoff(handoff/storage_state), trace(trace), webmcp(list/call).",
+        "description": "Load/call optional packs (action=call,tool,arguments if hidden): extract(markdown/table/scout), forms(inspect/fill/upload), batch(batch/wait), network(network/console), eval(frames/evaluate), handoff(handoff/storage), trace, webmcp.",
         "annotations": tool_annotations("Capability Packs", false, true, false, true),
         "inputSchema": {
             "type": "object",
@@ -1273,10 +1273,13 @@ pub fn tools_manifest_for_session(browser: &BrowserManager, session: &McpSession
     Value::Array(tools)
 }
 
-fn filter_tool_schemas_for_browser(tools: &mut [Value], browser: &BrowserManager) {
+fn filter_tool_schemas_for_browser(tools: &mut Vec<Value>, browser: &BrowserManager) {
     if browser.trusted_click_supported() {
         return;
     }
+    tools.retain(|tool| {
+        tool.get("name").and_then(Value::as_str) != Some("browser_take_screenshot")
+    });
     for tool in tools.iter_mut() {
         if tool.get("name").and_then(Value::as_str) == Some("browser_click") {
             if let Some(props) = tool
@@ -1596,7 +1599,13 @@ fn handle_browser_load_pack(
     };
 
     if action == "list" {
-        return (session.pack_state.render_pack_list(), false, Vec::new());
+        return (
+            session
+                .pack_state
+                .render_pack_list_for_mode(browser.trusted_click_supported()),
+            false,
+            Vec::new(),
+        );
     }
 
     let Some(raw_packs) = args.get("packs").and_then(Value::as_array) else {
@@ -2447,7 +2456,11 @@ mod tests {
         assert!(names.contains(&"browser_scout"));
         assert!(names.contains(&"browser_network"));
         assert!(names.contains(&"browser_trace"));
-        assert_eq!(names.len(), 27);
+        assert!(
+            !names.contains(&"browser_take_screenshot"),
+            "zero-layout tools/list must hide unsupported browser_take_screenshot"
+        );
+        assert_eq!(names.len(), 26);
         // Redaction guarantee: raw credential dump tools must not be registered.
         assert!(!names.contains(&"browser_cookie_list"));
         assert!(!names.contains(&"browser_storage_state"));
@@ -2583,9 +2596,21 @@ mod tests {
             &mut layout_mgr,
         )
         .expect("layout tools list");
-        let layout_click = layout_list["result"]["tools"]
+        let layout_tools = layout_list["result"]["tools"]
             .as_array()
-            .expect("layout tools array")
+            .expect("layout tools array");
+        assert_eq!(
+            layout_tools.len(),
+            27,
+            "layout-enabled tools/list must expose all 27 tools including browser_take_screenshot"
+        );
+        assert!(
+            layout_tools
+                .iter()
+                .any(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_take_screenshot")),
+            "layout-enabled tools/list must expose browser_take_screenshot"
+        );
+        let layout_click = layout_tools
             .iter()
             .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
             .expect("layout browser_click");
@@ -2637,12 +2662,11 @@ mod tests {
             "compact browser_batch description must not advertise unimplemented trusted? parameter"
         );
 
-        // Public tools_manifest_for_browser must apply the exact same trusted capability filter.
+        // Public tools_manifest_for_browser must apply the exact same layout capability filter.
         for mode in [ToolsetMode::Full, ToolsetMode::Core] {
             let zero_manifest = tools_manifest_for_browser(&mgr, mode);
-            let zero_click = zero_manifest
-                .as_array()
-                .expect("zero manifest array")
+            let zero_arr = zero_manifest.as_array().expect("zero manifest array");
+            let zero_click = zero_arr
                 .iter()
                 .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
                 .expect("zero manifest browser_click");
@@ -2650,10 +2674,15 @@ mod tests {
                 zero_click.pointer("/inputSchema/properties/trusted").is_none(),
                 "tools_manifest_for_browser({mode:?}) must hide trusted when layout is disabled"
             );
+            assert!(
+                !zero_arr.iter().any(|t| {
+                    t.get("name").and_then(|v| v.as_str()) == Some("browser_take_screenshot")
+                }),
+                "tools_manifest_for_browser({mode:?}) must hide browser_take_screenshot when layout is disabled"
+            );
             let layout_manifest = tools_manifest_for_browser(&layout_mgr, mode);
-            let layout_click = layout_manifest
-                .as_array()
-                .expect("layout manifest array")
+            let layout_arr = layout_manifest.as_array().expect("layout manifest array");
+            let layout_click = layout_arr
                 .iter()
                 .find(|t| t.get("name").and_then(|v| v.as_str()) == Some("browser_click"))
                 .expect("layout manifest browser_click");
@@ -2663,7 +2692,25 @@ mod tests {
                     .is_some(),
                 "tools_manifest_for_browser({mode:?}) must keep trusted when layout is enabled"
             );
+            if mode == ToolsetMode::Full {
+                assert!(
+                    layout_arr.iter().any(|t| {
+                        t.get("name").and_then(|v| v.as_str()) == Some("browser_take_screenshot")
+                    }),
+                    "tools_manifest_for_browser(Full) must keep browser_take_screenshot when layout is enabled"
+                );
+            }
         }
+        assert!(
+            crate::packs::tool_inline_param_card_for_mode("browser_take_screenshot", false)
+                .is_none(),
+            "zero-layout inline card must omit browser_take_screenshot"
+        );
+        assert!(
+            crate::packs::tool_inline_param_card_for_mode("browser_take_screenshot", true)
+                .is_some(),
+            "layout-enabled inline card must include browser_take_screenshot"
+        );
 
         // Dynamic pack inline param cards (action=call error signature & action=enable includeSchemas)
         // must also omit trusted? when layout rendering is disabled and retain it when enabled.
@@ -4729,6 +4776,10 @@ mod tests {
         assert_eq!(list_resp["result"]["isError"], false);
         let list_txt = list_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(list_txt.contains("eval [denied]"));
+        assert!(
+            !list_txt.contains("browser_take_screenshot"),
+            "zero-layout pack list must omit browser_take_screenshot: {list_txt}"
+        );
         assert!(list_txt.contains("Tip: for strict clients, pin --packs core,guard"));
 
         // 4. Enable extract + handoff emits list_changed once, includes Tier 2 cards & Tier 3 hint.
@@ -4748,10 +4799,14 @@ mod tests {
         );
         let en_txt = en_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(en_txt.contains("browser_extract_table("));
+        assert!(
+            !en_txt.contains("browser_take_screenshot("),
+            "zero-layout enable summary must omit browser_take_screenshot card: {en_txt}"
+        );
         assert!(en_txt.contains("browser_handoff("));
         assert!(en_txt.contains("--packs core,extract,handoff,guard"));
 
-        // tools/list now returns 9 (core) + 4 (extract) + 2 (handoff) + 1 (browser_load_pack) = 16.
+        // tools/list now returns 9 (core) + 3 (extract without screenshot) + 2 (handoff) + 1 (browser_load_pack) = 15.
         let (tl_after, _) = handle_jsonrpc_message_with_session(
             &json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}),
             &mut mgr,
@@ -4759,7 +4814,7 @@ mod tests {
         );
         assert_eq!(
             tl_after.unwrap()["result"]["tools"].as_array().map(Vec::len),
-            Some(16)
+            Some(15)
         );
 
         // 5. Idempotent re-enable emits ZERO notifications; includeSchemas=false hides param cards.

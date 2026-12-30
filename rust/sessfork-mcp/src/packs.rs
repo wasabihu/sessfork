@@ -229,7 +229,9 @@ pub fn tool_inline_param_card_for_mode(name: &str, trusted_supported: bool) -> O
         "browser_scout" => {
             Some("browser_scout(urls[], timeoutMs?, waitUntil?, extract?=forms|markdown|summary, maxCharsPerUrl?, isolatedContext?)")
         }
-        "browser_take_screenshot" => Some("browser_take_screenshot(filename?, tabId?)"),
+        "browser_take_screenshot" => {
+            trusted_supported.then_some("browser_take_screenshot(filename?, tabId?)")
+        }
         "browser_inspect_forms" => Some("browser_inspect_forms(selector?, tabId?)"),
         "browser_fill_form" => {
             Some("browser_fill_form(fields=[{ref|selector|label,mode?,value?,checked?,optionLabel?,valueFromFile?,waitAfterMs?}]?, uploads=[{ref?,selector?,paths[]}]?, submit?, settleMs?, scrollToSubmit?, tabId?)")
@@ -705,7 +707,7 @@ impl PackState {
         combined.format_csv()
     }
 
-    pub fn render_pack_list(&self) -> String {
+    pub fn render_pack_list_for_mode(&self, layout_supported: bool) -> String {
         let mut lines = Vec::with_capacity(PackId::ALL_PACKS.len() + 4);
         lines.push(format!("Active packs: {}", self.active_packs.format_csv()));
         if !self.denied_packs.is_empty() {
@@ -730,12 +732,18 @@ impl PackState {
             } else {
                 "available"
             };
+            let visible_tools: Vec<&str> = pack
+                .tools()
+                .iter()
+                .copied()
+                .filter(|&name| layout_supported || name != "browser_take_screenshot")
+                .collect();
             lines.push(format!(
                 "- {} [{}] ({} tools: {}): {}",
                 pack.as_str(),
                 status,
-                pack.tools().len(),
-                pack.tools().join(", "),
+                visible_tools.len(),
+                visible_tools.join(", "),
                 pack.description()
             ));
         }

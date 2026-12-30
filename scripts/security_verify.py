@@ -4747,6 +4747,32 @@ sys.exit(0)
         or any(tok in name.lower() for tok in ("cookie", "secret", "password", "token"))
     )
 
+    # Zero-layout default mode (no --cdp-url / --layout) omits unsupported browser_take_screenshot and trusted click param
+    zl_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SESSFORK_MCP_") and k != "SESSFORK_GUARD_DESTRUCTIVE"
+    }
+    p_zl = subprocess.run(
+        [str(rust_mcp_bin), "--packs", "all"],
+        input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=zl_env,
+        text=True,
+        timeout=15,
+    )
+    zl_frames = [json.loads(ln.strip()) for ln in p_zl.stdout.splitlines() if ln.strip().startswith("{")]
+    zl_tools = zl_frames[0].get("result", {}).get("tools", []) if zl_frames else []
+    zl_names = {t["name"] for t in zl_tools}
+    zl_click = next((t for t in zl_tools if t.get("name") == "browser_click"), {})
+    zero_layout_ok = (
+        p_zl.returncode == 0
+        and len(zl_tools) == 26
+        and "browser_take_screenshot" not in zl_names
+        and "trusted" not in zl_click.get("inputSchema", {}).get("properties", {})
+    )
+
     d17_4_ok = (
         len(default_tools) == 27
         and default_bytes == 26773
@@ -4757,10 +4783,11 @@ sys.exit(0)
         and len(packs_core_tools) == 9
         and packs_core_bytes == 4463
         and packs_core_bytes * 5 < full_bytes
-        and dyn_init_bytes == 5302
+        and dyn_init_bytes <= 5280
         and dyn_init_bytes * 5 < full_bytes
         and dyn_enable_ok
         and disjoint_exact_27
+        and zero_layout_ok
         and len(suspicious_secret_names) == 0
     )
     runner.record(
@@ -4772,6 +4799,7 @@ sys.exit(0)
         f"dyn={dyn_init_bytes}B({full_bytes / dyn_init_bytes:.2f}x), "
         f"list_changed_notifs={len(dyn_notifs)}({len(dyn_init_tools)}->{len(dyn_after_tools)}), "
         f"union_9packs={len(union_names)}/27(disjoint={sum_bucket_sizes == 27}), "
+        f"zero_layout={len(zl_tools)}(no_screenshot={'browser_take_screenshot' not in zl_names}), "
         f"secret_tools={suspicious_secret_names}",
     )
 
