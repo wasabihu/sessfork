@@ -4,19 +4,13 @@
 
 [![CI](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml/badge.svg)](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-22c55e.svg)](pyproject.toml)
-[![wasabihu/sessfork MCP server](https://glama.ai/mcp/servers/wasabihu/sessfork/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/sessfork)
-<br />
-[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/wasabihu/sessfork)
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wasabihu-sessfork-6e6bcca3/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wasabihu-sessfork-6e6bcca3)
 [![Install in VS Code](https://img.shields.io/badge/VS%20Code-Install%20MCP-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sessfork&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22sessfork%22%2C%22--mcp-bridge%22%2C%22moli%22%5D%7D)
-[![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-**English** · [简体中文](README.zh-CN.md) · [Interactive Visual Guide](https://wasabihu.github.io/sessfork/) · [Native Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Benchmarks](docs/benchmarks.md) · [Security Audit (`53/53`)](docs/security-report.md) · [Engineering Notes](https://wasabihu.github.io/blog/) · [Discussions](https://github.com/wasabihu/sessfork/discussions) · [Commercial & Audits](#commercial-support--async-engineering)
+**English** · [简体中文](README.zh-CN.md) · [Visual Guide](https://wasabihu.github.io/sessfork/) · [Benchmarks](docs/benchmarks.md) · [Security (`53/53`)](docs/security-report.md) · [Rust MCP](rust/sessfork-mcp/README.md) · [Discussions](https://github.com/wasabihu/sessfork/discussions)
 
-![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
+![sessfork vs Playwright MCP 85% fewer tokens benchmark](docs/assets/benchmark-tokens-en.png)
 
 ---
 
@@ -33,6 +27,11 @@ AI coding agents hit three walls when automating the web: **Playwright MCP burns
 | **Runtime Dependencies** | Node.js + Playwright | Node.js + Chrome | **Zero** (`~2.67 MiB` Rust MCP + stdlib Python CLI) |
 
 *(12× Heavy-DOM numbers independently verified by the `lexmount/moli` team on Apple M4 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839).)*
+
+```bash
+# 1-Line Mode A (Pure Rust Browser MCP — NEVER touches Chrome cookies or Keychain; -83% schema & -85% page tokens)
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
+```
 
 > [!NOTE]
 > **Two independent ways to use `sessfork` — 100% local, zero cloud, zero telemetry, `53/53` adversarial security checks ([docs/security-report.md](docs/security-report.md)):**
@@ -52,6 +51,8 @@ AI coding agents hit three walls when automating the web: **Playwright MCP burns
 ---
 
 ## 30-Second Quickstart (Pick Your Mode)
+
+![sessfork 30s npx Rust MCP Demo](docs/assets/sessfork-demo-npx.gif)
 
 ### Mode A · Drop-in Rust Browser MCP *(No Python, Never Touches Chrome Cookies)*
 
@@ -230,7 +231,7 @@ asyncio.run(main())
   - **SQLite Cookies**: Handles [Chromium Cookie DB `meta.version >= 24`](https://gist.github.com/creachadair/937179894a24571ce9860e2475a2d2ec) (`SHA-256(host_key)` 32-byte plaintext prefix stripping), live `-wal`/`-shm` sidecars, and `SameSite` / `HttpOnly` fidelity.
   - **LevelDB LocalStorage (`origins`)**: Parses Chromium's `_<origin>\x00` encoding-prefixed (`0x00` UTF-16LE / `0x01` Latin-1) records across `.ldb` SSTables and `.log` WALs, honoring `kTypeDeletion` tombstones (`localStorage.removeItem`) so logged-out JWTs are never resurrected.
 - **One-Command Auto-Wiring**: `sessfork <domain>` and `sessfork --setup` auto-detect Antigravity, Claude Code, and Cursor (`--target auto`), resolve absolute `npx` paths (avoiding [macOS GUI `$PATH` launch failures](https://discuss.ai.google.dev/t/bug-mcp-servers-crash-with-executable-file-not-found-in-path-when-antigravity-is-launched-via-macos-gui/138495)), and install `SKILL.md` (with zero-invasion `initialize.instructions` in `sessfork-mcp`, plus optional `sessfork rules print` / `sessfork rules install` / `--install-rule` for global routing rules with duplicate-rule conflict detection).
-- **Optional Rust Stack (`moli` + native `sessfork-mcp`, `--engine dual` / `moli`) & Local Studio (`--ui`)**: Keep `chrome-headless-shell` as default for 99.9% web compatibility, or pair [`lexmount/moli`](https://github.com/lexmount/moli) with the bundled **605 KB native Rust CDP MCP server** ([`rust/sessfork-mcp`](rust/sessfork-mcp)): talks straight over `moli serve --remote-debugging-pipe` with **zero Node.js, zero TCP ports, `4.6 ms` MCP cold start, `1.7 MB` idle RSS**, and kernel-level EOF cleanup on exit.
+- **Optional Rust Stack (`moli` + native `sessfork-mcp`, `--engine dual` / `moli`) & Local Studio (`--ui`)**: Keep `chrome-headless-shell` as default for 99.9% web compatibility, or pair [`lexmount/moli`](https://github.com/lexmount/moli) with the bundled **~2.67 MiB native Rust CDP MCP server** ([`rust/sessfork-mcp`](rust/sessfork-mcp)): talks straight over `moli serve --remote-debugging-pipe` with **zero Node.js, zero TCP ports, `4.6 ms` MCP cold start, `1.7 MB` idle RSS**, and kernel-level EOF cleanup on exit.
 
 ---
 
@@ -238,11 +239,9 @@ asyncio.run(main())
 
 ![Single-Host AI Browser Ceiling: 56 Chrome vs 160 Moli Parallel Agents with Rust sessfork-mcp](docs/assets/benchmark-v022-en.png)
 
-![sessfork Token & Zero-Layout Benchmark](docs/assets/benchmark-tokens-en.png)
-
 ![Sessfork Site Memory Learning Curve & Drift Self-Heal (gpt-6.2-sol)](docs/assets/benchmark-learning-en.svg)
 
-Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7, `@playwright/mcp@0.0.85`, `moli 1.1.27`, `sessfork-mcp 0.1.4`) via [`scripts/stress_test.py`](scripts/stress_test.py) (zero external requests). Full methodology & 3-way breakdown in **[docs/benchmarks.md](docs/benchmarks.md)**.
+Measured locally on Apple Silicon (`macOS 26.6.2 arm64`, M5 24 GB, Python 3.14.7, `@playwright/mcp@0.0.85`, `moli 1.1.27`, `sessfork-mcp 0.1.4` initial baseline; latest `v0.8.2` pack benchmarks in **[docs/benchmarks.md](docs/benchmarks.md)**) via [`scripts/stress_test.py`](scripts/stress_test.py) (zero external requests).
 
 | Workload | `chrome-headless-shell` + Node MCP | `moli 1.1.27` + Node MCP | **`moli 1.1.27` + Rust `sessfork-mcp`** | Delta vs. Chrome |
 | :--- | :---: | :---: | :---: | :--- |
@@ -454,7 +453,7 @@ By default `sessfork` does **not** store the derived decryption key anywhere, so
 
 - **macOS (`arm64` / `x64`)**: fully supported and tested on real Chrome profiles, with prebuilt `sessfork-mcp` binaries.
 - **Linux (`x64` / `arm64`)**: supported (in-memory OpenSSL `libcrypto` AES-128-CBC + Secret Service / `peanuts`, verified on Ubuntu CI, with prebuilt `sessfork-mcp` binaries for `x64` & `arm64`).
-- **Windows (`x64`, zero Python / zero Node.js)**: natively supported via the standalone Rust `sessfork-mcp.exe` (`~784 KiB`, loopback RFC 6455 WebSocket CDP on kernel-assigned `--port 0` + Win32 Job Object zero-orphan reaping + `CREATE_NO_WINDOW`) paired with Windows [`moli.exe`](https://github.com/lexmount/moli) and the auditable bilingual [Companion Chrome/Edge Extension](extension/README.md). Instead of process injection or privilege escalation against Chrome 127+ App-Bound Encryption (`v20`), Chrome decrypts cookies itself upon explicit user click ("Fork This Site") and syncs over Native Messaging (`com.wasabihu.sessfork`). One-command install (auto-installs `moli.exe`, registers the fixed extension ID, wires detected AI clients, and copies the extension path to your clipboard):
+- **Windows (`x64`, zero Python / zero Node.js)**: natively supported via the standalone Rust `sessfork-mcp.exe` (`v0.8.2`, `~1.48 MiB` release zip, loopback RFC 6455 WebSocket CDP on kernel-assigned `--port 0` + Win32 Job Object zero-orphan reaping + `CREATE_NO_WINDOW`) paired with Windows [`moli.exe`](https://github.com/lexmount/moli) and the auditable bilingual [Companion Chrome/Edge Extension](extension/README.md). Instead of process injection or privilege escalation against Chrome 127+ App-Bound Encryption (`v20`), Chrome decrypts cookies itself upon explicit user click ("Fork This Site") and syncs over Native Messaging (`com.wasabihu.sessfork`). One-command install (auto-installs `moli.exe`, registers the fixed extension ID, wires detected AI clients, and copies the extension path to your clipboard):
   ```powershell
   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
   ```
@@ -570,11 +569,21 @@ Building an AI browser, local agent sandbox, or high-concurrency MCP runtime and
 
 | Engagement | What You Get | Typical Cadence |
 | :--- | :--- | :---: |
-| **Rust MCP Slim-Down Sprint** | Replace a heavy Node.js / Python MCP wrapper with a `<2.5 MiB` pure-Rust binary (macOS/Linux/Windows CI + reproducible before/after token & RAM benchmarks) | **1 week** |
+| **Rust MCP Slim-Down Sprint** | Replace a heavy Node.js / Python MCP wrapper with a `<3 MiB` pure-Rust binary (macOS/Linux/Windows CI + reproducible before/after token & RAM benchmarks) | **1 week** |
 | **Browser / Sandbox CDP & Auth Integration** | Wire native Rust MCP (`moli` pipe, `--cdp-url`, `serve-api`, Win32 Job Objects) into your Chromium / CEF / stealth browser with isolated profile vaults, zero-secret-echo tool surfaces, and an adversarial verification suite | **1–2 weeks** |
 | **[Async AppSec Guard & Security Audits](https://wasabihu.github.io/blog/audit/)** | Auth, multi-tenant IDOR/RLS, local daemon/sandbox & MCP/Agent boundary reviews (`$199` 48h First-Time Check credited to Month 1 · `$299` / `$599/mo` cancel-anytime guard · `$599` One-Off Deep Audit with merge-ready patches · Free OSS Clinic) | **48 hours** |
 
 **Async inquiries:** [`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [Work With Me](https://wasabihu.github.io/blog/work/) · [Async AppSec Guard Details](https://wasabihu.github.io/blog/audit/)
+
+## Directories & Extensions
+
+[![wasabihu/sessfork MCP server](https://glama.ai/mcp/servers/wasabihu/sessfork/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/sessfork)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/wasabihu/sessfork)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wasabihu-sessfork-6e6bcca3/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wasabihu-sessfork-6e6bcca3)
+[![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-Install%20Extension-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
+Additional docs: [OpenClaw Integration](docs/openclaw.md) · [AI Install (`llms-install.md`)](llms-install.md) · [Engineering Notes](https://wasabihu.github.io/blog/)
 
 ## License
 

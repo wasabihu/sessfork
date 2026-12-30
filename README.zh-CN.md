@@ -4,19 +4,13 @@
 
 [![CI](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml/badge.svg)](https://github.com/wasabihu/sessfork/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-0-22c55e.svg)](pyproject.toml)
-[![wasabihu/sessfork MCP server](https://glama.ai/mcp/servers/wasabihu/sessfork/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/sessfork)
-<br />
-[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/wasabihu/sessfork)
-[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wasabihu-sessfork-6e6bcca3/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wasabihu-sessfork-6e6bcca3)
 [![Install in VS Code](https://img.shields.io/badge/VS%20Code-Install%20MCP-0098FF?logo=visualstudiocode&logoColor=white)](https://insiders.vscode.dev/redirect/mcp/install?name=sessfork&config=%7B%22type%22%3A%22stdio%22%2C%22command%22%3A%22uvx%22%2C%22args%22%3A%5B%22sessfork%22%2C%22--mcp-bridge%22%2C%22moli%22%5D%7D)
-[![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-一键安装扩展-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
 [![Homebrew Tap](https://img.shields.io/badge/Homebrew-wasabihu%2Ftap%2Fsessfork--mcp-FBB040?logo=homebrew&logoColor=black)](https://github.com/wasabihu/homebrew-tap)
 
-[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [OpenClaw 接入指南](docs/openclaw.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`53/53`)](docs/security-report.md) · [技术博客](https://wasabihu.github.io/blog/) · [公开讨论区](https://github.com/wasabihu/sessfork/discussions) · [商业支持与安全审计](#商业支持与异步工程定制)
+[English](README.md) · **简体中文** · [交互式可视化指南](https://wasabihu.github.io/sessfork/) · [压测与基准数据](docs/benchmarks.md) · [安全审计 (`53/53`)](docs/security-report.md) · [纯 Rust CDP MCP](rust/sessfork-mcp/README.md) · [公开讨论区](https://github.com/wasabihu/sessfork/discussions)
 
-![sessfork 30 秒 npx 纯 Rust MCP 实测演示](docs/assets/sessfork-demo-npx.gif)
+![sessfork 对比 Playwright MCP 省 85% Token 实测数据](docs/assets/benchmark-tokens-zh.png)
 
 ---
 
@@ -33,6 +27,11 @@
 | **运行时依赖** | Node.js + Playwright | Node.js + Chrome | **零依赖**（`~2.67 MiB` Rust MCP + 标准库 CLI） |
 
 *（12 路重型 DOM 数据已由 `lexmount/moli` 团队在 Apple M4 上独立复现验证 — [Discussion #3465](https://github.com/lexmount/moli/discussions/3465#discussioncomment-19846839)。）*
+
+```bash
+# 一行接入模式 A（纯 Rust 浏览器 MCP — 完全不碰 Chrome Cookie 或钥匙串，省 83% Schema / 85% 页面 Token）
+claude mcp add sessfork-mcp -- npx -y sessfork-mcp --packs core --dynamic-packs
+```
 
 > [!NOTE]
 > **两种独立用法，按需选用 —— 100% 本地运行、零云端、零遥测、`53/53` 对抗安全验证全绿（[docs/security-report.md](docs/security-report.md)）：**
@@ -52,6 +51,8 @@
 ---
 
 ## 30 秒极速上手（二选一）
+
+![sessfork 30 秒 npx 纯 Rust MCP 实测演示](docs/assets/sessfork-demo-npx.gif)
 
 ### 模式 A · 独立使用纯 Rust 浏览器 MCP *（免 Python、不碰 Chrome 密码）*
 
@@ -220,7 +221,7 @@ asyncio.run(main())
   - **SQLite Cookies**：完整兼容 [Chrome 130+ (`meta.version >= 24`)](https://gist.github.com/creachadair/937179894a24571ce9860e2475a2d2ec) 密文前 32 字节 `SHA-256(host_key)` 剥离、实时 `-wal`/`-shm` 侧车快照，以及 `SameSite` / `HttpOnly` 属性还原。
   - **LevelDB LocalStorage (`origins`)**：跨 `.ldb` 与 `.log` 解析 Chromium `_<origin>\x00` 编码前缀（`0x00` UTF-16LE / `0x01` Latin-1），按 MVCC 序列号合并并严格遵循 `kTypeDeletion` 删除墓碑，防止已退出的旧 JWT 死灰复燃。
 - **一次调用闭环**：自动检测 Antigravity / Claude Code / Cursor（`--target auto`），自动解析 `npx` 绝对路径（规避 [macOS GUI 启动 Agent 找不到 PATH](https://discuss.ai.google.dev/t/bug-mcp-servers-crash-with-executable-file-not-found-in-path-when-antigravity-is-launched-via-macos-gui/138495) 的常见故障），并在单次命令中同时完成 MCP 与 `SKILL.md` 装配；`sessfork-mcp` 在 MCP `initialize` 握手中原生下发零侵入 `instructions`，需要全局强路由规则的用户也可显式执行 `sessfork rules print` / `sessfork rules install`（或 `sessfork --setup --install-rule`，自动检测已有自定义规则防重复冲突）。
-- **可选全 Rust 极速栈（`moli` + 原生 `sessfork-mcp`，`--engine dual` / `moli`）与本地可视化台（`--ui`）**：默认保持 `chrome-headless-shell` 保证 99.9% 兼容；可选接入 [`lexmount/moli`](https://github.com/lexmount/moli) 与内置的 **605 KB 纯 Rust 原生 CDP MCP 服务**（[`rust/sessfork-mcp`](rust/sessfork-mcp)），通过 `moli serve --remote-debugging-pipe` 零端口直连，**彻底告别 Node.js / `npx`**（`4.6 ms` 初始化、空载 `1.7 MB`、退出由内核 EOF 自动回收零孤儿进程）。
+- **可选全 Rust 极速栈（`moli` + 原生 `sessfork-mcp`，`--engine dual` / `moli`）与本地可视化台（`--ui`）**：默认保持 `chrome-headless-shell` 保证 99.9% 兼容；可选接入 [`lexmount/moli`](https://github.com/lexmount/moli) 与内置的 **~2.67 MiB 纯 Rust 原生 CDP MCP 服务**（[`rust/sessfork-mcp`](rust/sessfork-mcp)），通过 `moli serve --remote-debugging-pipe` 零端口直连，**彻底告别 Node.js / `npx`**（`4.6 ms` 初始化、空载 `1.7 MB`、退出由内核 EOF 自动回收零孤儿进程）。
 
 ---
 
@@ -228,11 +229,9 @@ asyncio.run(main())
 
 ![单台 24 GB 笔记本并发极限：56 路 Chrome / 160 路 Moli（纯 Rust sessfork-mcp）](docs/assets/benchmark-v022-zh.png)
 
-![sessfork Token 与零布局基准对比](docs/assets/benchmark-tokens-zh.png)
-
 ![Sessfork 站点记忆学习曲线与抗改版自愈 (gpt-6.2-sol)](docs/assets/benchmark-learning-zh.svg)
 
-在 Apple Silicon 本机（`macOS 26.6.2 arm64` / M5 24 GB / Python 3.14.7 / `@playwright/mcp@0.0.85` / `moli 1.1.27` / `sessfork-mcp 0.1.4`）通过 [`scripts/stress_test.py`](scripts/stress_test.py) 全本地同场实测（零外部网络请求），完整方法论见 **[docs/benchmarks.md](docs/benchmarks.md)**：
+在 Apple Silicon 本机（`macOS 26.6.2 arm64` / M5 24 GB / Python 3.14.7 / `@playwright/mcp@0.0.85` / `moli 1.1.27` / `sessfork-mcp 0.1.4` 初始压测基线；最新 `v0.8.2` 能力包压测见 **[docs/benchmarks.md](docs/benchmarks.md)**）通过 [`scripts/stress_test.py`](scripts/stress_test.py) 全本地同场实测（零外部网络请求）：
 
 | 压测维度 | `chrome-headless-shell` + Node MCP | `moli 1.1.27` + Node MCP | **`moli 1.1.27` + Rust `sessfork-mcp`** | 对比 Chrome 收益 |
 | :--- | :---: | :---: | :---: | :--- |
@@ -420,7 +419,7 @@ Chromium 会在系统钥匙串的 `"Chrome Safe Storage"` 条目下保存主加�
 
 - **macOS（`arm64` / `x64`）**：完整支持并在真实 Chrome 配置上充分验证，提供 `sessfork-mcp` 预编译包。
 - **Linux（`x64` / `arm64`）**：已支持（纯内存 `libcrypto` AES-128-CBC + Secret Service / `peanuts`，Ubuntu 全版本 CI 通过，提供 `x64` / `arm64` 预编译包）。
-- **Windows（`x64`，零 Python、零 Node.js）**：已原生支持，采用独立 Rust `sessfork-mcp.exe`（约 `784 KiB`，纯标准库回环 WebSocket CDP + `--port 0` 内核分配端口零 TOCTOU + Win32 Job Object 零孤儿回收 + `CREATE_NO_WINDOW` 静默无黑框）搭配 Windows 原生 [`moli.exe`](https://github.com/lexmount/moli) 与可审计中英双语 [Chrome/Edge 伴生扩展](extension/README.md)。针对 Windows Chrome 127+ 应用绑定加密（`v20` ABE）与文件锁，不碰任何进程注入或提权黑科技，而是由用户在浏览器中主动点击「同步当前站点」，经 Chrome 官方 API 与 Native Messaging（`com.wasabihu.sessfork`）毫秒级落盘并热重载。单行全自动安装（自动安装 `moli.exe`、写入 PATH、预注册固定扩展 ID、自动接入已装 AI 客户端，并把扩展目录自动复制到剪贴板）：
+- **Windows（`x64`，零 Python、零 Node.js）**：已原生支持，采用独立 Rust `sessfork-mcp.exe`（`v0.8.2` 发布包约 `1.48 MiB` zip，纯标准库回环 WebSocket CDP + `--port 0` 内核分配端口零 TOCTOU + Win32 Job Object 零孤儿回收 + `CREATE_NO_WINDOW` 静默无黑框）搭配 Windows 原生 [`moli.exe`](https://github.com/lexmount/moli) 与可审计中英双语 [Chrome/Edge 伴生扩展](extension/README.md)。针对 Windows Chrome 127+ 应用绑定加密（`v20` ABE）与文件锁，不碰任何进程注入或提权黑科技，而是由用户在浏览器中主动点击「同步当前站点」，经 Chrome 官方 API 与 Native Messaging（`com.wasabihu.sessfork`）毫秒级落盘并热重载。单行全自动安装（自动安装 `moli.exe`、写入 PATH、预注册固定扩展 ID、自动接入已装 AI 客户端，并把扩展目录自动复制到剪贴板）：
   ```powershell
   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
   ```
@@ -536,11 +535,21 @@ python3 scripts/stress_test.py
 
 | 服务范围 | 交付物 | 常规周期 |
 | :--- | :--- | :---: |
-| **Rust MCP 极速瘦身冲刺** | 将重型 Node.js / Python MCP 封装替换为 `<2.5 MiB` 纯 Rust 单二进制（macOS/Linux/Windows CI + 改造前后 Token 与内存可复现对比报告） | **1 周** |
+| **Rust MCP 极速瘦身冲刺** | 将重型 Node.js / Python MCP 封装替换为 `<3 MiB` 纯 Rust 单二进制（macOS/Linux/Windows CI + 改造前后 Token 与内存可复现对比报告） | **1 周** |
 | **浏览器 / 沙箱 CDP 与鉴权集成** | 将原生 Rust MCP（`moli` 管道、`--cdp-url`、`serve-api`、Win32 Job Object）接入你的 Chromium / CEF / 指纹浏览器或 Agent 沙箱，配隔离 Profile 金库、零凭据回显工具面与对抗安全验证套件 | **1–2 周** |
 | **[异步安全守卫与 AI / SaaS 安全审计](https://wasabihu.github.io/blog/audit/)** | 鉴权、多租户 IDOR/RLS、本地 Daemon / 沙箱与 MCP / Agent 边界审查（`¥1,299` / `$199` 48 小时首单快检可全额抵扣首月 · `$299` / `$599/月` 随时可退护航 · `$599` 单次深度审计含可合入补丁 · 免费开源安全义诊） | **48 小时** |
 
 **异步联系**：[`wasabi.net@gmail.com`](mailto:wasabi.net@gmail.com) · [开源与商业服务总览](https://wasabihu.github.io/blog/work/) · [异步安全审计详情](https://wasabihu.github.io/blog/audit/)
+
+## 目录收录与浏览器扩展
+
+[![wasabihu/sessfork MCP server](https://glama.ai/mcp/servers/wasabihu/sessfork/badges/score.svg)](https://glama.ai/mcp/servers/wasabihu/sessfork)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/wasabihu/sessfork)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-wasabihu-sessfork-6e6bcca3/badge.svg)](https://www.tensorblock.co/mcp/servers/github-wasabihu-sessfork-6e6bcca3)
+[![Microsoft Edge Add-ons](https://img.shields.io/badge/Edge%20Add--ons-一键安装扩展-0078D7?logo=microsoftedge&logoColor=white)](https://microsoftedge.microsoft.com/addons/detail/gfjpmefbcbenccjlmakaalgnmkpbageo)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
+
+更多文档：[OpenClaw 接入指南](docs/openclaw.md) · [AI 自动安装 (`llms-install.md`)](llms-install.md) · [技术博客](https://wasabihu.github.io/blog/)
 
 ## 开源协议
 
