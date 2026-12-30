@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 import multiprocessing
@@ -16,6 +17,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -1559,16 +1561,26 @@ class SessforkTestSuite(unittest.TestCase):
                     self.assertEqual(empty_err.exception.code, 400)
                     empty_err.exception.close()
 
-                    huge_clr = urllib.request.Request(
-                        url + "api/clear",
-                        data=(b'{"domain":"' + b"a" * 70000 + b'"}'),
-                        headers={"Content-Type": "application/json", "X-Sessfork-Token": token},
-                        method="POST",
+                    parsed_ui = urllib.parse.urlparse(url)
+                    huge_conn = http.client.HTTPConnection(
+                        parsed_ui.hostname or "127.0.0.1",
+                        parsed_ui.port,
+                        timeout=5,
                     )
-                    with self.assertRaises(urllib.error.HTTPError) as huge_err:
-                        urllib.request.urlopen(huge_clr, timeout=5)
-                    self.assertEqual(huge_err.exception.code, 413)
-                    huge_err.exception.close()
+                    try:
+                        # Declare a >64 KiB body via headers without streaming 70 KiB after the
+                        # server closes the socket on 413 (avoids macOS/BSD TCP RST race).
+                        huge_conn.putrequest("POST", "/api/clear")
+                        huge_conn.putheader("Content-Type", "application/json")
+                        huge_conn.putheader("X-Sessfork-Token", token)
+                        huge_conn.putheader("Content-Length", "70013")
+                        huge_conn.endheaders()
+                        huge_resp = huge_conn.getresponse()
+                        huge_body = json.loads(huge_resp.read().decode("utf-8"))
+                        self.assertEqual(huge_resp.status, 413)
+                        self.assertFalse(huge_body["ok"])
+                    finally:
+                        huge_conn.close()
 
                     still_there = json.loads(opener.open(url + "api/status", timeout=5).read().decode("utf-8"))
                     self.assertEqual(still_there["data"]["state"]["total_cookies"], 1)
