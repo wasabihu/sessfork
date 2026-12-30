@@ -368,6 +368,7 @@ impl BrowserManager {
             }
         }
         self.reconcile_tab_landed_origin(self.core.current_tab);
+        let nav_load_elapsed = page_started.elapsed();
 
         let has_wait_cond = eff_wait_for_text
             .as_deref()
@@ -377,6 +378,7 @@ impl BrowserManager {
                 .is_some_and(|s| !s.trim().is_empty())
             || eff_wait_for_any_text.iter().any(|s| !s.trim().is_empty());
         let mut wait_succeeded = false;
+        let wait_started = Instant::now();
         let wait_note = if paused {
             Some("Site preset paused for this URL after a previous miss. Checking the page directly.".to_string())
         } else if has_wait_cond {
@@ -397,6 +399,7 @@ impl BrowserManager {
                 eff_wait_for_text_gone.as_deref(),
                 &eff_wait_for_any_text,
                 w_dur,
+                !has_caller_wait_cond,
             ) {
                 Ok(msg) => {
                     wait_succeeded = true;
@@ -409,6 +412,11 @@ impl BrowserManager {
             }
         } else {
             None
+        };
+        let wait_elapsed = if has_wait_cond && !paused {
+            wait_started.elapsed()
+        } else {
+            Duration::ZERO
         };
 
         if let Some(tab) = self.core.tabs.get_mut(self.core.current_tab) {
@@ -582,6 +590,15 @@ impl BrowserManager {
         }
         if let Some(wn) = wait_note {
             extra_headers.push_str(&format!("- Wait Hint: {}\n", wn));
+        }
+        let total_nav_elapsed = page_started.elapsed();
+        if total_nav_elapsed >= Duration::from_secs(5) {
+            extra_headers.push_str(&format!(
+                "- Nav Timing: total={:.1}s (nav={:.1}s, wait={:.1}s)\n",
+                total_nav_elapsed.as_secs_f64(),
+                nav_load_elapsed.as_secs_f64(),
+                wait_elapsed.as_secs_f64()
+            ));
         }
         if !extra_headers.is_empty() {
             if let Some(pos) = out.find("\n\n") {

@@ -3843,3 +3843,73 @@ fn store_ax_nodes_in_cache_evicts_inactive_tabs_and_preserves_active_tab() {
     );
     assert!(mgr.core.tabs[1].ax.ax_cache.is_none());
 }
+
+#[test]
+fn wait_diagnostic_hints_detect_locale_mismatch_and_auth_walls_without_false_positives() {
+    use super::wait::format_wait_diagnostic_hints;
+
+    // Locale mismatch via explicit <html lang="zh-CN"> when waiting for ASCII English UI text.
+    let zh_hint = format_wait_diagnostic_hints(
+        "https://x.com/home",
+        "首页 探索 通知 私信 发布你的回复 关注 推荐",
+        "zh-CN",
+        false,
+        Some("Post your reply"),
+        &[],
+    )
+    .expect("zh locale mismatch hint");
+    assert!(zh_hint.contains("zh-CN"), "{zh_hint}");
+    assert!(zh_hint.contains("UI locale mismatch"), "{zh_hint}");
+    assert!(!zh_hint.contains("login/auth wall"), "{zh_hint}");
+
+    // Locale mismatch via predominantly non-ASCII preview even when lang is empty.
+    let cjk_preview_hint = format_wait_diagnostic_hints(
+        "https://x.com/home",
+        "发布你的回复 首页 探索 通知 私信 推荐 正在关注 趋势",
+        "",
+        false,
+        None,
+        &["Post your reply".to_string(), "Reply".to_string()],
+    )
+    .expect("cjk preview locale mismatch hint");
+    assert!(cjk_preview_hint.contains("non-English"), "{cjk_preview_hint}");
+
+    // Auth wall via URL or password input.
+    let auth_hint = format_wait_diagnostic_hints(
+        "https://example.com/login?next=/dashboard",
+        "Sign in to your account",
+        "en",
+        true,
+        Some("Dashboard"),
+        &[],
+    )
+    .expect("auth wall hint");
+    assert!(auth_hint.contains("login/auth wall"), "{auth_hint}");
+    assert!(!auth_hint.contains("locale mismatch"), "{auth_hint}");
+
+    // Negative control 1: ASCII wait on normal English page yields no false hint.
+    assert!(
+        format_wait_diagnostic_hints(
+            "https://example.com/articles/1",
+            "Welcome to the documentation portal for developers.",
+            "en-US",
+            false,
+            Some("Getting Started"),
+            &[],
+        )
+        .is_none()
+    );
+
+    // Negative control 2: Chinese wait on Chinese page yields no locale mismatch hint.
+    assert!(
+        format_wait_diagnostic_hints(
+            "https://x.com/home",
+            "首页 探索 通知 私信 推荐 正在关注",
+            "zh-CN",
+            false,
+            Some("发布你的回复"),
+            &[],
+        )
+        .is_none()
+    );
+}

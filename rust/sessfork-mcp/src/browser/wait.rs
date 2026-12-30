@@ -1,5 +1,6 @@
 use super::BrowserManager;
 use super::config::{WAIT_TIMEOUT_PREVIEW_MAX_CHARS, WAIT_TIMEOUT_PREVIEW_TIMEOUT};
+use super::navigate::url_looks_like_auth_wall;
 use super::state::SavedDownload;
 use crate::downloads::{ensure_downloads_incoming_dir, finalize_incoming_download};
 use crate::handoff::{sanitize_reason, sanitize_url_for_receipt};
@@ -7,6 +8,83 @@ use crate::trace::record_site_wait_success;
 use serde_json::{Value, json};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const WAIT_QUIESCE_MIN_TIMEOUT: Duration = Duration::from_secs(6);
+const WAIT_QUIESCE_MIN_ELAPSED_MS: u64 = 4_500;
+const WAIT_QUIESCE_SILENCE_MS: u64 = 3_500;
+const WAIT_QUIESCE_MIN_TEXT_CHARS: usize = 80;
+
+fn is_non_english_lang_tag(lang: &str) -> bool {
+    let primary = lang
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !primary.is_empty() && primary != "en" && primary != "und"
+}
+
+fn has_substantial_non_ascii_ui(preview: &str) -> bool {
+    let mut non_ws = 0usize;
+    let mut non_ascii_alpha = 0usize;
+    for ch in preview.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        non_ws += 1;
+        if !ch.is_ascii() && ch.is_alphabetic() {
+            non_ascii_alpha += 1;
+        }
+    }
+    non_ascii_alpha >= 8 && non_ws > 0 && non_ascii_alpha * 5 >= non_ws
+}
+
+pub(super) fn format_wait_diagnostic_hints(
+    url: &str,
+    preview: &str,
+    lang: &str,
+    has_password: bool,
+    needle: Option<&str>,
+    branches: &[String],
+) -> Option<String> {
+    let mut hints: Vec<String> = Vec::new();
+    if url_looks_like_auth_wall(url) || has_password {
+        hints.push("page appears to be a login/auth wall".to_string());
+    }
+
+    let mut pos_terms: Vec<&str> = Vec::new();
+    if let Some(n) = needle.map(str::trim).filter(|s| !s.is_empty()) {
+        pos_terms.push(n);
+    }
+    for b in branches {
+        let bt = b.trim();
+        if !bt.is_empty() {
+            pos_terms.push(bt);
+        }
+    }
+    let waiting_for_ascii_text =
+        !pos_terms.is_empty() && pos_terms.iter().all(|t| t.is_ascii() && t.chars().any(|c| c.is_ascii_alphabetic()));
+    if waiting_for_ascii_text {
+        let clean_lang = lang.trim();
+        if is_non_english_lang_tag(clean_lang) {
+            hints.push(format!(
+                "page language is '{}' while waiting for ASCII text (UI locale mismatch?)",
+                clean_lang
+            ));
+        } else if has_substantial_non_ascii_ui(preview) {
+            hints.push(
+                "page UI appears non-English while waiting for ASCII text (UI locale mismatch?)"
+                    .to_string(),
+            );
+        }
+    }
+
+    if hints.is_empty() {
+        None
+    } else {
+        Some(hints.join("; "))
+    }
+}
 
 impl BrowserManager {
     pub(super) fn poll_wait_condition(
@@ -16,6 +94,7 @@ impl BrowserManager {
         text_gone: Option<&str>,
         any_text: &[String],
         timeout: Duration,
+        allow_quiesce_early_exit: bool,
     ) -> Result<String, String> {
         let needle = text.map(str::trim).filter(|s| !s.is_empty());
         let gone = text_gone.map(str::trim).filter(|s| !s.is_empty());
@@ -28,19 +107,35 @@ impl BrowserManager {
         let needle_js = serde_json::to_string(&needle).unwrap_or_else(|_| "null".to_string());
         let gone_js = serde_json::to_string(&gone).unwrap_or_else(|_| "null".to_string());
         let branches_js = serde_json::to_string(&branches).unwrap_or_else(|_| "[]".to_string());
+        let allow_quiesce_early_exit = allow_quiesce_early_exit
+            && gone.is_none()
+            && (needle.is_some() || !branches.is_empty())
+            && timeout > WAIT_QUIESCE_MIN_TIMEOUT;
 
-        let deadline = Instant::now() + timeout;
+        let started_at = Instant::now();
+        let deadline = started_at + timeout;
+        let mut quiesce_early_exit_secs: Option<f64> = None;
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
             }
             let slice_ms = (rem.as_millis() as u64).clamp(1, 15_000);
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            let quiesce_after_ms = if allow_quiesce_early_exit {
+                WAIT_QUIESCE_MIN_ELAPSED_MS.saturating_sub(elapsed_ms)
+            } else {
+                0
+            };
             let expr = format!(
                 r#"(async () => {{
   const needle = {needle_js};
   const gone = {gone_js};
   const branches = {branches_js};
+  const allowQuiesce = {allow_quiesce_js};
+  const quiesceAfterMs = {quiesce_after_ms};
+  const quiesceSilenceMs = {quiesce_silence_ms};
+  const quiesceMinTextChars = {quiesce_min_text_chars};
   const hasPos = Boolean(needle || branches.length);
   const isNodeVisible = (node) => {{
     let cur = node;
@@ -154,6 +249,8 @@ impl BrowserManager {
     let fallbackInterval = null;
     let deadlineTimer = null;
     let observer = null;
+    const promiseStartedAt = Date.now();
+    let lastMutationAt = promiseStartedAt;
     const cleanup = () => {{
       if (observer) {{ try {{ observer.disconnect(); }} catch (_) {{}} observer = null; }}
       if (debounceTimer !== null) {{ clearTimeout(debounceTimer); debounceTimer = null; }}
@@ -170,9 +267,23 @@ impl BrowserManager {
       debounceTimer = null;
       if (settled) return;
       const res = checkNow();
-      if (res.done) finish(res);
+      if (res.done) {{
+        finish(res);
+        return;
+      }}
+      if (allowQuiesce) {{
+        const now = Date.now();
+        if (now - promiseStartedAt >= quiesceAfterMs && now - lastMutationAt >= quiesceSilenceMs) {{
+          const ready = typeof document !== "undefined" && document.readyState === "complete";
+          const visibleLen = (document.body && document.body.innerText) ? document.body.innerText.trim().length : 0;
+          if (ready && visibleLen >= quiesceMinTextChars) {{
+            finish({{ done: false, quiescent: true, quietMs: now - lastMutationAt }});
+          }}
+        }}
+      }}
     }};
     const scheduleCheck = () => {{
+      lastMutationAt = Date.now();
       if (settled || debounceTimer !== null) return;
       debounceTimer = setTimeout(runCheck, 16);
     }};
@@ -201,12 +312,17 @@ impl BrowserManager {
                 needle_js = needle_js,
                 gone_js = gone_js,
                 branches_js = branches_js,
+                allow_quiesce_js = if allow_quiesce_early_exit { "true" } else { "false" },
+                quiesce_after_ms = quiesce_after_ms,
+                quiesce_silence_ms = WAIT_QUIESCE_SILENCE_MS,
+                quiesce_min_text_chars = WAIT_QUIESCE_MIN_TEXT_CHARS,
                 slice_ms = slice_ms
             );
 
             let cdp = self.cdp()?;
             let prev_mut = cdp.current_mutation_seq(sid);
             let prev_dom = cdp.current_dom_seq(sid);
+            let prev_net = cdp.last_network_seq(sid);
             let call_timeout = Duration::from_millis(slice_ms.saturating_add(2_000));
             match cdp.call(
                 "Runtime.evaluate",
@@ -227,6 +343,15 @@ impl BrowserManager {
                             .to_string();
                         return Ok(msg);
                     }
+                    if allow_quiesce_early_exit
+                        && ev.pointer("/result/value/quiescent").and_then(Value::as_bool)
+                            == Some(true)
+                        && !cdp.has_inflight_network(sid)
+                        && cdp.last_network_seq(sid) == prev_net
+                    {
+                        quiesce_early_exit_secs = Some(started_at.elapsed().as_secs_f64());
+                        break;
+                    }
                     if Instant::now() < deadline {
                         let wait_rem = deadline
                             .saturating_duration_since(Instant::now())
@@ -245,23 +370,43 @@ impl BrowserManager {
             }
         }
 
-        let mut msg = format!(
-            "Timed out waiting for condition (text={:?}, textGone={:?}, anyText={:?})",
-            needle, gone, branches
-        );
-        if let Some(diag) = self.capture_wait_timeout_summary(sid) {
+        let mut msg = if let Some(elapsed_s) = quiesce_early_exit_secs {
+            format!(
+                "Wait exited early after {:.1}s (page settled with no DOM/network activity; condition text={:?}, textGone={:?}, anyText={:?} not found)",
+                elapsed_s, needle, gone, branches
+            )
+        } else {
+            format!(
+                "Timed out waiting for condition (text={:?}, textGone={:?}, anyText={:?})",
+                needle, gone, branches
+            )
+        };
+        if let Some(diag) = self.capture_wait_timeout_summary_with_hints(sid, needle, &branches) {
             msg.push_str(&diag);
         }
         Err(msg)
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) fn capture_wait_timeout_summary(&self, sid: &str) -> Option<String> {
+        self.capture_wait_timeout_summary_with_hints(sid, None, &[])
+    }
+
+    pub(super) fn capture_wait_timeout_summary_with_hints(
+        &self,
+        sid: &str,
+        needle: Option<&str>,
+        branches: &[String],
+    ) -> Option<String> {
         let cdp = self.cdp().ok()?;
         let expr = format!(
             r#"(() => {{
   const title = String(document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
   const text = String((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, {});
-  return {{ url: String(location.href || ''), title, text }};
+  const lang = String((document.documentElement && document.documentElement.lang) || '').trim().slice(0, 16);
+  const hasPassword = Boolean(document.querySelector && document.querySelector('input[type="password"]'));
+  return {{ url: String(location.href || ''), title, text, lang, hasPassword }};
 }})()"#,
             WAIT_TIMEOUT_PREVIEW_MAX_CHARS
         );
@@ -282,6 +427,12 @@ impl BrowserManager {
             .unwrap_or_default();
         let preview = sanitize_reason(ev.pointer("/result/value/text").and_then(Value::as_str))
             .unwrap_or_default();
+        let lang = sanitize_reason(ev.pointer("/result/value/lang").and_then(Value::as_str))
+            .unwrap_or_default();
+        let has_password = ev
+            .pointer("/result/value/hasPassword")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if url.is_empty() && title.is_empty() && preview.is_empty() {
             return None;
         }
@@ -291,6 +442,11 @@ impl BrowserManager {
         }
         if !preview.is_empty() {
             out.push_str(&format!(" | Preview: {}", preview));
+        }
+        if let Some(hint) =
+            format_wait_diagnostic_hints(&url, &preview, &lang, has_password, needle, branches)
+        {
+            out.push_str(&format!(" | Hint: {}", hint));
         }
         Some(out)
     }
@@ -417,6 +573,7 @@ impl BrowserManager {
                     text_gone,
                     any_text,
                     Duration::from_secs_f64(wait_secs),
+                    false,
                 )?;
                 self.mark_current_tab_action_dispatched();
                 let (_, ctx_ephemeral, _) = self.current_context_trace_meta();

@@ -2247,6 +2247,7 @@ impl BrowserManager {
                             text_gone.as_deref(),
                             any_text,
                             wait_cap,
+                            false,
                         ) {
                             Ok(msg) => {
                                 if wait_pending & (1 << idx) != 0 {
