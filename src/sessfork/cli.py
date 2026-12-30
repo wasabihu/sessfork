@@ -945,6 +945,9 @@ def _emit_api_execution_result(
                     "url": result.get("url"),
                     "non_json": True,
                 }
+            if result.get("skipped_invalid_cookies"):
+                shape_payload["skipped_invalid_cookies"] = result.get("skipped_invalid_cookies")
+                shape_payload["skipped_cookie_reasons"] = result.get("skipped_cookie_reasons")
             if proof is not None:
                 shape_payload["action_proof"] = proof
             if saved_proof_path is not None:
@@ -989,6 +992,9 @@ def _emit_api_execution_result(
                 "url": result.get("url"),
                 "raw_text": (result.get("raw_text") or "")[:max_chars],
             }
+        if result.get("skipped_invalid_cookies"):
+            payload["skipped_invalid_cookies"] = result.get("skipped_invalid_cookies")
+            payload["skipped_cookie_reasons"] = result.get("skipped_cookie_reasons")
         if proof is not None:
             payload["action_proof"] = proof
         if saved_proof_path is not None:

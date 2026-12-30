@@ -1026,6 +1026,287 @@ class DirectApiTests(unittest.TestCase):
         self.assertEqual(len(_MockApiHandler.received), 0)
         self.assertNotIn("SECRET_LS_CRLF", out_l.getvalue() + err_l.getvalue())
 
+    def test_dirty_non_latin1_or_invalid_name_cookies_are_skipped_without_secret_leak(self) -> None:
+        base_url = f"http://127.0.0.1:{self.port}"
+        save_storage_state_atomic(
+            {
+                "cookies": [
+                    {
+                        "name": "sid",
+                        "value": "GOOD_SESSION_VAL",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": True,
+                        "expires": 0,
+                    },
+                    {
+                        "name": "wx_nick",
+                        "value": "秘密中文昵称_SECRET_CJK",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": 0,
+                    },
+                    {
+                        "name": "bad name;1",
+                        "value": "SECRET_BAD_NAME_VAL",
+                        "domain": "127.0.0.1",
+                        "path": "/",
+                        "secure": False,
+                        "httpOnly": False,
+                        "expires": 0,
+                    },
+                ],
+                "origins": [],
+            },
+            self.state_file,
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, EXIT_OK, err.getvalue())
+        payload = json.loads(out.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["matched_cookies"], 1)
+        self.assertEqual(payload["skipped_invalid_cookies"], 2)
+        self.assertEqual(
+            payload["skipped_cookie_reasons"],
+            {"non_latin1_value": 1, "invalid_cookie_name": 1},
+        )
+        combined = out.getvalue() + err.getvalue()
+        self.assertNotIn("秘密中文昵称_SECRET_CJK", combined)
+        self.assertNotIn("SECRET_BAD_NAME_VAL", combined)
+        self.assertEqual(_MockApiHandler.received[-1]["headers"].get("cookie"), "sid=GOOD_SESSION_VAL")
+
+        # Text output meta line surfaces skipped cookie count & reason without leaking values.
+        out_txt = io.StringIO()
+        err_txt = io.StringIO()
+        with redirect_stdout(out_txt), redirect_stderr(err_txt):
+            rc_txt = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--meta",
+                ]
+            )
+        self.assertEqual(rc_txt, EXIT_OK)
+        self.assertIn("cookies=1 (skipped=2:invalid_cookie_name,non_latin1_value)", out_txt.getvalue())
+        self.assertNotIn("秘密中文昵称_SECRET_CJK", out_txt.getvalue() + err_txt.getvalue())
+
+        # Shape output (--shape) also surfaces skipped cookie count & reason without leaking values.
+        out_shp = io.StringIO()
+        err_shp = io.StringIO()
+        with redirect_stdout(out_shp), redirect_stderr(err_shp):
+            rc_shp = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--shape",
+                ]
+            )
+        self.assertEqual(rc_shp, EXIT_OK)
+        self.assertIn("cookies=1 (skipped=2:invalid_cookie_name,non_latin1_value)", out_shp.getvalue())
+        self.assertNotIn("秘密中文昵称_SECRET_CJK", out_shp.getvalue() + err_shp.getvalue())
+        self.assertNotIn("SECRET_BAD_NAME_VAL", out_shp.getvalue() + err_shp.getvalue())
+
+        # Negative control: explicitly mapping a skipped non-latin-1 cookie via --header-from-cookie
+        # must fail closed instead of silently omitting the auth header.
+        out_m = io.StringIO()
+        err_m = io.StringIO()
+        with redirect_stdout(out_m), redirect_stderr(err_m):
+            rc_m = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "--header-from-cookie",
+                    "X-Nick=wx_nick",
+                ]
+            )
+        self.assertEqual(rc_m, 1)
+        self.assertIn("non_latin1_value", err_m.getvalue())
+        self.assertNotIn("秘密中文昵称_SECRET_CJK", out_m.getvalue() + err_m.getvalue())
+
+    def test_malformed_request_parts_classify_target_custom_header_and_cookie_header(self) -> None:
+        from sessfork.direct_api import _validate_http_request_parts
+
+        base_url = f"http://127.0.0.1:{self.port}"
+        save_storage_state_atomic({"cookies": [], "origins": []}, self.state_file)
+
+        # 1. Non-ASCII URL path -> category=target (redacted)
+        out_t = io.StringIO()
+        err_t = io.StringIO()
+        with redirect_stdout(out_t), redirect_stderr(err_t):
+            rc_t = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items/中文路径_SECRET_PATH",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                ]
+            )
+        self.assertEqual(rc_t, 1)
+        self.assertIn("category=target", err_t.getvalue())
+        self.assertNotIn("中文路径_SECRET_PATH", out_t.getvalue() + err_t.getvalue())
+
+        # 2. Non-latin-1 custom header value -> category=custom_header (names header, redacts value)
+        out_h = io.StringIO()
+        err_h = io.StringIO()
+        with redirect_stdout(out_h), redirect_stderr(err_h):
+            rc_h = main(
+                [
+                    "api",
+                    "get",
+                    f"{base_url}/items",
+                    "-s",
+                    str(self.state_file),
+                    "--allow-private",
+                    "-H",
+                    "X-Custom-Meta: 秘密头值_SECRET_HDR",
+                ]
+            )
+        self.assertEqual(rc_h, 1)
+        self.assertIn("category=custom_header", err_h.getvalue())
+        self.assertIn("X-Custom-Meta", err_h.getvalue())
+        self.assertNotIn("秘密头值_SECRET_HDR", out_h.getvalue() + err_h.getvalue())
+
+        # 3. Direct validator defense-in-depth for category=cookie_header and illegal header name
+        with self.assertRaises(DirectApiError) as cm:
+            _validate_http_request_parts("/items", {"Cookie": "a=秘密_SECRET_CK"}, "127.0.0.1")
+        self.assertIn("category=cookie_header", str(cm.exception))
+        self.assertNotIn("秘密_SECRET_CK", str(cm.exception))
+
+        with self.assertRaises(DirectApiError) as cm_name:
+            _validate_http_request_parts("/items", {"Bad Header Name": "ok"}, "127.0.0.1")
+        self.assertIn("category=custom_header", str(cm_name.exception))
+        self.assertIn("Bad Header Name", str(cm_name.exception))
+
+    def test_multi_path_cookie_shadowing_blocks_parent_fallback_and_ignores_dirty_parent(self) -> None:
+        from sessfork.direct_api import _build_vault_headers_and_cookies
+
+        # Case 1: More-specific path cookie is dirty (non-latin-1) -> must NOT fall back to parent "/" cookie
+        # in Cookie header OR --header-from-cookie.
+        state_dirty_specific = {
+            "cookies": [
+                {
+                    "name": "auth",
+                    "value": "PARENT_FALLBACK_VAL",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": True,
+                    "expires": 0,
+                },
+                {
+                    "name": "auth",
+                    "value": "秘密_SPECIFIC_CJK",
+                    "domain": "127.0.0.1",
+                    "path": "/v1",
+                    "secure": False,
+                    "httpOnly": True,
+                    "expires": 0,
+                },
+                {
+                    "name": "sid",
+                    "value": "CLEAN_SID",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": True,
+                    "expires": 0,
+                },
+            ],
+            "origins": [],
+        }
+        headers, count, missing, skipped = _build_vault_headers_and_cookies(
+            state_data=state_dirty_specific,
+            url="http://127.0.0.1:8080/v1/items",
+            header_from_cookie=(),
+            header_from_ls=(),
+            extra_headers=(),
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(headers.get("Cookie"), "sid=CLEAN_SID")
+        self.assertNotIn("PARENT_FALLBACK_VAL", headers.get("Cookie", ""))
+        self.assertEqual(missing, [])
+        self.assertEqual(skipped, {"non_latin1_value": 1})
+
+        with self.assertRaises(DirectApiError) as cm_map:
+            _build_vault_headers_and_cookies(
+                state_data=state_dirty_specific,
+                url="http://127.0.0.1:8080/v1/items",
+                header_from_cookie=("X-Auth=auth",),
+                header_from_ls=(),
+                extra_headers=(),
+            )
+        self.assertIn("non_latin1_value", str(cm_map.exception))
+        self.assertNotIn("秘密_SPECIFIC_CJK", str(cm_map.exception))
+        self.assertNotIn("PARENT_FALLBACK_VAL", str(cm_map.exception))
+
+        # Case 2: More-specific path cookie is valid -> shadowed dirty parent "/" cookie must NOT
+        # inflate skipped_invalid_cookies.
+        state_valid_specific = {
+            "cookies": [
+                {
+                    "name": "auth",
+                    "value": "秘密_DIRTY_PARENT_CJK",
+                    "domain": "127.0.0.1",
+                    "path": "/",
+                    "secure": False,
+                    "httpOnly": True,
+                    "expires": 0,
+                },
+                {
+                    "name": "auth",
+                    "value": "SPECIFIC_VALID_VAL",
+                    "domain": "127.0.0.1",
+                    "path": "/v1",
+                    "secure": False,
+                    "httpOnly": True,
+                    "expires": 0,
+                },
+            ],
+            "origins": [],
+        }
+        headers2, count2, missing2, skipped2 = _build_vault_headers_and_cookies(
+            state_data=state_valid_specific,
+            url="http://127.0.0.1:8080/v1/items",
+            header_from_cookie=("X-Auth=auth",),
+            header_from_ls=(),
+            extra_headers=(),
+        )
+        self.assertEqual(count2, 1)
+        self.assertEqual(headers2.get("Cookie"), "auth=SPECIFIC_VALID_VAL")
+        self.assertEqual(headers2.get("X-Auth"), "SPECIFIC_VALID_VAL")
+        self.assertEqual(missing2, [])
+        self.assertEqual(skipped2, {})
+
     def test_ipv6_literal_host_header_is_bracketed(self) -> None:
         from urllib.parse import urlparse as _urlparse
 

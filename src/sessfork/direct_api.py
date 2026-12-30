@@ -684,6 +684,57 @@ def _classify_response(
     return None
 
 
+def _is_valid_latin1_header_value(val: str) -> bool:
+    try:
+        raw = val.encode("latin-1")
+    except UnicodeEncodeError:
+        return False
+    checker = getattr(http.client, "_is_illegal_header_value", None)
+    if callable(checker) and checker(raw):
+        return False
+    return True
+
+
+def _validate_http_request_parts(
+    req_target: str,
+    req_headers: Dict[str, str],
+    host: str,
+) -> None:
+    """Pre-validate request target and headers to classify errors into target/cookie_header/custom_header without leaking values."""
+    try:
+        req_target.encode("ascii")
+        target_bad = _has_ctl_chars(req_target) or any(ch in req_target for ch in (" ", "\t"))
+    except UnicodeEncodeError:
+        target_bad = True
+    if target_bad:
+        raise DirectApiError(
+            f"HTTP client rejected malformed request target (category=target: non-ASCII or illegal characters in path/query) for '{host}' (value redacted)"
+        )
+
+    legal_name_checker = getattr(http.client, "_is_legal_header_name", None)
+    for hdr_name, hdr_val in req_headers.items():
+        if hdr_name.lower() == "cookie":
+            if not _is_valid_latin1_header_value(hdr_val):
+                raise DirectApiError(
+                    f"HTTP client rejected malformed Cookie header (category=cookie_header: non-latin-1 or illegal header syntax) for '{host}' (value redacted)"
+                )
+            continue
+        try:
+            name_bytes = hdr_name.encode("ascii")
+            name_bad = (
+                not hdr_name
+                or _has_ctl_chars(hdr_name)
+                or any(ch in hdr_name for ch in (" ", "\t", ":"))
+                or (callable(legal_name_checker) and not bool(legal_name_checker(name_bytes)))
+            )
+        except UnicodeEncodeError:
+            name_bad = True
+        if name_bad or not _is_valid_latin1_header_value(hdr_val):
+            raise DirectApiError(
+                f"HTTP client rejected malformed header '{hdr_name}' (category=custom_header: non-latin-1 or illegal header syntax) for '{host}' (value redacted)"
+            )
+
+
 def _build_vault_headers_and_cookies(
     *,
     state_data: Dict[str, Any],
@@ -691,26 +742,50 @@ def _build_vault_headers_and_cookies(
     header_from_cookie: Sequence[str],
     header_from_ls: Sequence[str],
     extra_headers: Sequence[Tuple[str, str]],
-) -> Tuple[Dict[str, str], int, List[str]]:
-    """Build in-memory request headers from `state_data`; returns `(headers, cookie_count, missing_keys)`."""
+) -> Tuple[Dict[str, str], int, List[str], Dict[str, int]]:
+    """Build in-memory request headers from `state_data`; returns `(headers, cookie_count, missing_keys, skipped_cookie_reasons)`."""
     cookies = state_data.get("cookies", [])
     origins = state_data.get("origins", [])
     matched_cookies = match_cookies_for_url(cookies, url)
     cookie_map: Dict[str, str] = {}
     cookie_pairs: List[str] = []
+    seen_cookie_names: set[str] = set()
+    skipped_cookie_reasons: Dict[str, int] = {}
+    skipped_cookie_by_name: Dict[str, str] = {}
+
+    def _record_skipped(name: str, reason: str) -> None:
+        skipped_cookie_reasons[reason] = skipped_cookie_reasons.get(reason, 0) + 1
+        if name and name not in skipped_cookie_by_name:
+            skipped_cookie_by_name[name] = reason
+
     for ck in matched_cookies:
         cname = str(ck.get("name", ""))
         cval = str(ck.get("value", ""))
         if cname:
-            if _has_ctl_chars(cname) or any(ch in cname for ch in (" ", "\t", ";", "=")):
+            # Control characters (e.g. CRLF injection) in vault cookies ALWAYS fail closed.
+            if _has_ctl_chars(cname):
                 raise DirectApiError("Refusing malformed cookie name in storage state")
             if _has_ctl_chars(cval):
                 raise DirectApiError(
                     f"Refusing vault cookie '{cname}' containing control characters (value redacted)"
                 )
-            if cname not in cookie_map:
-                cookie_map[cname] = cval
-                cookie_pairs.append(f"{cname}={cval}")
+            if cname in seen_cookie_names:
+                continue
+            seen_cookie_names.add(cname)
+            if any(ch in cname for ch in (" ", "\t", ";", "=")) or not cname.isascii():
+                _record_skipped(cname, "invalid_cookie_name")
+                continue
+            try:
+                pair_bytes = f"{cname}={cval}".encode("latin-1")
+            except UnicodeEncodeError:
+                _record_skipped(cname, "non_latin1_value")
+                continue
+            val_checker = getattr(http.client, "_is_illegal_header_value", None)
+            if callable(val_checker) and val_checker(pair_bytes):
+                _record_skipped(cname, "illegal_cookie_value")
+                continue
+            cookie_map[cname] = cval
+            cookie_pairs.append(f"{cname}={cval}")
 
     req_headers: Dict[str, str] = {
         "Accept": "application/json, text/plain;q=0.9, */*;q=0.8",
@@ -726,13 +801,23 @@ def _build_vault_headers_and_cookies(
         hdr_name, ck_name, prefix = parse_header_mapping(spec)
         val = cookie_map.get(ck_name)
         if val is None:
+            if ck_name in skipped_cookie_by_name:
+                reason = skipped_cookie_by_name[ck_name]
+                raise DirectApiError(
+                    f"Refusing mapped cookie '{ck_name}' for header '{hdr_name}': {reason} (value redacted)"
+                )
             missing_keys.append(f"cookie:{ck_name}")
         else:
             if _has_ctl_chars(val):
                 raise DirectApiError(
                     f"Refusing mapped cookie '{ck_name}' for header '{hdr_name}' containing control characters (value redacted)"
                 )
-            req_headers[hdr_name] = f"{prefix} {val}" if prefix else val
+            mapped_val = f"{prefix} {val}" if prefix else val
+            if not _is_valid_latin1_header_value(mapped_val):
+                raise DirectApiError(
+                    f"Refusing mapped cookie '{ck_name}' for header '{hdr_name}' containing non-latin-1 characters (value redacted)"
+                )
+            req_headers[hdr_name] = mapped_val
 
     for spec in header_from_ls:
         hdr_name, ls_key, prefix = parse_header_mapping(spec)
@@ -744,12 +829,17 @@ def _build_vault_headers_and_cookies(
                 raise DirectApiError(
                     f"Refusing mapped localStorage key '{ls_key}' for header '{hdr_name}' containing control characters (value redacted)"
                 )
-            req_headers[hdr_name] = f"{prefix} {val}" if prefix else val
+            mapped_val = f"{prefix} {val}" if prefix else val
+            if not _is_valid_latin1_header_value(mapped_val):
+                raise DirectApiError(
+                    f"Refusing mapped localStorage key '{ls_key}' for header '{hdr_name}' containing non-latin-1 characters (value redacted)"
+                )
+            req_headers[hdr_name] = mapped_val
 
     for hdr_name, hdr_val in extra_headers:
         req_headers[hdr_name] = hdr_val
 
-    return req_headers, len(cookie_pairs), missing_keys
+    return req_headers, len(cookie_pairs), missing_keys, skipped_cookie_reasons
 
 
 def _decode_proof_body(raw: bytes, content_type: str) -> Optional[str]:
@@ -845,13 +935,14 @@ def execute_direct_request(
             if reading_receipt:
                 raise DirectApiError(f"Could not resolve confirmation GET. {_WRITE_UNCONFIRMED}") from None
             raise
-        req_headers, cookie_count, missing_keys = _build_vault_headers_and_cookies(
+        req_headers, cookie_count, missing_keys, skipped_cookie_reasons = _build_vault_headers_and_cookies(
             state_data=state_data,
             url=cur_url,
             header_from_cookie=header_from_cookie,
             header_from_ls=header_from_ls,
             extra_headers=parsed_extra_headers,
         )
+        skipped_cookie_count = sum(skipped_cookie_reasons.values())
         if reading_receipt:
             # Each hop rebuilds headers. The receipt has its own representation and validators.
             req_headers = {
@@ -877,6 +968,12 @@ def execute_direct_request(
             "Host",
             f"{host_hdr}:{port}" if parsed.port else host_hdr,
         )
+        try:
+            _validate_http_request_parts(req_target, req_headers, host)
+        except DirectApiError as exc:
+            if write_dispatched:
+                raise DirectApiError(f"{exc}. {_WRITE_UNCONFIRMED}") from exc
+            raise
 
         last_exc: Optional[Exception] = None
         status = 0
@@ -925,8 +1022,9 @@ def execute_direct_request(
                         raise DirectApiError(f"{exc}. {_WRITE_UNCONFIRMED}") from exc
                     raise
                 except ValueError:
+                    _validate_http_request_parts(req_target, req_headers, host)
                     raise DirectApiError(
-                        f"HTTP client rejected malformed request header or target for '{host}' (value redacted)"
+                        f"HTTP client rejected malformed request (category=unknown) for '{host}' (value redacted)"
                     ) from None
                 except (OSError, ssl.SSLError, http.client.HTTPException, zlib.error) as exc:
                     last_exc = exc
@@ -1017,6 +1115,9 @@ def execute_direct_request(
                     "raw_text": None,
                     "body_bytes": len(raw_body),
                 }
+                if skipped_cookie_count:
+                    redirect_result["skipped_invalid_cookies"] = skipped_cookie_count
+                    redirect_result["skipped_cookie_reasons"] = dict(skipped_cookie_reasons)
                 if capture_proof:
                     redirect_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
                     redirect_result["_raw_body_text"] = _decode_proof_body(raw_body, redirect_result["content_type"]) or ""
@@ -1081,6 +1182,9 @@ def execute_direct_request(
                 "raw_text": None if is_json else text_body[:512],
                 "body_bytes": len(raw_body),
             }
+            if skipped_cookie_count:
+                classified_result["skipped_invalid_cookies"] = skipped_cookie_count
+                classified_result["skipped_cookie_reasons"] = dict(skipped_cookie_reasons)
             if capture_proof:
                 classified_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
                 classified_result["_raw_body_text"] = proof_body or ""
@@ -1103,6 +1207,9 @@ def execute_direct_request(
             "raw_text": None if is_json else text_body,
             "body_bytes": len(raw_body),
         }
+        if skipped_cookie_count:
+            final_result["skipped_invalid_cookies"] = skipped_cookie_count
+            final_result["skipped_cookie_reasons"] = dict(skipped_cookie_reasons)
         if capture_proof:
             final_result["_body_sha256"] = hashlib.sha256(raw_body).hexdigest()
             final_result["_raw_body_text"] = proof_body or ""
@@ -1226,6 +1333,19 @@ def validate_output_options(fmt: str, limit: Optional[int], max_chars: int) -> s
     return norm_fmt
 
 
+def _format_skipped_cookies_tag(result: Dict[str, Any]) -> str:
+    skipped_cnt = int(result.get("skipped_invalid_cookies") or 0)
+    if skipped_cnt <= 0:
+        return ""
+    reasons_map = result.get("skipped_cookie_reasons") or {}
+    reason_summary = (
+        ",".join(sorted(reasons_map.keys()))
+        if isinstance(reasons_map, dict) and reasons_map
+        else "invalid"
+    )
+    return f" (skipped={skipped_cnt}:{reason_summary})"
+
+
 def shape_output_text(
     result: Dict[str, Any],
     *,
@@ -1260,9 +1380,10 @@ def shape_output_text(
         rendered = str(result.get("raw_text") or "")
 
     if include_meta:
+        skipped_tag = _format_skipped_cookies_tag(result)
         meta_line = (
             f"# {result.get('method', 'GET')} {result.get('status')} "
-            f"{result.get('elapsed_ms')}ms cookies={result.get('matched_cookies')} "
+            f"{result.get('elapsed_ms')}ms cookies={result.get('matched_cookies')}{skipped_tag} "
             f"raw={result.get('body_bytes')}B url={result.get('url')}"
         )
         rendered = f"{meta_line}\n{rendered}" if rendered else meta_line
@@ -1562,11 +1683,12 @@ def suggest_projection_py(value: Any) -> Tuple[Optional[str], List[str]]:
 
 def format_shape_output(result: Dict[str, Any], *, max_bytes: int = 2048) -> str:
     """Format `--shape` output with zero raw string values and optional suggested projection flags."""
+    skipped_tag = _format_skipped_cookies_tag(result)
     lines = [
         f"- Method: {result.get('method', 'GET')}",
         f"- URL: {result.get('url')}",
         f"- Status: {result.get('status')}",
-        f"- Elapsed: {result.get('elapsed_ms')} ms (cookies={result.get('matched_cookies')}, body={result.get('body_bytes')} B)",
+        f"- Elapsed: {result.get('elapsed_ms')} ms (cookies={result.get('matched_cookies')}{skipped_tag}, body={result.get('body_bytes')} B)",
     ]
     data = result.get("data")
     if data is not None:
