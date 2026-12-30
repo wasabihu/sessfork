@@ -1,7 +1,11 @@
 # One-line Windows installer for sessfork-mcp + Companion Extension + Moli (zero Python, zero Node.js, SHA-256 verified).
 #
-# Usage:
-#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
+# Usage (download pinned release tag and verify SHA-256 against README.md / GitHub Releases before running):
+#   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+#   $f = Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"
+#   Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f
+#   # Check (Get-FileHash $f -Algorithm SHA256).Hash matches the published checksum, then run:
+#   powershell -NoProfile -ExecutionPolicy Bypass -File $f
 #
 # Optional environment variables:
 #   $env:SESSFORK_VERSION             = "v0.8.2"   # Pinned release by default; set "latest" to query GitHub latest

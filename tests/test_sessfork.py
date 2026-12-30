@@ -2324,6 +2324,67 @@ class SessforkTestSuite(unittest.TestCase):
             self.assertIn(f'$PinnedDefaultVersion = "v{py_ver}"', ps1_text)
             self.assertNotIn("-ExecutionPolicy ByPass -File $MoliInstaller", ps1_text)
 
+    def test_windows_installer_docs_pinned_and_verified(self) -> None:
+        """All Windows install.ps1 docs must pin the release tag and verify SHA-256 instead of streaming main | iex."""
+        import re
+
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproject_text = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        ver_match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, flags=re.MULTILINE)
+        self.assertIsNotNone(ver_match)
+        tag = f"v{ver_match.group(1)}"  # type: ignore[union-attr]
+        pinned_url = f"https://raw.githubusercontent.com/wasabihu/sessfork/{tag}/install.ps1"
+
+        doc_paths = [
+            "README.md",
+            "README.zh-CN.md",
+            "docs/index.html",
+            "docs/chrome-web-store-submission.md",
+            "extension/README.md",
+            "rust/sessfork-mcp/README.md",
+            "examples/genericagent-sop/sessfork_silent_browser_sop.md",
+        ]
+        all_paths = doc_paths + ["install.ps1"]
+
+        documented_hashes = {}
+        for rel in all_paths:
+            text = (repo_root / rel).read_text(encoding="utf-8")
+            self.assertFalse(
+                "raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1" in text,
+                f"{rel} must not reference mutable main/install.ps1",
+            )
+            self.assertFalse(
+                "raw.githubusercontent.com/wasabihu/sessfork/main/install.sh" in text,
+                f"{rel} must not reference mutable main/install.sh",
+            )
+            self.assertIsNone(
+                re.search(r"install\.ps1\s*\|\s*iex", text),
+                f"{rel} must not stream install.ps1 directly into iex",
+            )
+            self.assertTrue(pinned_url in text, f"{rel} must pin {pinned_url}")
+
+            if rel in doc_paths:
+                self.assertIn("Get-FileHash", text, f"{rel} must verify SHA-256 with Get-FileHash")
+                self.assertIn("-Algorithm SHA256", text, f"{rel} must specify -Algorithm SHA256")
+                idx = text.index(pinned_url)
+                window = text[idx : idx + 320]
+                h_match = re.search(r"\b([0-9A-Fa-f]{64})\b", window)
+                self.assertIsNotNone(h_match, f"{rel} must include a 64-hex SHA-256 checksum near {pinned_url}")
+                documented_hashes[rel] = h_match.group(1).lower()  # type: ignore[union-attr]
+
+        unique_hashes = set(documented_hashes.values())
+        self.assertEqual(len(unique_hashes), 1, f"Mismatched install.ps1 SHA-256 across docs: {documented_hashes}")
+
+        # When the release tag exists in local git history, verify documented hash matches the tagged blob.
+        probe = subprocess.run(
+            ["git", "-C", str(repo_root), "show", f"{tag}:install.ps1"],
+            capture_output=True,
+            check=False,
+        )
+        if probe.returncode == 0 and probe.stdout:
+            expected_sha = hashlib.sha256(probe.stdout).hexdigest()
+            self.assertEqual(next(iter(unique_hashes)), expected_sha)
+
     def test_ensure_mcp_configured_preserves_and_merges_upload_roots(self) -> None:
         from sessfork.cli import main
         from sessfork.mcp_setup import ensure_mcp_configured

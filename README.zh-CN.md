@@ -419,9 +419,12 @@ Chromium 会在系统钥匙串的 `"Chrome Safe Storage"` 条目下保存主加�
 
 - **macOS（`arm64` / `x64`）**：完整支持并在真实 Chrome 配置上充分验证，提供 `sessfork-mcp` 预编译包。
 - **Linux（`x64` / `arm64`）**：已支持（纯内存 `libcrypto` AES-128-CBC + Secret Service / `peanuts`，Ubuntu 全版本 CI 通过，提供 `x64` / `arm64` 预编译包）。
-- **Windows（`x64`，零 Python、零 Node.js）**：已原生支持，采用独立 Rust `sessfork-mcp.exe`（`v0.8.2` 发布包约 `1.48 MiB` zip，纯标准库回环 WebSocket CDP + `--port 0` 内核分配端口零 TOCTOU + Win32 Job Object 零孤儿回收 + `CREATE_NO_WINDOW` 静默无黑框）搭配 Windows 原生 [`moli.exe`](https://github.com/lexmount/moli) 与可审计中英双语 [Chrome/Edge 伴生扩展](extension/README.md)。针对 Windows Chrome 127+ 应用绑定加密（`v20` ABE）与文件锁，不碰任何进程注入或提权黑科技，而是由用户在浏览器中主动点击「同步当前站点」，经 Chrome 官方 API 与 Native Messaging（`com.wasabihu.sessfork`）毫秒级落盘并热重载。单行全自动安装（自动安装 `moli.exe`、写入 PATH、预注册固定扩展 ID、自动接入已装 AI 客户端，并把扩展目录自动复制到剪贴板）：
+- **Windows（`x64`，零 Python、零 Node.js）**：已原生支持，采用独立 Rust `sessfork-mcp.exe`（`v0.8.2` 发布包约 `1.48 MiB` zip，纯标准库回环 WebSocket CDP + `--port 0` 内核分配端口零 TOCTOU + Win32 Job Object 零孤儿回收 + `CREATE_NO_WINDOW` 静默无黑框）搭配 Windows 原生 [`moli.exe`](https://github.com/lexmount/moli) 与可审计中英双语 [Chrome/Edge 伴生扩展](extension/README.md)。针对 Windows Chrome 127+ 应用绑定加密（`v20` ABE）与文件锁，不碰任何进程注入或提权黑科技，而是由用户在浏览器中主动点击「同步当前站点」，经 Chrome 官方 API 与 Native Messaging（`com.wasabihu.sessfork`）毫秒级落盘并热重载。锁定 `v0.8.2` 并做 SHA-256 校验后执行安装（写入 PATH、预注册固定扩展 ID、自动接入已装 AI 客户端，并把扩展目录自动复制到剪贴板）：
   ```powershell
-  powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
+  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+  $f = Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"
+  Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f
+  if ((Get-FileHash $f -Algorithm SHA256).Hash -ne "196AF38D5493DF193F322F7BE27DC6E02821E497A85502F7CD5A1908F9B84E3A") { Remove-Item $f -Force; throw "SHA-256 mismatch" } else { powershell -NoProfile -ExecutionPolicy Bypass -File $f }
   ```
   - **OpenCode 手动配置示例**（Windows 路径 `%USERPROFILE%\.config\opencode\opencode.json`，macOS/Linux 路径 `~/.config/opencode/opencode.json`；新版 `install.ps1` 与 `sessfork-mcp setup --mcp-file <路径>` 已支持自动写入，实测兼容 `opencode 1.19.6`）：
     ```json

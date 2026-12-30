@@ -27,8 +27,11 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu
 # 仅需纯 Rust 无头浏览器 MCP（无登录态需求 / 免装 Python）
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/wasabihu/sessfork/v0.6.1/install.sh | bash -s -- --rust-mcp-only
 
-# Windows PowerShell（自动装 Moli + 注册 MV3 伴侣扩展解决 Chrome v20 ABE）
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
+# Windows PowerShell（锁定 v0.8.2 并做 SHA-256 校验后再执行，注册 MV3 伴侣扩展解决 Chrome v20 ABE）
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$f = Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"
+Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f
+if ((Get-FileHash $f -Algorithm SHA256).Hash -ne "196AF38D5493DF193F322F7BE27DC6E02821E497A85502F7CD5A1908F9B84E3A") { Remove-Item $f -Force; throw "SHA-256 mismatch" } else { powershell -NoProfile -ExecutionPolicy Bypass -File $f }
 ```
 
 ---

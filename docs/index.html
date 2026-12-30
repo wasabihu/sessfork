@@ -1542,9 +1542,9 @@
         },
         win: {
           sigil: ">",
-          cmd: 'powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"',
-          metaZh: "Windows x64 · 零 Python / 零 Node · 自动配置 moli.exe",
-          metaEn: "Windows x64 · Zero Python / Node · Auto-setup moli.exe"
+          cmd: '[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $f=Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"; Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f; if ((Get-FileHash $f -Algorithm SHA256).Hash -ne "196AF38D5493DF193F322F7BE27DC6E02821E497A85502F7CD5A1908F9B84E3A") { Remove-Item $f -Force; throw "SHA-256 mismatch" } else { powershell -NoProfile -ExecutionPolicy Bypass -File $f }',
+          metaZh: "Windows x64 · v0.8.2 SHA-256 校验 · 零 Python / 零 Node",
+          metaEn: "Windows x64 · v0.8.2 SHA-256 verified · Zero Python / Node"
         },
         brew: {
           sigil: "$",

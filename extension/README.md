@@ -11,10 +11,13 @@ An auditable, zero-dependency, bilingual (English / 简体中文) Chrome / Edge 
 
 ## 30-Second Setup
 
-1. **Run the 1-command installer** (installs `sessfork-mcp`, auto-installs `moli.exe`, adds PATH, pre-registers both official Native Messaging extension IDs, wires Antigravity / Cursor / Claude Code, and copies the extension folder path to your clipboard):
+1. **Run the pinned, SHA-256-verified installer** (installs `sessfork-mcp`, adds PATH, pre-registers both official Native Messaging extension IDs, wires Antigravity / Cursor / Claude Code, and copies the extension folder path to your clipboard):
    - **Windows (PowerShell)**:
      ```powershell
-     powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"
+     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+     $f = Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"
+     Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f
+     if ((Get-FileHash $f -Algorithm SHA256).Hash -ne "196AF38D5493DF193F322F7BE27DC6E02821E497A85502F7CD5A1908F9B84E3A") { Remove-Item $f -Force; throw "SHA-256 mismatch" } else { powershell -NoProfile -ExecutionPolicy Bypass -File $f }
      ```
    - **macOS / Linux (Homebrew or install script)**:
      ```bash

@@ -56,7 +56,7 @@ python3 scripts/package_cws_store.py
   Prerequisites:
   Install the free MIT open-source local binary (`sessfork-mcp`):
   • macOS / Linux: `brew install wasabihu/tap/sessfork-mcp && sessfork-mcp register-host`
-  • Windows (PowerShell): `powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/wasabihu/sessfork/main/install.ps1 | iex"`
+  • Windows (PowerShell, pinned v0.8.2 + SHA-256 verified): `[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $f=Join-Path $env:TEMP "sessfork-install-v0.8.2.ps1"; Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/wasabihu/sessfork/v0.8.2/install.ps1" -OutFile $f; if ((Get-FileHash $f -Algorithm SHA256).Hash -ne "196AF38D5493DF193F322F7BE27DC6E02821E497A85502F7CD5A1908F9B84E3A") { Remove-Item $f -Force; throw "SHA-256 mismatch" } else { powershell -NoProfile -ExecutionPolicy Bypass -File $f }`
   Source & docs: https://github.com/wasabihu/sessfork
   ```
 
